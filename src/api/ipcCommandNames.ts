@@ -5,6 +5,7 @@ import type { CommandName } from "./ipc";
 export const IPC_COMMAND_NAMES = [
   "create_screenshot_draft",
   "get_screenshot_draft",
+  "get_screenshot_draft_base",
   "reset_app_settings",
   "set_app_autostart",
   "get_ui_font",

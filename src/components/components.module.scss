@@ -1153,6 +1153,8 @@ $compact-radius: 10px;
   min-width: 0;
   break-inside: avoid;
   margin-bottom: 12px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
   contain: layout style paint;
   overflow: hidden;
   border: 1px solid var(--glass-border);

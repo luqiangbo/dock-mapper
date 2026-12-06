@@ -68,7 +68,7 @@ pub fn pin_external_image(app: AppHandle, data: Vec<u8>) -> Result<String, Strin
 }
 
 #[tauri::command]
-pub fn copy_image(
+pub async fn copy_image(
     app: AppHandle,
     config_state: State<'_, crate::AppState>,
     image_id: String,
@@ -76,7 +76,11 @@ pub fn copy_image(
     tracing::info!(target: "dock_mapper::screenshot", "copy screenshot started");
     let data = config_state.images.take(&image_id)?;
     hide_overlay_for_commit(&app);
-    if let Err(error) = clipboard::write_png(&data) {
+    let payload = Arc::clone(&data);
+    let write_result = tokio::task::spawn_blocking(move || clipboard::write_png(&payload))
+        .await
+        .map_err(|error| format!("写入剪贴板任务失败：{error}"))?;
+    if let Err(error) = write_result {
         tracing::error!(target: "dock_mapper::screenshot", error = %crate::diagnostics::redact_sensitive_text(&error), "copy screenshot failed");
         restore_overlay_after_commit_failure(&app);
         return Err(error);

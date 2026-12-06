@@ -1,11 +1,11 @@
-use image::{GenericImage, RgbaImage};
+use image::RgbaImage;
 
 #[allow(dead_code)]
 pub const MAX_LONG_SCREENSHOT_HEIGHT: u32 = 16_384;
 
 /// Stitch `next` vertically below `accumulated` when the user scrolls down.
-/// Uses an interior anchor strip (avoiding fixed/sticky headers at the top of the viewport)
-/// and rejects identical frames when no scrolling has occurred.
+/// Uses a two-stage coarse-to-fine interior anchor strip match (avoiding sticky headers)
+/// and raw row-slice copying for minimal latency.
 #[allow(dead_code)]
 pub fn stitch_vertical(accumulated: &RgbaImage, next: &RgbaImage) -> Option<RgbaImage> {
     if accumulated.width() != next.width() || accumulated.width() == 0 {
@@ -18,24 +18,27 @@ pub fn stitch_vertical(accumulated: &RgbaImage, next: &RgbaImage) -> Option<Rgba
         return None;
     }
 
-    let sample_step_x = (width / 64).max(1);
-    let base_y = top_h - bot_h;
+    let sample_step_x = (width / 64).max(1) as usize;
+    let row_bytes = (width as usize) * 4;
+    let acc_raw = accumulated.as_raw();
+    let next_raw = next.as_raw();
+    let base_y = (top_h - bot_h) as usize;
 
-    // 1. Fast identical-frame check: if the current viewport matches the bottom of `accumulated`,
-    //    the user has not scrolled yet.
+    // 1. Fast identical-frame check directly on raw RGBA slices.
     {
         let mut diff = 0u64;
         let mut count = 0u64;
-        let step_y = (bot_h / 24).max(1);
-        let mut y = 0;
-        while y < bot_h {
-            let mut x = 0;
-            while x < width {
-                let p1 = accumulated.get_pixel(x, base_y + y).0;
-                let p2 = next.get_pixel(x, y).0;
-                diff += (p1[0].abs_diff(p2[0]) as u64)
-                    + (p1[1].abs_diff(p2[1]) as u64)
-                    + (p1[2].abs_diff(p2[2]) as u64);
+        let step_y = (bot_h / 24).max(1) as usize;
+        let mut y = 0usize;
+        while y < bot_h as usize {
+            let row1 = &acc_raw[(base_y + y) * row_bytes..(base_y + y + 1) * row_bytes];
+            let row2 = &next_raw[y * row_bytes..(y + 1) * row_bytes];
+            let mut x = 0usize;
+            while x < width as usize {
+                let idx = x * 4;
+                diff += (row1[idx].abs_diff(row2[idx]) as u64)
+                    + (row1[idx + 1].abs_diff(row2[idx + 1]) as u64)
+                    + (row1[idx + 2].abs_diff(row2[idx + 2]) as u64);
                 count += 3;
                 x += sample_step_x;
             }
@@ -46,40 +49,66 @@ pub fn stitch_vertical(accumulated: &RgbaImage, next: &RgbaImage) -> Option<Rgba
         }
     }
 
-    // 2. Match an interior anchor strip from `next` (skipping potential sticky headers)
-    //    against the bottom viewport of `accumulated` to find exact downward scroll `delta`.
-    let anchor_y = (bot_h / 5).min(48);
-    let band_h = 32u32.min(bot_h / 3);
-    let min_delta = 8u32;
-    let max_delta = bot_h.saturating_sub(anchor_y + band_h);
+    // 2. Two-stage coarse-to-fine interior anchor strip match.
+    let anchor_y = (bot_h / 5).min(48) as usize;
+    let band_h = 32usize.min((bot_h / 3) as usize);
+    let min_delta = 8usize;
+    let max_delta = (bot_h as usize).saturating_sub(anchor_y + band_h);
     if max_delta < min_delta {
         return None;
     }
 
-    let mut best_delta = 0u32;
-    let mut best_score = u64::MAX;
-
-    for delta in min_delta..=max_delta {
+    let score_delta = |delta: usize, dy_step: usize| -> u64 {
         let mut sad = 0u64;
         let mut samples = 0u64;
-        for dy in 0..band_h {
+        let mut dy = 0usize;
+        while dy < band_h {
             let y1 = base_y + anchor_y + delta + dy;
             let y2 = anchor_y + dy;
-            let mut x = 0;
-            while x < width {
-                let p1 = accumulated.get_pixel(x, y1).0;
-                let p2 = next.get_pixel(x, y2).0;
-                sad += (p1[0].abs_diff(p2[0]) as u64)
-                    + (p1[1].abs_diff(p2[1]) as u64)
-                    + (p1[2].abs_diff(p2[2]) as u64);
+            let row1 = &acc_raw[y1 * row_bytes..(y1 + 1) * row_bytes];
+            let row2 = &next_raw[y2 * row_bytes..(y2 + 1) * row_bytes];
+            let mut x = 0usize;
+            while x < width as usize {
+                let idx = x * 4;
+                sad += (row1[idx].abs_diff(row2[idx]) as u64)
+                    + (row1[idx + 1].abs_diff(row2[idx + 1]) as u64)
+                    + (row1[idx + 2].abs_diff(row2[idx + 2]) as u64);
                 samples += 3;
                 x += sample_step_x;
             }
+            dy += dy_step;
         }
-        let avg = sad / samples.max(1);
-        if avg < best_score {
-            best_score = avg;
-            best_delta = delta;
+        sad / samples.max(1)
+    };
+
+    // Stage 1: Coarse sweep (step 4 vertically, step 2 inside band) keeping top 3 candidates.
+    let coarse_step = 4usize;
+    let mut top_candidates: [(usize, u64); 3] = [(0, u64::MAX); 3];
+    let mut delta = min_delta;
+    while delta <= max_delta {
+        let avg = score_delta(delta, 2);
+        if avg < top_candidates[2].1 {
+            top_candidates[2] = (delta, avg);
+            top_candidates.sort_by_key(|&(_, score)| score);
+        }
+        delta += coarse_step;
+    }
+
+    // Stage 2: Fine 1px refinement around top coarse candidates.
+    let mut best_delta = 0usize;
+    let mut best_score = u64::MAX;
+    for &(center, score) in &top_candidates {
+        if score == u64::MAX {
+            continue;
+        }
+        let lo = center.saturating_sub(coarse_step).max(min_delta);
+        let hi = (center + coarse_step).min(max_delta);
+        for d in lo..=hi {
+            let avg = score_delta(d, 1);
+            if avg < best_score {
+                best_score = avg;
+                best_delta = d;
+            }
         }
     }
 
@@ -87,23 +116,24 @@ pub fn stitch_vertical(accumulated: &RgbaImage, next: &RgbaImage) -> Option<Rgba
         return None;
     }
 
-    let final_h = (top_h + best_delta).min(MAX_LONG_SCREENSHOT_HEIGHT);
-    let copy_h = final_h.saturating_sub(top_h);
+    let best_delta_u32 = best_delta as u32;
+    let final_h = (top_h + best_delta_u32).min(MAX_LONG_SCREENSHOT_HEIGHT);
+    let copy_h = final_h.saturating_sub(top_h) as usize;
     if copy_h == 0 {
         return None;
     }
 
-    let mut combined = RgbaImage::new(width, final_h);
-    let _ = combined.copy_from(accumulated, 0, 0);
-    let src_start_y = bot_h - best_delta;
-    for dy in 0..copy_h {
-        let src_y = src_start_y + dy;
-        let dst_y = top_h + dy;
-        for x in 0..width {
-            combined.put_pixel(x, dst_y, *next.get_pixel(x, src_y));
-        }
-    }
-    Some(combined)
+    // 3. Fast bulk slice copy into combined RGBA buffer.
+    let mut combined_raw = vec![0u8; (final_h as usize) * row_bytes];
+    let acc_bytes = (top_h as usize) * row_bytes;
+    combined_raw[..acc_bytes].copy_from_slice(acc_raw);
+    let src_start_y = (bot_h - best_delta_u32) as usize;
+    let src_offset = src_start_y * row_bytes;
+    let append_bytes = copy_h * row_bytes;
+    combined_raw[acc_bytes..acc_bytes + append_bytes]
+        .copy_from_slice(&next_raw[src_offset..src_offset + append_bytes]);
+
+    RgbaImage::from_raw(width, final_h, combined_raw)
 }
 
 #[cfg(test)]

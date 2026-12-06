@@ -59,17 +59,21 @@ describe("截图宿主快捷键", () => {
   it("选中标注对象后 Ctrl+C 留给对象复制", () => {
     expect(overlayKeyAction(event("c", true), { ...options, hasEditorSelection: true })).toBeNull();
   });
-  it("菜单和文字编辑优先处理 Esc", () => {
+  it("Esc 拥有最高优先级，菜单打开、文字编辑、选中对象或切换工具时均直接退出截图", () => {
     expect(
       overlayKeyAction(
         event("Escape"),
         { ...options, blocked: true, hasEditorSelection: true, isEditingText: () => true },
         true,
       ),
-    ).toBeNull();
-  });
-  it("输入法组字时 Esc 不关闭截图", () => {
-    expect(overlayKeyAction({ ...event("Escape"), isComposing: true }, options)).toBeNull();
+    ).toBe("cancel");
+    expect(overlayKeyAction({ ...event("Escape"), isComposing: true }, options)).toBe("cancel");
+    expect(overlayKeyAction(event("Escape"), { ...options, tool: "arrow" })).toBe("cancel");
+    expect(overlayKeyAction(event("Escape"), { ...options, tool: "picker" })).toBe("cancel");
+    expect(overlayKeyAction(event("Escape"), { ...options, hasEditorSelection: true })).toBe(
+      "cancel",
+    );
+    expect(overlayKeyAction(event("Escape"), { ...options, busy: true })).toBe("cancel");
   });
   it("Ctrl+C 复制整图，输入框或文字编辑中保留文本复制", () => {
     expect(overlayKeyAction(event("c", true), options)).toBe("confirm");
@@ -142,11 +146,11 @@ describe("截图宿主快捷键", () => {
     };
     expect(consumeEscapeForArrow(secondEscape, cancelArrow)).toBe(false);
     expect(secondEscape.preventDefault).not.toHaveBeenCalled();
-    expect(overlayKeyAction(event("Escape"), options)).toBe("exit-tool");
+    expect(overlayKeyAction(event("Escape"), options)).toBe("cancel");
     expect(overlayKeyAction(event("Escape"), { ...options, tool: "select" })).toBe("cancel");
   });
 
-  it("二维码或 OCR 临时面板打开时 Esc 优先关闭面板，再按 Esc 退出工具或截图", () => {
+  it("二维码或 OCR 临时面板打开时 Esc 直接退出截图", () => {
     let panelOpen = true;
     const dismissTransientPanel = vi.fn(() => {
       if (!panelOpen) return false;
@@ -169,8 +173,8 @@ describe("截图宿主快捷键", () => {
     };
     expect(consumeEscapeForTransientPanel(secondEscape, dismissTransientPanel)).toBe(false);
     expect(secondEscape.preventDefault).not.toHaveBeenCalled();
-    expect(overlayKeyAction(event("Escape"), options)).toBe("exit-tool");
-    expect(overlayKeyAction(event("Escape"), { ...options, tool: "picker" })).toBe("exit-picker");
+    expect(overlayKeyAction(event("Escape"), options)).toBe("cancel");
+    expect(overlayKeyAction(event("Escape"), { ...options, tool: "picker" })).toBe("cancel");
     expect(overlayKeyAction(event("Escape"), { ...options, tool: "select" })).toBe("cancel");
   });
 

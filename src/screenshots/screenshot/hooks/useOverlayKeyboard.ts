@@ -79,24 +79,10 @@ export function overlayKeyAction(
   | "copy-all-translation"
   | `tool:${string}`
   | null {
+  if (event.key === "Escape") return "cancel";
   if (event.isComposing || event.key === "Process") return null;
   if (textInput || options.isEditingText?.()) return null;
   if (options.blocked) return null;
-  if (event.key === "Escape") {
-    if (options.phase === "editing") {
-      if (
-        options.hasEditorSelection ||
-        options.hasSelectedText ||
-        options.hasSelectedNumber ||
-        options.hasSelectedRaster
-      ) {
-        return "clear";
-      }
-      if (options.tool === "picker") return "exit-picker";
-      if (options.tool && options.tool !== "select") return "exit-tool";
-    }
-    return "cancel";
-  }
   if (options.busy) return null;
   const modifier = event.ctrlKey || event.metaKey;
   const key = event.key.toLowerCase();
@@ -185,10 +171,15 @@ export function useOverlayKeyboard(options: Options): void {
       composing = false;
     };
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        options.cancelArrow?.();
+        options.cancel();
+        return;
+      }
       if (event.isComposing || event.keyCode === 229) return;
-      if (composing && event.key !== "Escape") return;
-      if (consumeEscapeForArrow(event, options.cancelArrow)) return;
-      if (consumeEscapeForTransientPanel(event, options.dismissTransientPanel)) return;
+      if (composing) return;
       const target = event.target;
       if (
         event.key === "Enter" &&

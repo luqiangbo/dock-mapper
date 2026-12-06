@@ -222,6 +222,7 @@ pub fn run() {
             history_preview::navigate_screenshot_history_preview,
             history_commands::create_screenshot_draft,
             history_commands::get_screenshot_draft,
+            history_commands::get_screenshot_draft_base,
             history_commands::list_screenshot_history,
             history_commands::get_screenshot_history_image,
             history_commands::get_screenshot_history_thumbnail,

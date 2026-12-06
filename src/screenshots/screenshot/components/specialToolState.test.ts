@@ -1,14 +1,29 @@
 import { describe, expect, it } from "vitest";
 import { nextNumber, numberGroupsToErase } from "./specialToolState";
-import { resolveScreenshotTool, excalidrawFillPatch } from "./excalidrawScreenshotAdapter";
 import { DEFAULT_ANNOTATION_STYLES } from "./annotationStyleDefaults";
+import { applyStyleChangesToElement } from "../engine/annotationHistory";
+import type { FrameElement } from "../engine/annotationModel";
+
+const sampleRect: FrameElement = {
+  id: "rect-1",
+  type: "rect",
+  x: 10,
+  y: 20,
+  width: 100,
+  height: 60,
+  rotation: 0,
+  opacity: 100,
+  seed: 42,
+  strokeColor: "#e03131",
+  strokeWidth: 3,
+  lineStyle: "solid",
+  fillStyle: "none",
+  fillColor: "transparent",
+  roughness: 2,
+  roundness: "round",
+};
+
 describe("截图特殊工具", () => {
-  it("编辑器选择回调不会取消取色、序号和高亮", () => {
-    expect(resolveScreenshotTool("selection", "picker")).toBe("picker");
-    expect(resolveScreenshotTool("selection", "number")).toBe("number");
-    expect(resolveScreenshotTool("freedraw", "highlight")).toBe("highlight");
-    expect(resolveScreenshotTool("eraser", "eraser")).toBe("eraser");
-  });
   it("序号递增，删除或撤销最高序号后按可见序号继续", () => {
     expect(nextNumber([])).toBe(1);
     expect(
@@ -34,13 +49,15 @@ describe("截图特殊工具", () => {
     ]).toEqual(["text"]);
   });
   it("填充可从透明切到颜色，再恢复透明", () => {
-    expect(
-      excalidrawFillPatch({ fillStyle: "solid", fillColor: "#e03131" }, "transparent", "#e03131")
-        .backgroundColor,
-    ).toBe("#e03131");
-    expect(excalidrawFillPatch({ fillStyle: "none" }, "#e03131", "#e03131").backgroundColor).toBe(
-      "transparent",
-    );
+    const filled = applyStyleChangesToElement(sampleRect, {
+      fillStyle: "solid",
+      fillColor: "#e03131",
+    }) as FrameElement;
+    expect(filled.fillColor).toBe("#e03131");
+    expect(filled.fillStyle).toBe("solid");
+    const cleared = applyStyleChangesToElement(filled, { fillStyle: "none" }) as FrameElement;
+    expect(cleared.fillColor).toBe("transparent");
+    expect(cleared.fillStyle).toBe("none");
   });
   it("形状、箭头和画笔的默认值一致，文字和高亮各自可见", () => {
     for (const key of ["shape", "line", "arrow", "pen"] as const)

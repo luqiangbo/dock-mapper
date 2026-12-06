@@ -3,19 +3,61 @@ import { App as AntApp, Button, Spin } from "antd";
 import { errorMessage, historyApi } from "../api/commands";
 import { createRequestQueue } from "../utils/requestQueue";
 import styles from "./components.module.scss";
-const thumbnailRequests = createRequestQueue(4);
+
+const thumbnailRequests = createRequestQueue(8);
+const MAX_THUMBNAIL_CACHE = 160;
+const thumbnailUrlCache = new Map<string, string>();
+
+function getCachedThumbnail(id: string): string | undefined {
+  const cached = thumbnailUrlCache.get(id);
+  if (!cached) return undefined;
+  // Refresh LRU recency
+  thumbnailUrlCache.delete(id);
+  thumbnailUrlCache.set(id, cached);
+  return cached;
+}
+
+function putCachedThumbnail(id: string, url: string): void {
+  const existing = thumbnailUrlCache.get(id);
+  if (existing && existing !== url) {
+    URL.revokeObjectURL(existing);
+    thumbnailUrlCache.delete(id);
+  }
+  thumbnailUrlCache.set(id, url);
+  while (thumbnailUrlCache.size > MAX_THUMBNAIL_CACHE) {
+    const oldest = thumbnailUrlCache.entries().next().value;
+    if (!oldest) break;
+    thumbnailUrlCache.delete(oldest[0]);
+    URL.revokeObjectURL(oldest[1]);
+  }
+}
+
+function evictCachedThumbnail(id: string): void {
+  const existing = thumbnailUrlCache.get(id);
+  if (existing) {
+    URL.revokeObjectURL(existing);
+    thumbnailUrlCache.delete(id);
+  }
+}
 
 function HistoryImage({ id, ids }: { id: string; ids?: string[] }) {
   const hostRef = useRef<HTMLDivElement>(null);
-  const thumbnailUrlRef = useRef("");
   const { notification } = AntApp.useApp();
   const [opening, setOpening] = useState(false);
-  const [nearViewport, setNearViewport] = useState(false);
-  const [thumbnailUrl, setThumbnailUrl] = useState("");
+  const [nearViewport, setNearViewport] = useState(() => Boolean(getCachedThumbnail(id)));
+  const [thumbnailUrl, setThumbnailUrl] = useState(() => getCachedThumbnail(id) ?? "");
   const [failed, setFailed] = useState(false);
   const [thumbnailAttempt, setThumbnailAttempt] = useState(0);
 
   useEffect(() => {
+    const cached = getCachedThumbnail(id);
+    if (cached) {
+      setThumbnailUrl(cached);
+      setNearViewport(true);
+      setFailed(false);
+      return;
+    }
+    setThumbnailUrl("");
     const host = hostRef.current;
     if (!host || typeof IntersectionObserver === "undefined") {
       setNearViewport(true);
@@ -27,7 +69,7 @@ function HistoryImage({ id, ids }: { id: string; ids?: string[] }) {
         setNearViewport(true);
         observer.disconnect();
       },
-      { rootMargin: "200px" },
+      { rootMargin: "320px" },
     );
     observer.observe(host);
     return () => observer.disconnect();
@@ -35,16 +77,21 @@ function HistoryImage({ id, ids }: { id: string; ids?: string[] }) {
 
   useEffect(() => {
     if (!nearViewport) return;
+    const cached = getCachedThumbnail(id);
+    if (cached) {
+      setThumbnailUrl(cached);
+      setFailed(false);
+      return;
+    }
     let disposed = false;
-    let objectUrl = "";
     const controller = new AbortController();
     setFailed(false);
     void thumbnailRequests
       .run(() => historyApi.thumbnail(id), controller.signal)
       .then((payload) => {
         if (disposed) return;
-        objectUrl = URL.createObjectURL(new Blob([payload], { type: "image/png" }));
-        thumbnailUrlRef.current = objectUrl;
+        const objectUrl = URL.createObjectURL(new Blob([payload], { type: "image/png" }));
+        putCachedThumbnail(id, objectUrl);
         setThumbnailUrl(objectUrl);
       })
       .catch(() => {
@@ -53,8 +100,6 @@ function HistoryImage({ id, ids }: { id: string; ids?: string[] }) {
     return () => {
       disposed = true;
       controller.abort();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-      if (thumbnailUrlRef.current === objectUrl) thumbnailUrlRef.current = "";
     };
   }, [id, nearViewport, thumbnailAttempt]);
 
@@ -63,7 +108,13 @@ function HistoryImage({ id, ids }: { id: string; ids?: string[] }) {
       {failed ? (
         <div className={styles.historyImageFallback}>
           <span>缩略图加载失败</span>
-          <Button size="small" onClick={() => setThumbnailAttempt((attempt) => attempt + 1)}>
+          <Button
+            size="small"
+            onClick={() => {
+              evictCachedThumbnail(id);
+              setThumbnailAttempt((attempt) => attempt + 1);
+            }}
+          >
             重试
           </Button>
         </div>
@@ -98,8 +149,7 @@ function HistoryImage({ id, ids }: { id: string; ids?: string[] }) {
             loading="lazy"
             className={styles.historyImage}
             onError={() => {
-              if (thumbnailUrlRef.current) URL.revokeObjectURL(thumbnailUrlRef.current);
-              thumbnailUrlRef.current = "";
+              evictCachedThumbnail(id);
               setThumbnailUrl("");
               setFailed(true);
             }}

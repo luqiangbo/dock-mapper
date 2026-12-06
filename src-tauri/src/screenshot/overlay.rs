@@ -111,7 +111,55 @@ pub(super) fn open_overlay(app: &AppHandle, capture: &CaptureData) -> Result<(),
     // The renderer shows the window only after the captured image has decoded
     // and painted. Showing a transparent WebView earlier causes a brief desktop
     // double-image/ghost while its backing surface is still empty.
+    spawn_overlay_escape_watcher(app.clone(), capture.generation);
     Ok(())
+}
+
+fn is_escape_key_down() -> bool {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+        (GetAsyncKeyState(i32::from(VK_ESCAPE.0)) as u16 & 0x8000) != 0
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+fn spawn_overlay_escape_watcher(app: AppHandle, generation: u64) {
+    std::thread::spawn(move || {
+        let mut esc_was_down = is_escape_key_down();
+        loop {
+            let active = app
+                .state::<AppState>()
+                .capture
+                .lock_or_recover()
+                .as_ref()
+                .is_some_and(|capture| capture.generation == generation);
+            if !active {
+                break;
+            }
+            let esc_down = is_escape_key_down();
+            if esc_down && !esc_was_down {
+                let ui_app = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let still_active = ui_app
+                        .state::<AppState>()
+                        .capture
+                        .lock_or_recover()
+                        .as_ref()
+                        .is_some_and(|capture| capture.generation == generation);
+                    if still_active {
+                        let _ = close_overlay(ui_app);
+                    }
+                });
+                break;
+            }
+            esc_was_down = esc_down;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
 }
 
 pub(super) fn record_capture_timing(

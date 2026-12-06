@@ -7,7 +7,27 @@ import {
 } from "./systemFonts";
 import { fontFamily } from "./textTypes";
 import { DEFAULT_ANNOTATION_STYLES } from "./annotationStyleDefaults";
-import { excalidrawFillPatch } from "./excalidrawScreenshotAdapter";
+import { applyStyleChangesToElement } from "../engine/annotationHistory";
+import type { FrameElement } from "../engine/annotationModel";
+
+const sampleRect: FrameElement = {
+  id: "rect-font-test",
+  type: "rect",
+  x: 0,
+  y: 0,
+  width: 80,
+  height: 50,
+  rotation: 0,
+  opacity: 100,
+  seed: 1,
+  strokeColor: "#e03131",
+  strokeWidth: 4,
+  lineStyle: "solid",
+  fillStyle: "solid",
+  fillColor: "#ffc9c9",
+  roughness: 2,
+  roundness: "sharp",
+};
 
 describe("截图样式的可见默认值", () => {
   it("线段与箭头默认使用红色和明显手绘，形状默认无填充", () => {
@@ -20,17 +40,13 @@ describe("截图样式的可见默认值", () => {
     }
   });
   it("选择无填充会清除已有背景，重新启用填充会恢复选定颜色", () => {
-    expect(excalidrawFillPatch({ fillStyle: "none" }, "#ffc9c9", "#ffffff")).toEqual({
-      backgroundColor: "transparent",
-      fillStyle: "solid",
-    });
-    expect(excalidrawFillPatch({ fillStyle: "solid" }, "transparent", "#ffc9c9")).toEqual({
-      backgroundColor: "#ffc9c9",
-      fillStyle: "solid",
-    });
-    expect(
-      excalidrawFillPatch({ fillColor: "#e03131", fillStyle: "hachure" }, "transparent", "#ffffff"),
-    ).toEqual({ backgroundColor: "#e03131", fillStyle: "hachure" });
+    const cleared = applyStyleChangesToElement(sampleRect, { fillStyle: "none" }) as FrameElement;
+    expect(cleared).toMatchObject({ fillColor: "transparent", fillStyle: "none" });
+    const restored = applyStyleChangesToElement(cleared, {
+      fillStyle: "hachure",
+      fillColor: "#e03131",
+    }) as FrameElement;
+    expect(restored).toMatchObject({ fillColor: "#e03131", fillStyle: "hachure" });
   });
   it("常用字体保留顺序、去重、剔除未知字体且最多十项", () => {
     expect(normalizeFontFavorites(["arial", "arial", "unknown", "simsun"])).toEqual([

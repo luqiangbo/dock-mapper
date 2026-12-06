@@ -137,6 +137,7 @@
     "allow-start-delayed-screenshot",
     "allow-create-screenshot-draft",
     "allow-get-screenshot-draft",
+    "allow-get-screenshot-draft-base",
     "allow-upload-image",
     "allow-release-image"
   ]

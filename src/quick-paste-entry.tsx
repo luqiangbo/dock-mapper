@@ -99,7 +99,7 @@ function QuickPasteContent() {
             if (active) setInitialLoading(false);
           });
       },
-      query ? 120 : 0,
+      query ? 70 : 0,
     );
     return () => {
       active = false;

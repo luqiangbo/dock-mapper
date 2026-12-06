@@ -2,65 +2,16 @@ import { Divider, Dropdown, type MenuProps } from "antd";
 import {
   Check,
   FilePenLine,
+  Film,
   MoreHorizontal,
   Pin,
   QrCode,
+  RectangleVerticalArrowDown,
   Save,
   Undo2,
   Redo2,
   X,
 } from "lucide-react";
-
-function LongScreenshotIcon() {
-  return (
-    <svg width={16} height={16} viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect
-        x="2.25"
-        y="1.75"
-        width="11.5"
-        height="12.5"
-        rx="2.25"
-        stroke="currentColor"
-        strokeWidth="1.45"
-      />
-      <path
-        d="M8 4.75V11.25M5.5 8.75L8 11.25L10.5 8.75"
-        stroke="currentColor"
-        strokeWidth="1.45"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  );
-}
-
-function GifBadgeIcon() {
-  return (
-    <svg width={16} height={16} viewBox="0 0 16 16" fill="none" aria-hidden="true">
-      <rect
-        x="1.25"
-        y="3"
-        width="13.5"
-        height="10"
-        rx="2.5"
-        stroke="currentColor"
-        strokeWidth="1.4"
-      />
-      <text
-        x="8"
-        y="10.2"
-        textAnchor="middle"
-        fill="currentColor"
-        fontSize="6.1"
-        fontWeight="700"
-        fontFamily="ui-sans-serif, system-ui, -apple-system, sans-serif"
-        letterSpacing="0.2"
-      >
-        GIF
-      </text>
-    </svg>
-  );
-}
 import { forwardRef, useEffect, useState } from "react";
 import TooltipButton from "./TooltipButton";
 import { screenshotToolIcons } from "../../../utils/screenshotToolIcons";
@@ -277,7 +228,7 @@ const AnnotationToolbar = forwardRef<HTMLDivElement, AnnotationToolbarProps>(
                 disabled={actionsDisabled || confirmDisabled}
                 onClick={onLongScreenshot}
               >
-                <LongScreenshotIcon />
+                <RectangleVerticalArrowDown {...iconProps} />
               </TooltipButton>
             )}
             {onGifRecord && (
@@ -286,7 +237,7 @@ const AnnotationToolbar = forwardRef<HTMLDivElement, AnnotationToolbarProps>(
                 disabled={actionsDisabled || confirmDisabled}
                 onClick={onGifRecord}
               >
-                <GifBadgeIcon />
+                <Film {...iconProps} />
               </TooltipButton>
             )}
             <TooltipButton

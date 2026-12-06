@@ -107,13 +107,32 @@ impl HistoryStore {
             .map_err(|error| format!("读取截图草稿失败：{error}"))
     }
 
+    pub fn draft_base(&self, id: &str) -> Result<Vec<u8>, String> {
+        self.require_ready()?;
+        self.summary(id)?;
+        fs::read(self.entry_path(id)?.join("base.png"))
+            .map_err(|error| format!("读取截图草稿底图失败：{error}"))
+    }
+
     pub fn create_with_draft(
         &self,
         result: &[u8],
         draft: Option<&[u8]>,
     ) -> Result<ScreenshotHistorySummary, String> {
+        self.create_with_draft_and_base(result, draft, None)
+    }
+
+    pub fn create_with_draft_and_base(
+        &self,
+        result: &[u8],
+        draft: Option<&[u8]>,
+        base: Option<&[u8]>,
+    ) -> Result<ScreenshotHistorySummary, String> {
         self.require_ready()?;
         let (width, height) = png_dimensions(result)?;
+        if let Some(base_bytes) = base {
+            png_dimensions(base_bytes)?;
+        }
         let thumbnail = match create_thumbnail(result) {
             Ok(thumbnail) => Some(thumbnail),
             Err(error) => {
@@ -134,6 +153,9 @@ impl HistoryStore {
             if let Some(draft) = draft {
                 write_synced(&temporary_dir.join("draft.bin"), draft)?;
             }
+            if let Some(base) = base {
+                write_synced(&temporary_dir.join("base.png"), base)?;
+            }
             if let Some(thumbnail) = thumbnail.as_deref() {
                 if let Err(error) = write_synced(&temporary_dir.join(THUMBNAIL_FILE), thumbnail) {
                     tracing::warn!(target: "dock_mapper::history", %error, "写入截图历史缩略图失败");
@@ -145,7 +167,9 @@ impl HistoryStore {
                 width,
                 height,
                 favorite: false,
-                total_bytes: result.len() as u64 + draft.map_or(0, |bytes| bytes.len() as u64),
+                total_bytes: result.len() as u64
+                    + draft.map_or(0, |bytes| bytes.len() as u64)
+                    + base.map_or(0, |bytes| bytes.len() as u64),
                 ocr_text: String::new(),
                 has_draft: draft.is_some(),
             };
@@ -433,11 +457,22 @@ fn create_thumbnail(bytes: &[u8]) -> Result<Vec<u8>, String> {
         } else {
             image.thumbnail(THUMBNAIL_MAX_WIDTH, THUMBNAIL_MAX_HEIGHT)
         };
-    let mut output = Cursor::new(Vec::new());
-    thumbnail
-        .write_to(&mut output, ImageFormat::Png)
-        .map_err(|error| format!("编码截图历史缩略图失败：{error}"))?;
-    Ok(output.into_inner())
+    let rgba = thumbnail.to_rgba8();
+    let mut output = Vec::with_capacity((rgba.width() * rgba.height()) as usize);
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut output,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    );
+    image::ImageEncoder::write_image(
+        encoder,
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|error| format!("编码截图历史缩略图失败：{error}"))?;
+    Ok(output)
 }
 
 fn now_ms() -> u64 {

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { usePageActive } from "./PageActivity";
 import { useTheme } from "../ThemeContext";
 import { resolveThemePalette } from "../themePalette";
@@ -6,8 +6,6 @@ import { formatSpeed } from "../utils/format";
 import type { DashboardSample } from "./dashboardTelemetry";
 import {
   buildSeriesSegments,
-  buildSmoothAreaPath,
-  buildSmoothLinePath,
   computeYAxisMax,
   findNearestSampleIndex,
   formatChartTime,
@@ -26,9 +24,9 @@ const PLOT_TOP = 34;
 const PLOT_RIGHT = 14;
 const PLOT_BOTTOM = 26;
 // Multi-channel encoding (color + dash pattern + marker shape) so series never rely on color alone.
-const SERIES_DASHES: ReadonlyArray<string | undefined> = [undefined, "6 4", "2 3", "8 3 2 3"];
+const SERIES_DASHES: ReadonlyArray<readonly number[]> = [[], [6, 4], [2, 3], [8, 3, 2, 3]];
 
-function renderSeriesMarker(
+function renderLegendMarker(
   index: number,
   cx: number,
   cy: number,
@@ -37,7 +35,7 @@ function renderSeriesMarker(
   stroke: string,
 ) {
   switch (index % 4) {
-    case 1: // Diamond
+    case 1:
       return (
         <polygon
           points={`${cx},${cy - r} ${cx + r},${cy} ${cx},${cy + r} ${cx - r},${cy}`}
@@ -46,7 +44,7 @@ function renderSeriesMarker(
           strokeWidth={1.5}
         />
       );
-    case 2: // Square
+    case 2:
       return (
         <rect
           x={cx - r * 0.85}
@@ -59,7 +57,7 @@ function renderSeriesMarker(
           strokeWidth={1.5}
         />
       );
-    case 3: // Triangle
+    case 3:
       return (
         <polygon
           points={`${cx},${cy - r} ${cx + r},${cy + r * 0.85} ${cx - r},${cy + r * 0.85}`}
@@ -68,9 +66,85 @@ function renderSeriesMarker(
           strokeWidth={1.5}
         />
       );
-    default: // Circle
+    default:
       return <circle cx={cx} cy={cy} r={r} fill={fill} stroke={stroke} strokeWidth={1.5} />;
   }
+}
+
+function drawCanvasMarker(
+  ctx: CanvasRenderingContext2D,
+  index: number,
+  cx: number,
+  cy: number,
+  r: number,
+  fill: string,
+  stroke: string,
+) {
+  ctx.save();
+  ctx.fillStyle = fill;
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = 1.5;
+  ctx.setLineDash([]);
+  ctx.beginPath();
+  switch (index % 4) {
+    case 1: // Diamond
+      ctx.moveTo(cx, cy - r);
+      ctx.lineTo(cx + r, cy);
+      ctx.lineTo(cx, cy + r);
+      ctx.lineTo(cx - r, cy);
+      ctx.closePath();
+      break;
+    case 2: // Square
+      ctx.roundRect(cx - r * 0.85, cy - r * 0.85, r * 1.7, r * 1.7, 1);
+      break;
+    case 3: // Triangle
+      ctx.moveTo(cx, cy - r);
+      ctx.lineTo(cx + r, cy + r * 0.85);
+      ctx.lineTo(cx - r, cy + r * 0.85);
+      ctx.closePath();
+      break;
+    default: // Circle
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      break;
+  }
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+function traceSmoothSegment(
+  ctx: CanvasRenderingContext2D,
+  points: readonly { x: number; y: number }[],
+) {
+  if (points.length === 0) return;
+  ctx.moveTo(points[0].x, points[0].y);
+  if (points.length === 1) return;
+  if (points.length === 2) {
+    ctx.lineTo(points[1].x, points[1].y);
+    return;
+  }
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[Math.max(0, i - 1)];
+    const p1 = points[i];
+    const p2 = points[i + 1];
+    const p3 = points[Math.min(points.length - 1, i + 2)];
+    const cp1x = p1.x + (p2.x - p0.x) / 6;
+    const cp1y = p1.y + (p2.y - p0.y) / 6;
+    const cp2x = p2.x - (p3.x - p1.x) / 6;
+    const cp2y = p2.y - (p3.y - p1.y) / 6;
+    ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
+  }
+}
+
+function hexWithAlpha(hex: string, alpha: number): string {
+  const clean = hex.replace("#", "").trim();
+  if (clean.length === 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+  return hex;
 }
 
 function MetricTrendChart({
@@ -86,8 +160,9 @@ function MetricTrendChart({
 }) {
   const active = usePageActive();
   const containerRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const rafRef = useRef<number | null>(null);
   const { preset, resolved } = useTheme();
-  const chartUid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
 
   const [size, setSize] = useState({ width: 0, height: 230 });
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
@@ -176,17 +251,18 @@ function MetricTrendChart({
             return {
               x: plotLeft + ratio * plotWidth,
               label: formatChartTime(ts, showSeconds),
-              anchor:
+              align:
                 i === 0
-                  ? ("start" as const)
+                  ? ("left" as const)
                   : i === xTickCount - 1
-                    ? ("end" as const)
-                    : ("middle" as const),
+                    ? ("right" as const)
+                    : ("center" as const),
             };
           });
 
-    const renderedSeries = visibleSeries.map((item) => {
-      const segments = buildSeriesSegments(
+    const renderedSeries = visibleSeries.map((item) => ({
+      ...item,
+      segments: buildSeriesSegments(
         samples,
         item.key,
         minTs,
@@ -196,14 +272,8 @@ function MetricTrendChart({
         PLOT_TOP,
         plotWidth,
         plotHeight,
-      );
-      return {
-        ...item,
-        segments,
-        linePaths: segments.map(buildSmoothLinePath),
-        areaPaths: segments.map((seg) => buildSmoothAreaPath(seg, baselineY)),
-      };
-    });
+      ),
+    }));
 
     return {
       width,
@@ -221,8 +291,162 @@ function MetricTrendChart({
     };
   }, [percent, samples, size.height, size.width, visibleSeries]);
 
+  const hoveredSample =
+    hoverIndex !== null && hoverIndex >= 0 && hoverIndex < samples.length
+      ? samples[hoverIndex]
+      : null;
+
+  const hoverX = useMemo(() => {
+    if (!hoveredSample) return null;
+    const ratio =
+      samples.length <= 1
+        ? 0.5
+        : (hoveredSample.timestamp - layout.minTs) / Math.max(1, layout.maxTs - layout.minTs);
+    return layout.plotLeft + Math.max(0, Math.min(1, ratio)) * layout.plotWidth;
+  }, [hoveredSample, layout.maxTs, layout.minTs, layout.plotLeft, layout.plotWidth, samples.length]);
+
+  // Direct rAF HiDPI Canvas rendering (eliminates SVG DOM reconciliation on every telemetry tick)
+  useEffect(() => {
+    if (size.width <= 0) return;
+    if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = null;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetW = Math.round(layout.width * dpr);
+      const targetH = Math.round(layout.height * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, layout.width, layout.height);
+
+      // Horizontal gridlines + Y labels
+      ctx.font = '11px "Segoe UI", "Microsoft YaHei", sans-serif';
+      ctx.textBaseline = "middle";
+      layout.yTicks.forEach((tick, idx) => {
+        ctx.save();
+        ctx.strokeStyle = lineColor;
+        ctx.globalAlpha = idx === 0 ? 0.7 : resolved === "dark" ? 0.4 : 0.65;
+        ctx.lineWidth = 1;
+        ctx.setLineDash(idx === 0 ? [] : [4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(layout.plotLeft, tick.y);
+        ctx.lineTo(layout.plotLeft + layout.plotWidth, tick.y);
+        ctx.stroke();
+        ctx.restore();
+
+        ctx.fillStyle = textColor;
+        ctx.textAlign = "right";
+        ctx.fillText(tick.label, layout.plotLeft - 8, tick.y);
+      });
+
+      // X-axis time labels
+      ctx.fillStyle = textColor;
+      ctx.textBaseline = "top";
+      for (const tick of layout.xTicks) {
+        ctx.textAlign = tick.align;
+        ctx.fillText(tick.label, tick.x, layout.baselineY + 8);
+      }
+
+      // Series area fills + smooth curves
+      for (const item of layout.renderedSeries) {
+        const seriesIndex = Math.max(
+          0,
+          series.findIndex((s) => s.key === item.key),
+        );
+        const dash = SERIES_DASHES[seriesIndex % SERIES_DASHES.length];
+
+        const grad = ctx.createLinearGradient(0, PLOT_TOP, 0, layout.baselineY);
+        grad.addColorStop(0, hexWithAlpha(item.color, resolved === "dark" ? 0.28 : 0.18));
+        grad.addColorStop(0.65, hexWithAlpha(item.color, resolved === "dark" ? 0.16 : 0.1));
+        grad.addColorStop(1, hexWithAlpha(item.color, 0));
+
+        for (const seg of item.segments) {
+          if (seg.length === 1) {
+            drawCanvasMarker(ctx, seriesIndex, seg[0].x, seg[0].y, 3.5, item.color, surfaceBg);
+            continue;
+          }
+          // Area fill
+          ctx.save();
+          ctx.beginPath();
+          traceSmoothSegment(ctx, seg);
+          ctx.lineTo(seg[seg.length - 1].x, layout.baselineY);
+          ctx.lineTo(seg[0].x, layout.baselineY);
+          ctx.closePath();
+          ctx.fillStyle = grad;
+          ctx.fill();
+          ctx.restore();
+
+          // Smooth line
+          ctx.save();
+          ctx.beginPath();
+          traceSmoothSegment(ctx, seg);
+          ctx.strokeStyle = item.color;
+          ctx.lineWidth = 2.25;
+          ctx.lineCap = "round";
+          ctx.lineJoin = "round";
+          ctx.setLineDash([...dash]);
+          ctx.stroke();
+          ctx.restore();
+        }
+      }
+
+      // Hover crosshair & markers
+      if (hoveredSample && hoverX !== null) {
+        ctx.save();
+        ctx.strokeStyle = visibleSeries[0]?.color ?? lineColor;
+        ctx.globalAlpha = 0.65;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(hoverX, PLOT_TOP);
+        ctx.lineTo(hoverX, layout.baselineY);
+        ctx.stroke();
+        ctx.restore();
+
+        for (const item of visibleSeries) {
+          const raw = hoveredSample[item.key];
+          if (raw === null || raw === undefined || !Number.isFinite(raw)) continue;
+          const clamped = Math.max(0, Math.min(layout.yMax, raw));
+          const cy = PLOT_TOP + (1 - clamped / Math.max(1e-6, layout.yMax)) * layout.plotHeight;
+          const seriesIndex = Math.max(
+            0,
+            series.findIndex((s) => s.key === item.key),
+          );
+          drawCanvasMarker(ctx, seriesIndex, hoverX, cy, 4.5, item.color, surfaceBg);
+        }
+      }
+
+      ctx.restore();
+    });
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+    };
+  }, [
+    size.width,
+    layout,
+    series,
+    visibleSeries,
+    hoveredSample,
+    hoverX,
+    lineColor,
+    textColor,
+    surfaceBg,
+    resolved,
+  ]);
+
   const handlePointerMove = useCallback(
-    (event: React.PointerEvent<SVGSVGElement>) => {
+    (event: React.PointerEvent<HTMLCanvasElement>) => {
       if (samples.length === 0) return;
       const rect = event.currentTarget.getBoundingClientRect();
       const localX = event.clientX - rect.left;
@@ -238,21 +462,6 @@ function MetricTrendChart({
   );
 
   const handlePointerLeave = useCallback(() => setHoverIndex(null), []);
-
-  const hoveredSample =
-    hoverIndex !== null && hoverIndex >= 0 && hoverIndex < samples.length
-      ? samples[hoverIndex]
-      : null;
-
-  const hoverX = useMemo(() => {
-    if (!hoveredSample) return null;
-    const ratio =
-      samples.length <= 1
-        ? 0.5
-        : (hoveredSample.timestamp - layout.minTs) / Math.max(1, layout.maxTs - layout.minTs);
-    return layout.plotLeft + Math.max(0, Math.min(1, ratio)) * layout.plotWidth;
-  }, [hoveredSample, layout.maxTs, layout.minTs, layout.plotLeft, layout.plotWidth, samples.length]);
-
   const tooltipFlipLeft = hoverX !== null && hoverX > layout.plotLeft + layout.plotWidth * 0.62;
 
   return (
@@ -306,10 +515,10 @@ function MetricTrendChart({
                   y2={5}
                   stroke={item.color}
                   strokeWidth={2}
-                  strokeDasharray={dash}
+                  strokeDasharray={dash.length ? dash.join(" ") : undefined}
                   strokeLinecap="round"
                 />
-                {renderSeriesMarker(seriesIndex, 10, 5, 3, item.color, surfaceBg)}
+                {renderLegendMarker(seriesIndex, 10, 5, 3, item.color, surfaceBg)}
               </svg>
               {item.name}
             </button>
@@ -318,160 +527,19 @@ function MetricTrendChart({
       </div>
 
       {size.width > 0 && (
-        <svg
-          width={layout.width}
-          height={layout.height}
-          viewBox={`0 0 ${layout.width} ${layout.height}`}
-          style={{ display: "block", overflow: "visible" }}
+        <canvas
+          ref={canvasRef}
+          style={{
+            display: "block",
+            width: layout.width,
+            height: layout.height,
+          }}
           onPointerMove={handlePointerMove}
           onPointerLeave={handlePointerLeave}
-        >
-          <defs>
-            {series.map((item) => (
-              <linearGradient
-                key={item.key}
-                id={`area-${chartUid}-${item.key}`}
-                x1="0"
-                y1="0"
-                x2="0"
-                y2="1"
-              >
-                <stop
-                  offset="0%"
-                  stopColor={item.color}
-                  stopOpacity={resolved === "dark" ? 0.28 : 0.18}
-                />
-                <stop
-                  offset="65%"
-                  stopColor={item.color}
-                  stopOpacity={resolved === "dark" ? 0.16 : 0.1}
-                />
-                <stop offset="100%" stopColor={item.color} stopOpacity={0} />
-              </linearGradient>
-            ))}
-          </defs>
-
-          {/* Horizontal dashed gridlines + Y labels */}
-          {layout.yTicks.map((tick, idx) => (
-            <g key={idx}>
-              <line
-                x1={layout.plotLeft}
-                x2={layout.plotLeft + layout.plotWidth}
-                y1={tick.y}
-                y2={tick.y}
-                stroke={lineColor}
-                strokeWidth={1}
-                strokeDasharray={idx === 0 ? undefined : "4 4"}
-                strokeOpacity={idx === 0 ? 0.7 : resolved === "dark" ? 0.4 : 0.65}
-              />
-              <text
-                x={layout.plotLeft - 8}
-                y={tick.y + 3.5}
-                textAnchor="end"
-                fill={textColor}
-                fontSize={11}
-                style={{ fontVariantNumeric: "tabular-nums" }}
-              >
-                {tick.label}
-              </text>
-            </g>
-          ))}
-
-          {/* X-axis time labels */}
-          {layout.xTicks.map((tick, idx) => (
-            <text
-              key={idx}
-              x={tick.x}
-              y={layout.baselineY + 17}
-              textAnchor={tick.anchor}
-              fill={textColor}
-              fontSize={11}
-              style={{ fontVariantNumeric: "tabular-nums" }}
-            >
-              {tick.label}
-            </text>
-          ))}
-
-          {/* Series area fills & smooth lines (color + dash pattern + marker shape) */}
-          {layout.renderedSeries.map((item) => {
-            const seriesIndex = Math.max(
-              0,
-              series.findIndex((s) => s.key === item.key),
-            );
-            const dash = SERIES_DASHES[seriesIndex % SERIES_DASHES.length];
-            return (
-              <g key={item.key}>
-                {item.areaPaths.map(
-                  (area, idx) =>
-                    area && (
-                      <path
-                        key={`a-${idx}`}
-                        d={area}
-                        fill={`url(#area-${chartUid}-${item.key})`}
-                      />
-                    ),
-                )}
-                {item.linePaths.map(
-                  (line, idx) =>
-                    line && (
-                      <path
-                        key={`l-${idx}`}
-                        d={line}
-                        fill="none"
-                        stroke={item.color}
-                        strokeWidth={2.25}
-                        strokeDasharray={dash}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                    ),
-                )}
-                {item.segments.map(
-                  (seg, idx) =>
-                    seg.length === 1 && (
-                      <g key={`p-${idx}`}>
-                        {renderSeriesMarker(seriesIndex, seg[0].x, seg[0].y, 3.5, item.color, surfaceBg)}
-                      </g>
-                    ),
-                )}
-              </g>
-            );
-          })}
-
-          {/* Hover crosshair & active distinct-shape markers */}
-          {hoveredSample && hoverX !== null && (
-            <g pointerEvents="none">
-              <line
-                x1={hoverX}
-                x2={hoverX}
-                y1={PLOT_TOP}
-                y2={layout.baselineY}
-                stroke={visibleSeries[0]?.color ?? lineColor}
-                strokeWidth={1.25}
-                strokeDasharray="4 4"
-                strokeOpacity={0.65}
-              />
-              {visibleSeries.map((item) => {
-                const raw = hoveredSample[item.key];
-                if (raw === null || raw === undefined || !Number.isFinite(raw)) return null;
-                const clamped = Math.max(0, Math.min(layout.yMax, raw));
-                const cy = PLOT_TOP + (1 - clamped / Math.max(1e-6, layout.yMax)) * layout.plotHeight;
-                const seriesIndex = Math.max(
-                  0,
-                  series.findIndex((s) => s.key === item.key),
-                );
-                return (
-                  <g key={item.key}>
-                    {renderSeriesMarker(seriesIndex, hoverX, cy, 4.5, item.color, surfaceBg)}
-                  </g>
-                );
-              })}
-            </g>
-          )}
-        </svg>
+        />
       )}
 
-      {/* Floating themed tooltip (no backdrop-filter) */}
+      {/* Floating themed tooltip */}
       {hoveredSample && hoverX !== null && visibleSeries.length > 0 && (
         <div
           style={{

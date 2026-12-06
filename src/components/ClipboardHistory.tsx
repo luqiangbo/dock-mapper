@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { createRequestQueue } from "../utils/requestQueue";
 import {
   Alert,
   App as AntApp,
@@ -86,18 +87,82 @@ function kindTag(item: ClipboardItem) {
   return <Tag icon={<FileText size={14} />}>文本</Tag>;
 }
 
+const clipboardThumbQueue = createRequestQueue(6);
+const MAX_CLIPBOARD_THUMB_CACHE = 120;
+const clipboardThumbCache = new Map<string, string>();
+
+function getCachedClipboardThumb(id: string): string | undefined {
+  const hit = clipboardThumbCache.get(id);
+  if (!hit) return undefined;
+  clipboardThumbCache.delete(id);
+  clipboardThumbCache.set(id, hit);
+  return hit;
+}
+
+function putCachedClipboardThumb(id: string, url: string): void {
+  const existing = clipboardThumbCache.get(id);
+  if (existing && existing !== url) {
+    URL.revokeObjectURL(existing);
+    clipboardThumbCache.delete(id);
+  }
+  clipboardThumbCache.set(id, url);
+  while (clipboardThumbCache.size > MAX_CLIPBOARD_THUMB_CACHE) {
+    const oldest = clipboardThumbCache.entries().next().value;
+    if (!oldest) break;
+    clipboardThumbCache.delete(oldest[0]);
+    URL.revokeObjectURL(oldest[1]);
+  }
+}
+
 function ClipboardImagePreview({ id, compact = false }: { id: string; compact?: boolean }) {
-  const [url, setUrl] = useState<string | null>(null);
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [nearViewport, setNearViewport] = useState(() => Boolean(getCachedClipboardThumb(id)));
+  const [url, setUrl] = useState<string | null>(() => getCachedClipboardThumb(id) ?? null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    const cached = getCachedClipboardThumb(id);
+    if (cached) {
+      setUrl(cached);
+      setNearViewport(true);
+      setFailed(false);
+      return;
+    }
+    setUrl(null);
+    const host = hostRef.current;
+    if (!host || typeof IntersectionObserver === "undefined") {
+      setNearViewport(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (!entry?.isIntersecting) return;
+        setNearViewport(true);
+        observer.disconnect();
+      },
+      { rootMargin: "240px" },
+    );
+    observer.observe(host);
+    return () => observer.disconnect();
+  }, [id]);
+
+  useEffect(() => {
+    if (!nearViewport) return;
+    const cached = getCachedClipboardThumb(id);
+    if (cached) {
+      setUrl(cached);
+      setFailed(false);
+      return;
+    }
     let disposed = false;
-    let objectUrl: string | null = null;
-    void clipboardApi
-      .thumbnail(id)
+    const controller = new AbortController();
+    setFailed(false);
+    void clipboardThumbQueue
+      .run(() => clipboardApi.thumbnail(id), controller.signal)
       .then((buffer) => {
         if (disposed) return;
-        objectUrl = URL.createObjectURL(new Blob([buffer], { type: "image/png" }));
+        const objectUrl = URL.createObjectURL(new Blob([buffer], { type: "image/png" }));
+        putCachedClipboardThumb(id, objectUrl);
         setUrl(objectUrl);
       })
       .catch(() => {
@@ -105,24 +170,34 @@ function ClipboardImagePreview({ id, compact = false }: { id: string; compact?: 
       });
     return () => {
       disposed = true;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      controller.abort();
     };
-  }, [id]);
+  }, [id, nearViewport]);
 
-  if (failed) return <Text type="secondary">缩略图加载失败</Text>;
-  if (!url) return <Spin size="small" />;
   return (
-    <img
-      src={url}
-      alt="剪贴板图片预览"
-      style={{
-        maxWidth: compact ? 88 : "100%",
-        maxHeight: compact ? 48 : 220,
-        borderRadius: 6,
-        objectFit: "contain",
-        display: "block",
-      }}
-    />
+    <div ref={hostRef} style={{ minHeight: compact ? 36 : 48 }}>
+      {failed ? (
+        <Text type="secondary">缩略图加载失败</Text>
+      ) : !url ? (
+        nearViewport ? (
+          <Spin size="small" />
+        ) : null
+      ) : (
+        <img
+          src={url}
+          alt="剪贴板图片预览"
+          decoding="async"
+          loading="lazy"
+          style={{
+            maxWidth: compact ? 88 : "100%",
+            maxHeight: compact ? 48 : 220,
+            borderRadius: 6,
+            objectFit: "contain",
+            display: "block",
+          }}
+        />
+      )}
+    </div>
   );
 }
 

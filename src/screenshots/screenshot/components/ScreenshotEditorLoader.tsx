@@ -8,9 +8,9 @@ import {
   type ReactNode,
 } from "react";
 import { Alert, Button } from "antd";
-import type Editor from "./ExcalidrawScreenshotEditor";
+import type Editor from "../engine/ScreenshotAnnotationEditor";
 
-export const loadExcalidrawEditor = () => import("./ExcalidrawScreenshotEditor");
+export const loadAnnotationEditor = () => import("../engine/ScreenshotAnnotationEditor");
 type Props = ComponentPropsWithRef<typeof Editor>;
 
 class EditorBoundary extends Component<
@@ -43,7 +43,7 @@ class EditorBoundary extends Component<
 
 export default function ScreenshotEditorLoader(props: Props) {
   const [attempt, setAttempt] = useState(0);
-  const LazyEditor = useMemo(() => lazy(loadExcalidrawEditor), [attempt]);
+  const LazyEditor = useMemo(() => lazy(loadAnnotationEditor), [attempt]);
   return (
     <EditorBoundary
       key={`${props.captureKey}-${attempt}`}

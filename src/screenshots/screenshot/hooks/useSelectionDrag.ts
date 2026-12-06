@@ -103,8 +103,6 @@ export function useSelectionDrag<Baseline>(options: {
     };
     const keydown = (event: KeyboardEvent) => {
       if (event.key === "Escape" && drag.current) {
-        event.preventDefault();
-        event.stopImmediatePropagation();
         cancel();
         return;
       }

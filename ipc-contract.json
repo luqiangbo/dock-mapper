@@ -138,6 +138,7 @@
     "pin_region_capture",
     "cancel_region_capture",
     "create_screenshot_draft",
-    "get_screenshot_draft"
+    "get_screenshot_draft",
+    "get_screenshot_draft_base"
   ]
 }

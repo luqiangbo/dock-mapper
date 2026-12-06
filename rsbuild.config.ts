@@ -3,7 +3,6 @@ import { pluginReact } from "@rsbuild/plugin-react";
 import { pluginSass } from "@rsbuild/plugin-sass";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
 import { randomUUID } from "node:crypto";
 
 // One identity per dev-server/config startup or packaged frontend, stable in HMR.
@@ -31,25 +30,6 @@ if (releaseVersion) {
 }
 
 export default defineConfig(({ command }) => ({
-  tools: {
-    rspack: {
-      module: {
-        rules: [
-          {
-            test: /[\\/]@excalidraw[\\/]excalidraw[\\/]dist[\\/](dev|prod)[\\/].*\.js$/,
-            enforce: "pre",
-            use: [
-              {
-                loader: fileURLToPath(
-                  new URL("./scripts/excalidraw-local-rendering.cjs", import.meta.url),
-                ),
-              },
-            ],
-          },
-        ],
-      },
-    },
-  },
   plugins: [pluginReact(), pluginSass()],
   // Compile dynamic imports up front; keep runtime loading independent of HMR.
   dev: { lazyCompilation: false },
@@ -94,14 +74,6 @@ export default defineConfig(({ command }) => ({
     // The HTML and its entry must refer to the same compilation after dev reloads.
     // Production already uses this pattern; enable it for development as well.
     filename: { js: "[name].[contenthash:10].js" },
-    copy: [
-      {
-        from: "./node_modules/@excalidraw/excalidraw/dist/prod/fonts",
-        to: "excalidraw/fonts",
-        globOptions: { ignore: ["**/Xiaolai/**"] },
-        noErrorOnMissing: false,
-      },
-    ],
   },
   server: {
     headers: { "Cache-Control": "no-store" },

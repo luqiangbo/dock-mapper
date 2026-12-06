@@ -47,10 +47,11 @@ export interface NativeStartupStatus {
 
 interface CommandContract {
   create_screenshot_draft: {
-    args: { resultImageId: string; draftImageId: string };
+    args: { resultImageId: string; draftImageId: string; baseImageId?: string };
     result: ScreenshotHistorySummary;
   };
   get_screenshot_draft: { args: { id: string }; result: ArrayBuffer };
+  get_screenshot_draft_base: { args: { id: string }; result: ArrayBuffer };
   set_app_autostart: { args: { enabled: boolean }; result: void };
   reset_app_settings: { args: undefined; result: number };
   get_ui_font: { args: undefined; result: string };

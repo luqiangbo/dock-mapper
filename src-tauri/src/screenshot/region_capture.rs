@@ -800,10 +800,20 @@ pub async fn finish_region_capture(
                     Some(img) => img,
                     None => capture_rect_rgba(rect.0, rect.1, rect.2, rect.3)?,
                 };
-                let mut png_bytes = Vec::new();
-                image::DynamicImage::ImageRgba8(img)
-                    .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-                    .map_err(|error| format!("编码长截图 PNG 失败：{error}"))?;
+                let mut png_bytes = Vec::with_capacity((img.width() * img.height()) as usize);
+                let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                    &mut png_bytes,
+                    image::codecs::png::CompressionType::Fast,
+                    image::codecs::png::FilterType::Sub,
+                );
+                image::ImageEncoder::write_image(
+                    encoder,
+                    img.as_raw(),
+                    img.width(),
+                    img.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
+                .map_err(|error| format!("编码长截图 PNG 失败：{error}"))?;
                 Ok(png_bytes)
             }
             RegionCaptureMode::GifRecord => {

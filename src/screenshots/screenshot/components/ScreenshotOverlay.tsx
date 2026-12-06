@@ -29,14 +29,14 @@ import { paletteApi } from "../../../api/commands";
 import AnnotationToolbar, { type AnnotTool } from "./AnnotationToolbar";
 import { TranslationQuickBar } from "./TranslationQuickBar";
 import type {
-  ExcalidrawCrop,
-  ExcalidrawEditorStatus,
-  ExcalidrawScreenshotEditorHandle,
-  ExcalidrawSelectionState,
-} from "./ExcalidrawScreenshotEditor";
+  AnnotationCrop,
+  AnnotationEditorStatus,
+  AnnotationEditorHandle,
+  AnnotationSelectionState,
+} from "../engine/ScreenshotAnnotationEditor";
 import { loadImageFromUrl } from "../utils/imageLoad";
 import ToolOptionsBar from "./ToolOptionsBar";
-import { isExcalidrawStyleTool, isSameExcalidrawSelection } from "./excalidrawScreenshotAdapter";
+import { isAnnotationStyleTool, isSameAnnotationSelection } from "../engine/annotationModel";
 import { useOcr } from "../hooks/useOcr";
 import { RequestGeneration } from "../hooks/requestGeneration";
 import { useCaptureLifecycle, type Selection } from "../hooks/useCaptureLifecycle";
@@ -105,7 +105,7 @@ import { advanceWindowSelectionDragMode, type WindowSelectionDragMode } from "./
 import { formatPaletteColor, formatPickerColor } from "./pickerColor";
 import { useAnnotationController, visualToolFor } from "../hooks/useAnnotationController";
 
-import ExcalidrawScreenshotEditor, { loadExcalidrawEditor } from "./ScreenshotEditorLoader";
+import ScreenshotAnnotationEditor, { loadAnnotationEditor } from "./ScreenshotEditorLoader";
 
 const MIN_SIZE = 8;
 
@@ -180,7 +180,7 @@ function ScreenshotOverlay(): React.JSX.Element {
   const bgRef = useRef<HTMLCanvasElement>(null);
   const shotRef = useRef<HTMLCanvasElement>(null);
   const translationCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const excalidrawEditorRef = useRef<ExcalidrawScreenshotEditorHandle>(null);
+  const excalidrawEditorRef = useRef<AnnotationEditorHandle>(null);
   const shotBaseRef = useRef<HTMLCanvasElement | null>(null);
   const shotViewportRef = useRef<HTMLDivElement>(null);
   const fullImageRef = useRef<HTMLImageElement | null>(null);
@@ -211,8 +211,8 @@ function ScreenshotOverlay(): React.JSX.Element {
 
   const [dragging, setDragging] = useState(false);
   const [editorReady, setEditorReady] = useState(false);
-  const [editorStatus, setEditorStatus] = useState<ExcalidrawEditorStatus>("loading");
-  const [editorSelection, setEditorSelection] = useState<ExcalidrawSelectionState>({
+  const [editorStatus, setEditorStatus] = useState<AnnotationEditorStatus>("loading");
+  const [editorSelection, setEditorSelection] = useState<AnnotationSelectionState>({
     tool: null,
     tools: [],
     count: 0,
@@ -244,8 +244,8 @@ function ScreenshotOverlay(): React.JSX.Element {
     setEditorReady(true);
     setEditorStatus("ready");
   }, []);
-  const handleEditorSelectionChange = useCallback((next: ExcalidrawSelectionState) => {
-    setEditorSelection((previous) => (isSameExcalidrawSelection(previous, next) ? previous : next));
+  const handleEditorSelectionChange = useCallback((next: AnnotationSelectionState) => {
+    setEditorSelection((previous) => (isSameAnnotationSelection(previous, next) ? previous : next));
   }, []);
   const handleEditorError = useCallback(
     (message: string) => {
@@ -302,7 +302,7 @@ function ScreenshotOverlay(): React.JSX.Element {
     selectedStyleTool === "mosaic" ||
     selectedStyleTool === "number" ||
     selectedStyleTool === "picker" ||
-    isExcalidrawStyleTool(selectedStyleTool)
+    isAnnotationStyleTool(selectedStyleTool)
       ? selectedStyleTool
       : null;
   const {
@@ -328,7 +328,7 @@ function ScreenshotOverlay(): React.JSX.Element {
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      void loadExcalidrawEditor().catch((error) => {
+      void loadAnnotationEditor().catch((error) => {
         setError(`标注工具预加载失败，可在选区内重试：${String(error)}`);
       });
     }, 50);
@@ -1530,7 +1530,7 @@ function ScreenshotOverlay(): React.JSX.Element {
   );
 
   const shotViewportHeight = displayHeight;
-  const editorCrop: ExcalidrawCrop | null =
+  const editorCrop: AnnotationCrop | null =
     selection && fullImageRef.current
       ? selectionToImageCrop(selection, fullImageRef.current)
       : null;
@@ -2105,7 +2105,7 @@ function ScreenshotOverlay(): React.JSX.Element {
           >
             <Suspense fallback={<div className="excalidraw-editor-loading">标注工具加载中…</div>}>
               {shotReady && shotBaseRef.current ? (
-                <ExcalidrawScreenshotEditor
+                <ScreenshotAnnotationEditor
                   ref={excalidrawEditorRef}
                   baseCanvas={shotBaseRef.current}
                   displayCanvas={adjustingRegion ? null : shotRef.current}
@@ -2547,9 +2547,12 @@ function ScreenshotOverlay(): React.JSX.Element {
               void (async () => {
                 try {
                   const draft = excalidrawEditorRef.current!.exportDraft();
-                  const png = await exportPng();
+                  const [png, basePng] = await Promise.all([
+                    exportPng(),
+                    excalidrawEditorRef.current!.exportBasePng?.(),
+                  ]);
                   if (generation !== captureGenerationRef.current) return;
-                  await saveDraft(png, draft);
+                  await saveDraft(png, draft, basePng);
                   if (generation === captureGenerationRef.current) setDraftSaved(true);
                 } catch (cause) {
                   if (generation === captureGenerationRef.current) {

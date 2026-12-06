@@ -172,13 +172,18 @@ pub async fn create_screenshot_draft(
     state: State<'_, AppState>,
     result_image_id: String,
     draft_image_id: String,
+    base_image_id: Option<String>,
 ) -> Result<history::ScreenshotHistorySummary, String> {
     let result = state.images.get(&result_image_id)?;
     let draft = state.images.get(&draft_image_id)?;
+    let base = match base_image_id {
+        Some(id) => Some(state.images.get(&id)?),
+        None => None,
+    };
     let history = Arc::clone(&state.history);
     let summary = run_history_task(move || {
         history.initialize()?;
-        history.create_with_draft(&result, Some(&draft))
+        history.create_with_draft_and_base(&result, Some(&draft), base.as_deref())
     })
     .await?;
     let _ = app.emit("screenshot-history-changed", ());
@@ -192,5 +197,15 @@ pub async fn get_screenshot_draft(
 ) -> Result<tauri::ipc::Response, String> {
     let history = Arc::clone(&state.history);
     let bytes = run_history_task(move || history.draft(&id)).await?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
+pub async fn get_screenshot_draft_base(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<tauri::ipc::Response, String> {
+    let history = Arc::clone(&state.history);
+    let bytes = run_history_task(move || history.draft_base(&id)).await?;
     Ok(tauri::ipc::Response::new(bytes))
 }

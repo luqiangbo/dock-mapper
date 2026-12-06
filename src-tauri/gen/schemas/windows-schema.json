@@ -687,6 +687,12 @@
           "markdownDescription": "Enables the get_screenshot_draft command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_screenshot_draft_base command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-screenshot-draft-base",
+          "markdownDescription": "Enables the get_screenshot_draft_base command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_screenshot_history_image command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-screenshot-history-image",
@@ -1543,6 +1549,12 @@
           "type": "string",
           "const": "deny-get-screenshot-draft",
           "markdownDescription": "Denies the get_screenshot_draft command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_screenshot_draft_base command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-screenshot-draft-base",
+          "markdownDescription": "Denies the get_screenshot_draft_base command without any pre-configured scope."
         },
         {
           "description": "Denies the get_screenshot_history_image command without any pre-configured scope.",

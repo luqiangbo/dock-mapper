@@ -16,7 +16,7 @@ import {
 } from "react";
 import type { AnnotationOutlineConfig, ColorPaletteConfig, ScreenshotConfig } from "../../../types";
 import { STROKE_COLORS, type AnnotTool } from "./AnnotationToolbar";
-import { excalidrawStyleCapabilities } from "./excalidrawScreenshotAdapter";
+import { annotationStyleCapabilities } from "../engine/annotationModel";
 import {
   ARROWHEAD_OPTIONS,
   FILL_STYLE_OPTIONS,
@@ -589,7 +589,7 @@ const ToolOptionsBar = forwardRef<HTMLDivElement, Props>(function ToolOptionsBar
   const selectedKinds = [
     ...new Set(selectedTools.filter((value): value is Exclude<AnnotTool, null> => value !== null)),
   ];
-  const capabilities = excalidrawStyleCapabilities(selectedKinds);
+  const capabilities = annotationStyleCapabilities(selectedKinds);
   const mixedKinds = selectedKinds.length > 1;
   const sharedOptions = mixedKinds ? (
     <>
