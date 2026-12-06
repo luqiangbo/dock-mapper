@@ -193,11 +193,31 @@ interface CommandContract {
   upload_image: { args: Uint8Array; result: string };
   release_image: { args: { imageId: string }; result: void };
   copy_image: { args: { imageId: string }; result: boolean };
+  copy_capture_region: {
+    args: { generation: number; x: number; y: number; width: number; height: number };
+    result: boolean;
+  };
   copy_text: { args: { value: string }; result: boolean };
   save_image: { args: { imageId: string }; result: boolean };
+  save_capture_region: {
+    args: { generation: number; x: number; y: number; width: number; height: number };
+    result: boolean;
+  };
   pin_image: { args: { imageId: string }; result: string };
+  pin_capture_region: {
+    args: { generation: number; x: number; y: number; width: number; height: number };
+    result: string;
+  };
   recognize_selection: { args: { imageId: string }; result: OcrResult };
+  recognize_capture_region: {
+    args: { generation: number; x: number; y: number; width: number; height: number };
+    result: OcrResult;
+  };
   decode_qr_selection: { args: { imageId: string }; result: QrDecodeResult };
+  decode_qr_capture_region: {
+    args: { generation: number; x: number; y: number; width: number; height: number };
+    result: QrDecodeResult;
+  };
   open_url: { args: { url: string }; result: boolean };
   get_pin_image: { args: { id: string }; result: unknown };
   pin_image_ready: { args: { id: string }; result: boolean };

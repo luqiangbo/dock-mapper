@@ -194,7 +194,7 @@ export default function ScreenshotDraftEditor({
             canvas = document.createElement("canvas");
             canvas.width = parsed.width || bitmap.width;
             canvas.height = parsed.height || bitmap.height;
-            const ctx = canvas.getContext("2d");
+            const ctx = canvas.getContext("2d", { willReadFrequently: true });
             if (!ctx) {
               bitmap.close();
               throw new Error("草稿画布不可用");
@@ -213,7 +213,7 @@ export default function ScreenshotDraftEditor({
               canvas = document.createElement("canvas");
               canvas.width = parsed.width || img.naturalWidth;
               canvas.height = parsed.height || img.naturalHeight;
-              const ctx = canvas.getContext("2d");
+              const ctx = canvas.getContext("2d", { willReadFrequently: true });
               if (!ctx) throw new Error("草稿画布不可用");
               ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
             } finally {
@@ -230,7 +230,7 @@ export default function ScreenshotDraftEditor({
           canvas = document.createElement("canvas");
           canvas.width = parsed.width || img.naturalWidth;
           canvas.height = parsed.height || img.naturalHeight;
-          const ctx = canvas.getContext("2d");
+          const ctx = canvas.getContext("2d", { willReadFrequently: true });
           if (!ctx) throw new Error("草稿画布不可用");
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         } else {

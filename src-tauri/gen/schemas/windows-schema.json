@@ -441,6 +441,12 @@
           "markdownDescription": "Enables the close_pin_window command without any pre-configured scope."
         },
         {
+          "description": "Enables the copy_capture_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-copy-capture-region",
+          "markdownDescription": "Enables the copy_capture_region command without any pre-configured scope."
+        },
+        {
           "description": "Enables the copy_clipboard_item command without any pre-configured scope.",
           "type": "string",
           "const": "allow-copy-clipboard-item",
@@ -493,6 +499,12 @@
           "type": "string",
           "const": "allow-create-screenshot-history",
           "markdownDescription": "Enables the create_screenshot_history command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the decode_qr_capture_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-decode-qr-capture-region",
+          "markdownDescription": "Enables the decode_qr_capture_region command without any pre-configured scope."
         },
         {
           "description": "Enables the decode_qr_screenshot_history command without any pre-configured scope.",
@@ -843,6 +855,12 @@
           "markdownDescription": "Enables the pause_region_capture command without any pre-configured scope."
         },
         {
+          "description": "Enables the pin_capture_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-pin-capture-region",
+          "markdownDescription": "Enables the pin_capture_region command without any pre-configured scope."
+        },
+        {
           "description": "Enables the pin_image command without any pre-configured scope.",
           "type": "string",
           "const": "allow-pin-image",
@@ -883,6 +901,12 @@
           "type": "string",
           "const": "allow-quick-paste-status",
           "markdownDescription": "Enables the quick_paste_status command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the recognize_capture_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-recognize-capture-region",
+          "markdownDescription": "Enables the recognize_capture_region command without any pre-configured scope."
         },
         {
           "description": "Enables the recognize_screenshot_history command without any pre-configured scope.",
@@ -985,6 +1009,12 @@
           "type": "string",
           "const": "allow-run-tray-menu-action",
           "markdownDescription": "Enables the run_tray_menu_action command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the save_capture_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-save-capture-region",
+          "markdownDescription": "Enables the save_capture_region command without any pre-configured scope."
         },
         {
           "description": "Enables the save_image command without any pre-configured scope.",
@@ -1305,6 +1335,12 @@
           "markdownDescription": "Denies the close_pin_window command without any pre-configured scope."
         },
         {
+          "description": "Denies the copy_capture_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-copy-capture-region",
+          "markdownDescription": "Denies the copy_capture_region command without any pre-configured scope."
+        },
+        {
           "description": "Denies the copy_clipboard_item command without any pre-configured scope.",
           "type": "string",
           "const": "deny-copy-clipboard-item",
@@ -1357,6 +1393,12 @@
           "type": "string",
           "const": "deny-create-screenshot-history",
           "markdownDescription": "Denies the create_screenshot_history command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the decode_qr_capture_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-decode-qr-capture-region",
+          "markdownDescription": "Denies the decode_qr_capture_region command without any pre-configured scope."
         },
         {
           "description": "Denies the decode_qr_screenshot_history command without any pre-configured scope.",
@@ -1707,6 +1749,12 @@
           "markdownDescription": "Denies the pause_region_capture command without any pre-configured scope."
         },
         {
+          "description": "Denies the pin_capture_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-pin-capture-region",
+          "markdownDescription": "Denies the pin_capture_region command without any pre-configured scope."
+        },
+        {
           "description": "Denies the pin_image command without any pre-configured scope.",
           "type": "string",
           "const": "deny-pin-image",
@@ -1747,6 +1795,12 @@
           "type": "string",
           "const": "deny-quick-paste-status",
           "markdownDescription": "Denies the quick_paste_status command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the recognize_capture_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-recognize-capture-region",
+          "markdownDescription": "Denies the recognize_capture_region command without any pre-configured scope."
         },
         {
           "description": "Denies the recognize_screenshot_history command without any pre-configured scope.",
@@ -1849,6 +1903,12 @@
           "type": "string",
           "const": "deny-run-tray-menu-action",
           "markdownDescription": "Denies the run_tray_menu_action command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the save_capture_region command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-save-capture-region",
+          "markdownDescription": "Denies the save_capture_region command without any pre-configured scope."
         },
         {
           "description": "Denies the save_image command without any pre-configured scope.",

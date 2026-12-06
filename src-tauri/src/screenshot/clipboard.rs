@@ -25,22 +25,26 @@ fn with_clipboard_retry<T>(
     Err(last_error)
 }
 
-pub fn write_png(data: &[u8]) -> Result<(), String> {
-    let rgba = image::load_from_memory(data)
-        .map_err(|error| error.to_string())?
-        .to_rgba8();
-    let (width, height) = rgba.dimensions();
-    let raw = rgba.into_raw();
+pub fn write_rgba(width: u32, height: u32, raw: &[u8]) -> Result<(), String> {
     with_clipboard_retry(CLIPBOARD_RETRY_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || {
         Clipboard::new()
             .map_err(|error| error.to_string())?
             .set_image(ImageData {
                 width: width as usize,
                 height: height as usize,
-                bytes: Cow::Borrowed(raw.as_slice()),
+                bytes: Cow::Borrowed(raw),
             })
             .map_err(|error| error.to_string())
     })
+}
+
+pub fn write_png(data: &[u8]) -> Result<(), String> {
+    let rgba = image::load_from_memory(data)
+        .map_err(|error| error.to_string())?
+        .to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let raw = rgba.into_raw();
+    write_rgba(width, height, raw.as_slice())
 }
 
 pub fn write_text(value: String) -> Result<(), String> {

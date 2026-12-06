@@ -24,6 +24,7 @@ import type { Arrowhead, LineStyle, TextFont, TextStyle } from "../components/an
 import { SYSTEM_FONTS } from "../components/systemFonts";
 import { numberBadgeDesign } from "../components/numberBadgeDesign";
 import { formatSequence } from "../components/numberSequence";
+import { MosaicRenderer } from "../components/mosaicRenderer";
 
 const FONT_MAP = new Map<string, string>(SYSTEM_FONTS.map((f) => [f.key, f.family]));
 
@@ -224,6 +225,9 @@ function roundedRectPath(x: number, y: number, w: number, h: number, r: number):
 const drawableCache = new Map<string, Drawable>();
 const MAX_DRAWABLE_CACHE = 512;
 const mosaicImageCache = new Map<string, HTMLImageElement>();
+const parametricMosaicCache = new WeakMap<HTMLCanvasElement, Map<string, HTMLCanvasElement>>();
+const MAX_PARAMETRIC_MOSAIC_CACHE = 64;
+let sharedMosaicRenderer: MosaicRenderer | null = null;
 const generator = rough.generator();
 
 function cacheDrawable(key: string, drawable: Drawable): Drawable {
@@ -485,16 +489,84 @@ function drawNumberElement(ctx: CanvasRenderingContext2D, el: NumberElement): vo
   ctx.restore();
 }
 
+function getParametricMosaicPatch(
+  baseCanvas: HTMLCanvasElement,
+  el: MosaicElement,
+  originX: number,
+  originY: number,
+): HTMLCanvasElement | null {
+  const x = Math.max(0, Math.min(baseCanvas.width - 1, Math.round(el.x - originX)));
+  const y = Math.max(0, Math.min(baseCanvas.height - 1, Math.round(el.y - originY)));
+  const right = Math.max(x + 1, Math.min(baseCanvas.width, Math.round(el.x + el.width - originX)));
+  const bottom = Math.max(y + 1, Math.min(baseCanvas.height, Math.round(el.y + el.height - originY)));
+  const width = right - x;
+  const height = bottom - y;
+  if (width <= 0 || height <= 0) return null;
+
+  const strength = el.effect === "blur" ? el.blurRadius : el.blockSize;
+  const key = `${x},${y},${width},${height},${el.effect},${strength}`;
+  let map = parametricMosaicCache.get(baseCanvas);
+  if (!map) {
+    map = new Map();
+    parametricMosaicCache.set(baseCanvas, map);
+  }
+  const hit = map.get(key);
+  if (hit) {
+    map.delete(key);
+    map.set(key, hit);
+    return hit;
+  }
+
+  try {
+    if (!sharedMosaicRenderer) sharedMosaicRenderer = new MosaicRenderer();
+    const rendered = sharedMosaicRenderer.render(
+      baseCanvas,
+      { x, y, width, height },
+      el.effect,
+      strength,
+      1,
+    );
+    const snapshot = document.createElement("canvas");
+    snapshot.width = rendered.width;
+    snapshot.height = rendered.height;
+    const snapCtx = snapshot.getContext("2d");
+    if (!snapCtx) return null;
+    snapCtx.drawImage(rendered, 0, 0);
+    map.set(key, snapshot);
+    while (map.size > MAX_PARAMETRIC_MOSAIC_CACHE) {
+      const oldest = map.keys().next().value;
+      if (!oldest) break;
+      map.delete(oldest);
+    }
+    return snapshot;
+  } catch {
+    return null;
+  }
+}
+
 function drawMosaicElement(
   ctx: CanvasRenderingContext2D,
   el: MosaicElement,
   onImageLoad?: () => void,
+  baseCanvas?: HTMLCanvasElement | null,
+  originX = 0,
+  originY = 0,
 ): void {
-  const img = getMosaicImage(el.dataURL, onImageLoad);
-  if (!img) return;
+  if (el.dataURL) {
+    const img = getMosaicImage(el.dataURL, onImageLoad);
+    if (!img) return;
+    ctx.save();
+    ctx.imageSmoothingEnabled = el.effect === "blur";
+    ctx.drawImage(img, el.x, el.y, el.width, el.height);
+    ctx.restore();
+    return;
+  }
+  if (!baseCanvas) return;
+  const patch = getParametricMosaicPatch(baseCanvas, el, originX, originY);
+  if (!patch) return;
   ctx.save();
   ctx.imageSmoothingEnabled = el.effect === "blur";
-  ctx.drawImage(img, el.x, el.y, el.width, el.height);
+  ctx.drawImage(patch, el.x, el.y, el.width, el.height);
   ctx.restore();
 }
 
@@ -503,6 +575,9 @@ export function renderAnnotationElement(
   rc: ReturnType<typeof rough.canvas>,
   el: AnnotationElement,
   onImageLoad?: () => void,
+  baseCanvas?: HTMLCanvasElement | null,
+  originX = 0,
+  originY = 0,
 ): void {
   ctx.save();
   const alpha = Math.max(0, Math.min(1, el.opacity / 100));
@@ -559,7 +634,7 @@ export function renderAnnotationElement(
       drawTextElement(ctx, el);
       break;
     case "mosaic":
-      drawMosaicElement(ctx, el, onImageLoad);
+      drawMosaicElement(ctx, el, onImageLoad, baseCanvas, originX, originY);
       break;
     case "number":
       drawNumberElement(ctx, el);
@@ -577,6 +652,7 @@ export function renderAnnotationsToCanvas(
   hiddenTextId?: string | null,
   onImageLoad?: () => void,
   excludeIds?: ReadonlySet<string> | null,
+  baseCanvas?: HTMLCanvasElement | null,
 ): void {
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -586,7 +662,7 @@ export function renderAnnotationsToCanvas(
   const rc = rough.canvas(canvas);
   for (const el of elements) {
     if (el.id === hiddenTextId || excludeIds?.has(el.id)) continue;
-    renderAnnotationElement(ctx, rc, el, onImageLoad);
+    renderAnnotationElement(ctx, rc, el, onImageLoad, baseCanvas, originX, originY);
   }
   ctx.restore();
 }
@@ -599,6 +675,7 @@ export function renderSelectionOverlay(
     scale: number;
     selected: readonly AnnotationElement[];
     activeElements?: readonly AnnotationElement[];
+    baseCanvas?: HTMLCanvasElement | null;
     draftElement?: AnnotationElement | null;
     draftMosaic?: { rect: SceneBounds; canvas: HTMLCanvasElement; smooth: boolean } | null;
     marquee?: SceneBounds | null;
@@ -641,7 +718,7 @@ export function renderSelectionOverlay(
   if (activeElements && activeElements.length > 0) {
     const rc = rough.canvas(canvas);
     for (const el of activeElements) {
-      renderAnnotationElement(ctx, rc, el);
+      renderAnnotationElement(ctx, rc, el, undefined, options.baseCanvas, originX, originY);
     }
   }
 
@@ -859,10 +936,10 @@ export async function exportAnnotatedPng(
     return new Uint8Array(await blob.arrayBuffer());
   }
 
-  // Ensure all mosaic images are loaded before compositing
+  // Ensure any legacy mosaic dataURL images are loaded before compositing
   const mosaicUrls = elements
-    .filter((el): el is MosaicElement => el.type === "mosaic")
-    .map((el) => el.dataURL);
+    .filter((el): el is MosaicElement => el.type === "mosaic" && Boolean(el.dataURL))
+    .map((el) => el.dataURL!);
   await Promise.all(
     mosaicUrls.map(
       (url) =>
@@ -894,7 +971,7 @@ export async function exportAnnotatedPng(
   ctx.translate(-originX, -originY);
   const rc = rough.canvas(output);
   for (const el of elements) {
-    renderAnnotationElement(ctx, rc, el);
+    renderAnnotationElement(ctx, rc, el, undefined, baseCanvas, originX, originY);
   }
   ctx.restore();
 

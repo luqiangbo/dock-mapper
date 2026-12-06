@@ -23,12 +23,16 @@ export async function loadImageFromUrl(url: string): Promise<HTMLImageElement> {
   const blob = await fetchScreenshotBlob(url);
   const blobUrl = URL.createObjectURL(blob);
   try {
+    const image = new Image();
+    image.decoding = "async";
+    image.src = blobUrl;
+    if (typeof image.decode === "function") {
+      await image.decode();
+      return image;
+    }
     return await new Promise<HTMLImageElement>((resolve, reject) => {
-      const image = new Image();
-      image.decoding = "async";
       image.onload = () => resolve(image);
       image.onerror = () => reject(new Error("Failed to decode screenshot"));
-      image.src = blobUrl;
     });
   } finally {
     URL.revokeObjectURL(blobUrl);

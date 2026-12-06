@@ -86,6 +86,10 @@ fn calculate_tray_menu_position(
     (preferred_x.clamp(min_x, max_x), preferred_y.clamp(min_y, max_y))
 }
 
+fn should_hide_main_on_tray_click(visible: bool, minimized: bool) -> bool {
+    visible && !minimized
+}
+
 fn hide_menu_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window("tray_menu") {
         let _ = window.hide();
@@ -147,6 +151,8 @@ fn toggle_tray_menu(app: &tauri::AppHandle, position: PhysicalPosition<f64>) {
         },
     );
     let _ = window.show();
+    #[cfg(target_os = "windows")]
+    screenshot::force_foreground_focus(&window);
     let _ = window.set_focus();
 }
 
@@ -250,11 +256,12 @@ pub fn setup(app: &tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     MouseButton::Left => {
                         hide_menu_window(app);
                         if let Some(window) = app.get_webview_window("main") {
-                            if window.is_visible().unwrap_or(false) {
+                            let visible = window.is_visible().unwrap_or(false);
+                            let minimized = window.is_minimized().unwrap_or(false);
+                            if should_hide_main_on_tray_click(visible, minimized) {
                                 let _ = window.hide();
                             } else {
-                                let _ = window.show();
-                                let _ = window.set_focus();
+                                screenshot::show_main_window(app);
                             }
                         }
                     }
@@ -323,5 +330,13 @@ mod tests {
         let (x, y) = calculate_tray_menu_position(1900, 1060, 288, 360, [0, 0, 1920, 1040]);
         assert_eq!(x, 1920 - 288 - 8);
         assert_eq!(y, 1040 - 360 - 8);
+    }
+
+    #[test]
+    fn tray_left_click_hides_only_when_visible_and_not_minimized() {
+        assert!(should_hide_main_on_tray_click(true, false));
+        assert!(!should_hide_main_on_tray_click(true, true));
+        assert!(!should_hide_main_on_tray_click(false, false));
+        assert!(!should_hide_main_on_tray_click(false, true));
     }
 }

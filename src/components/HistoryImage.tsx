@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { App as AntApp, Button, Spin } from "antd";
 import { errorMessage, historyApi } from "../api/commands";
+import { buildHistoryThumbnailUrl, detectImageBlobMime } from "../utils/mediaUrl";
 import { createRequestQueue } from "../utils/requestQueue";
 import styles from "./components.module.scss";
 
@@ -44,12 +45,14 @@ function HistoryImage({ id, ids }: { id: string; ids?: string[] }) {
   const hostRef = useRef<HTMLDivElement>(null);
   const { notification } = AntApp.useApp();
   const [opening, setOpening] = useState(false);
+  const [preferIpcFallback, setPreferIpcFallback] = useState(false);
   const [nearViewport, setNearViewport] = useState(() => Boolean(getCachedThumbnail(id)));
   const [thumbnailUrl, setThumbnailUrl] = useState(() => getCachedThumbnail(id) ?? "");
   const [failed, setFailed] = useState(false);
   const [thumbnailAttempt, setThumbnailAttempt] = useState(0);
 
   useEffect(() => {
+    setPreferIpcFallback(false);
     const cached = getCachedThumbnail(id);
     if (cached) {
       setThumbnailUrl(cached);
@@ -77,6 +80,12 @@ function HistoryImage({ id, ids }: { id: string; ids?: string[] }) {
 
   useEffect(() => {
     if (!nearViewport) return;
+    const protocolUrl = preferIpcFallback ? null : buildHistoryThumbnailUrl(id, thumbnailAttempt);
+    if (protocolUrl) {
+      setThumbnailUrl(protocolUrl);
+      setFailed(false);
+      return;
+    }
     const cached = getCachedThumbnail(id);
     if (cached) {
       setThumbnailUrl(cached);
@@ -90,7 +99,9 @@ function HistoryImage({ id, ids }: { id: string; ids?: string[] }) {
       .run(() => historyApi.thumbnail(id), controller.signal)
       .then((payload) => {
         if (disposed) return;
-        const objectUrl = URL.createObjectURL(new Blob([payload], { type: "image/png" }));
+        const objectUrl = URL.createObjectURL(
+          new Blob([payload], { type: detectImageBlobMime(payload) }),
+        );
         putCachedThumbnail(id, objectUrl);
         setThumbnailUrl(objectUrl);
       })
@@ -101,7 +112,7 @@ function HistoryImage({ id, ids }: { id: string; ids?: string[] }) {
       disposed = true;
       controller.abort();
     };
-  }, [id, nearViewport, thumbnailAttempt]);
+  }, [id, nearViewport, preferIpcFallback, thumbnailAttempt]);
 
   return (
     <div ref={hostRef} className={styles.historyImageHost}>
@@ -149,6 +160,11 @@ function HistoryImage({ id, ids }: { id: string; ids?: string[] }) {
             loading="lazy"
             className={styles.historyImage}
             onError={() => {
+              if (!preferIpcFallback && buildHistoryThumbnailUrl(id) !== null) {
+                setPreferIpcFallback(true);
+                setThumbnailUrl("");
+                return;
+              }
               evictCachedThumbnail(id);
               setThumbnailUrl("");
               setFailed(true);

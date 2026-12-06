@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState } from "react";
-import type { OcrResult } from "../api";
+import type { CaptureRegionCrop, OcrResult } from "../api";
 import { RequestGeneration } from "./requestGeneration";
 import { runSelectionImageRequest } from "./selectionImageRequest";
 
@@ -15,10 +15,11 @@ const EMPTY: OcrPanelState = { result: null, error: null, pending: false, elapse
 interface Options {
   enabled: boolean;
   exportPng: () => Promise<Uint8Array>;
+  getCaptureCrop?: () => CaptureRegionCrop | null;
   engineFailed: string;
 }
 
-export function useOcr({ enabled, exportPng, engineFailed }: Options) {
+export function useOcr({ enabled, exportPng, getCaptureCrop, engineFailed }: Options) {
   const request = useRef(new RequestGeneration());
   const [panel, setPanel] = useState<OcrPanelState>(EMPTY);
   const [running, setRunning] = useState(false);
@@ -40,12 +41,19 @@ export function useOcr({ enabled, exportPng, engineFailed }: Options) {
     void (async () => {
       try {
         const startedAt = performance.now();
-        const result = await runSelectionImageRequest({
-          request,
-          generation,
-          exportPng,
-          execute: window.api.recognizeSelection,
-        });
+        const crop = getCaptureCrop?.() ?? null;
+        let result: OcrResult | null;
+        if (crop && typeof window.api.recognizeCaptureRegion === "function") {
+          const raw = await window.api.recognizeCaptureRegion(crop);
+          result = request.current.isCurrent(generation) ? raw : null;
+        } else {
+          result = await runSelectionImageRequest({
+            request,
+            generation,
+            exportPng,
+            execute: window.api.recognizeSelection,
+          });
+        }
         if (!result) return;
         setPanel({
           result,
@@ -64,7 +72,7 @@ export function useOcr({ enabled, exportPng, engineFailed }: Options) {
         }
       }
     })();
-  }, [enabled, engineFailed, exportPng]);
+  }, [enabled, engineFailed, exportPng, getCaptureCrop]);
 
   return { panel, running, recognize, dismiss };
 }

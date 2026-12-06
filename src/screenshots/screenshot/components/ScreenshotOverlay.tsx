@@ -655,6 +655,69 @@ function ScreenshotOverlay(): React.JSX.Element {
     fail,
   });
 
+  const getCaptureCrop = useCallback(() => {
+    const frozenImage = fullImageRef.current;
+    const generation = captureGenerationRef.current;
+    if (!frozenImage || !selection || generation <= 0) return null;
+    const crop = selectionToImageCrop(selection, frozenImage);
+    const x = Math.max(0, Math.round(crop.sourceX));
+    const y = Math.max(0, Math.round(crop.sourceY));
+    const width = Math.max(1, Math.min(frozenImage.naturalWidth - x, Math.round(crop.sourceWidth)));
+    const height = Math.max(
+      1,
+      Math.min(frozenImage.naturalHeight - y, Math.round(crop.sourceHeight)),
+    );
+    if (width <= 0 || height <= 0) return null;
+    return { generation, x, y, width, height };
+  }, [selection]);
+
+  const directFastPathCrop = useCallback(() => {
+    if (excalidrawEditorRef.current?.hasElements?.()) return null;
+    if (translationCanvasRef.current) return null;
+    if (cursorCapture.preview) return null;
+    if (experience.radius || experience.border || experience.shadow) return null;
+    return getCaptureCrop();
+  }, [cursorCapture.preview, experience.border, experience.radius, experience.shadow, getCaptureCrop]);
+
+  const commitCaptureAction = useCallback(
+    (
+      kind: "copy" | "save" | "pin",
+      fallbackConsume: (imageId: string) => Promise<unknown>,
+      fallbackError: string,
+    ) => {
+      const crop = directFastPathCrop();
+      const fastFn =
+        kind === "copy"
+          ? window.api.copyCaptureRegion
+          : kind === "save"
+            ? window.api.saveCaptureRegion
+            : window.api.pinCaptureRegion;
+      if (crop && typeof fastFn === "function") {
+        const action = ++pendingAction.current;
+        setBusy(true);
+        beginCommit();
+        return Promise.resolve(fastFn(crop))
+          .then((result) => {
+            if (result === false && action === pendingAction.current) {
+              restoreEditing();
+            }
+            return result;
+          })
+          .catch((error) => {
+            if (action === pendingAction.current) {
+              fail(error instanceof Error ? error.message : String(error) || fallbackError, "editing");
+            }
+            return false;
+          })
+          .finally(() => {
+            if (action === pendingAction.current) setBusy(false);
+          });
+      }
+      return runCommittedImageAction(fallbackConsume, fallbackError);
+    },
+    [beginCommit, directFastPathCrop, fail, restoreEditing, runCommittedImageAction],
+  );
+
   const {
     panel: ocrPanel,
     running: ocrRunning,
@@ -663,6 +726,7 @@ function ScreenshotOverlay(): React.JSX.Element {
   } = useOcr({
     enabled: Boolean(selection && shotReady),
     exportPng: exportOcrPng,
+    getCaptureCrop,
     engineFailed: t.ocr.engineFailed,
   });
 
@@ -671,6 +735,7 @@ function ScreenshotOverlay(): React.JSX.Element {
 
   const { decode: decodeQr } = useQrDecoder({
     exportPng: exportOcrPng,
+    getCaptureCrop,
     request: qrRequest,
     onStart: () => {
       setQrResult({ contents: [], codes: [], width: 0, height: 0 });
@@ -886,7 +951,7 @@ function ScreenshotOverlay(): React.JSX.Element {
         const base = document.createElement("canvas");
         base.width = crop.outputWidth;
         base.height = crop.outputHeight;
-        const baseContext = base.getContext("2d");
+        const baseContext = base.getContext("2d", { willReadFrequently: true });
         if (!baseContext) return;
         baseContext.imageSmoothingEnabled = false;
         baseContext.drawImage(
@@ -954,7 +1019,7 @@ function ScreenshotOverlay(): React.JSX.Element {
       const base = shotBaseRef.current ?? document.createElement("canvas");
       if (base.width !== crop.outputWidth) base.width = crop.outputWidth;
       if (base.height !== crop.outputHeight) base.height = crop.outputHeight;
-      const baseContext = base.getContext("2d");
+      const baseContext = base.getContext("2d", { willReadFrequently: true });
       if (!baseContext) return;
       baseContext.imageSmoothingEnabled = false;
       baseContext.drawImage(
@@ -1278,10 +1343,10 @@ function ScreenshotOverlay(): React.JSX.Element {
     undo: () => excalidrawEditorRef.current?.undo(),
     redo: () => excalidrawEditorRef.current?.redo(),
     save: () => {
-      void runCommittedImageAction(window.api.saveImage, "保存截图失败");
+      void commitCaptureAction("save", window.api.saveImage, "保存截图失败");
     },
     pin: () => {
-      void runCommittedImageAction(window.api.pinImage, "贴图失败");
+      void commitCaptureAction("pin", window.api.pinImage, "贴图失败");
     },
     ocr: () => {
       if (ocrPanel.result) {
@@ -1306,7 +1371,7 @@ function ScreenshotOverlay(): React.JSX.Element {
       excalidrawEditorRef.current?.setTool(transition.nextTool);
     },
     confirm: () => {
-      void runCommittedImageAction(window.api.copyImage, "复制截图失败");
+      void commitCaptureAction("copy", window.api.copyImage, "复制截图失败");
     },
   });
 
@@ -1861,8 +1926,8 @@ function ScreenshotOverlay(): React.JSX.Element {
     if (autoCopyRef.current !== captureGenerationRef.current || !shotReady || !editorReady || busy)
       return;
     autoCopyRef.current = null;
-    void runCommittedImageAction(window.api.copyImage, "复制截图失败");
-  }, [shotReady, editorReady, busy, runCommittedImageAction]);
+    void commitCaptureAction("copy", window.api.copyImage, "复制截图失败");
+  }, [shotReady, editorReady, busy, commitCaptureAction]);
 
   useCaptureControls({
     enabled: phase === "editing" && !busy && editorReady,
@@ -1974,7 +2039,7 @@ function ScreenshotOverlay(): React.JSX.Element {
           autoCopyRef.current = captureGenerationRef.current;
           if (editorReady && shotReady) {
             autoCopyRef.current = null;
-            void runCommittedImageAction(window.api.copyImage, "复制截图失败");
+            void commitCaptureAction("copy", window.api.copyImage, "复制截图失败");
           }
         }
       }}
@@ -2535,7 +2600,7 @@ function ScreenshotOverlay(): React.JSX.Element {
             onUndo={() => excalidrawEditorRef.current?.undo()}
             onRedo={() => excalidrawEditorRef.current?.redo()}
             onSave={() => {
-              void runCommittedImageAction(window.api.saveImage, "保存截图失败");
+              void commitCaptureAction("save", window.api.saveImage, "保存截图失败");
             }}
             draftSaving={draftSaving}
             draftSaved={draftSaved}
@@ -2564,7 +2629,7 @@ function ScreenshotOverlay(): React.JSX.Element {
               })();
             }}
             onPin={() => {
-              void runCommittedImageAction(window.api.pinImage, "贴图失败");
+              void commitCaptureAction("pin", window.api.pinImage, "贴图失败");
             }}
             onQr={() => {
               if (!selection || !shotReady || ocrRunning) return;
@@ -2586,7 +2651,7 @@ function ScreenshotOverlay(): React.JSX.Element {
             }}
             onCancel={cancelOverlay}
             onConfirm={() => {
-              void runCommittedImageAction(window.api.copyImage, "复制截图失败");
+              void commitCaptureAction("copy", window.api.copyImage, "复制截图失败");
             }}
           />
           {!optionsTool &&

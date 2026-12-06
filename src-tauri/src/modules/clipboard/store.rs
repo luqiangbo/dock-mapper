@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+
 pub const CLIPBOARD_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     sql: "
@@ -167,6 +169,148 @@ pub fn record_text(
     find_by_hash(db, &hash)
 }
 
+fn encode_rgba_fast_png(rgba: &image::RgbaImage) -> Result<Vec<u8>, String> {
+    let mut output = Vec::with_capacity((rgba.width() * rgba.height()) as usize);
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut output,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Sub,
+    );
+    image::ImageEncoder::write_image(
+        encoder,
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|error| format!("编码剪贴板 PNG 失败：{error}"))?;
+    Ok(output)
+}
+
+fn encode_rgba_webp(rgba: &image::RgbaImage) -> Result<Vec<u8>, String> {
+    let mut output = Vec::with_capacity(((rgba.width() as usize) * (rgba.height() as usize) / 2).max(512));
+    let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut output);
+    image::ImageEncoder::write_image(
+        encoder,
+        rgba.as_raw(),
+        rgba.width(),
+        rgba.height(),
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|error| format!("编码剪贴板 WebP 缩略图失败：{error}"))?;
+    Ok(output)
+}
+
+/// Fast path for live clipboard listener: hashes raw RGBA first to skip encoding on
+/// duplicate copies, generates thumbnail directly from raw RGBA (zero PNG re-decode),
+/// and encodes full + thumbnail PNGs in parallel using Fast compression.
+pub fn record_rgba_image(
+    db: &Database,
+    media_dir: &Path,
+    rgba: &image::RgbaImage,
+    source_app: Option<&str>,
+    config: &ClipboardConfig,
+) -> Result<Option<ClipboardItem>, String> {
+    if !config.enabled || !config.record_images {
+        return Ok(None);
+    }
+    let width = rgba.width();
+    let height = rgba.height();
+    if width == 0 || height == 0 {
+        return Ok(None);
+    }
+    fs::create_dir_all(media_dir).map_err(|error| format!("创建剪贴板图片目录失败：{error}"))?;
+
+    let mut hasher = Sha256::new();
+    hasher.update(width.to_le_bytes());
+    hasher.update(height.to_le_bytes());
+    hasher.update(rgba.as_raw());
+    let hash = format!("{:x}", hasher.finalize());
+
+    let file_name = format!("{hash}.png");
+    let thumb_name = format!("{hash}.thumb.webp");
+    let full_path = media_dir.join(&file_name);
+    let thumb_path = media_dir.join(&thumb_name);
+
+    let need_full = !full_path.exists();
+    let need_thumb = !thumb_path.exists();
+
+    let byte_size = if need_full || need_thumb {
+        let (full_res, thumb_res) = std::thread::scope(|scope| {
+            let full_handle = need_full.then(|| scope.spawn(|| encode_rgba_fast_png(rgba)));
+            let thumb_handle = need_thumb.then(|| {
+                scope.spawn(|| {
+                    let dyn_img = image::DynamicImage::ImageRgba8(rgba.clone());
+                    let thumb = dyn_img.thumbnail(360, 220).to_rgba8();
+                    encode_rgba_webp(&thumb)
+                })
+            });
+            (
+                full_handle.map(|h| h.join().unwrap_or_else(|_| Err("编码原图线程异常".into()))),
+                thumb_handle.map(|h| h.join().unwrap_or_else(|_| Err("编码缩略图线程异常".into()))),
+            )
+        });
+
+        let mut full_len = 0i64;
+        if let Some(res) = full_res {
+            let png_bytes = res?;
+            if png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                return Ok(None);
+            }
+            full_len = png_bytes.len() as i64;
+            let tmp = media_dir.join(format!("{file_name}.tmp"));
+            fs::write(&tmp, &png_bytes)
+                .map_err(|error| format!("写入剪贴板图片失败：{error}"))?;
+            fs::rename(&tmp, &full_path)
+                .map_err(|error| format!("提交剪贴板图片失败：{error}"))?;
+        } else if let Ok(meta) = fs::metadata(&full_path) {
+            full_len = meta.len() as i64;
+        }
+        if let Some(Ok(thumb_bytes)) = thumb_res {
+            let tmp = media_dir.join(format!("{thumb_name}.tmp"));
+            if fs::write(&tmp, &thumb_bytes).is_ok() {
+                let _ = fs::rename(&tmp, &thumb_path);
+            }
+        }
+        full_len
+    } else {
+        fs::metadata(&full_path).map(|m| m.len() as i64).unwrap_or(0)
+    };
+
+    let now = now_ms();
+    let id = format!("clip-{now}-{}", &hash[..8]);
+    let preview = format!("图片 {width} × {height}");
+    let thumb_col = thumb_path.exists().then_some(thumb_name.as_str());
+
+    {
+        let conn = db.lock()?;
+        conn.execute(
+            "INSERT INTO clipboard_items (
+                id, kind, content, preview, image_path, thumb_path, width, height, byte_size, content_hash, source_app, created_at, updated_at
+             ) VALUES (?1, 'image', '', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+             ON CONFLICT(content_hash) DO UPDATE SET
+                updated_at = excluded.updated_at,
+                source_app = COALESCE(excluded.source_app, clipboard_items.source_app)",
+            params![
+                id,
+                preview,
+                file_name,
+                thumb_col,
+                i64::from(width),
+                i64::from(height),
+                byte_size,
+                hash,
+                source_app,
+                now
+            ],
+        )
+        .map_err(|error| format!("写入剪贴板图片记录失败：{error}"))?;
+    }
+
+    prune(db, media_dir, config)?;
+    find_by_hash(db, &hash)
+}
+
 pub fn record_image(
     db: &Database,
     media_dir: &Path,
@@ -176,13 +320,13 @@ pub fn record_image(
     source_app: Option<&str>,
     config: &ClipboardConfig,
 ) -> Result<Option<ClipboardItem>, String> {
-    if !config.record_images || png_bytes.is_empty() || png_bytes.len() > 20 * 1024 * 1024 {
+    if !config.record_images || png_bytes.is_empty() || png_bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
         return Ok(None);
     }
     fs::create_dir_all(media_dir).map_err(|error| format!("创建剪贴板图片目录失败：{error}"))?;
     let hash = sha256_hex(png_bytes);
     let file_name = format!("{hash}.png");
-    let thumb_name = format!("{hash}.thumb.png");
+    let thumb_name = format!("{hash}.thumb.webp");
     let full_path = media_dir.join(&file_name);
     let thumb_path = media_dir.join(&thumb_name);
 
@@ -193,11 +337,10 @@ pub fn record_image(
     }
     if !thumb_path.exists() {
         if let Ok(img) = image::load_from_memory(png_bytes) {
-            let thumb = img.thumbnail(360, 220);
-            let mut out = std::io::Cursor::new(Vec::new());
-            if thumb.write_to(&mut out, image::ImageFormat::Png).is_ok() {
+            let thumb = img.thumbnail(360, 220).to_rgba8();
+            if let Ok(out) = encode_rgba_fast_png(&thumb) {
                 let tmp = media_dir.join(format!("{thumb_name}.tmp"));
-                if fs::write(&tmp, out.into_inner()).is_ok() {
+                if fs::write(&tmp, out).is_ok() {
                     let _ = fs::rename(&tmp, &thumb_path);
                 }
             }
@@ -305,6 +448,46 @@ pub fn list_items(
     let conn = db.lock()?;
 
     if !tokens.is_empty() {
+        // Fast path: push ASCII alphanumeric queries down into the SQLite FTS5 index.
+        let can_use_fts = tokens.iter().all(|t| {
+            t.len() >= 2
+                && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                && !matches!(t.as_str(), "image" | "code" | "ocr" | "text")
+        });
+        if can_use_fts {
+            let fts_expr = tokens
+                .iter()
+                .map(|t| format!("\"{t}\"*"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let (where_clause, bind_kind) = filter_clause(filter, "c.", 3);
+            let sql = format!(
+                "SELECT c.id, c.kind, c.content, c.preview, c.language, c.image_path, c.width, c.height, c.byte_size, c.favorite, c.pinned, c.source_app, c.created_at, c.updated_at
+                 FROM clipboard_items c
+                 JOIN clipboard_items_fts fts ON fts.rowid = c.rowid
+                 WHERE clipboard_items_fts MATCH ?1 {where_clause}
+                 ORDER BY c.pinned DESC, c.updated_at DESC
+                 LIMIT ?2"
+            );
+            if let Ok(mut stmt) = conn.prepare(&sql) {
+                let limit_i64 = max_items as i64;
+                let rows_res = if let Some(kind) = bind_kind {
+                    stmt.query_map(params![fts_expr, limit_i64, kind], map_row)
+                } else {
+                    stmt.query_map(params![fts_expr, limit_i64], map_row)
+                };
+                if let Ok(rows) = rows_res {
+                    let mut fts_items = Vec::new();
+                    for row in rows.flatten() {
+                        fts_items.push(row);
+                    }
+                    if !fts_items.is_empty() {
+                        return Ok(fts_items);
+                    }
+                }
+            }
+        }
+
         let (where_clause, bind_kind) = filter_clause(filter, "", 1);
         let sql = format!(
             "SELECT id, kind, content, preview, language, image_path, width, height, byte_size, favorite, pinned, source_app, created_at, updated_at
@@ -586,6 +769,40 @@ mod tests {
         let remaining = list_items(&db, "all", None, 50).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].id, ocr.id);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn records_rgba_image_with_fast_thumbnail_and_dedupes_without_reencode() {
+        let db = Database::open_in_memory().unwrap();
+        db.apply_migrations("clipboard", CLIPBOARD_MIGRATIONS).unwrap();
+        let dir = crate::test_support::temporary_directory("dock-clipboard-rgba-test");
+        let cfg = ClipboardConfig::default();
+
+        // 4x4 RGBA image (64 bytes)
+        let rgba = image::RgbaImage::from_raw(4, 4, vec![120u8; 4 * 4 * 4]).unwrap();
+        let first = record_rgba_image(&db, &dir, &rgba, Some("Paint"), &cfg)
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.kind, "image");
+        assert_eq!(first.width, Some(4));
+        assert_eq!(first.height, Some(4));
+        assert!(first.has_image);
+
+        let full_bytes = read_image_bytes(&db, &dir, &first.id, false).unwrap();
+        let thumb_bytes = read_image_bytes(&db, &dir, &first.id, true).unwrap();
+        assert!(full_bytes.starts_with(b"\x89PNG"));
+        assert!(thumb_bytes.starts_with(b"RIFF") && &thumb_bytes[8..12] == b"WEBP");
+
+        // Re-recording identical RGBA updates the existing row (same ID) instead of duplicating.
+        let second = record_rgba_image(&db, &dir, &rgba, Some("Paint"), &cfg)
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.id, first.id);
+
+        let all = list_items(&db, "image", None, 20).unwrap();
+        assert_eq!(all.len(), 1);
 
         let _ = fs::remove_dir_all(dir);
     }

@@ -223,26 +223,18 @@ fn capture_clipboard_snapshot(ctx: &ListenerContext) {
             if let Some(rgba) =
                 image::RgbaImage::from_raw(width, height, img.bytes.into_owned())
             {
-                let mut png = std::io::Cursor::new(Vec::new());
-                if image::DynamicImage::ImageRgba8(rgba)
-                    .write_to(&mut png, image::ImageFormat::Png)
-                    .is_ok()
-                {
-                    match store::record_image(
-                        &ctx.db,
-                        &ctx.media_dir,
-                        &png.into_inner(),
-                        width,
-                        height,
-                        None,
-                        &config,
-                    ) {
-                        Ok(Some(_)) => {
-                            let _ = ctx.app.emit("clipboard-history-changed", ());
-                        }
-                        Ok(None) => {}
-                        Err(error) => tracing::warn!(%error, "记录剪贴板图片失败"),
+                match store::record_rgba_image(
+                    &ctx.db,
+                    &ctx.media_dir,
+                    &rgba,
+                    None,
+                    &config,
+                ) {
+                    Ok(Some(_)) => {
+                        let _ = ctx.app.emit("clipboard-history-changed", ());
                     }
+                    Ok(None) => {}
+                    Err(error) => tracing::warn!(%error, "记录剪贴板图片失败"),
                 }
             }
         }

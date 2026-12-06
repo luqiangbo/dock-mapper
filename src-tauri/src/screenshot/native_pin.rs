@@ -250,12 +250,17 @@ mod win {
             app: AppHandle,
             id: String,
             png: Arc<[u8]>,
+            rgba: Option<image::RgbaImage>,
             x: i32,
             y: i32,
             width: u32,
             height: u32,
             options: PinOptions,
             reply: mpsc::Sender<Result<(u32, u32), String>>,
+        },
+        UpdatePng {
+            id: String,
+            png: Arc<[u8]>,
         },
         Destroy {
             id: String,
@@ -368,9 +373,13 @@ mod win {
     }
 
     fn decode_png_to_hbitmap(png: &[u8], transform: PinTransform) -> Result<DecodedBitmap, String> {
-        let mut img = image::load_from_memory(png)
+        let img = image::load_from_memory(png)
             .map_err(|e| format!("解码贴图 PNG 失败：{e}"))?
             .to_rgba8();
+        rgba_to_hbitmap(img, transform)
+    }
+
+    fn rgba_to_hbitmap(mut img: image::RgbaImage, transform: PinTransform) -> Result<DecodedBitmap, String> {
         img = match transform.quarter_turns % 4 {
             1 => image::imageops::rotate90(&img),
             2 => image::imageops::rotate180(&img),
@@ -2007,6 +2016,7 @@ mod win {
                 app,
                 id,
                 png,
+                rgba,
                 x,
                 y,
                 width,
@@ -2032,7 +2042,11 @@ mod win {
                             "当前活跃贴图已达上限（{MAX_ACTIVE_PINS} 张），请先关闭部分贴图"
                         ));
                     }
-                    let bmp = decode_png_to_hbitmap(png.as_ref(), PinTransform::default())?;
+                    let bmp = if let Some(img) = rgba {
+                        rgba_to_hbitmap(img, PinTransform::default())?
+                    } else {
+                        decode_png_to_hbitmap(png.as_ref(), PinTransform::default())?
+                    };
                     if decoded_total.saturating_add(bmp.bytes) > MAX_DECODED_BUDGET_BYTES {
                         return Err("贴图内存占用已达安全上限，请先关闭部分贴图".into());
                     }
@@ -2101,6 +2115,15 @@ mod win {
                     Ok((actual_w, actual_h))
                 })();
                 let _ = reply.send(res);
+            }
+            ManagerCommand::UpdatePng { id, png } => {
+                THREAD_STATE.with(|cell| {
+                    if let Some(st) = cell.borrow_mut().as_mut() {
+                        if let Some(entry) = st.pins_by_id.get_mut(&id) {
+                            entry.png = png;
+                        }
+                    }
+                });
             }
             ManagerCommand::Destroy { id, reply } => {
                 let hwnd = THREAD_STATE.with(|cell| {
@@ -2399,11 +2422,53 @@ mod win {
         height: u32,
         options: PinOptions,
     ) -> Result<(u32, u32), String> {
+        create_inner(app, id, png, None, x, y, width, height, options)
+    }
+
+    pub(crate) fn create_with_rgba(
+        app: AppHandle,
+        id: String,
+        rgba: image::RgbaImage,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        options: PinOptions,
+    ) -> Result<(u32, u32), String> {
+        create_inner(
+            app,
+            id,
+            Arc::from(Vec::<u8>::new().into_boxed_slice()),
+            Some(rgba),
+            x,
+            y,
+            width,
+            height,
+            options,
+        )
+    }
+
+    pub(crate) fn update_png(id: String, png: Arc<[u8]>) {
+        let _ = send(ManagerCommand::UpdatePng { id, png });
+    }
+
+    fn create_inner(
+        app: AppHandle,
+        id: String,
+        png: Arc<[u8]>,
+        rgba: Option<image::RgbaImage>,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        options: PinOptions,
+    ) -> Result<(u32, u32), String> {
         let (reply, rx) = mpsc::channel();
         send(ManagerCommand::Create {
             app,
             id,
             png,
+            rgba,
             x,
             y,
             width,
@@ -2507,8 +2572,8 @@ mod win {
 
 #[cfg(target_os = "windows")]
 pub(crate) use win::{
-    apply_options, create, destroy, exists, get_geometry, is_visible, set_enabled, set_geometry,
-    set_visible, show_toast,
+    apply_options, create, create_with_rgba, destroy, exists, get_geometry, is_visible,
+    set_enabled, set_geometry, set_visible, show_toast, update_png,
 };
 
 #[cfg(test)]

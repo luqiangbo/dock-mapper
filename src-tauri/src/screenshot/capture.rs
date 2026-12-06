@@ -102,11 +102,19 @@ pub(super) fn bmp_from_bgra(width: u32, height: u32, bgra: &[u8]) -> Result<Arc<
     bytes.extend_from_slice(&(0_u32).to_le_bytes());
     bytes.extend_from_slice(&(expected as u32).to_le_bytes());
     bytes.extend_from_slice(&[0; 16]);
-    bytes.extend_from_slice(bgra);
     // Desktop pixels are opaque. GDI leaves the unused DIB alpha channel at
     // zero; mixed alpha values otherwise make parts of the BMP transparent in WebView2.
-    for alpha in bytes[54..].iter_mut().skip(3).step_by(4) {
-        *alpha = 255;
+    // Single-pass copy + opaque alpha fill halves memory bandwidth and auto-vectorizes under opt-level=3.
+    let pixel_offset = bytes.len();
+    bytes.resize(file_size, 0);
+    for (dst, src) in bytes[pixel_offset..]
+        .chunks_exact_mut(4)
+        .zip(bgra.chunks_exact(4))
+    {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = 255;
     }
     Ok(Arc::from(bytes.into_boxed_slice()))
 }

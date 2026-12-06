@@ -12,6 +12,7 @@ import {
   type CSSProperties,
 } from "react";
 import { loadView } from "../utils/loadView";
+import { useProgressiveSlice } from "../hooks/useProgressiveSlice";
 
 const ScreenshotDraftEditor = lazy(() => loadView(() => import("./ScreenshotDraftEditor")));
 import { captureStartup } from "./captureStartupRuntime";
@@ -272,7 +273,19 @@ function ScreenshotHistory() {
     () => entries.filter((entry) => !entry.favorite).length,
     [entries],
   );
-  const groups = useMemo(() => groupScreenshotHistory(visibleEntries), [visibleEntries]);
+  const historyResetKey = useMemo(() => JSON.stringify(view), [view]);
+  const {
+    visibleItems: renderedEntries,
+    hasMore: hasMoreHistory,
+    remainingCount: remainingHistoryCount,
+    loadMore: loadMoreHistory,
+    sentinelRef: historySentinelRef,
+  } = useProgressiveSlice(visibleEntries, {
+    initialCount: 36,
+    step: 24,
+    resetKey: historyResetKey,
+  });
+  const groups = useMemo(() => groupScreenshotHistory(renderedEntries), [renderedEntries]);
   const previewIds = useMemo(() => visibleEntries.map((entry) => entry.id), [visibleEntries]);
 
   const onColumnCountChange = (columns: number | null) => {
@@ -714,49 +727,58 @@ function ScreenshotHistory() {
           )}
         </Empty>
       ) : (
-        groups.map((group) => (
-          <section
-            key={group.date}
-            className={styles.historyDateGroup}
-            aria-label={`${group.date}截图`}
-          >
-            <Typography.Title level={5}>
-              {HISTORY_GROUP_DATE_FORMATTER.format(new Date(`${group.date}T12:00:00`))}{" "}
-              <Text type="secondary">{group.entries.length} 张</Text>
-            </Typography.Title>
-            <div
-              className={
-                visibleColumnCount === 0
-                  ? `${styles.historyMasonry} ${styles.historyMasonryAuto}`
-                  : styles.historyMasonry
-              }
-              style={
-                visibleColumnCount > 0
-                  ? ({ "--history-columns": visibleColumnCount } as CSSProperties)
-                  : undefined
-              }
+        <>
+          {groups.map((group) => (
+            <section
+              key={group.date}
+              className={styles.historyDateGroup}
+              aria-label={`${group.date}截图`}
             >
-              {group.entries.map((entry) => (
-                <HistoryCard
-                  key={entry.id}
-                  entry={entry}
-                  previewIds={previewIds}
-                  loading={loading}
-                  workingAction={working?.id === entry.id ? working.action : null}
-                  anyWorking={working !== null}
-                  confirming={confirming === entry.id}
-                  onEdit={setDraftId}
-                  onCopy={handleCopyCard}
-                  onPin={handlePinCard}
-                  onInspect={handleInspectCard}
-                  onToggleFavorite={handleToggleFavorite}
-                  onConfirmOpenChange={handleConfirmOpenChange}
-                  onDelete={handleDeleteCard}
-                />
-              ))}
+              <Typography.Title level={5}>
+                {HISTORY_GROUP_DATE_FORMATTER.format(new Date(`${group.date}T12:00:00`))}{" "}
+                <Text type="secondary">{group.entries.length} 张</Text>
+              </Typography.Title>
+              <div
+                className={
+                  visibleColumnCount === 0
+                    ? `${styles.historyMasonry} ${styles.historyMasonryAuto}`
+                    : styles.historyMasonry
+                }
+                style={
+                  visibleColumnCount > 0
+                    ? ({ "--history-columns": visibleColumnCount } as CSSProperties)
+                    : undefined
+                }
+              >
+                {group.entries.map((entry) => (
+                  <HistoryCard
+                    key={entry.id}
+                    entry={entry}
+                    previewIds={previewIds}
+                    loading={loading}
+                    workingAction={working?.id === entry.id ? working.action : null}
+                    anyWorking={working !== null}
+                    confirming={confirming === entry.id}
+                    onEdit={setDraftId}
+                    onCopy={handleCopyCard}
+                    onPin={handlePinCard}
+                    onInspect={handleInspectCard}
+                    onToggleFavorite={handleToggleFavorite}
+                    onConfirmOpenChange={handleConfirmOpenChange}
+                    onDelete={handleDeleteCard}
+                  />
+                ))}
+              </div>
+            </section>
+          ))}
+          {hasMoreHistory && (
+            <div ref={historySentinelRef} style={{ textAlign: "center", padding: "12px 0" }}>
+              <Button size="small" onClick={loadMoreHistory}>
+                加载更多（剩余 {remainingHistoryCount} 张）
+              </Button>
             </div>
-          </section>
-        ))
+          )}
+        </>
       )}
       <Modal
         open={active && recognition !== null}

@@ -2,7 +2,7 @@ use image::ImageFormat;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, OpenOptions},
-    io::{Cursor, Write},
+    io::Write,
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -16,8 +16,8 @@ use windows::{
 const DEFAULT_MAX_UNFAVORITED: usize = 100;
 const DEFAULT_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const RESULT_FILE: &str = "result.png";
-const THUMBNAIL_FILE: &str = "thumbnail.png";
-const MANIFEST_FILE: &str = "manifest.json";
+const THUMBNAIL_FILE: &str = "thumbnail.webp";
+const INDEX_DB_FILE: &str = "history-index.db";
 const THUMBNAIL_MAX_WIDTH: u32 = 480;
 const THUMBNAIL_MAX_HEIGHT: u32 = 300;
 
@@ -38,6 +38,7 @@ pub struct ScreenshotHistorySummary {
 
 pub struct HistoryStore {
     root: PathBuf,
+    cache: std::sync::RwLock<Vec<ScreenshotHistorySummary>>,
     metadata_write: std::sync::Mutex<()>,
     initialized: std::sync::atomic::AtomicBool,
     initialization: std::sync::Mutex<()>,
@@ -58,6 +59,7 @@ impl HistoryStore {
     pub fn deferred(root: PathBuf) -> Self {
         Self {
             root,
+            cache: std::sync::RwLock::new(Vec::new()),
             metadata_write: std::sync::Mutex::new(()),
             initialized: std::sync::atomic::AtomicBool::new(false),
             initialization: std::sync::Mutex::new(()),
@@ -65,6 +67,47 @@ impl HistoryStore {
             count: AtomicUsize::new(0),
             max_unfavorited: DEFAULT_MAX_UNFAVORITED,
             max_age: DEFAULT_MAX_AGE,
+        }
+    }
+
+    fn open_index_db(&self) -> Result<rusqlite::Connection, String> {
+        let conn = rusqlite::Connection::open(self.root.join(INDEX_DB_FILE))
+            .map_err(|error| format!("打开截图历史索引数据库失败：{error}"))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             CREATE TABLE IF NOT EXISTS history_entries (
+                 id TEXT PRIMARY KEY,
+                 created_at_ms INTEGER NOT NULL,
+                 width INTEGER NOT NULL,
+                 height INTEGER NOT NULL,
+                 favorite INTEGER NOT NULL DEFAULT 0,
+                 total_bytes INTEGER NOT NULL,
+                 ocr_text TEXT NOT NULL DEFAULT '',
+                 has_draft INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS idx_history_created
+                 ON history_entries(created_at_ms DESC);
+             CREATE INDEX IF NOT EXISTS idx_history_fav_created
+                 ON history_entries(favorite, created_at_ms ASC);",
+        )
+        .map_err(|error| format!("初始化截图历史索引表失败：{error}"))?;
+        Ok(conn)
+    }
+
+    fn with_index<T, F>(&self, op: F) -> Result<T, String>
+    where
+        F: FnOnce(&rusqlite::Connection) -> Result<T, String>,
+    {
+        let conn = self.open_index_db()?;
+        op(&conn)
+    }
+
+    fn sync_cache(&self, entries: Vec<ScreenshotHistorySummary>) {
+        self.count.store(entries.len(), Ordering::Release);
+        if let Ok(mut guard) = self.cache.write() {
+            *guard = entries;
         }
     }
 
@@ -80,8 +123,8 @@ impl HistoryStore {
         let started = std::time::Instant::now();
         fs::create_dir_all(&self.root).map_err(|error| format!("创建截图历史目录失败：{error}"))?;
         self.remove_abandoned_temporary_entries();
-        let entries = self.read_manifests()?;
-        self.count.store(entries.len(), Ordering::Release);
+        let entries = self.read_index_entries()?;
+        self.sync_cache(entries.clone());
         self.cleanup_entries(entries)?;
         self.initialized.store(true, Ordering::Release);
         tracing::info!(target: "dock_mapper::startup", stage = "历史初始化", elapsed_ms = started.elapsed().as_millis(), "Startup stage completed");
@@ -173,9 +216,12 @@ impl HistoryStore {
                 ocr_text: String::new(),
                 has_draft: draft.is_some(),
             };
-            write_manifest(&temporary_dir.join(MANIFEST_FILE), &summary, false)?;
             fs::rename(&temporary_dir, &final_dir)
                 .map_err(|error| format!("提交截图历史失败：{error}"))?;
+            if let Err(error) = self.insert_index_entry(&summary) {
+                let _ = fs::remove_dir_all(&final_dir);
+                return Err(error);
+            }
             self.count.fetch_add(1, Ordering::AcqRel);
             Ok(summary)
         })();
@@ -190,9 +236,8 @@ impl HistoryStore {
 
     pub fn list(&self) -> Result<Vec<ScreenshotHistorySummary>, String> {
         self.require_ready()?;
-        let mut entries = self.read_manifests()?;
+        let entries = self.read_index_entries()?;
         self.count.store(entries.len(), Ordering::Release);
-        entries.sort_by(|left, right| right.created_at_ms.cmp(&left.created_at_ms));
         Ok(entries)
     }
 
@@ -209,10 +254,7 @@ impl HistoryStore {
     pub fn summary(&self, id: &str) -> Result<ScreenshotHistorySummary, String> {
         self.require_ready()?;
         let path = self.entry_path(id)?;
-        let summary = read_manifest(&path.join(MANIFEST_FILE))?;
-        if summary.id != id {
-            return Err("截图历史记录标识不匹配".into());
-        }
+        let summary = self.read_index_entry(id)?;
         self.validate_entry(&path, id, &summary)?;
         Ok(summary)
     }
@@ -222,7 +264,7 @@ impl HistoryStore {
         let entry_path = self.entry_path(id)?;
         let thumbnail_path = entry_path.join(THUMBNAIL_FILE);
         if let Ok(thumbnail) = fs::read(&thumbnail_path) {
-            if !thumbnail.is_empty() && png_dimensions(&thumbnail).is_ok() {
+            if !thumbnail.is_empty() && thumbnail_dimensions(&thumbnail).is_ok() {
                 return Ok(thumbnail);
             }
         }
@@ -242,9 +284,15 @@ impl HistoryStore {
             .metadata_write
             .lock()
             .map_err(|_| "截图历史写入状态损坏")?;
-        let mut summary = self.summary(id)?;
-        summary.ocr_text = text.to_string();
-        write_manifest(&self.entry_path(id)?.join(MANIFEST_FILE), &summary, true)
+        self.summary(id)?;
+        self.with_index(|conn| {
+            conn.execute(
+                "UPDATE history_entries SET ocr_text = ?1 WHERE id = ?2",
+                rusqlite::params![text, id],
+            )
+            .map_err(|error| format!("更新截图历史 OCR 文本失败：{error}"))?;
+            Ok(())
+        })
     }
 
     pub fn set_favorite(
@@ -257,11 +305,16 @@ impl HistoryStore {
             .lock()
             .map_err(|_| "截图历史写入状态损坏")?;
         self.require_ready()?;
-        let path = self.entry_path(id)?;
-        let manifest_path = path.join(MANIFEST_FILE);
-        let mut summary = read_manifest(&manifest_path)?;
+        let mut summary = self.summary(id)?;
+        self.with_index(|conn| {
+            conn.execute(
+                "UPDATE history_entries SET favorite = ?1 WHERE id = ?2",
+                rusqlite::params![if favorite { 1i64 } else { 0i64 }, id],
+            )
+            .map_err(|error| format!("更新截图历史收藏状态失败：{error}"))?;
+            Ok(())
+        })?;
         summary.favorite = favorite;
-        write_manifest(&manifest_path, &summary, true)?;
         Ok(summary)
     }
 
@@ -271,10 +324,19 @@ impl HistoryStore {
             .lock()
             .map_err(|_| "截图历史写入状态损坏")?;
         let path = self.entry_path(id)?;
-        if !path.exists() {
+        let removed_row = self.with_index(|conn| {
+            conn.execute("DELETE FROM history_entries WHERE id = ?1", rusqlite::params![id])
+                .map_err(|error| format!("删除截图历史索引失败：{error}"))
+        })?;
+        let removed_dir = if path.exists() {
+            fs::remove_dir_all(&path).map_err(|error| format!("删除截图历史失败：{error}"))?;
+            true
+        } else {
+            false
+        };
+        if removed_row == 0 && !removed_dir {
             return Ok(false);
         }
-        fs::remove_dir_all(path).map_err(|error| format!("删除截图历史失败：{error}"))?;
         let mut count = self.count.load(Ordering::Acquire);
         loop {
             match self.count.compare_exchange_weak(
@@ -292,7 +354,7 @@ impl HistoryStore {
 
     pub fn clear_unfavorited(&self) -> Result<usize, String> {
         self.require_ready()?;
-        let entries = self.read_manifests()?;
+        let entries = self.read_index_entries()?;
         let mut removed = 0;
         for entry in entries.into_iter().filter(|entry| !entry.favorite) {
             if self.delete(&entry.id)? {
@@ -303,7 +365,7 @@ impl HistoryStore {
     }
 
     pub fn cleanup(&self) -> Result<(), String> {
-        self.cleanup_entries(self.read_manifests()?)
+        self.cleanup_entries(self.read_index_entries()?)
     }
 
     fn cleanup_entries(&self, entries: Vec<ScreenshotHistorySummary>) -> Result<(), String> {
@@ -328,30 +390,64 @@ impl HistoryStore {
         Ok(())
     }
 
-    fn read_manifests(&self) -> Result<Vec<ScreenshotHistorySummary>, String> {
-        let mut result = Vec::new();
-        let directories =
-            fs::read_dir(&self.root).map_err(|error| format!("读取截图历史目录失败：{error}"))?;
-        for directory in directories.flatten() {
-            let Some(id) = directory.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if !is_valid_id(&id) || !directory.path().is_dir() {
-                continue;
-            }
-            match read_manifest(&directory.path().join(MANIFEST_FILE)) {
-                Ok(summary) => match self.validate_entry(&directory.path(), &id, &summary) {
-                    Ok(()) => result.push(summary),
-                    Err(error) => {
-                        tracing::warn!(target: "dock_mapper::history", %id, %error, "忽略损坏的截图历史记录")
-                    }
-                },
-                Err(error) => {
-                    tracing::warn!(target: "dock_mapper::history", %id, %error, "忽略损坏的截图历史记录")
+    fn insert_index_entry(&self, summary: &ScreenshotHistorySummary) -> Result<(), String> {
+        self.with_index(|conn| {
+            conn.execute(
+                "INSERT INTO history_entries
+                    (id, created_at_ms, width, height, favorite, total_bytes, ocr_text, has_draft)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    summary.id,
+                    summary.created_at_ms as i64,
+                    i64::from(summary.width),
+                    i64::from(summary.height),
+                    if summary.favorite { 1i64 } else { 0i64 },
+                    summary.total_bytes as i64,
+                    summary.ocr_text,
+                    if summary.has_draft { 1i64 } else { 0i64 },
+                ],
+            )
+            .map_err(|error| format!("写入截图历史索引失败：{error}"))?;
+            Ok(())
+        })
+    }
+
+    fn read_index_entry(&self, id: &str) -> Result<ScreenshotHistorySummary, String> {
+        self.with_index(|conn| {
+            conn.query_row(
+                "SELECT id, created_at_ms, width, height, favorite, total_bytes, ocr_text, has_draft
+                 FROM history_entries WHERE id = ?1",
+                rusqlite::params![id],
+                map_history_row,
+            )
+            .map_err(|error| format!("未找到截图历史记录：{error}"))
+        })
+    }
+
+    fn read_index_entries(&self) -> Result<Vec<ScreenshotHistorySummary>, String> {
+        self.with_index(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, created_at_ms, width, height, favorite, total_bytes, ocr_text, has_draft
+                     FROM history_entries ORDER BY created_at_ms DESC",
+                )
+                .map_err(|error| format!("构建截图历史索引查询失败：{error}"))?;
+            let rows = stmt
+                .query_map([], map_history_row)
+                .map_err(|error| format!("读取截图历史索引失败：{error}"))?;
+            let mut result = Vec::new();
+            for row in rows {
+                let summary = row.map_err(|error| format!("解析截图历史索引行失败：{error}"))?;
+                if !is_valid_id(&summary.id) {
+                    continue;
+                }
+                let entry_dir = self.root.join(&summary.id);
+                if self.validate_entry(&entry_dir, &summary.id, &summary).is_ok() {
+                    result.push(summary);
                 }
             }
-        }
-        Ok(result)
+            Ok(result)
+        })
     }
 
     fn entry_path(&self, id: &str) -> Result<PathBuf, String> {
@@ -396,7 +492,7 @@ impl HistoryStore {
 
     fn write_thumbnail_cache(&self, path: &Path, thumbnail: &[u8]) -> Result<(), String> {
         let temporary = path.with_extension(format!(
-            "png.{}.tmp",
+            "webp.{}.tmp",
             self.generation.fetch_add(1, Ordering::Relaxed) + 1
         ));
         write_synced(&temporary, thumbnail)?;
@@ -436,6 +532,19 @@ impl HistoryStore {
     }
 }
 
+fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScreenshotHistorySummary> {
+    Ok(ScreenshotHistorySummary {
+        id: row.get(0)?,
+        created_at_ms: row.get::<_, i64>(1)?.max(0) as u64,
+        width: row.get::<_, i64>(2)?.max(0) as u32,
+        height: row.get::<_, i64>(3)?.max(0) as u32,
+        favorite: row.get::<_, i64>(4)? != 0,
+        total_bytes: row.get::<_, i64>(5)?.max(0) as u64,
+        ocr_text: row.get(6)?,
+        has_draft: row.get::<_, i64>(7)? != 0,
+    })
+}
+
 fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
@@ -448,6 +557,18 @@ fn png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
         .map_err(|error| format!("截图历史图片不是有效 PNG：{error}"))
 }
 
+fn thumbnail_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("读取截图历史缩略图失败：{error}"))?;
+    if !matches!(reader.format(), Some(ImageFormat::WebP | ImageFormat::Png)) {
+        return Err("截图历史缩略图格式无效".into());
+    }
+    reader
+        .into_dimensions()
+        .map_err(|error| format!("截图历史缩略图损坏：{error}"))
+}
+
 fn create_thumbnail(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let image = image::load_from_memory_with_format(bytes, ImageFormat::Png)
         .map_err(|error| format!("解码截图历史缩略图失败：{error}"))?;
@@ -458,12 +579,8 @@ fn create_thumbnail(bytes: &[u8]) -> Result<Vec<u8>, String> {
             image.thumbnail(THUMBNAIL_MAX_WIDTH, THUMBNAIL_MAX_HEIGHT)
         };
     let rgba = thumbnail.to_rgba8();
-    let mut output = Vec::with_capacity((rgba.width() * rgba.height()) as usize);
-    let encoder = image::codecs::png::PngEncoder::new_with_quality(
-        &mut output,
-        image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::Sub,
-    );
+    let mut output = Vec::with_capacity(((rgba.width() as usize) * (rgba.height() as usize) / 2).max(512));
+    let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut output);
     image::ImageEncoder::write_image(
         encoder,
         rgba.as_raw(),
@@ -471,7 +588,7 @@ fn create_thumbnail(bytes: &[u8]) -> Result<Vec<u8>, String> {
         rgba.height(),
         image::ExtendedColorType::Rgba8,
     )
-    .map_err(|error| format!("编码截图历史缩略图失败：{error}"))?;
+    .map_err(|error| format!("编码截图历史 WebP 缩略图失败：{error}"))?;
     Ok(output)
 }
 
@@ -489,26 +606,6 @@ fn is_valid_id(id: &str) -> bool {
                 .chars()
                 .all(|character| character.is_ascii_digit() || character == '-')
     })
-}
-
-fn read_manifest(path: &Path) -> Result<ScreenshotHistorySummary, String> {
-    let bytes = fs::read(path).map_err(|error| format!("读取截图历史清单失败：{error}"))?;
-    serde_json::from_slice(&bytes).map_err(|error| format!("解析截图历史清单失败：{error}"))
-}
-
-fn write_manifest(
-    path: &Path,
-    summary: &ScreenshotHistorySummary,
-    replace: bool,
-) -> Result<(), String> {
-    let bytes = serde_json::to_vec_pretty(summary)
-        .map_err(|error| format!("序列化截图历史清单失败：{error}"))?;
-    if !replace {
-        return write_synced(path, &bytes);
-    }
-    let temporary = path.with_extension("json.tmp");
-    write_synced(&temporary, &bytes)?;
-    replace_file(path, &temporary)
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -632,48 +729,45 @@ mod tests {
         assert_eq!(store.count(), 1);
         assert_eq!(store.image(&created.id).unwrap(), image);
         assert_eq!(
-            png_dimensions(&store.thumbnail(&created.id).unwrap()).unwrap(),
+            thumbnail_dimensions(&store.thumbnail(&created.id).unwrap()).unwrap(),
             (2, 3)
         );
+        let thumb_bytes = store.thumbnail(&created.id).unwrap();
+        assert!(thumb_bytes.starts_with(b"RIFF") && &thumb_bytes[8..12] == b"WEBP");
         let entry = root.join(&created.id);
         assert!(entry.join(THUMBNAIL_FILE).exists());
         assert!(!entry.join("source.png").exists());
         assert!(!entry.join("scene.json").exists());
-        assert_eq!(
-            read_manifest(&entry.join(MANIFEST_FILE)).unwrap().id,
-            created.id
-        );
+        assert_eq!(store.summary(&created.id).unwrap().id, created.id);
+        drop(store);
+        let reopened = HistoryStore::new(root.clone()).unwrap();
+        assert_eq!(reopened.list().unwrap().len(), 1);
+        drop(reopened);
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
     fn cached_count_does_not_read_the_history_directory() {
         let root = temporary_root("cached-count");
-        let moved = root.with_extension("moved");
         let store = HistoryStore::new(root.clone()).unwrap();
-        store.create(&png()).unwrap();
+        let created = store.create(&png()).unwrap();
         assert_eq!(store.count(), 1);
-        fs::rename(&root, &moved).unwrap();
+        fs::remove_dir_all(root.join(&created.id)).unwrap();
         assert_eq!(store.count(), 1);
-        assert!(store.list().is_err());
-        let _ = fs::remove_dir_all(moved);
+        assert!(store.list().unwrap().is_empty());
+        assert_eq!(store.count(), 0);
+        drop(store);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn rejects_a_manifest_with_unknown_fields() {
-        let root = temporary_root("unknown-field");
+    fn ignores_index_row_whose_result_file_is_missing() {
+        let root = temporary_root("missing-result");
         let store = HistoryStore::new(root.clone()).unwrap();
         let created = store.create(&png()).unwrap();
-        let manifest_path = root.join(created.id).join(MANIFEST_FILE);
-        let mut manifest: serde_json::Value =
-            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
-        manifest["obsolete"] = serde_json::json!(true);
-        fs::write(
-            &manifest_path,
-            serde_json::to_vec_pretty(&manifest).unwrap(),
-        )
-        .unwrap();
+        fs::remove_file(root.join(&created.id).join(RESULT_FILE)).unwrap();
         assert!(store.list().unwrap().is_empty());
+        drop(store);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -702,16 +796,24 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_manifest_whose_id_differs_from_its_directory() {
+    fn rejects_an_index_entry_with_invalid_id() {
         let root = temporary_root("mismatched-id");
         let store = HistoryStore::new(root.clone()).unwrap();
-        let created = store.create(&png()).unwrap();
-        let manifest_path = root.join(&created.id).join(MANIFEST_FILE);
-        let mut summary = read_manifest(&manifest_path).unwrap();
-        summary.id = "history-999-1".into();
-        write_manifest(&manifest_path, &summary, true).unwrap();
+        store
+            .with_index(|conn| {
+                conn.execute(
+                    "INSERT INTO history_entries
+                        (id, created_at_ms, width, height, favorite, total_bytes, ocr_text, has_draft)
+                     VALUES ('../escape', 1, 2, 3, 0, 10, '', 0)",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
 
         assert!(store.list().unwrap().is_empty());
+        drop(store);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -722,17 +824,19 @@ mod tests {
         let created = store.create(&png_with_size(960, 900)).unwrap();
         let thumbnail_path = root.join(&created.id).join(THUMBNAIL_FILE);
         let first = store.thumbnail(&created.id).unwrap();
-        let (width, height) = png_dimensions(&first).unwrap();
+        assert!(first.starts_with(b"RIFF") && &first[8..12] == b"WEBP");
+        let (width, height) = thumbnail_dimensions(&first).unwrap();
         assert!(width <= THUMBNAIL_MAX_WIDTH);
         assert!(height <= THUMBNAIL_MAX_HEIGHT);
 
         fs::remove_file(&thumbnail_path).unwrap();
         let regenerated = store.thumbnail(&created.id).unwrap();
         assert!(thumbnail_path.exists());
-        assert_eq!(png_dimensions(&regenerated).unwrap(), (width, height));
+        assert_eq!(thumbnail_dimensions(&regenerated).unwrap(), (width, height));
 
         fs::write(root.join(&created.id).join(RESULT_FILE), b"broken").unwrap();
         assert_eq!(store.thumbnail(&created.id).unwrap(), regenerated);
+        drop(store);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -761,31 +865,38 @@ mod tests {
         let favorite = store.create(&png()).unwrap();
         store.set_favorite(&favorite.id, true).unwrap();
 
-        let manifest_path = root.join(&expired.id).join(MANIFEST_FILE);
-        let mut summary = read_manifest(&manifest_path).unwrap();
-        summary.created_at_ms = now_ms() - DEFAULT_MAX_AGE.as_millis() as u64 - 1;
-        write_manifest(&manifest_path, &summary, true).unwrap();
+        let expired_at = (now_ms() - DEFAULT_MAX_AGE.as_millis() as u64 - 1) as i64;
+        store
+            .with_index(|conn| {
+                conn.execute(
+                    "UPDATE history_entries SET created_at_ms = ?1 WHERE id = ?2",
+                    rusqlite::params![expired_at, expired.id],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .unwrap();
 
         store.cleanup().unwrap();
         let entries = store.list().unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].id, favorite.id);
+        drop(store);
         let _ = fs::remove_dir_all(root);
     }
 
     #[test]
-    fn favorite_update_replaces_a_complete_manifest() {
-        let root = temporary_root("manifest");
+    fn favorite_update_persists_in_sqlite_index() {
+        let root = temporary_root("sqlite-favorite");
         let store = HistoryStore::new(root.clone()).unwrap();
         let entry = store.create(&png()).unwrap();
         let updated = store.set_favorite(&entry.id, true).unwrap();
         assert!(updated.favorite);
-        assert!(
-            read_manifest(&root.join(&entry.id).join(MANIFEST_FILE))
-                .unwrap()
-                .favorite
-        );
-        assert!(!root.join(&entry.id).join("manifest.json.tmp").exists());
+        assert!(store.summary(&entry.id).unwrap().favorite);
+        drop(store);
+        let reopened = HistoryStore::new(root.clone()).unwrap();
+        assert!(reopened.summary(&entry.id).unwrap().favorite);
+        drop(reopened);
         let _ = fs::remove_dir_all(root);
     }
 

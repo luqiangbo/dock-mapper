@@ -64,7 +64,7 @@ export function blurSampleArea(
 }
 
 function context(canvas: HTMLCanvasElement) {
-  const value = canvas.getContext("2d");
+  const value = canvas.getContext("2d", { willReadFrequently: true });
   if (!value) throw new Error("马赛克画布不可用");
   return value;
 }

@@ -397,15 +397,20 @@ fn order_ocr_blocks(mut blocks: Vec<OcrTextBlock>) -> Vec<OcrTextBlock> {
     ordered
 }
 
-fn recognize_with_engine(engine: &mut OcrEngine, png: Vec<u8>) -> Result<OcrTextResult, String> {
-    let png = validate_png(png)?;
+fn recognize_with_engine(engine: &mut OcrEngine, input: OcrInput) -> Result<OcrTextResult, String> {
     let started = Instant::now();
-    let decode_started = Instant::now();
-    let image = image::load_from_memory(&png)
-        .map_err(|error| format!("读取 ONNX OCR 图片失败：{error}"))?;
+    let (image, decode_ms) = match input {
+        OcrInput::Png(png) => {
+            let png = validate_png(png)?;
+            let decode_started = Instant::now();
+            let image = image::load_from_memory(&png)
+                .map_err(|error| format!("读取 ONNX OCR 图片失败：{error}"))?;
+            (image, decode_started.elapsed().as_millis())
+        }
+        OcrInput::Image(image) => (image, 0),
+    };
     let original_width = image.width();
     let original_height = image.height();
-    let decode_ms = decode_started.elapsed().as_millis();
     let resize_started = Instant::now();
     let (image, scale, pad) = prepare_for_onnx(image);
     let resize_ms = resize_started.elapsed().as_millis();
@@ -465,10 +470,15 @@ fn recognize_with_engine(engine: &mut OcrEngine, png: Vec<u8>) -> Result<OcrText
     })
 }
 
+enum OcrInput {
+    Png(Vec<u8>),
+    Image(image::DynamicImage),
+}
+
 enum OcrJob {
     Recognize {
         generation: u64,
-        png: Vec<u8>,
+        input: OcrInput,
         reply: oneshot::Sender<Result<OcrTextResult, String>>,
     },
     Prepare,
@@ -513,7 +523,7 @@ impl OcrService {
                         last_used = Instant::now();
                         continue;
                     }
-                    let OcrJob::Recognize { generation, png, reply } = job else { unreachable!() };
+                    let OcrJob::Recognize { generation, input, reply } = job else { unreachable!() };
                     let span = tracing::info_span!(
                         target: "dock_mapper::ocr",
                         "ocr_job",
@@ -533,7 +543,7 @@ impl OcrService {
                             tracing::info!(target: "dock_mapper::ocr", elapsed_ms = initialized.elapsed().as_millis(), success = loaded.is_ok(), "OCR engine initialization attempted");
                             loaded
                         },
-                        |engine| recognize_with_engine(engine, png),
+                        |engine| recognize_with_engine(engine, input),
                     );
                     last_used = Instant::now();
                     match &result {
@@ -556,12 +566,20 @@ impl OcrService {
     }
 
     pub async fn recognize(&self, png: Vec<u8>) -> Result<OcrTextResult, String> {
+        self.recognize_input(OcrInput::Png(png)).await
+    }
+
+    pub async fn recognize_image(&self, image: image::DynamicImage) -> Result<OcrTextResult, String> {
+        self.recognize_input(OcrInput::Image(image)).await
+    }
+
+    async fn recognize_input(&self, input: OcrInput) -> Result<OcrTextResult, String> {
         let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let (reply, response) = oneshot::channel();
         self.queued.fetch_add(1, Ordering::AcqRel);
         if let Err(error) = self.sender.try_send(OcrJob::Recognize {
             generation,
-            png,
+            input,
             reply,
         }) {
             self.queued.fetch_sub(1, Ordering::AcqRel);
@@ -595,8 +613,12 @@ impl OcrService {
 pub fn decode_qr(png: Vec<u8>) -> Result<QrDecodeResult, String> {
     let png = validate_png(png)?;
     let image = image::load_from_memory(&png)
-        .map_err(|error| format!("读取二维码图片失败：{error}"))?
-        .to_luma8();
+        .map_err(|error| format!("读取二维码图片失败：{error}"))?;
+    decode_qr_image(image)
+}
+
+pub fn decode_qr_image(image: image::DynamicImage) -> Result<QrDecodeResult, String> {
+    let image = image.to_luma8();
     let mut decoder = quircs::Quirc::default();
     let codes = decoder.identify(
         image.width() as usize,
@@ -709,7 +731,7 @@ mod tests {
             .write_to(&mut png, image::ImageFormat::Png)
             .expect("encode fixture");
         let started = Instant::now();
-        let _ = recognize_with_engine(&mut engine, png.into_inner()).expect("benchmark OCR");
+        let _ = recognize_with_engine(&mut engine, OcrInput::Png(png.into_inner())).expect("benchmark OCR");
         eprintln!("warm OCR benchmark: {} ms", started.elapsed().as_millis());
     }
 

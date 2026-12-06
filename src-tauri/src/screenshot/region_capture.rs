@@ -1,6 +1,5 @@
 use super::*;
 use image::RgbaImage;
-use std::io::Cursor;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{PhysicalPosition, PhysicalSize};
@@ -734,7 +733,7 @@ pub fn set_region_capture_preview_open(
 }
 
 #[tauri::command]
-pub fn get_region_capture_preview(
+pub async fn get_region_capture_preview(
     region_state: State<'_, RegionCaptureState>,
 ) -> Result<tauri::ipc::Response, String> {
     let (mode, encoded, accumulated) = {
@@ -746,18 +745,34 @@ pub fn get_region_capture_preview(
     }
     if mode == RegionCaptureMode::LongScreenshot {
         if let Some(img) = accumulated {
-            let preview_img = if img.width() > 360 {
-                let target_h = ((img.height() as f64 * 360.0) / img.width() as f64)
-                    .round()
-                    .max(16.0) as u32;
-                image::imageops::resize(&img, 360, target_h, image::imageops::FilterType::Triangle)
-            } else {
-                img
-            };
-            let mut png_bytes = Vec::new();
-            image::DynamicImage::ImageRgba8(preview_img)
-                .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+            let png_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+                let preview_img = if img.width() > 360 {
+                    let target_h = ((img.height() as f64 * 360.0) / img.width() as f64)
+                        .round()
+                        .max(16.0) as u32;
+                    image::imageops::resize(&img, 360, target_h, image::imageops::FilterType::Triangle)
+                } else {
+                    img
+                };
+                let mut png_bytes =
+                    Vec::with_capacity((preview_img.width() * preview_img.height()) as usize);
+                let encoder = image::codecs::png::PngEncoder::new_with_quality(
+                    &mut png_bytes,
+                    image::codecs::png::CompressionType::Fast,
+                    image::codecs::png::FilterType::Sub,
+                );
+                image::ImageEncoder::write_image(
+                    encoder,
+                    preview_img.as_raw(),
+                    preview_img.width(),
+                    preview_img.height(),
+                    image::ExtendedColorType::Rgba8,
+                )
                 .map_err(|error| format!("生成长截图预览失败：{error}"))?;
+                Ok(png_bytes)
+            })
+            .await
+            .map_err(|error| format!("长截图预览后台任务失败：{error}"))??;
             return Ok(tauri::ipc::Response::new(png_bytes));
         }
     }
@@ -921,7 +936,7 @@ pub async fn save_region_capture(
 }
 
 #[tauri::command]
-pub fn copy_region_capture(
+pub async fn copy_region_capture(
     app: AppHandle,
     region_state: State<'_, RegionCaptureState>,
 ) -> Result<bool, String> {
@@ -935,8 +950,13 @@ pub fn copy_region_capture(
             .clone()
             .ok_or_else(|| "尚未生成长截图，请先点击「完成」".to_string())?
     };
-    clipboard::write_png(&bytes)?;
-    remember_confirmed_image(&app, Arc::from(bytes.into_boxed_slice()));
+    let bytes_for_history = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        clipboard::write_png(&bytes)?;
+        Ok(bytes)
+    })
+    .await
+    .map_err(|error| format!("复制长截图后台任务失败：{error}"))??;
+    remember_confirmed_image(&app, Arc::from(bytes_for_history.into_boxed_slice()));
     {
         let mut guard = region_state.lock();
         guard.session_id = guard.session_id.wrapping_add(1).max(1);

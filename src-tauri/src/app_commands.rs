@@ -293,6 +293,23 @@ pub async fn recognize_selection(
 }
 
 #[tauri::command]
+pub async fn recognize_capture_region(
+    service: State<'_, ocr::OcrService>,
+    generation: u64,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<ocr::OcrTextResult, String> {
+    let rgba = tokio::task::spawn_blocking(move || {
+        screenshot::crop_capture_rgba(generation, x, y, width, height)
+    })
+    .await
+    .map_err(|error| format!("OCR 区域裁剪后台任务失败：{error}"))??;
+    service.recognize_image(image::DynamicImage::ImageRgba8(rgba)).await
+}
+
+#[tauri::command]
 pub fn get_color_palette(state: State<'_, AppState>) -> Result<config::ColorPaletteConfig, String> {
     state
         .config
@@ -371,6 +388,22 @@ pub async fn decode_qr_selection(
     tokio::task::spawn_blocking(move || ocr::decode_qr(png.as_ref().to_vec()))
         .await
         .map_err(|error| format!("二维码解码后台任务异常：{error}"))?
+}
+
+#[tauri::command]
+pub async fn decode_qr_capture_region(
+    generation: u64,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<ocr::QrDecodeResult, String> {
+    tokio::task::spawn_blocking(move || {
+        let rgba = screenshot::crop_capture_rgba(generation, x, y, width, height)?;
+        ocr::decode_qr_image(image::DynamicImage::ImageRgba8(rgba))
+    })
+    .await
+    .map_err(|error| format!("二维码解码后台任务异常：{error}"))?
 }
 
 #[tauri::command]

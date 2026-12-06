@@ -33,6 +33,7 @@ export default function NativePickerOverlay({
 }: NativePickerOverlayProps) {
   const [state, dispatch] = useReducer(pickerReducer, INITIAL_PICKER_STATE);
   const [image, setImage] = useState<HTMLCanvasElement | null>(null);
+  const pixelsRef = useRef<ImageData | null>(null);
   const [prepareError, setPrepareError] = useState<string | null>(null);
   const [sampleError, setSampleError] = useState<string | null>(null);
   const [copyError, setCopyError] = useState<string | null>(null);
@@ -57,20 +58,25 @@ export default function NativePickerOverlay({
       const composite = document.createElement("canvas");
       composite.width = base.width;
       composite.height = base.height;
-      const ctx = composite.getContext("2d");
+      const ctx = composite.getContext("2d", { willReadFrequently: true });
       if (!ctx) throw new Error("取色画布不可用");
       ctx.drawImage(base, 0, 0);
       if (elements.length > 0) {
         const annot = document.createElement("canvas");
         annot.width = base.width;
         annot.height = base.height;
-        renderAnnotationsToCanvas(annot, elements, originX, originY);
+        renderAnnotationsToCanvas(annot, elements, originX, originY, null, undefined, null, base);
         ctx.drawImage(annot, 0, 0);
       }
+      pixelsRef.current =
+        composite.width > 0 && composite.height > 0
+          ? ctx.getImageData(0, 0, composite.width, composite.height)
+          : null;
       setImage(composite);
       setPrepareError(null);
       setCopied(false);
     } catch (error) {
+      pixelsRef.current = null;
       setImage(null);
       setPrepareError(String(error));
     }
@@ -82,9 +88,28 @@ export default function NativePickerOverlay({
   }, [state.point?.x, state.point?.y, format, image]);
 
   const sampleAt = (source: HTMLCanvasElement, point: PixelPoint): PickerSample => {
-    const ctx = source.getContext("2d");
-    if (!ctx) throw new Error("取色画布不可用");
-    const [red, green, blue] = ctx.getImageData(point.x, point.y, 1, 1).data;
+    const cached = pixelsRef.current;
+    let red: number;
+    let green: number;
+    let blue: number;
+    if (
+      cached &&
+      cached.width === source.width &&
+      cached.height === source.height &&
+      point.x >= 0 &&
+      point.y >= 0 &&
+      point.x < cached.width &&
+      point.y < cached.height
+    ) {
+      const offset = (point.y * cached.width + point.x) * 4;
+      red = cached.data[offset];
+      green = cached.data[offset + 1];
+      blue = cached.data[offset + 2];
+    } else {
+      const ctx = source.getContext("2d", { willReadFrequently: true });
+      if (!ctx) throw new Error("取色画布不可用");
+      [red, green, blue] = ctx.getImageData(point.x, point.y, 1, 1).data;
+    }
     const hex = [red, green, blue]
       .map((value) => value.toString(16).padStart(2, "0"))
       .join("")

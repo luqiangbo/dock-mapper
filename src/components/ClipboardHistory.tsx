@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { createRequestQueue } from "../utils/requestQueue";
+import { buildClipboardThumbnailUrl, detectImageBlobMime } from "../utils/mediaUrl";
 import {
   Alert,
   App as AntApp,
@@ -36,6 +37,7 @@ import { clipboardApi, errorMessage, MAIN_EVENTS } from "../api/commands";
 import { invokeCommand } from "../api/ipc";
 import ShortcutSelect from "./ShortcutSelect";
 import { usePageActive } from "./PageActivity";
+import { useProgressiveSlice } from "../hooks/useProgressiveSlice";
 import styles from "./components.module.scss";
 
 const { Text } = Typography;
@@ -116,11 +118,13 @@ function putCachedClipboardThumb(id: string, url: string): void {
 
 function ClipboardImagePreview({ id, compact = false }: { id: string; compact?: boolean }) {
   const hostRef = useRef<HTMLDivElement>(null);
+  const [preferIpcFallback, setPreferIpcFallback] = useState(false);
   const [nearViewport, setNearViewport] = useState(() => Boolean(getCachedClipboardThumb(id)));
   const [url, setUrl] = useState<string | null>(() => getCachedClipboardThumb(id) ?? null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
+    setPreferIpcFallback(false);
     const cached = getCachedClipboardThumb(id);
     if (cached) {
       setUrl(cached);
@@ -148,6 +152,12 @@ function ClipboardImagePreview({ id, compact = false }: { id: string; compact?: 
 
   useEffect(() => {
     if (!nearViewport) return;
+    const protocolUrl = preferIpcFallback ? null : buildClipboardThumbnailUrl(id);
+    if (protocolUrl) {
+      setUrl(protocolUrl);
+      setFailed(false);
+      return;
+    }
     const cached = getCachedClipboardThumb(id);
     if (cached) {
       setUrl(cached);
@@ -161,7 +171,9 @@ function ClipboardImagePreview({ id, compact = false }: { id: string; compact?: 
       .run(() => clipboardApi.thumbnail(id), controller.signal)
       .then((buffer) => {
         if (disposed) return;
-        const objectUrl = URL.createObjectURL(new Blob([buffer], { type: "image/png" }));
+        const objectUrl = URL.createObjectURL(
+          new Blob([buffer], { type: detectImageBlobMime(buffer) }),
+        );
         putCachedClipboardThumb(id, objectUrl);
         setUrl(objectUrl);
       })
@@ -172,7 +184,7 @@ function ClipboardImagePreview({ id, compact = false }: { id: string; compact?: 
       disposed = true;
       controller.abort();
     };
-  }, [id, nearViewport]);
+  }, [id, nearViewport, preferIpcFallback]);
 
   return (
     <div ref={hostRef} style={{ minHeight: compact ? 36 : 48 }}>
@@ -188,6 +200,15 @@ function ClipboardImagePreview({ id, compact = false }: { id: string; compact?: 
           alt="剪贴板图片预览"
           decoding="async"
           loading="lazy"
+          onError={() => {
+            if (!preferIpcFallback && buildClipboardThumbnailUrl(id) !== null) {
+              setPreferIpcFallback(true);
+              setUrl(null);
+              return;
+            }
+            setUrl(null);
+            setFailed(true);
+          }}
           style={{
             maxWidth: compact ? 88 : "100%",
             maxHeight: compact ? 48 : 220,
@@ -215,6 +236,17 @@ export default function ClipboardHistory() {
   const [savingConfig, setSavingConfig] = useState(false);
   const [shortcutError, setShortcutError] = useState<string | null>(null);
   const readRevision = useRef(0);
+  const {
+    visibleItems: renderedClipboardItems,
+    hasMore: hasMoreClipboard,
+    remainingCount: remainingClipboardCount,
+    loadMore: loadMoreClipboard,
+    sentinelRef: clipboardSentinelRef,
+  } = useProgressiveSlice(items, {
+    initialCount: 36,
+    step: 24,
+    resetKey: `${filter}|${query}|${viewMode}`,
+  });
 
   const load = useCallback(async () => {
     const rev = ++readRevision.current;
@@ -506,8 +538,9 @@ export default function ClipboardHistory() {
               pagination={{ pageSize: 20, hideOnSinglePage: true, showSizeChanger: false }}
             />
           ) : (
-            <div className={styles.clipboardMasonry}>
-              {items.map((item) => (
+            <>
+              <div className={styles.clipboardMasonry}>
+                {renderedClipboardItems.map((item) => (
                 <div key={item.id} style={{ breakInside: "avoid", marginBottom: 12 }}>
                   <Card
                     size="small"
@@ -599,7 +632,15 @@ export default function ClipboardHistory() {
                   </Card>
                 </div>
               ))}
-            </div>
+              </div>
+              {hasMoreClipboard && (
+                <div ref={clipboardSentinelRef} style={{ textAlign: "center", padding: "12px 0" }}>
+                  <Button size="small" onClick={loadMoreClipboard}>
+                    加载更多（剩余 {remainingClipboardCount} 条）
+                  </Button>
+                </div>
+              )}
+            </>
           )}
         </Space>
       </Card>

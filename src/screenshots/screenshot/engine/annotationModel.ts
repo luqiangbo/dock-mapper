@@ -99,7 +99,8 @@ export interface MosaicElement extends BaseElement {
   effect: MosaicEffect;
   blockSize: number;
   blurRadius: number;
-  dataURL: string;
+  /** Optional legacy PNG dataURL for backward compatibility with older drafts. */
+  dataURL?: string;
 }
 
 export interface NumberElement extends BaseElement {
@@ -179,6 +180,7 @@ export interface AnnotationEditorHandle {
   undo: () => void;
   redo: () => void;
   isEditingText: () => boolean;
+  hasElements?: () => boolean;
   getStatus: () => AnnotationEditorStatus;
 }
 

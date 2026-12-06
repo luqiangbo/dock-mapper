@@ -20,120 +20,105 @@ interface SeriesDefinition {
 }
 
 const Y_STEPS = 4;
-const PLOT_TOP = 34;
+const PLOT_TOP = 38;
 const PLOT_RIGHT = 14;
 const PLOT_BOTTOM = 26;
-// Multi-channel encoding (color + dash pattern + marker shape) so series never rely on color alone.
-const SERIES_DASHES: ReadonlyArray<readonly number[]> = [[], [6, 4], [2, 3], [8, 3, 2, 3]];
 
-function renderLegendMarker(
-  index: number,
-  cx: number,
-  cy: number,
-  r: number,
-  fill: string,
-  stroke: string,
-) {
-  switch (index % 4) {
-    case 1:
-      return (
-        <polygon
-          points={`${cx},${cy - r} ${cx + r},${cy} ${cx},${cy + r} ${cx - r},${cy}`}
-          fill={fill}
-          stroke={stroke}
-          strokeWidth={1.5}
-        />
-      );
-    case 2:
-      return (
-        <rect
-          x={cx - r * 0.85}
-          y={cy - r * 0.85}
-          width={r * 1.7}
-          height={r * 1.7}
-          rx={1}
-          fill={fill}
-          stroke={stroke}
-          strokeWidth={1.5}
-        />
-      );
-    case 3:
-      return (
-        <polygon
-          points={`${cx},${cy - r} ${cx + r},${cy + r * 0.85} ${cx - r},${cy + r * 0.85}`}
-          fill={fill}
-          stroke={stroke}
-          strokeWidth={1.5}
-        />
-      );
-    default:
-      return <circle cx={cx} cy={cy} r={r} fill={fill} stroke={stroke} strokeWidth={1.5} />;
-  }
-}
-
-function drawCanvasMarker(
-  ctx: CanvasRenderingContext2D,
-  index: number,
-  cx: number,
-  cy: number,
-  r: number,
-  fill: string,
-  stroke: string,
-) {
-  ctx.save();
-  ctx.fillStyle = fill;
-  ctx.strokeStyle = stroke;
-  ctx.lineWidth = 1.5;
-  ctx.setLineDash([]);
-  ctx.beginPath();
-  switch (index % 4) {
-    case 1: // Diamond
-      ctx.moveTo(cx, cy - r);
-      ctx.lineTo(cx + r, cy);
-      ctx.lineTo(cx, cy + r);
-      ctx.lineTo(cx - r, cy);
-      ctx.closePath();
-      break;
-    case 2: // Square
-      ctx.roundRect(cx - r * 0.85, cy - r * 0.85, r * 1.7, r * 1.7, 1);
-      break;
-    case 3: // Triangle
-      ctx.moveTo(cx, cy - r);
-      ctx.lineTo(cx + r, cy + r * 0.85);
-      ctx.lineTo(cx - r, cy + r * 0.85);
-      ctx.closePath();
-      break;
-    default: // Circle
-      ctx.arc(cx, cy, r, 0, Math.PI * 2);
-      break;
-  }
-  ctx.fill();
-  ctx.stroke();
-  ctx.restore();
-}
-
-function traceSmoothSegment(
+/**
+ * Fritsch-Carlson monotone cubic Hermite spline (same family as D3 curveMonotoneX):
+ * produces silky-smooth area waves with zero overshoot below zero or above spikes.
+ */
+function traceMonotoneSpline(
   ctx: CanvasRenderingContext2D,
   points: readonly { x: number; y: number }[],
 ) {
-  if (points.length === 0) return;
+  const n = points.length;
+  if (n === 0) return;
   ctx.moveTo(points[0].x, points[0].y);
-  if (points.length === 1) return;
-  if (points.length === 2) {
+  if (n === 1) return;
+  if (n === 2) {
     ctx.lineTo(points[1].x, points[1].y);
     return;
   }
-  for (let i = 0; i < points.length - 1; i++) {
-    const p0 = points[Math.max(0, i - 1)];
+
+  const dx = new Float64Array(n - 1);
+  const dy = new Float64Array(n - 1);
+  const slopes = new Float64Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = Math.max(1e-6, points[i + 1].x - points[i].x);
+    dy[i] = points[i + 1].y - points[i].y;
+    slopes[i] = dy[i] / dx[i];
+  }
+
+  const tangents = new Float64Array(n);
+  tangents[0] = slopes[0];
+  tangents[n - 1] = slopes[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (slopes[i - 1] * slopes[i] <= 0) {
+      tangents[i] = 0;
+    } else {
+      const w1 = dx[i - 1] + 2 * dx[i];
+      const w2 = 2 * dx[i - 1] + dx[i];
+      tangents[i] = (w1 + w2) / (w1 / slopes[i - 1] + w2 / slopes[i]);
+    }
+  }
+
+  for (let i = 0; i < n - 1; i++) {
+    if (Math.abs(slopes[i]) < 1e-9) {
+      tangents[i] = 0;
+      tangents[i + 1] = 0;
+      continue;
+    }
+    const a = tangents[i] / slopes[i];
+    const b = tangents[i + 1] / slopes[i];
+    const norm = a * a + b * b;
+    if (norm > 9) {
+      const scale = 3 / Math.sqrt(norm);
+      tangents[i] = scale * a * slopes[i];
+      tangents[i + 1] = scale * b * slopes[i];
+    }
+  }
+
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i] / 3;
     const p1 = points[i];
     const p2 = points[i + 1];
-    const p3 = points[Math.min(points.length - 1, i + 2)];
-    const cp1x = p1.x + (p2.x - p0.x) / 6;
-    const cp1y = p1.y + (p2.y - p0.y) / 6;
-    const cp2x = p2.x - (p3.x - p1.x) / 6;
-    const cp2y = p2.y - (p3.y - p1.y) / 6;
-    ctx.bezierCurveTo(cp1x, cp1y, cp2x, cp2y, p2.x, p2.y);
+    ctx.bezierCurveTo(
+      p1.x + h,
+      p1.y + tangents[i] * h,
+      p2.x - h,
+      p2.y - tangents[i + 1] * h,
+      p2.x,
+      p2.y,
+    );
   }
+}
+
+function drawGlowingDot(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  color: string,
+  ringColor: string,
+  radius: number,
+  haloRadius: number,
+) {
+  ctx.save();
+  // Soft outer halo
+  ctx.beginPath();
+  ctx.arc(cx, cy, haloRadius, 0, Math.PI * 2);
+  ctx.fillStyle = hexWithAlpha(color, 0.22);
+  ctx.fill();
+
+  // Crisp inner point with surface ring
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.fillStyle = color;
+  ctx.strokeStyle = ringColor;
+  ctx.lineWidth = 1.75;
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
 }
 
 function hexWithAlpha(hex: string, alpha: number): string {
@@ -145,6 +130,11 @@ function hexWithAlpha(hex: string, alpha: number): string {
     return `rgba(${r}, ${g}, ${b}, ${alpha})`;
   }
   return hex;
+}
+
+function formatMetricValue(value: number | null | undefined, percent: boolean): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  return percent ? `${value.toFixed(1)}%` : formatSpeed(value);
 }
 
 function MetricTrendChart({
@@ -164,7 +154,7 @@ function MetricTrendChart({
   const rafRef = useRef<number | null>(null);
   const { preset, resolved } = useTheme();
 
-  const [size, setSize] = useState({ width: 0, height: 230 });
+  const [size, setSize] = useState({ width: 0, height: 236 });
   const [hoverIndex, setHoverIndex] = useState<number | null>(null);
   const [hiddenKeys, setHiddenKeys] = useState<ReadonlySet<SampleKey>>(() => new Set());
 
@@ -174,7 +164,7 @@ function MetricTrendChart({
     if (!container) return;
     const sync = () => {
       const nextWidth = Math.round(container.clientWidth);
-      const nextHeight = Math.round(container.clientHeight) || 230;
+      const nextHeight = Math.round(container.clientHeight) || 236;
       setSize((prev) =>
         prev.width === nextWidth && prev.height === nextHeight
           ? prev
@@ -207,10 +197,12 @@ function MetricTrendChart({
     });
   }, []);
 
+  const latestSample = samples.length > 0 ? samples[samples.length - 1] : null;
+
   const layout = useMemo(() => {
     const width = Math.max(240, size.width);
-    const height = Math.max(140, size.height);
-    const plotLeft = percent ? 44 : 68;
+    const height = Math.max(148, size.height);
+    const plotLeft = percent ? 42 : 66;
     const plotWidth = Math.max(40, width - plotLeft - PLOT_RIGHT);
     const plotHeight = Math.max(40, height - PLOT_TOP - PLOT_BOTTOM);
     const baselineY = PLOT_TOP + plotHeight;
@@ -305,7 +297,7 @@ function MetricTrendChart({
     return layout.plotLeft + Math.max(0, Math.min(1, ratio)) * layout.plotWidth;
   }, [hoveredSample, layout.maxTs, layout.minTs, layout.plotLeft, layout.plotWidth, samples.length]);
 
-  // Direct rAF HiDPI Canvas rendering (eliminates SVG DOM reconciliation on every telemetry tick)
+  // Direct rAF HiDPI Canvas rendering with monotone area waves, ambient glow & live endpoints
   useEffect(() => {
     if (size.width <= 0) return;
     if (rafRef.current !== null) cancelAnimationFrame(rafRef.current);
@@ -323,91 +315,126 @@ function MetricTrendChart({
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
+      const isDark = resolved === "dark";
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.clearRect(0, 0, layout.width, layout.height);
 
-      // Horizontal gridlines + Y labels
+      // Minimal hairline horizontal guides + Y labels
       ctx.font = '11px "Segoe UI", "Microsoft YaHei", sans-serif';
       ctx.textBaseline = "middle";
       layout.yTicks.forEach((tick, idx) => {
+        const y = Math.round(tick.y) + 0.5;
         ctx.save();
-        ctx.strokeStyle = lineColor;
-        ctx.globalAlpha = idx === 0 ? 0.7 : resolved === "dark" ? 0.4 : 0.65;
+        ctx.strokeStyle = isDark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)";
+        if (idx === 0) {
+          ctx.strokeStyle = isDark ? "rgba(255, 255, 255, 0.14)" : "rgba(15, 23, 42, 0.15)";
+        }
         ctx.lineWidth = 1;
-        ctx.setLineDash(idx === 0 ? [] : [4, 4]);
         ctx.beginPath();
-        ctx.moveTo(layout.plotLeft, tick.y);
-        ctx.lineTo(layout.plotLeft + layout.plotWidth, tick.y);
+        ctx.moveTo(layout.plotLeft, y);
+        ctx.lineTo(layout.plotLeft + layout.plotWidth, y);
         ctx.stroke();
         ctx.restore();
 
+        ctx.save();
         ctx.fillStyle = textColor;
+        ctx.globalAlpha = 0.78;
         ctx.textAlign = "right";
         ctx.fillText(tick.label, layout.plotLeft - 8, tick.y);
+        ctx.restore();
       });
 
       // X-axis time labels
+      ctx.save();
       ctx.fillStyle = textColor;
+      ctx.globalAlpha = 0.72;
       ctx.textBaseline = "top";
       for (const tick of layout.xTicks) {
         ctx.textAlign = tick.align;
         ctx.fillText(tick.label, tick.x, layout.baselineY + 8);
       }
+      ctx.restore();
 
-      // Series area fills + smooth curves
+      // Clip series area fills inside plot bounds so waves never bleed past baseline
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(
+        layout.plotLeft - 2,
+        PLOT_TOP - 6,
+        layout.plotWidth + 4,
+        layout.plotHeight + 8,
+      );
+      ctx.clip();
+
+      // Pass 1: Layered soft gradient area washes (drawn back-to-front before strokes)
       for (const item of layout.renderedSeries) {
-        const seriesIndex = Math.max(
-          0,
-          series.findIndex((s) => s.key === item.key),
-        );
-        const dash = SERIES_DASHES[seriesIndex % SERIES_DASHES.length];
-
         const grad = ctx.createLinearGradient(0, PLOT_TOP, 0, layout.baselineY);
-        grad.addColorStop(0, hexWithAlpha(item.color, resolved === "dark" ? 0.28 : 0.18));
-        grad.addColorStop(0.65, hexWithAlpha(item.color, resolved === "dark" ? 0.16 : 0.1));
+        grad.addColorStop(0, hexWithAlpha(item.color, isDark ? 0.32 : 0.22));
+        grad.addColorStop(0.55, hexWithAlpha(item.color, isDark ? 0.12 : 0.08));
         grad.addColorStop(1, hexWithAlpha(item.color, 0));
 
         for (const seg of item.segments) {
-          if (seg.length === 1) {
-            drawCanvasMarker(ctx, seriesIndex, seg[0].x, seg[0].y, 3.5, item.color, surfaceBg);
-            continue;
-          }
-          // Area fill
+          if (seg.length < 2) continue;
           ctx.save();
           ctx.beginPath();
-          traceSmoothSegment(ctx, seg);
+          traceMonotoneSpline(ctx, seg);
           ctx.lineTo(seg[seg.length - 1].x, layout.baselineY);
           ctx.lineTo(seg[0].x, layout.baselineY);
           ctx.closePath();
           ctx.fillStyle = grad;
           ctx.fill();
           ctx.restore();
+        }
+      }
 
-          // Smooth line
+      // Pass 2: Smooth solid glowing spline strokes
+      for (const item of layout.renderedSeries) {
+        for (const seg of item.segments) {
+          if (seg.length === 1) {
+            drawGlowingDot(ctx, seg[0].x, seg[0].y, item.color, surfaceBg, 3.2, 6.5);
+            continue;
+          }
           ctx.save();
           ctx.beginPath();
-          traceSmoothSegment(ctx, seg);
+          traceMonotoneSpline(ctx, seg);
           ctx.strokeStyle = item.color;
           ctx.lineWidth = 2.25;
           ctx.lineCap = "round";
           ctx.lineJoin = "round";
-          ctx.setLineDash([...dash]);
+          ctx.shadowColor = hexWithAlpha(item.color, isDark ? 0.45 : 0.22);
+          ctx.shadowBlur = isDark ? 8 : 4;
           ctx.stroke();
           ctx.restore();
         }
       }
+      ctx.restore();
 
-      // Hover crosshair & markers
+      // Pass 3: Live glowing endpoint dots when not hovering
+      if (!hoveredSample) {
+        for (const item of layout.renderedSeries) {
+          const lastSeg = item.segments[item.segments.length - 1];
+          const lastPt = lastSeg?.[lastSeg.length - 1];
+          if (lastPt) {
+            drawGlowingDot(ctx, lastPt.x, lastPt.y, item.color, surfaceBg, 3.25, 7);
+          }
+        }
+      }
+
+      // Pass 4: Hover vertical gradient guide & active glowing markers
       if (hoveredSample && hoverX !== null) {
         ctx.save();
-        ctx.strokeStyle = visibleSeries[0]?.color ?? lineColor;
-        ctx.globalAlpha = 0.65;
+        const guideGrad = ctx.createLinearGradient(0, PLOT_TOP, 0, layout.baselineY);
+        const guideBase = isDark ? "255, 255, 255" : "15, 23, 42";
+        guideGrad.addColorStop(0, `rgba(${guideBase}, 0.04)`);
+        guideGrad.addColorStop(0.2, `rgba(${guideBase}, 0.28)`);
+        guideGrad.addColorStop(0.85, `rgba(${guideBase}, 0.28)`);
+        guideGrad.addColorStop(1, `rgba(${guideBase}, 0.04)`);
+        ctx.strokeStyle = guideGrad;
         ctx.lineWidth = 1.25;
-        ctx.setLineDash([4, 4]);
         ctx.beginPath();
-        ctx.moveTo(hoverX, PLOT_TOP);
-        ctx.lineTo(hoverX, layout.baselineY);
+        ctx.moveTo(Math.round(hoverX) + 0.5, PLOT_TOP);
+        ctx.lineTo(Math.round(hoverX) + 0.5, layout.baselineY);
         ctx.stroke();
         ctx.restore();
 
@@ -416,11 +443,7 @@ function MetricTrendChart({
           if (raw === null || raw === undefined || !Number.isFinite(raw)) continue;
           const clamped = Math.max(0, Math.min(layout.yMax, raw));
           const cy = PLOT_TOP + (1 - clamped / Math.max(1e-6, layout.yMax)) * layout.plotHeight;
-          const seriesIndex = Math.max(
-            0,
-            series.findIndex((s) => s.key === item.key),
-          );
-          drawCanvasMarker(ctx, seriesIndex, hoverX, cy, 4.5, item.color, surfaceBg);
+          drawGlowingDot(ctx, hoverX, cy, item.color, surfaceBg, 4.25, 8.5);
         }
       }
 
@@ -463,16 +486,17 @@ function MetricTrendChart({
 
   const handlePointerLeave = useCallback(() => setHoverIndex(null), []);
   const tooltipFlipLeft = hoverX !== null && hoverX > layout.plotLeft + layout.plotWidth * 0.62;
+  const isDark = resolved === "dark";
 
   return (
     <div
       ref={containerRef}
       className={styles.trendChart}
       role="img"
-      aria-label={`${title}动态折线图`}
+      aria-label={`${title}趋势面积图`}
       style={{ position: "relative", userSelect: "none" }}
     >
-      {/* Top-right interactive legend */}
+      {/* Top-right modern pill-chip legend with live values */}
       <div
         style={{
           position: "absolute",
@@ -480,13 +504,13 @@ function MetricTrendChart({
           right: 4,
           display: "flex",
           alignItems: "center",
-          gap: 14,
+          gap: 8,
           zIndex: 2,
         }}
       >
-        {series.map((item, seriesIndex) => {
+        {series.map((item) => {
           const hidden = hiddenKeys.has(item.key);
-          const dash = SERIES_DASHES[seriesIndex % SERIES_DASHES.length];
+          const liveValue = formatMetricValue(latestSample?.[item.key], percent);
           return (
             <button
               key={item.key}
@@ -496,31 +520,45 @@ function MetricTrendChart({
                 display: "inline-flex",
                 alignItems: "center",
                 gap: 6,
-                padding: 0,
-                border: "none",
-                background: "transparent",
-                color: textColor,
-                fontSize: 12,
+                padding: "3px 9px",
+                borderRadius: 999,
+                border: `1px solid ${
+                  hidden
+                    ? "transparent"
+                    : hexWithAlpha(item.color, isDark ? 0.32 : 0.28)
+                }`,
+                background: hidden
+                  ? "transparent"
+                  : hexWithAlpha(item.color, isDark ? 0.12 : 0.08),
+                color: primaryText,
+                fontSize: 11.5,
                 fontWeight: 500,
+                lineHeight: 1.35,
                 cursor: "pointer",
-                opacity: hidden ? 0.38 : 1,
-                transition: "opacity var(--motion-fast, 150ms) ease",
+                opacity: hidden ? 0.36 : 1,
+                transition: "opacity 150ms ease, background 150ms ease, border-color 150ms ease",
               }}
             >
-              <svg width={20} height={10} viewBox="0 0 20 10" aria-hidden="true">
-                <line
-                  x1={1}
-                  y1={5}
-                  x2={19}
-                  y2={5}
-                  stroke={item.color}
-                  strokeWidth={2}
-                  strokeDasharray={dash.length ? dash.join(" ") : undefined}
-                  strokeLinecap="round"
-                />
-                {renderLegendMarker(seriesIndex, 10, 5, 3, item.color, surfaceBg)}
-              </svg>
-              {item.name}
+              <span
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 999,
+                  background: item.color,
+                  boxShadow: hidden ? "none" : `0 0 6px ${hexWithAlpha(item.color, 0.7)}`,
+                  flexShrink: 0,
+                }}
+              />
+              <span style={{ color: textColor }}>{item.name}</span>
+              <span
+                style={{
+                  fontVariantNumeric: "tabular-nums",
+                  fontWeight: 600,
+                  color: primaryText,
+                }}
+              >
+                {liveValue}
+              </span>
             </button>
           );
         })}
@@ -539,20 +577,24 @@ function MetricTrendChart({
         />
       )}
 
-      {/* Floating themed tooltip */}
+      {/* Floating frosted-glass tooltip */}
       {hoveredSample && hoverX !== null && visibleSeries.length > 0 && (
         <div
           style={{
             position: "absolute",
             top: PLOT_TOP + 6,
-            left: tooltipFlipLeft ? undefined : Math.min(layout.width - 160, hoverX + 12),
+            left: tooltipFlipLeft ? undefined : Math.min(layout.width - 168, hoverX + 12),
             right: tooltipFlipLeft ? Math.max(8, layout.width - hoverX + 12) : undefined,
-            minWidth: 136,
-            padding: "10px 12px",
+            minWidth: 146,
+            padding: "9px 12px",
             borderRadius: "var(--radius-card, 10px)",
-            border: `1px solid ${lineColor}`,
-            background: surfaceBg,
-            boxShadow: "var(--shadow-card, 0 6px 18px rgba(0, 0, 0, 0.22))",
+            border: `1px solid ${isDark ? "rgba(255, 255, 255, 0.12)" : "rgba(15, 23, 42, 0.1)"}`,
+            background: isDark ? "rgba(24, 27, 34, 0.84)" : "rgba(255, 255, 255, 0.88)",
+            backdropFilter: "blur(12px)",
+            WebkitBackdropFilter: "blur(12px)",
+            boxShadow: isDark
+              ? "0 8px 24px rgba(0, 0, 0, 0.36)"
+              : "0 8px 24px rgba(15, 23, 42, 0.12)",
             color: primaryText,
             fontSize: 12,
             pointerEvents: "none",
@@ -564,20 +606,14 @@ function MetricTrendChart({
               fontSize: 11,
               color: textColor,
               paddingBottom: 5,
-              borderBottom: `1px solid ${lineColor}`,
+              borderBottom: `1px solid ${isDark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.08)"}`,
               fontVariantNumeric: "tabular-nums",
             }}
           >
             {formatChartTime(hoveredSample.timestamp, true)}
           </div>
           {visibleSeries.map((item) => {
-            const raw = hoveredSample[item.key];
-            const formatted =
-              raw === null || raw === undefined || !Number.isFinite(raw)
-                ? "—"
-                : percent
-                  ? `${raw.toFixed(1)}%`
-                  : formatSpeed(raw);
+            const formatted = formatMetricValue(hoveredSample[item.key], percent);
             return (
               <div
                 key={item.key}
@@ -599,11 +635,11 @@ function MetricTrendChart({
                 >
                   <span
                     style={{
-                      width: 8,
-                      height: 8,
+                      width: 7,
+                      height: 7,
                       borderRadius: 999,
                       background: item.color,
-                      boxShadow: `0 0 8px ${item.color}`,
+                      boxShadow: `0 0 7px ${hexWithAlpha(item.color, 0.75)}`,
                       display: "inline-block",
                     }}
                   />

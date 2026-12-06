@@ -227,6 +227,8 @@ pub(crate) fn show_main_window(app: &AppHandle) {
     };
     let _ = window.unminimize();
     let _ = window.show();
+    #[cfg(target_os = "windows")]
+    force_foreground_focus(&window);
     let _ = window.set_focus();
 }
 
@@ -237,6 +239,8 @@ pub(crate) fn open_screenshot_history(app: &AppHandle) {
     };
     let _ = window.unminimize();
     let _ = window.show();
+    #[cfg(target_os = "windows")]
+    force_foreground_focus(&window);
     let _ = app.emit_to(
         "main",
         "navigate-main",
@@ -299,6 +303,15 @@ pub struct FullScreenshot {
     mode: CaptureMode,
 }
 
+pub fn serve_capture_uri_async(
+    request: Request<Vec<u8>>,
+    responder: tauri::UriSchemeResponder,
+) {
+    tauri::async_runtime::spawn_blocking(move || {
+        responder.respond(serve_capture_uri(request));
+    });
+}
+
 pub fn serve_capture_uri(request: Request<Vec<u8>>) -> Response<std::borrow::Cow<'static, [u8]>> {
     let path = request.uri().path().trim_start_matches('/');
     let is_cursor = path.starts_with("cursor/");
@@ -350,6 +363,74 @@ pub fn serve_capture_uri(request: Request<Vec<u8>>) -> Response<std::borrow::Cow
             .body(std::borrow::Cow::Owned(Vec::new()))
             .unwrap(),
     }
+}
+
+pub(crate) fn crop_bgra_bmp_to_rgba(
+    bmp: &[u8],
+    img_width: u32,
+    img_height: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<image::RgbaImage, String> {
+    if width == 0 || height == 0 {
+        return Err("选区尺寸无效".into());
+    }
+    let end_x = x.checked_add(width).ok_or_else(|| "选区坐标溢出".to_string())?;
+    let end_y = y.checked_add(height).ok_or_else(|| "选区坐标溢出".to_string())?;
+    if end_x > img_width || end_y > img_height {
+        return Err("选区超出截图范围".into());
+    }
+    let expected_len = 54usize
+        .checked_add((img_width as usize) * (img_height as usize) * 4)
+        .ok_or_else(|| "截图缓冲尺寸异常".to_string())?;
+    if bmp.len() < expected_len {
+        return Err("截图缓冲不完整".into());
+    }
+    let pixels = &bmp[54..];
+    let src_stride = (img_width as usize) * 4;
+    let dst_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| "选区缓冲尺寸溢出".to_string())?;
+    let mut out = Vec::with_capacity(dst_len);
+    for row in y..end_y {
+        let row_start = (row as usize) * src_stride + (x as usize) * 4;
+        let row_slice = &pixels[row_start..row_start + (width as usize) * 4];
+        for px in row_slice.chunks_exact(4) {
+            out.push(px[2]); // R
+            out.push(px[1]); // G
+            out.push(px[0]); // B
+            out.push(255);   // A
+        }
+    }
+    image::RgbaImage::from_raw(width, height, out)
+        .ok_or_else(|| "构造裁剪图像失败".to_string())
+}
+
+/// Zero-copy fast path: crops a region directly from the in-memory BGRA capture buffer
+/// for the matching capture generation, bypassing frontend Canvas/PNG encoding and Rust PNG decoding.
+pub fn crop_capture_rgba(
+    generation: u64,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Result<image::RgbaImage, String> {
+    let (bmp, img_width, img_height) = {
+        let guard = URI_CAPTURE.lock_or_recover();
+        let capture = guard
+            .as_ref()
+            .filter(|c| c.generation == generation)
+            .ok_or_else(|| "当前截图会话已结束或已更新".to_string())?;
+        (
+            Arc::clone(&capture.bmp),
+            capture.image_width,
+            capture.image_height,
+        )
+    };
+    crop_bgra_bmp_to_rgba(&bmp, img_width, img_height, x, y, width, height)
 }
 
 fn release_pin_runtime(app: &AppHandle, id: &str, destroy_window: bool) {
@@ -530,7 +611,9 @@ pub(crate) fn force_foreground_focus(window: &tauri::WebviewWindow) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        BringWindowToTop, GetForegroundWindow, GetWindowLongW, GetWindowThreadProcessId,
+        SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST,
+        SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_RESTORE, WS_EX_TOPMOST,
     };
 
     if let Ok(hwnd) = window.hwnd() {
@@ -545,6 +628,15 @@ pub(crate) fn force_foreground_focus(window: &tauri::WebviewWindow) {
             let attached = fg_tid != 0
                 && fg_tid != cur_tid
                 && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let was_topmost = (GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as i32) != 0;
+            if !was_topmost {
+                // Bounce TOPMOST -> NOTOPMOST to reliably raise above all normal windows
+                // even when Explorer's tray or another process holds the foreground lock.
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                let _ = SetWindowPos(hwnd, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+            }
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
             let _ = SetFocus(Some(hwnd));
@@ -776,6 +868,149 @@ pub fn report_capture_rendered(
 #[tauri::command]
 pub fn check_screen_permission() -> serde_json::Value {
     serde_json::json!({ "granted": true, "status": "granted" })
+}
+
+fn pin_image_from_rgba(
+    app: AppHandle,
+    rgba: image::RgbaImage,
+    close_source_overlay: bool,
+) -> Result<String, String> {
+    pin_lifecycle::require_writable(None)?;
+    let (pixel_width, pixel_height) = rgba.dimensions();
+    let capture = app.state::<AppState>().capture.lock_or_recover().clone();
+    let scale = capture
+        .as_ref()
+        .map(|capture| capture.scale_factor)
+        .unwrap_or(1.0)
+        .max(1.0);
+    let natural_width = pixel_width as f64 / scale;
+    let natural_height = pixel_height as f64 / scale;
+    let (screen_id, screen_bounds) = if let Some(capture) = capture.as_ref() {
+        (capture.screen_id, capture.bounds)
+    } else {
+        let info = active_screen(&app)?;
+        (
+            info.id,
+            Rect {
+                x: info.bounds.x,
+                y: info.bounds.y,
+                width: info.bounds.width,
+                height: info.bounds.height,
+            },
+        )
+    };
+    let max_width = (screen_bounds.width - 40.0).max(160.0);
+    let max_height = (screen_bounds.height - 40.0).max(160.0);
+    let fit = (max_width / natural_width)
+        .min(max_height / natural_height)
+        .min(1.0);
+    let window_width = (natural_width * fit).max(60.0);
+    let window_height = (natural_height * fit).max(60.0);
+    let id = format!(
+        "pin-{}-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos(),
+        app.state::<AppState>()
+            .pin_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1
+    );
+    let slot = app
+        .state::<AppState>()
+        .pin_runtime
+        .lock_or_recover()
+        .reserve(id.clone(), Arc::from(Vec::<u8>::new().into_boxed_slice()), screen_id);
+    let layout = pin_window_layout(screen_bounds, window_width, window_height, slot);
+    #[cfg(target_os = "windows")]
+    let physical_geometry = capture.as_ref().map(|capture| {
+        logical_pin_to_physical(
+            capture.bounds,
+            capture.physical_origin_x,
+            capture.physical_origin_y,
+            capture.scale_factor,
+            layout,
+        )
+    });
+
+    let (phys_x, phys_y, phys_w, phys_h) = physical_geometry.unwrap_or((
+        layout.x.round() as i32,
+        layout.y.round() as i32,
+        layout.width.round().max(32.0) as u32,
+        layout.height.round().max(32.0) as u32,
+    ));
+
+    let (actual_w, actual_h) = match native_pin::create_with_rgba(
+        app.clone(),
+        id.clone(),
+        rgba.clone(),
+        phys_x,
+        phys_y,
+        phys_w,
+        phys_h,
+        PinOptions::default(),
+    ) {
+        Ok(size) => size,
+        Err(error) => {
+            release_pin_runtime(&app, &id, true);
+            return Err(error);
+        }
+    };
+
+    {
+        let state = app.state::<AppState>();
+        let mut runtime = state.pin_runtime.lock_or_recover();
+        runtime.geometries.insert(
+            id.clone(),
+            PinGeometryRuntime {
+                base_width: actual_w.max(1),
+                base_height: actual_h.max(1),
+                sequence: 0,
+            },
+        );
+        runtime.mark_initialized(&id);
+        runtime.mark_ready(&id);
+    }
+    if close_source_overlay {
+        close_overlay_impl(&app);
+    }
+
+    // Encode PNG asynchronously in background to populate pin archive, pin copy/save buffer, and history.
+    let bg_app = app.clone();
+    let bg_id = id.clone();
+    tokio::task::spawn_blocking(move || {
+        let png = match output::encode_rgba_fast_png(&rgba) {
+            Ok(bytes) => Arc::<[u8]>::from(bytes.into_boxed_slice()),
+            Err(error) => {
+                tracing::error!(target: "dock_mapper::pin", error = %crate::diagnostics::redact_sensitive_text(&error), "async pin PNG encode failed");
+                return;
+            }
+        };
+        {
+            let state = bg_app.state::<AppState>();
+            let mut runtime = state.pin_runtime.lock_or_recover();
+            if runtime.data.contains_key(&bg_id) {
+                runtime.data.insert(bg_id.clone(), Arc::clone(&png));
+            }
+        }
+        native_pin::update_png(bg_id, Arc::clone(&png));
+        remember_confirmed_image(&bg_app, Arc::clone(&png));
+        pin_archive::schedule(bg_app.clone());
+        if let Some(app_state) = bg_app.try_state::<crate::AppState>() {
+            match app_state.history.create(png.as_ref()) {
+                Ok(_) => {
+                    let _ = bg_app.emit("screenshot-history-changed", ());
+                }
+                Err(error) => {
+                    tracing::error!(target: "dock_mapper::history", error = %crate::diagnostics::redact_sensitive_text(&error), "screenshot history save failed");
+                    let _ = bg_app.emit("screenshot-history-write-failed", &error);
+                }
+            }
+        }
+    });
+
+    Ok(id)
 }
 
 fn pin_image_impl(
@@ -1217,5 +1452,23 @@ mod tests {
         runtime.reserve("geometry-first".into(), Arc::<[u8]>::from(vec![2]), 7);
         assert!(!runtime.mark_initialized("geometry-first"));
         assert!(runtime.mark_ready("geometry-first"));
+    }
+
+    #[test]
+    fn crops_bgra_bmp_subregion_into_rgba_and_rejects_out_of_bounds() {
+        // 2x2 BGRA image:
+        // (0,0)=[B=1,G=2,R=3,A=0], (1,0)=[B=10,G=20,R=30,A=0]
+        // (0,1)=[B=4,G=5,R=6,A=0], (1,1)=[B=40,G=50,R=60,A=0]
+        let bgra = vec![
+            1, 2, 3, 0, 10, 20, 30, 0,
+            4, 5, 6, 0, 40, 50, 60, 0,
+        ];
+        let bmp = capture::bmp_from_bgra(2, 2, &bgra).unwrap();
+        let cropped = crop_bgra_bmp_to_rgba(&bmp, 2, 2, 1, 1, 1, 1).unwrap();
+        assert_eq!(cropped.dimensions(), (1, 1));
+        assert_eq!(cropped.get_pixel(0, 0).0, [60, 50, 40, 255]);
+
+        assert!(crop_bgra_bmp_to_rgba(&bmp, 2, 2, 1, 1, 2, 1).is_err());
+        assert!(crop_bgra_bmp_to_rgba(&bmp, 2, 2, 0, 0, 0, 1).is_err());
     }
 }

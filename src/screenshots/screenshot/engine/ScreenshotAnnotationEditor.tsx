@@ -382,13 +382,14 @@ const ScreenshotAnnotationEditor = forwardRef<
       scale,
       selected,
       activeElements,
+      baseCanvas: props.baseCanvas,
       draftElement: draftElementRef.current,
       draftMosaic: draftMosaicRef.current,
       marquee: marqueeRef.current,
       eraserTrail: eraserTrailRef.current,
       smartGuides: smartGuidesRef.current,
     });
-  }, [getScale, originX, originY]);
+  }, [getScale, originX, originY, props.baseCanvas]);
 
   /** Coalesces high-frequency pointermove events (up to 1000Hz) to 1 paint per display frame. */
   const scheduleOverlayRedraw = useCallback(() => {
@@ -420,8 +421,9 @@ const ScreenshotAnnotationEditor = forwardRef<
       editingTextRef.current?.id ?? null,
       () => redrawStatic(),
       activeDragIdsRef.current,
+      props.baseCanvas,
     );
-  }, [originX, originY]);
+  }, [originX, originY, props.baseCanvas]);
 
   useLayoutEffect(() => {
     const base = props.baseCanvas;
@@ -763,6 +765,7 @@ const ScreenshotAnnotationEditor = forwardRef<
         props.onHistoryChange(historyStateOf(historyRef.current));
       },
       isEditingText: () => Boolean(editingTextRef.current),
+      hasElements: () => elementsRef.current.length > 0,
       getStatus: () => (ready ? "ready" : "loading"),
     }),
     [
@@ -1632,38 +1635,21 @@ const ScreenshotAnnotationEditor = forwardRef<
             ? { x: x1, y: y1, width: x2 - x1, height: y2 - y1 }
             : null;
         if (rect) {
-          try {
-            if (!mosaicRendererRef.current) mosaicRendererRef.current = new MosaicRenderer();
-            const strength =
-              props.mosaicEffect === "blur" ? props.blurRadius : props.mosaicBlock;
-            const patch = mosaicRendererRef.current.render(
-              base,
-              rect,
-              props.mosaicEffect,
-              strength,
-              1,
-            );
-            const created: MosaicElement = {
-              id: createElementId(),
-              type: "mosaic",
-              x: rect.x + originX,
-              y: rect.y + originY,
-              width: rect.width,
-              height: rect.height,
-              rotation: 0,
-              opacity: 100,
-              seed: createSeed(),
-              effect: props.mosaicEffect,
-              blockSize: props.mosaicBlock,
-              blurRadius: props.blurRadius,
-              dataURL: patch.toDataURL("image/png"),
-            };
-            commitElements([...elementsRef.current, created], true);
-          } catch (cause) {
-            (props.onDrawingError ?? props.onError)?.(
-              `马赛克绘制失败：${cause instanceof Error ? cause.message : String(cause)}`,
-            );
-          }
+          const created: MosaicElement = {
+            id: createElementId(),
+            type: "mosaic",
+            x: rect.x + originX,
+            y: rect.y + originY,
+            width: rect.width,
+            height: rect.height,
+            rotation: 0,
+            opacity: 100,
+            seed: createSeed(),
+            effect: props.mosaicEffect,
+            blockSize: props.mosaicBlock,
+            blurRadius: props.blurRadius,
+          };
+          commitElements([...elementsRef.current, created], true);
         }
       }
       redrawOverlay();

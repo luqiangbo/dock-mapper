@@ -125,7 +125,12 @@ pub fn start_sys_monitor(app: AppHandle) -> Result<(), String> {
                 cpu_usage = cpu_baseline.then(|| sys.global_cpu_usage());
                 cpu_baseline = true;
                 battery = battery_status();
-                hw_sample = hardware.sample();
+                // Skip expensive GPU/VRAM DXGI/PDH queries while all monitoring windows are hidden.
+                if visible {
+                    hw_sample = hardware.sample();
+                } else {
+                    hw_sample = crate::hardware_telemetry::HardwareSample::default();
+                }
                 last_resources = Some(now);
             }
             let payload = SysStatusPayload {

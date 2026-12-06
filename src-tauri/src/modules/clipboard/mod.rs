@@ -39,7 +39,7 @@ impl Default for ClipboardRuntime {
 }
 
 impl ClipboardRuntime {
-    fn media_dir(&self) -> Result<PathBuf, String> {
+    pub(crate) fn media_dir(&self) -> Result<PathBuf, String> {
         self.media_dir
             .lock()
             .map_err(|_| "剪贴板媒体目录状态已损坏".to_string())?
@@ -201,38 +201,43 @@ pub fn clear_unfavorited_clipboard(
 }
 
 #[tauri::command]
-pub fn copy_clipboard_item(
+pub async fn copy_clipboard_item(
     db: State<'_, Database>,
     runtime: State<'_, ClipboardRuntime>,
     id: String,
 ) -> Result<bool, String> {
-    let (kind, content, image_path) = store::read_item_for_copy(&db, &id)?;
-    let mut clipboard =
-        arboard::Clipboard::new().map_err(|error| format!("打开系统剪贴板失败：{error}"))?;
-    if kind == "image" {
-        let name = image_path.ok_or_else(|| "图片路径缺失".to_string())?;
-        let bytes = std::fs::read(runtime.media_dir()?.join(name))
-            .map_err(|error| format!("读取剪贴板图片失败：{error}"))?;
-        let decoded = image::load_from_memory(&bytes)
-            .map_err(|error| format!("解码剪贴板图片失败：{error}"))?
-            .to_rgba8();
-        let (width, height) = decoded.dimensions();
-        clipboard
-            .set_image(arboard::ImageData {
-                width: width as usize,
-                height: height as usize,
-                bytes: std::borrow::Cow::Owned(decoded.into_raw()),
-            })
-            .map_err(|error| format!("写入图片到剪贴板失败：{error}"))?;
-    } else {
-        clipboard
-            .set_text(content)
-            .map_err(|error| format!("写入文本到剪贴板失败：{error}"))?;
-    }
-    runtime
-        .self_seq
-        .store(listener::current_clipboard_sequence(), Ordering::Release);
-    Ok(true)
+    let db = db.inner().clone();
+    let media_dir = runtime.media_dir()?;
+    let self_seq = Arc::clone(&runtime.self_seq);
+    tokio::task::spawn_blocking(move || {
+        let (kind, content, image_path) = store::read_item_for_copy(&db, &id)?;
+        let mut clipboard =
+            arboard::Clipboard::new().map_err(|error| format!("打开系统剪贴板失败：{error}"))?;
+        if kind == "image" {
+            let name = image_path.ok_or_else(|| "图片路径缺失".to_string())?;
+            let bytes = std::fs::read(media_dir.join(name))
+                .map_err(|error| format!("读取剪贴板图片失败：{error}"))?;
+            let decoded = image::load_from_memory(&bytes)
+                .map_err(|error| format!("解码剪贴板图片失败：{error}"))?
+                .to_rgba8();
+            let (width, height) = decoded.dimensions();
+            clipboard
+                .set_image(arboard::ImageData {
+                    width: width as usize,
+                    height: height as usize,
+                    bytes: std::borrow::Cow::Owned(decoded.into_raw()),
+                })
+                .map_err(|error| format!("写入图片到剪贴板失败：{error}"))?;
+        } else {
+            clipboard
+                .set_text(content)
+                .map_err(|error| format!("写入文本到剪贴板失败：{error}"))?;
+        }
+        self_seq.store(listener::current_clipboard_sequence(), Ordering::Release);
+        Ok(true)
+    })
+    .await
+    .map_err(|error| format!("复制剪贴板条目后台任务失败：{error}"))?
 }
 
 #[tauri::command]

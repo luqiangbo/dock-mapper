@@ -197,7 +197,7 @@ pub async fn quick_paste_item(
     id: String,
 ) -> Result<bool, String> {
     let target = *state.target.lock().map_err(|_| "读取粘贴目标失败")?;
-    if !copy_clipboard_item(db, runtime, id)? {
+    if !copy_clipboard_item(db, runtime, id).await? {
         return Err("剪贴板未接受记录".into());
     }
     let Some(target) = target else {

@@ -22,6 +22,14 @@ export type {
   WindowCandidate,
 } from "../../api/screenshotTypes";
 
+export interface CaptureRegionCrop {
+  generation: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface Api {
   closeOverlay: () => Promise<void>;
   showCaptureOverlay: (generation?: number) => Promise<boolean>;
@@ -38,11 +46,16 @@ export interface Api {
   uploadImage: (png: Uint8Array) => Promise<string>;
   releaseImage: (imageId: string) => Promise<void>;
   copyImage: (imageId: string) => Promise<boolean>;
+  copyCaptureRegion: (crop: CaptureRegionCrop) => Promise<boolean>;
   copyText: (value: string) => Promise<boolean>;
   saveImage: (imageId: string) => Promise<boolean>;
+  saveCaptureRegion: (crop: CaptureRegionCrop) => Promise<boolean>;
   pinImage: (imageId: string) => Promise<string>;
+  pinCaptureRegion: (crop: CaptureRegionCrop) => Promise<string>;
   recognizeSelection: (imageId: string) => Promise<OcrResult>;
+  recognizeCaptureRegion: (crop: CaptureRegionCrop) => Promise<OcrResult>;
   decodeQrSelection: (imageId: string) => Promise<QrDecodeResult>;
+  decodeQrCaptureRegion: (crop: CaptureRegionCrop) => Promise<QrDecodeResult>;
   openUrl: (url: string) => Promise<boolean>;
   getScreenshotConfig: () => Promise<ScreenshotConfig>;
   updateScreenshotConfig: (config: ScreenshotConfig) => Promise<ScreenshotConfig>;
@@ -74,11 +87,51 @@ export const api: Api = {
   uploadImage: (png) => invokeCommand("upload_image", png),
   releaseImage: (imageId) => invokeCommand("release_image", { imageId }),
   copyImage: (imageId) => invokeCommand("copy_image", { imageId }),
+  copyCaptureRegion: (crop) =>
+    invokeCommand("copy_capture_region", {
+      generation: crop.generation,
+      x: crop.x,
+      y: crop.y,
+      width: crop.width,
+      height: crop.height,
+    }),
   copyText: (value) => invokeCommand("copy_text", { value }),
   saveImage: (imageId) => invokeCommand("save_image", { imageId }),
+  saveCaptureRegion: (crop) =>
+    invokeCommand("save_capture_region", {
+      generation: crop.generation,
+      x: crop.x,
+      y: crop.y,
+      width: crop.width,
+      height: crop.height,
+    }),
   pinImage: (imageId) => invokeCommand("pin_image", { imageId }),
+  pinCaptureRegion: (crop) =>
+    invokeCommand("pin_capture_region", {
+      generation: crop.generation,
+      x: crop.x,
+      y: crop.y,
+      width: crop.width,
+      height: crop.height,
+    }),
   recognizeSelection: (imageId) => invokeCommand("recognize_selection", { imageId }),
+  recognizeCaptureRegion: (crop) =>
+    invokeCommand("recognize_capture_region", {
+      generation: crop.generation,
+      x: crop.x,
+      y: crop.y,
+      width: crop.width,
+      height: crop.height,
+    }),
   decodeQrSelection: (imageId) => invokeCommand("decode_qr_selection", { imageId }),
+  decodeQrCaptureRegion: (crop) =>
+    invokeCommand("decode_qr_capture_region", {
+      generation: crop.generation,
+      x: crop.x,
+      y: crop.y,
+      width: crop.width,
+      height: crop.height,
+    }),
   openUrl: (url) => invokeCommand("open_url", { url }),
   getScreenshotConfig: () => invokeCommand("get_screenshot_config"),
   updateScreenshotConfig: (config) =>

@@ -23,6 +23,7 @@ mod key_mapping_runtime;
 mod key_types;
 mod key_visualizer;
 mod legacy_key_mapping;
+mod media_protocol;
 pub(crate) mod modules;
 mod network_monitor;
 mod ocr;
@@ -103,8 +104,11 @@ pub fn run() {
                 )
                 .build(),
         )
-        .register_uri_scheme_protocol("dockmapper-shot", |_, request| {
-            screenshot::serve_capture_uri(request)
+        .register_asynchronous_uri_scheme_protocol("dockmapper-shot", |_, request, responder| {
+            screenshot::serve_capture_uri_async(request, responder);
+        })
+        .register_asynchronous_uri_scheme_protocol("dockmapper-media", |ctx, request, responder| {
+            media_protocol::serve_media_uri(ctx.app_handle().clone(), request, responder);
         })
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -263,10 +267,13 @@ pub fn run() {
             screenshot::report_capture_failed,
             screenshot::check_screen_permission,
             screenshot::output::copy_image,
+            screenshot::output::copy_capture_region,
             screenshot::output::copy_text,
             screenshot::output::save_image,
+            screenshot::output::save_capture_region,
             screenshot::output::save_preset_png,
             screenshot::pin_image,
+            screenshot::output::pin_capture_region,
             screenshot::get_pin_image,
             screenshot::pin_image_ready,
             screenshot::get_pin_options,
@@ -296,11 +303,13 @@ pub fn run() {
             app_commands::choose_screenshot_save_directory,
             app_commands::export_diagnostics,
             app_commands::recognize_selection,
+            app_commands::recognize_capture_region,
             app_commands::get_color_palette,
             app_commands::record_palette_color,
             app_commands::set_palette_favorite,
             app_commands::clear_recent_palette,
             app_commands::decode_qr_selection,
+            app_commands::decode_qr_capture_region,
             widget::refresh_widget_position,
             widget::get_widget_config,
             widget::update_widget_config,
