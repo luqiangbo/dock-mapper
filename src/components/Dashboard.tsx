@@ -1,7 +1,7 @@
 import { loadView } from "../utils/loadView";
 import { lazy, memo, Suspense, useMemo, useState, type ReactNode } from "react";
 import { Card, Col, Row, Segmented, Spin, Typography } from "antd";
-import { ArrowDown, ArrowUp, Battery, BatteryCharging, Cpu, MemoryStick } from "lucide-react";
+import { ArrowDown, ArrowUp, Cpu, MemoryStick } from "lucide-react";
 import RuntimeLogPanel from "./RuntimeLogPanel";
 import type { SysStatus } from "../types";
 import { formatSpeed } from "../utils/format";
@@ -125,21 +125,6 @@ function Dashboard({ status, freshness, samples, archive }: Props) {
             value={status == null ? "—" : `${status.memory_usage.toFixed(0)}%`}
           />
         </Col>
-        {status?.battery && (
-          <Col xs={24} sm={12} lg={6}>
-            <MetricCard
-              icon={
-                status.battery.charging ? (
-                  <BatteryCharging size={18} strokeWidth={1.85} />
-                ) : (
-                  <Battery size={18} strokeWidth={1.85} />
-                )
-              }
-              label={status.battery.charging ? "电池（充电中）" : "电池"}
-              value={`${status.battery.percentage.toFixed(0)}%`}
-            />
-          </Col>
-        )}
       </Row>
       <Segmented<TrendRange>
         value={trendRange}

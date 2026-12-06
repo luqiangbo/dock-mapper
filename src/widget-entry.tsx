@@ -82,7 +82,6 @@ const MEASUREMENT_STATUS: SysStatus = {
   memory_usage: 100,
   network_available: true,
   cpu_usage: 100,
-  battery: { percentage: 100, charging: false },
 };
 interface Measurements {
   preferredWidth: number;

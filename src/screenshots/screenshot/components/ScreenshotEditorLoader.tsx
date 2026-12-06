@@ -1,17 +1,13 @@
 import {
   Component,
-  lazy,
-  Suspense,
-  useMemo,
   useState,
   type ComponentPropsWithRef,
   type ReactNode,
 } from "react";
 import { Alert, Button } from "antd";
-import type Editor from "../engine/ScreenshotAnnotationEditor";
+import ScreenshotAnnotationEditor from "../engine/ScreenshotAnnotationEditor";
 
-export const loadAnnotationEditor = () => import("../engine/ScreenshotAnnotationEditor");
-type Props = ComponentPropsWithRef<typeof Editor>;
+type Props = ComponentPropsWithRef<typeof ScreenshotAnnotationEditor>;
 
 class EditorBoundary extends Component<
   {
@@ -43,16 +39,13 @@ class EditorBoundary extends Component<
 
 export default function ScreenshotEditorLoader(props: Props) {
   const [attempt, setAttempt] = useState(0);
-  const LazyEditor = useMemo(() => lazy(loadAnnotationEditor), [attempt]);
   return (
     <EditorBoundary
       key={`${props.captureKey}-${attempt}`}
       onError={props.onError}
       onRetry={() => setAttempt((value) => value + 1)}
     >
-      <Suspense fallback={<div className="excalidraw-editor-loading">标注工具加载中…</div>}>
-        <LazyEditor {...props} />
-      </Suspense>
+      <ScreenshotAnnotationEditor {...props} />
     </EditorBoundary>
   );
 }

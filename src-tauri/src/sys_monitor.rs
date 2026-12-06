@@ -10,17 +10,10 @@ pub struct SysStatusPayload {
     memory_usage: f32,
     network_available: bool,
     cpu_usage: Option<f32>,
-    battery: Option<BatteryStatus>,
     gpu_usage: Option<f32>,
     gpu_vram_used_mb: Option<u64>,
     gpu_vram_total_mb: Option<u64>,
     gpu_vram_percent: Option<f32>,
-}
-
-#[derive(Clone, serde::Serialize)]
-pub struct BatteryStatus {
-    percentage: f32,
-    charging: bool,
 }
 
 #[derive(Clone)]
@@ -89,7 +82,6 @@ pub fn start_sys_monitor(app: AppHandle) -> Result<(), String> {
         let mut last_resources: Option<Instant> = None;
         let mut memory_usage = 0.0;
         let mut cpu_usage = None;
-        let mut battery = None;
         let mut last_visible_main_emit: Option<Instant> = None;
         let mut last_hidden_main_emit: Option<Instant> = None;
         let mut last_network_error = None;
@@ -124,7 +116,6 @@ pub fn start_sys_monitor(app: AppHandle) -> Result<(), String> {
                 memory_usage = if total > 0.0 { sys.used_memory() as f32 / total * 100.0 } else { 0.0 };
                 cpu_usage = cpu_baseline.then(|| sys.global_cpu_usage());
                 cpu_baseline = true;
-                battery = battery_status();
                 // Skip expensive GPU/VRAM DXGI/PDH queries while all monitoring windows are hidden.
                 if visible {
                     hw_sample = hardware.sample();
@@ -139,7 +130,6 @@ pub fn start_sys_monitor(app: AppHandle) -> Result<(), String> {
                 network_available,
                 memory_usage,
                 cpu_usage,
-                battery: battery.clone(),
                 gpu_usage: hw_sample.gpu_usage,
                 gpu_vram_used_mb: hw_sample.gpu_vram_used_mb,
                 gpu_vram_total_mb: hw_sample.gpu_vram_total_mb,
@@ -170,25 +160,6 @@ pub fn start_sys_monitor(app: AppHandle) -> Result<(), String> {
         tracing::info!(target: "dock_mapper::monitor", "system monitor stopped");
     }).map_err(|error| format!("创建系统采样线程失败：{error}"))?;
     Ok(())
-}
-
-#[cfg(target_os = "windows")]
-fn battery_status() -> Option<BatteryStatus> {
-    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
-    let mut raw = SYSTEM_POWER_STATUS::default();
-    if unsafe { GetSystemPowerStatus(&mut raw) }.is_ok() && raw.BatteryLifePercent != u8::MAX {
-        Some(BatteryStatus {
-            percentage: raw.BatteryLifePercent as f32,
-            charging: raw.ACLineStatus == 1,
-        })
-    } else {
-        None
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn battery_status() -> Option<BatteryStatus> {
-    None
 }
 
 fn emit_if_visible(app: &AppHandle, label: &str, payload: SysStatusPayload) -> bool {

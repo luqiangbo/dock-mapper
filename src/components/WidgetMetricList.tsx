@@ -18,7 +18,6 @@ const labels = {
   download: "下载",
   cpu: "CPU",
   memory: "内存",
-  battery: "电池",
   gpu_usage: "GPU",
   gpu_vram: "显存",
 };
@@ -36,7 +35,7 @@ export function WidgetMetricList({
   onChange: (metrics: WidgetMetricConfig[]) => void;
 }) {
   const pageActive = usePageActive();
-  const visible = metrics.filter((metric) => metric.kind !== "battery");
+  const visible = metrics;
   const kinds = visible.map((metric) => metric.kind);
   const [drag, setDrag] = useState<MetricDrag | null>(null);
   const dragRef = useRef<MetricDrag | null>(null);

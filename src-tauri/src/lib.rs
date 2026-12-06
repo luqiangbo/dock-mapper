@@ -274,8 +274,6 @@ pub fn run() {
             screenshot::output::save_preset_png,
             screenshot::pin_image,
             screenshot::output::pin_capture_region,
-            screenshot::get_pin_image,
-            screenshot::pin_image_ready,
             screenshot::get_pin_options,
             screenshot::update_pin_options,
             screenshot::output::copy_pin_image,

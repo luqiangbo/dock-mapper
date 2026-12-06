@@ -19,7 +19,6 @@ export type WidgetMetricKind =
   | "download"
   | "cpu"
   | "memory"
-  | "battery"
   | "gpu_usage"
   | "gpu_vram";
 export type ThemeMode = "light" | "dark" | "system";
@@ -260,7 +259,6 @@ export interface SysStatus {
   memory_usage: number;
   network_available: boolean;
   cpu_usage?: number;
-  battery?: { percentage: number; charging: boolean } | null;
   gpu_usage?: number | null;
   gpu_vram_used_mb?: number | null;
   gpu_vram_total_mb?: number | null;

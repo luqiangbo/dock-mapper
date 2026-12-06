@@ -105,7 +105,7 @@ import { advanceWindowSelectionDragMode, type WindowSelectionDragMode } from "./
 import { formatPaletteColor, formatPickerColor } from "./pickerColor";
 import { useAnnotationController, visualToolFor } from "../hooks/useAnnotationController";
 
-import ScreenshotAnnotationEditor, { loadAnnotationEditor } from "./ScreenshotEditorLoader";
+import ScreenshotAnnotationEditor from "./ScreenshotEditorLoader";
 
 const MIN_SIZE = 8;
 
@@ -180,7 +180,7 @@ function ScreenshotOverlay(): React.JSX.Element {
   const bgRef = useRef<HTMLCanvasElement>(null);
   const shotRef = useRef<HTMLCanvasElement>(null);
   const translationCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const excalidrawEditorRef = useRef<AnnotationEditorHandle>(null);
+  const annotationEditorRef = useRef<AnnotationEditorHandle>(null);
   const shotBaseRef = useRef<HTMLCanvasElement | null>(null);
   const shotViewportRef = useRef<HTMLDivElement>(null);
   const fullImageRef = useRef<HTMLImageElement | null>(null);
@@ -325,15 +325,6 @@ function ScreenshotOverlay(): React.JSX.Element {
     },
     [],
   );
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      void loadAnnotationEditor().catch((error) => {
-        setError(`标注工具预加载失败，可在选区内重试：${String(error)}`);
-      });
-    }, 50);
-    return () => window.clearTimeout(timer);
-  }, []);
 
   useEffect(() => {
     qrRequest.current.cancel();
@@ -554,8 +545,8 @@ function ScreenshotOverlay(): React.JSX.Element {
 
   const exportRawPng = useCallback(
     async (background?: HTMLCanvasElement | null): Promise<Uint8Array> => {
-      if (editorReady && excalidrawEditorRef.current)
-        return excalidrawEditorRef.current.exportPng(background ?? undefined);
+      if (editorReady && annotationEditorRef.current)
+        return annotationEditorRef.current.exportPng(background ?? undefined);
       const canvas = shotRef.current;
       if (!canvas) throw new Error("No canvas");
 
@@ -672,7 +663,7 @@ function ScreenshotOverlay(): React.JSX.Element {
   }, [selection]);
 
   const directFastPathCrop = useCallback(() => {
-    if (excalidrawEditorRef.current?.hasElements?.()) return null;
+    if (annotationEditorRef.current?.hasElements?.()) return null;
     if (translationCanvasRef.current) return null;
     if (cursorCapture.preview) return null;
     if (experience.radius || experience.border || experience.shadow) return null;
@@ -1047,7 +1038,7 @@ function ScreenshotOverlay(): React.JSX.Element {
   const translationVisibleRef = useRef(false);
   const selectionDrag = useSelectionDrag({
     enabled: phase === "editing" && shotReady && !busy && editorStatus !== "loading",
-    blocked: toolbarPopupOpen || Boolean(excalidrawEditorRef.current?.isEditingText()),
+    blocked: toolbarPopupOpen || Boolean(annotationEditorRef.current?.isEditingText()),
     spaceBlocked: () => tool === "picker" || translationVisibleRef.current,
     generation: captureGenerationRef.current,
     selection,
@@ -1080,7 +1071,7 @@ function ScreenshotOverlay(): React.JSX.Element {
         : resizeRect(origin, handle, dx, dy);
     },
     commit: recropSelection,
-    clickBlank: () => excalidrawEditorRef.current?.clearSelection(),
+    clickBlank: () => annotationEditorRef.current?.clearSelection(),
   });
   const adjustingRegion = Boolean(selectionDrag.preview);
   const automaticOcrKey =
@@ -1259,7 +1250,7 @@ function ScreenshotOverlay(): React.JSX.Element {
   );
 
   function cancelArrowGesture() {
-    return Boolean(excalidrawEditorRef.current?.cancelArrow());
+    return Boolean(annotationEditorRef.current?.cancelArrow());
   }
 
   useOverlayKeyboard({
@@ -1273,7 +1264,7 @@ function ScreenshotOverlay(): React.JSX.Element {
     busy,
     editorActive: editorReady,
     hasEditorSelection: editorSelection.count > 0,
-    isEditingText: () => excalidrawEditorRef.current?.isEditingText() ?? false,
+    isEditingText: () => annotationEditorRef.current?.isEditingText() ?? false,
     dismissTransientPanel: () => {
       if (qrResult !== null) {
         qrRequest.current.cancel();
@@ -1332,16 +1323,16 @@ function ScreenshotOverlay(): React.JSX.Element {
     },
     cancelArrow: cancelArrowGesture,
     clearSelection: () => {
-      excalidrawEditorRef.current?.clearSelection();
+      annotationEditorRef.current?.clearSelection();
     },
     returnToSelect: () => {
       setTool("select");
-      excalidrawEditorRef.current?.setTool("select");
+      annotationEditorRef.current?.setTool("select");
     },
     deleteSelection: () => {},
     cancel: cancelOverlay,
-    undo: () => excalidrawEditorRef.current?.undo(),
-    redo: () => excalidrawEditorRef.current?.redo(),
+    undo: () => annotationEditorRef.current?.undo(),
+    redo: () => annotationEditorRef.current?.redo(),
     save: () => {
       void commitCaptureAction("save", window.api.saveImage, "保存截图失败");
     },
@@ -1368,7 +1359,7 @@ function ScreenshotOverlay(): React.JSX.Element {
       if (transition.hideTranslation) translation.hide();
       if (isFrameAnnotationKind(transition.nextTool)) setShapeKind(transition.nextTool);
       setTool(transition.nextTool);
-      excalidrawEditorRef.current?.setTool(transition.nextTool);
+      annotationEditorRef.current?.setTool(transition.nextTool);
     },
     confirm: () => {
       void commitCaptureAction("copy", window.api.copyImage, "复制截图失败");
@@ -1932,7 +1923,7 @@ function ScreenshotOverlay(): React.JSX.Element {
   useCaptureControls({
     enabled: phase === "editing" && !busy && editorReady,
     generation: captureGenerationRef.current,
-    blocked: toolbarPopupOpen || (excalidrawEditorRef.current?.isEditingText() ?? false),
+    blocked: toolbarPopupOpen || (annotationEditorRef.current?.isEditingText() ?? false),
     selected: editorSelection.count > 0,
     tool,
     selectedTool: editorSelection.tool,
@@ -1943,7 +1934,7 @@ function ScreenshotOverlay(): React.JSX.Element {
     createBaseline: createRecropBaseline,
     recrop: recropSelection,
     update: updateToolSettings,
-    apply: (patch, commit) => excalidrawEditorRef.current?.applyStyle(patch, commit),
+    apply: (patch, commit) => annotationEditorRef.current?.applyStyle(patch, commit),
     experience,
   });
   const guidesRef = useCaptureGuides(
@@ -2121,7 +2112,7 @@ function ScreenshotOverlay(): React.JSX.Element {
             selectionDrag.hoverMove(
               !actionsLocked &&
                 (selectionDrag.spaceHeld() || tool === "select" || !tool) &&
-                !excalidrawEditorRef.current?.hitTest(event.clientX, event.clientY),
+                !annotationEditorRef.current?.hitTest(event.clientX, event.clientY),
             );
           }}
           onPointerLeave={() => selectionDrag.hoverMove(false)}
@@ -2137,7 +2128,7 @@ function ScreenshotOverlay(): React.JSX.Element {
             if (
               selectionDrag.spaceHeld() ||
               ((tool === "select" || !tool) &&
-                !excalidrawEditorRef.current?.hitTest(event.clientX, event.clientY))
+                !annotationEditorRef.current?.hitTest(event.clientX, event.clientY))
             )
               selectionDrag.start("move", event);
           }}
@@ -2171,7 +2162,7 @@ function ScreenshotOverlay(): React.JSX.Element {
             <Suspense fallback={<div className="excalidraw-editor-loading">标注工具加载中…</div>}>
               {shotReady && shotBaseRef.current ? (
                 <ScreenshotAnnotationEditor
-                  ref={excalidrawEditorRef}
+                  ref={annotationEditorRef}
                   baseCanvas={shotBaseRef.current}
                   displayCanvas={adjustingRegion ? null : shotRef.current}
                   captureKey={`capture-${captureGenerationRef.current}`}
@@ -2563,7 +2554,7 @@ function ScreenshotOverlay(): React.JSX.Element {
               if (action.resetDrawingTool) {
                 closeToolbarPopups();
                 setTool("select");
-                excalidrawEditorRef.current?.setTool("select");
+                annotationEditorRef.current?.setTool("select");
               }
               if (action.dismissQr && qrResult !== null) {
                 qrRequest.current.cancel();
@@ -2594,27 +2585,27 @@ function ScreenshotOverlay(): React.JSX.Element {
               }
               if (transition.hideTranslation) translation.hide();
               setTool(next);
-              excalidrawEditorRef.current?.setTool(next);
+              annotationEditorRef.current?.setTool(next);
               if (isFrameAnnotationKind(next)) setShapeKind(next);
             }}
-            onUndo={() => excalidrawEditorRef.current?.undo()}
-            onRedo={() => excalidrawEditorRef.current?.redo()}
+            onUndo={() => annotationEditorRef.current?.undo()}
+            onRedo={() => annotationEditorRef.current?.redo()}
             onSave={() => {
               void commitCaptureAction("save", window.api.saveImage, "保存截图失败");
             }}
             draftSaving={draftSaving}
             draftSaved={draftSaved}
             onSaveDraft={() => {
-              if (draftSaving || busy || !editorReady || !excalidrawEditorRef.current) return;
+              if (draftSaving || busy || !editorReady || !annotationEditorRef.current) return;
               const generation = captureGenerationRef.current;
               setDraftSaving(true);
               setDraftSaved(false);
               void (async () => {
                 try {
-                  const draft = excalidrawEditorRef.current!.exportDraft();
+                  const draft = annotationEditorRef.current!.exportDraft();
                   const [png, basePng] = await Promise.all([
                     exportPng(),
-                    excalidrawEditorRef.current!.exportBasePng?.(),
+                    annotationEditorRef.current!.exportBasePng?.(),
                   ]);
                   if (generation !== captureGenerationRef.current) return;
                   await saveDraft(png, draft, basePng);
@@ -2644,7 +2635,7 @@ function ScreenshotOverlay(): React.JSX.Element {
               if (action.resetDrawingTool) {
                 closeToolbarPopups();
                 setTool("select");
-                excalidrawEditorRef.current?.setTool("select");
+                annotationEditorRef.current?.setTool("select");
               }
               if (action.hideTranslation) translation.hide();
               decodeQr();
@@ -2696,11 +2687,11 @@ function ScreenshotOverlay(): React.JSX.Element {
                 });
               }}
               onChange={(changes) => {
-                excalidrawEditorRef.current?.applyStyle(changes, true);
+                annotationEditorRef.current?.applyStyle(changes, true);
                 updateToolSettings(changes, optionsTool);
               }}
               onPreviewChange={(changes) => {
-                excalidrawEditorRef.current?.applyStyle(changes, false);
+                annotationEditorRef.current?.applyStyle(changes, false);
                 updateToolSettings(changes, optionsTool, false);
               }}
               onPopupOpenChange={(open) => reportToolbarPopup("secondary", open)}

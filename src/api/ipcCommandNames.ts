@@ -102,8 +102,6 @@ export const IPC_COMMAND_NAMES = [
   "save_preset_png",
   "pin_image",
   "pin_capture_region",
-  "get_pin_image",
-  "pin_image_ready",
   "get_pin_options",
   "update_pin_options",
   "copy_pin_image",

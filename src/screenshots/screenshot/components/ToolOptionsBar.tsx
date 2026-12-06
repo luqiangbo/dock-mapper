@@ -344,26 +344,7 @@ const WIDTHS = [
   { value: 12, label: "12 px" },
 ];
 const OPACITIES = [25, 50, 75, 100].map((value) => ({ value, label: `${value}%` }));
-const ROUNDNESS_OPTIONS = [
-  { value: "sharp", label: "尖角" },
-  { value: "round", label: "圆角" },
-];
-const TEXT_ALIGN_OPTIONS = [
-  { value: "left", label: "左对齐" },
-  { value: "center", label: "居中" },
-  { value: "right", label: "右对齐" },
-];
 const PRESETS = [{ label: "快捷色", colors: [...STROKE_COLORS] }];
-const FORMATS: Array<{ value: ScreenshotConfig["color_copy_format"]; label: string }> = [
-  "hex",
-  "rgb",
-  "hsl",
-  "hsv",
-  "css",
-].map((value) => ({
-  value: value as ScreenshotConfig["color_copy_format"],
-  label: value.toUpperCase(),
-}));
 
 function Group({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -509,7 +490,6 @@ const ToolOptionsBar = forwardRef<HTMLDivElement, Props>(function ToolOptionsBar
     settings,
     mosaicBlurSupported = true,
     styleSaveFailed = false,
-    styleSaveAttempted = false,
     styleSaving = false,
     onRetryStyleSave,
     onChange,
@@ -517,13 +497,6 @@ const ToolOptionsBar = forwardRef<HTMLDivElement, Props>(function ToolOptionsBar
     onColorCommit,
     onPopupOpenChange,
     palette = { recent: [], favorites: [] },
-    paletteBusy,
-    paletteLoading,
-    paletteSessionKey,
-    paletteError,
-    onPaletteReload,
-    onPaletteCopy,
-    onPaletteFavorite,
     selectedTools = [],
     fontFavorites,
     style,

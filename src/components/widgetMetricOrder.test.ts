@@ -11,7 +11,7 @@ const metrics: WidgetMetricConfig[] = [
     row_layout: "double",
   },
   {
-    kind: "battery",
+    kind: "gpu_vram",
     enabled: true,
     usage_scheme: "ring",
     icon_style: "outline",
@@ -34,9 +34,9 @@ const metrics: WidgetMetricConfig[] = [
 ];
 const visible: WidgetMetricKind[] = ["network", "memory", "cpu"];
 describe("指标排序", () => {
-  it("隐藏电池时拖动其他指标，保留电池位置及各指标样式", () => {
+  it("隐藏某项指标时拖动其他指标，保留隐藏项位置及各指标样式", () => {
     const next = reorderVisibleMetrics(metrics, visible, "cpu", 0);
-    expect(next.map((metric) => metric.kind)).toEqual(["cpu", "battery", "network", "memory"]);
+    expect(next.map((metric) => metric.kind)).toEqual(["cpu", "gpu_vram", "network", "memory"]);
     expect(next[1]).toBe(metrics[1]);
     expect(next[3].usage_scheme).toBe("number");
   });
@@ -52,7 +52,7 @@ describe("指标排序", () => {
         .kind,
     ).toBe("cpu");
   });
-  it("最后一个可见启用指标不能关闭，即使隐藏电池启用", () => {
+  it("最后一个可见启用指标不能关闭，即使隐藏项启用", () => {
     const next = metrics.map((metric) =>
       metric.kind === "memory" ? { ...metric, enabled: false } : metric,
     );
@@ -87,6 +87,6 @@ describe("指标排序", () => {
     queue.schedule(next, 0);
     queue.detach();
     await waitForPendingAutosave("metric-order-test");
-    expect(persisted.map((metric) => metric.kind)).toEqual(["cpu", "battery", "network", "memory"]);
+    expect(persisted.map((metric) => metric.kind)).toEqual(["cpu", "gpu_vram", "network", "memory"]);
   });
 });

@@ -1142,26 +1142,6 @@ pub async fn pin_image(
 }
 
 #[tauri::command]
-pub fn get_pin_image(state: State<AppState>, id: String) -> Result<tauri::ipc::Response, String> {
-    state
-        .pin_runtime
-        .lock_or_recover()
-        .data
-        .get(&id)
-        .cloned()
-        .map(|data| tauri::ipc::Response::new(data.as_ref().to_vec()))
-        .ok_or_else(|| "No pinned image is available".into())
-}
-
-#[tauri::command]
-pub fn pin_image_ready(_app: AppHandle, id: String) -> Result<bool, String> {
-    if !native_pin::exists(&id) {
-        return Err("贴图窗口不存在".into());
-    }
-    Ok(true)
-}
-
-#[tauri::command]
 pub fn get_pin_options(state: State<AppState>, id: String) -> Result<PinOptions, String> {
     state
         .pin_runtime

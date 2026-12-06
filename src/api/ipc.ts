@@ -219,8 +219,6 @@ interface CommandContract {
     result: QrDecodeResult;
   };
   open_url: { args: { url: string }; result: boolean };
-  get_pin_image: { args: { id: string }; result: unknown };
-  pin_image_ready: { args: { id: string }; result: boolean };
   get_pin_options: { args: { id: string }; result: PinOptions };
   update_pin_options: {
     args: {

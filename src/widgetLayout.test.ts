@@ -23,7 +23,7 @@ describe("taskbar widget responsive layout", () => {
           row_layout: "single",
         },
       ],
-      { cpu_usage: 20, battery: null },
+      { cpu_usage: 20 },
     );
     expect(metrics.map((m) => m.kind)).toEqual(["cpu"]);
     expect(DEFAULT_WIDGET_LAYOUT.font_size).toBe(12);

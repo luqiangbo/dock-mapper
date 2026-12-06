@@ -575,11 +575,6 @@ fn only_main_can_mutate_or_test_credentials_and_only_main_and_capture_can_transl
             true,
             false,
         ),
-        (
-            include_str!("../../capabilities/pinned-image.json"),
-            false,
-            false,
-        ),
         (include_str!("../../capabilities/widget.json"), false, false),
         (
             include_str!("../../capabilities/history-preview.json"),

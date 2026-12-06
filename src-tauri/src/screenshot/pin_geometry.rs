@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use tauri::WebviewWindow;
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -120,42 +119,6 @@ pub(super) fn work_area_for(request: PinWindowGeometryRequest) -> Option<Physica
         right: request.x.ceil() as i32 + 10_000,
         bottom: request.y.ceil() as i32 + 10_000,
     })
-}
-
-#[cfg(target_os = "windows")]
-pub(super) fn apply_pin_geometry(
-    window: &WebviewWindow,
-    geometry: PinWindowGeometry,
-) -> Result<(), String> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SetWindowPos, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
-    };
-    let hwnd = window.hwnd().map_err(|error| error.to_string())?;
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            None,
-            geometry.x,
-            geometry.y,
-            geometry.width as i32,
-            geometry.height as i32,
-            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER,
-        )
-    }
-    .map_err(|error| error.to_string())
-}
-
-#[cfg(not(target_os = "windows"))]
-pub(super) fn apply_pin_geometry(
-    window: &WebviewWindow,
-    geometry: PinWindowGeometry,
-) -> Result<(), String> {
-    window
-        .set_position(tauri::PhysicalPosition::new(geometry.x, geometry.y))
-        .map_err(|error| error.to_string())?;
-    window
-        .set_size(tauri::PhysicalSize::new(geometry.width, geometry.height))
-        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

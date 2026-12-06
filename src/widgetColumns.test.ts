@@ -53,6 +53,6 @@ describe("independent widget columns", () => {
         (m) => m.kind,
       ),
     ).toEqual(["download", "upload"]);
-    expect(buildWidgetColumns([metric("cpu", "battery")])).toEqual([[metric("cpu", "battery")]]);
+    expect(buildWidgetColumns([metric("cpu", "gpu_vram")])).toEqual([[metric("cpu", "gpu_vram")]]);
   });
 });

@@ -21,7 +21,6 @@ export function enabledWidgetMetrics(
   metrics: readonly WidgetMetricConfig[],
   status: {
     cpu_usage?: number | null;
-    battery?: unknown;
     gpu_usage?: number | null;
     gpu_vram_percent?: number | null;
   } | null,
@@ -29,7 +28,6 @@ export function enabledWidgetMetrics(
   return metrics.filter(
     (metric) =>
       metric.enabled &&
-      metric.kind !== "battery" &&
       (status === null || metric.kind !== "cpu" || status.cpu_usage != null),
   );
 }

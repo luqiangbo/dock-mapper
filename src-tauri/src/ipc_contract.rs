@@ -42,7 +42,6 @@ mod tests {
                 include_str!("../capabilities/screenshot-overlay.json"),
                 false,
             ),
-            (include_str!("../capabilities/pinned-image.json"), false),
             (include_str!("../capabilities/history-preview.json"), false),
             (include_str!("../capabilities/key-visualizer.json"), false),
         ] {

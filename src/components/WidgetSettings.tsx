@@ -16,7 +16,7 @@ import {
   Typography,
 } from "antd";
 
-import type { SpeedUnit, SysStatus, WidgetConfig } from "../types";
+import type { SpeedUnit, WidgetConfig } from "../types";
 import { WidgetLayoutControls } from "./WidgetLayoutControls";
 import type { WidgetLayoutBudget } from "../api/screenshotTypes";
 import { acceptWidgetBudget } from "../widgetPresentation";
@@ -39,7 +39,6 @@ const METRIC_LABELS = {
   download: "下载",
   cpu: "CPU",
   memory: "内存",
-  battery: "电池",
   gpu_usage: "GPU",
   gpu_vram: "显存",
 } as const;
@@ -50,7 +49,6 @@ export default function WidgetSettings() {
   const [form] = Form.useForm<WidgetConfig>();
   const [config, setConfig] = useState<WidgetConfig | null>(null);
   const [savedConfig, setSavedConfig] = useState<WidgetConfig | null>(null);
-  const [status, setStatus] = useState<SysStatus | null>(null);
   const [lastSampleAt, setLastSampleAt] = useState<number | null>(null);
   const freshness = useTelemetryFreshness(lastSampleAt, active);
   const [layoutReport, setLayoutReport] = useState<WidgetLayoutReport | null>(null);
@@ -116,9 +114,8 @@ export default function WidgetSettings() {
     if (!active) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
-    void listen<SysStatus>(MAIN_EVENTS.systemStatus, (event) => {
+    void listen(MAIN_EVENTS.systemStatus, () => {
       if (disposed) return;
-      setStatus(event.payload);
       setLastSampleAt(Date.now());
     })
       .then((dispose) => {

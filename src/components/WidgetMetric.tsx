@@ -1,4 +1,4 @@
-import { Battery, Cpu, MemoryStick } from "lucide-react";
+import { Cpu, MemoryStick } from "lucide-react";
 import type {
   SysStatus,
   WidgetIconStyle,
@@ -12,7 +12,6 @@ import "../widgetMetrics.scss";
 const LABELS = {
   cpu: "CPU",
   memory: "内存",
-  battery: "电池",
   gpu_usage: "GPU",
   gpu_vram: "显存",
 };
@@ -69,7 +68,7 @@ function ResourceIcon({
         </span>
       );
     }
-    const Icon = kind === "cpu" ? Cpu : kind === "battery" ? Battery : MemoryStick;
+    const Icon = kind === "cpu" ? Cpu : MemoryStick;
     return (
       <span className="wm-icon" aria-hidden="true">
         <Icon />
@@ -94,8 +93,6 @@ function ResourceIcon({
             fillRule="evenodd"
             d="M8 2h2v2h4V2h2v2h1a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3h-1v2h-2v-2h-4v2H8v-2H7a3 3 0 0 1-3-3V7a3 3 0 0 1 3-3h1V2zm.4 6.5h2.2l1.4 4.1 1.4-4.1h2.2l-2.6 7.2h-2L8.4 8.5z"
           />
-        ) : kind === "battery" ? (
-          <path fillRule="evenodd" d="M2 5h18v14H2V5zm3 3v8h12V8H5zm16 1h2v6h-2zM6 9h10v6H6z" />
         ) : (
           <path
             fillRule="evenodd"
@@ -177,13 +174,11 @@ export function WidgetMetric({
     ? null
     : metric.kind === "cpu"
       ? status.cpu_usage
-      : metric.kind === "battery"
-        ? status.battery?.percentage
-        : metric.kind === "gpu_usage"
-          ? status.gpu_usage
-          : metric.kind === "gpu_vram"
-            ? status.gpu_vram_percent
-            : status.memory_usage;
+      : metric.kind === "gpu_usage"
+        ? status.gpu_usage
+        : metric.kind === "gpu_vram"
+          ? status.gpu_vram_percent
+          : status.memory_usage;
   const usage = raw == null || !Number.isFinite(raw) ? null : Math.max(0, Math.min(100, raw));
   const text = usage === null ? "—" : `${usage.toFixed(0)}%`;
   const color =
