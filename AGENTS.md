@@ -1,4 +1,4 @@
-# DockMapper 项目规则
+# DockMapper v2 项目规则
 
 ## 适用范围
 
@@ -7,81 +7,35 @@
 ## 项目概况
 
 - 目标平台为 Windows 11 x64，使用 PowerShell，不使用 WSL。
-- 桌面端由 Tauri 2、Rust、React 19 和 TypeScript 构成，包管理器固定使用 pnpm。
-- 截图、OCR、贴图和配置数据默认只在本机处理；不要擅自增加云端依赖或遥测。
-- 设置继续使用原子 JSON 事务；截图历史继续使用 PNG、manifest 和缩略图。
-- 图片等大二进制 IPC 保留手写封装，不要改为 JSON/Specta 传输。
+- 桌面端已重构为 **100% 纯 Rust** 三层 Cargo Workspace（零 Tauri / 零 WebView2 / 零 Node 前端工具链）：
+  - `crates/dock-mapper-core`：领域核心（原子 JSON 设置 `config.json`、SQLite + FTS5 `dockmapper.db`、PNG/缩略图截图历史、DXGI/GDI 截屏、INT8 离线 PaddleOCR、多服务商翻译、按键映射 ScancodeMap、网络与硬件遥测、`EventBus`）。
+  - `crates/dock-mapper-native-win`：轻量 Win32 + Direct2D/DirectWrite 原生外壳（无焦点顶层任务栏挂件、2×3 自绘 D2D 托盘卡片菜单、原生分层贴图、点击穿透按键 HUD、单实例、全局热键、注册表自启、签名更新器）。
+  - `crates/dock-mapper-gpui`：基于 `gpui-kit 0.13`（`gpui` + `gpui-component`）的 GPU 加速主窗口配置中心、快速粘贴弹窗、历史大图预览与零拷贝截图标注浮层（`QuitMode::Explicit`，关闭窗口即释放 GPU 资源后台常驻）。
+- 截图、OCR、贴图和配置数据默认只在本机处理；不擅自增加云端依赖或遥测。
 
-## 实现约束
+## 实现与性能约束
 
-- 通用 UI 优先复用已安装的 Ant Design 组件（按钮、表单、菜单、弹层、反馈等），禁止重复实现 antd 已覆盖的交互；截图画布、选区、原生窗口拖拽等领域交互保留专用实现。
-- 先沿真实调用链定位问题：界面入口 → 前端状态 → API 薄封装 → Tauri 命令 → Rust 状态/持久化 → 再次读取。
-- 截图浮层保持组合入口职责；新增交互优先放入对应 hook、面板或领域模块，避免继续扩大 `ScreenshotOverlay.tsx` 和 `lib.rs`。
-- 对异步界面显式处理加载、空数据、成功和失败状态。不得使用无反馈的 `.catch(() => undefined)` 隐藏用户可感知错误。
-- 弹层、二级菜单或选择器的可见性不能依赖“已有数据”；首次使用时也必须能打开并看到明确空状态。
-- 持久化功能至少考虑首次为空、首次写入、重复写入/上限、重新打开后读取，以及写入失败。
-- 捕获浮层中的异步结果必须受捕获代次约束，防止旧截图结果写入新会话。
-- Windows 坐标、选区和窗口候选继续以物理像素及捕获代次校验，不能向前端暴露原始 HWND。
+- 所有轻量常驻浮层（任务栏挂件、托盘 2×3 卡片菜单、贴图、按键 HUD）使用原生 Win32 + Direct2D 分层窗口（`WS_EX_LAYERED` + `UpdateLayeredWindow`），绝不引入 WebView2。
+- 托盘卡片菜单必须使用 `WS_EX_NOACTIVATE` + `SW_SHOWNOACTIVATE` + 打开保护窗（≥ 120ms）+ 临时低级鼠标/键盘钩子关闭，禁止依赖 `WM_ACTIVATE(WA_INACTIVE)` 失焦秒关。
+- 任务栏挂件禁止跨进程 `SetParent` 嵌入 `Shell_TrayWnd`；使用无焦点顶层分层窗 + 安全区滞后防抖 + 全屏应用避让 + `TaskbarCreated` 自愈。
+- 网络采样不得因窗口短暂隐藏而重置计数基线；单网卡瞬时异常应降级跳过并刷新，不得令整轮采样离线。
 - OCR 模型相关测试必须标记 `#[ignore]`；不得在常规验证中初始化模型。
-- 修改类型化 IPC 时同步更新绑定或薄封装；原始二进制 IPC 不纳入 JSON 绑定。
-
-## 性能与交互架构准则
-
-所有涉及图像、画布、列表、录屏、剪贴板与高频遥测的功能，默认遵循以下性能准则，避免主线程阻塞与无效重渲染：
-
-- **二进制与结构化数据分离**：禁止把大图用 `toDataURL` / Base64 塞进 JSON 持久化或跨 IPC 传输；原图/缩略图/帧缓冲使用原始二进制文件与二进制 IPC（或自定义协议直出），JSON 仅保留轻量元数据与矢量描述。
-- **离主线程解码与异步编码**：前端解码二进制图片优先使用 `createImageBitmap(blob)`（后台线程解码），导出优先使用异步 `canvas.toBlob` 或将原始字节交由 Rust 后台线程处理，避免同步 `toDataURL` 卡顿主线程。
-- **画布高频交互零 React 重渲染**：拖拽、缩放、旋转、绘制预览等 60–1000Hz 指针事件不得逐帧触发 React `setState`；应通过 `requestAnimationFrame` 合并帧、采用“静态层 + 活动交互层”双层分离绘制，并在局部坐标系缓存矢量/手绘 `Drawable`，仅在手势结束时提交一次状态与历史快照。
-- **Rust 侧并发与流式流水线**：长截图拼接采用降采样/粗精两段匹配；GIF 录屏等耗时编码采用“采集 + 有界缓冲 + 后台并行编码”流水线，避免停止后长时间阻塞；历史缩略图与剪贴板检索优先在 Rust 侧完成压缩缓存与索引（如 SQLite FTS5）。
-- **大列表与高频图表**：百条以上历史/剪贴板列表采用按需懒加载与虚拟化滚动；高频系统监控趋势图优先使用固定容量环形缓冲与 `requestAnimationFrame` 直绘 Canvas。
 
 ## OCR 模型更新与 INT8 量化流程
 
-内置离线 OCR 模型位于 `src-tauri/resources/ocr/`，仓库中保存的是动态 INT8（`QUInt8` + `per_channel=True`）量化产物（约 8 MB，较原始 FP32 缩减 ~73%）。后续升级上游 PaddleOCR / RapidOCR ONNX 模型时，按以下步骤转换并更新记录：
+内置离线 OCR 模型位于 `resources/ocr/`，仓库中保存的是动态 INT8（`QUInt8` + `per_channel=True`）量化产物（约 8 MB）。升级上游 PaddleOCR / RapidOCR ONNX 模型时：
 
-1. 将新下载的上游 FP32 ONNX 模型（如 `PP-OCRv6_small_det.onnx`、`PP-OCRv6_small_rec.onnx`）与对应字典文件放入 `src-tauri/resources/ocr/`（若文件名变更，同步更新 `src-tauri/src/ocr.rs`）。
-2. 先试跑量化与相似度校验（使用 `uv` 隔离环境，不污染全局 Python）：
+1. 将新下载的上游 FP32 ONNX 模型与对应字典文件放入 `resources/ocr/`（若文件名变更，同步更新 `crates/dock-mapper-core/src/ocr.rs`）。
+2. 先试跑量化与相似度校验：
    ```powershell
    uv run --with onnx --with onnxruntime python scripts/quantize-ocr-models.py --dry-run
    ```
-   核对输出体积缩减与 `cosine`（建议 ≥ 0.90）、`mean_abs` 无异常；如模型文件名变化，追加 `--models <det.onnx> <rec.onnx>`。
-3. 校验通过后就地转换（可选 `--backup-dir <目录>` 备份原 FP32 模型）：
-   ```powershell
-   uv run --with onnx --with onnxruntime python scripts/quantize-ocr-models.py
-   ```
-4. 使用 `Get-FileHash -Algorithm SHA256` 更新 `src-tauri/resources/ocr/NOTICE.md` 中的上游来源、量化说明与最终产物 SHA-256。
-5. 需要实测端到端识别质量时，手动在桌面端运行截图 OCR 回归或显式执行 `#[ignore]` OCR 模型测试（常规交付验证仍保持 `--skip model`）。
+3. 校验通过后就地转换，并更新 `resources/ocr/NOTICE.md` 的 SHA-256 哈希。
 
 ## 测试与交付证据
 
-### 验证范围与命令
-
-本节明确允许并要求执行下列轻量行为测试，替代旧的“交付前只跑类型检查和 Rust 测试”约束。保留禁止重型构建和模型初始化的边界。
-
-- 修改代码后，在根目录执行 `pnpm typecheck`，在 `src-tauri` 执行 `cargo test -- --skip model`；前端改动还必须执行下述 Vitest，不能用这两项代替。
-- 修改 React 组件、hook、提示文案、布局、状态或前端 API 后，执行 `pnpm exec vitest run <相关测试文件...>`。先检索修改模块的调用方与关联 `.test.ts` / `.test.tsx`，覆盖受影响的既有测试及新增测试，不能只跑自己新写的测试。
-- 修改共享展示组件、全局状态、公共 hook 或 IPC 薄封装，影响多个入口或无法可靠限定测试范围时，执行 `pnpm test` 完整前端套件。修复 CI 失败或准备提交、PR、发布代码前，也必须执行完整前端套件。
-- 修改 CI、版本或发布脚本时，读取 `.github/workflows/checks.yml` 及相关工作流，执行其中受影响的轻量检查。当定向检查无法覆盖调用方时，扩大行为测试范围。
-- `pnpm test` 是前端行为测试，不是生产构建；不运行 `pnpm build`、模型初始化测试、`pnpm format:check` 或 `cargo fmt --check`。确需格式修复时直接格式化涉及文件。
-- 仅修改文档或注释时，核对内容、链接和 diff，无需运行不受影响的前端或 Rust 测试。真实环境交互验收另按修改行为安排，不引入重型构建或擅自安装测试工具。
-
-### 行为变更与回归测试
-
-1. 修改前明确入口、状态变化、预期结果和失败反馈，并找出现有测试覆盖的位置。对新增或修复行为编写贴近状态转换的测试，测试名称描述用户可观察结果。
-2. 修复测试或 CI 失败时，先用最小命令复现原始失败；修复后重跑同一测试，再执行上述交付检查。收到 CI 报错时，核对工作流实际执行的命令，不能只补一次类型检查。
-3. 修改文案、提示位置或共享组件时，同步检查消费者中的文案、结构、可见性及交互断言。产品行为改变后，应更新测试的预期与测试边界，保留加载、空状态、成功、失败及重试的必要覆盖。
-4. Portal、effect 注册、外部 store 等客户端行为不能靠 `renderToStaticMarkup` 验证。静态渲染不执行 effect；测试应在正确边界检查传递的内容和状态，并用真实状态逻辑测试替换、清理等行为。使用 mock 时注明覆盖边界，不把 mock 通过当作真实 Portal 或原生窗口交互通过。
-5. 测试必须能在目标行为出错时失败。不得通过跳过测试、删除关键断言、放宽匹配或修改正确的业务行为来凑绿；新增依赖前遵循工具安装规则。
-
-### 交付结论
-
-- 分别列出静态检查、自动化行为测试和真实交互验证的执行结果；测试文件范围和命令必须与本次最终代码一致。
-- “已添加测试”“类型检查通过”“Rust 测试通过”均不能表述为“前端行为已验证”。定向测试通过只能证明对应范围；只有实际执行并通过完整前端套件，才可称完整前端测试通过。
-- 本地验证与远端 CI 分开报告；未执行工作流的全部检查或未获得远端结果时，明确写“未验证完整 CI”，不能声称 Quality gate 已通过。
-- 任何检查失败都先处理或如实报告。重跑通过也须说明首轮失败及原因是否查明，不能把重复运行当作缺陷已解决的证据。
-- 未做 Tauri 真实交互时，明确写“未做真实交互验证”，列出仍需确认的场景和最短人工路径，不得声称功能已经端到端通过。
-
-## 完成定义
-
-一次用户可见功能交付必须同时说明：改动入口、关键状态、数据是否持久化、错误如何呈现、执行过的验证，以及仍需人工确认的场景。没有对应证据时使用“已实现但未做真实交互验证”，不要写“已完全解决”。
-
+- 修改代码后在仓库根目录执行：
+  - `cargo check --workspace`
+  - `cargo test --workspace -- --skip model`
+- 不在常规验证中运行 OCR 模型初始化测试。
+- 交付结论需分别报告静态检查、自动化单元测试及 Windows 11 真机交互验收情况；未做真机交互验证时须明确列出待人工确认的最短路径。
