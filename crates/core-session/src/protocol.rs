@@ -1,4 +1,5 @@
 use figcraft_doc::{Document, NodeId};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7,6 +8,119 @@ pub enum CanvasMode {
     QuickCapture,
     /// 轻量 Figma 工作台模式：无限画布、缩放平移、图层编辑
     Studio,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderBackground {
+    /// 遵循文档当前 Page 的背景色（截图美化 soft/dark 与 Studio 工作台默认）
+    #[default]
+    PageDefault,
+    /// 强制透明背景（供 alpha 合成对照或透明贴图预览）
+    Transparent,
+    /// 强制指定 sRGB RGBA8 实色背景
+    SolidRgba8([u8; 4]),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportKind {
+    Png,
+    Webp,
+    Svg,
+    Pdf,
+}
+
+impl ExportKind {
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportKind::Png => "png",
+            ExportKind::Webp => "webp",
+            ExportKind::Svg => "svg",
+            ExportKind::Pdf => "pdf",
+        }
+    }
+
+    pub fn figcraft_format(self) -> &'static str {
+        match self {
+            ExportKind::Png => "png",
+            ExportKind::Webp => "webp",
+            ExportKind::Svg => "svg",
+            ExportKind::Pdf => "pdf",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageSummary {
+    pub id: u64,
+    pub name: String,
+    pub active: bool,
+    pub background_hex: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayerItem {
+    pub id: u64,
+    pub name: String,
+    pub kind: String,
+    pub depth: usize,
+    pub visible: bool,
+    pub locked: bool,
+    pub selected: bool,
+    pub has_children: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextInspectorSnapshot {
+    pub characters: String,
+    pub font_family: String,
+    pub font_style: String,
+    pub font_size: f64,
+    pub text_align: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct InspectorSnapshot {
+    pub node_id: u64,
+    pub name: String,
+    pub kind: String,
+    pub visible: bool,
+    pub locked: bool,
+    pub opacity: f32,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub rotation: f64,
+    pub fill_hex: Option<String>,
+    pub stroke_hex: Option<String>,
+    pub stroke_weight: f64,
+    pub corner_radius: f64,
+    pub has_shadow: bool,
+    pub shadow_radius: f64,
+    pub shadow_offset_y: f64,
+    pub has_layer_blur: bool,
+    pub layer_blur_radius: f64,
+    pub has_background_blur: bool,
+    pub background_blur_radius: f64,
+    pub text: Option<TextInspectorSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentOverview {
+    pub title: String,
+    pub file_path: Option<PathBuf>,
+    pub dirty: bool,
+    pub active_tool: String,
+    pub page_id: u64,
+    pub page_background_hex: String,
+    pub pages: Vec<PageSummary>,
+    pub layers: Vec<LayerItem>,
+    pub selection: Vec<u64>,
+    pub inspector: Option<InspectorSnapshot>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub primary_frame_id: Option<u64>,
+    pub content_bounds: Option<RectF>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -125,4 +239,5 @@ pub trait SessionPort: Send + Sync {
     ) -> Result<bool, String>;
     fn current_render_input(&self) -> Result<(u64, Arc<Document>, NodeId), String>;
     fn overlay_snapshot(&self) -> Result<OverlaySnapshot, String>;
+    fn document_overview(&self) -> Result<DocumentOverview, String>;
 }

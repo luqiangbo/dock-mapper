@@ -151,3 +151,109 @@ fn p3_export_converts_to_srgb() {
     }
     assert_ne!(converted.get_pixel(5, 5).0, [128, 64, 128, 255]);
 }
+
+#[test]
+fn overview_inspector_figcraft_svg_and_exports_work() {
+    let dir = std::env::temp_dir().join(format!(
+        "dockmapper-core-session-m4a-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let s = CoreSession::new_named("M4aTest").unwrap();
+    s.run_command(
+        "shape.rectangle",
+        r##"{"name":"Card","x":20,"y":30,"width":160,"height":90,"props":{"fill":"#3B82F6","stroke":"#1E3A8A","strokeWeight":2,"cornerRadius":12}}"##,
+    )
+    .unwrap();
+    s.run_command(
+        "capture.addBlur",
+        r#"{"x":40,"y":50,"width":60,"height":30,"radius":14}"#,
+    )
+    .unwrap();
+
+    let overview = s.document_overview().unwrap();
+    assert_eq!(overview.title, "M4aTest");
+    assert_eq!(overview.pages.len(), 1);
+    assert_eq!(overview.layers.len(), 2);
+    let insp = overview.inspector.expect("last created node is selected");
+    assert_eq!(insp.name, "BlurMask");
+    assert!(insp.has_background_blur);
+    assert!((insp.background_blur_radius - 14.0).abs() < 1e-3);
+
+    // Select the first rectangle and check its inspector snapshot
+    let card_id = overview
+        .layers
+        .iter()
+        .find(|l| l.name == "Card")
+        .unwrap()
+        .id;
+    s.run_command("select.set", &json!({"ids": [card_id]}).to_string())
+        .unwrap();
+    let card_insp = s.document_overview().unwrap().inspector.unwrap();
+    assert_eq!(card_insp.fill_hex.as_deref(), Some("#3B82F6"));
+    assert_eq!(card_insp.stroke_hex.as_deref(), Some("#1E3A8A"));
+    assert!((card_insp.corner_radius - 12.0).abs() < 1e-3);
+
+    // Save and reopen .figcraft
+    let fig_path = dir.join("design.figcraft");
+    let saved = s.save_figcraft(Some(&fig_path)).unwrap();
+    assert!(saved.is_file());
+    let reopened = CoreSession::open_file(&saved).unwrap();
+    assert_eq!(reopened.document_overview().unwrap().layers.len(), 2);
+
+    // Import an editable .svg
+    let svg_path = dir.join("badge.svg");
+    std::fs::write(
+        &svg_path,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect x="4" y="4" width="56" height="56" rx="8" fill="#10B981"/></svg>"##,
+    )
+    .unwrap();
+    reopened.import_svg(&svg_path).unwrap();
+    assert!(reopened.document_overview().unwrap().layers.len() >= 3);
+
+    // Export PNG, WebP, SVG, PDF
+    for kind in [
+        core_session::ExportKind::Png,
+        core_session::ExportKind::Webp,
+        core_session::ExportKind::Svg,
+        core_session::ExportKind::Pdf,
+    ] {
+        let out = dir.join(format!("out.{}", kind.extension()));
+        reopened.export_file(kind, &out, 1.0).unwrap();
+        assert!(std::fs::metadata(&out).unwrap().len() > 0);
+    }
+
+    // Beautify + crop RGBA keeps page background (#E8EDF5)
+    let cap = CoreSession::new();
+    let frame = cap
+        .inject_screenshot(
+            &image::RgbaImage::from_pixel(40, 40, image::Rgba([10, 20, 30, 255])),
+            1.0,
+            [20.0, 20.0],
+        )
+        .unwrap();
+    cap.run_command(
+        "capture.beautify",
+        &json!({"frame": frame, "preset": "soft"}).to_string(),
+    )
+    .unwrap();
+    let cropped = cap
+        .export_crop_rgba(
+            core_session::RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 80.0,
+                h: 80.0,
+            },
+            1.0,
+        )
+        .unwrap();
+    // Top-left corner (2, 2) is outside the screenshot frame -> must show #E8EDF5 page background, NOT transparent!
+    let px = cropped.get_pixel(2, 2).0;
+    assert_eq!(px[3], 255);
+    assert!(px[0] > 220 && px[1] > 230 && px[2] > 235);
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}

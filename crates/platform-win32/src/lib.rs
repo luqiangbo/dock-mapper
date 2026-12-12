@@ -17,3 +17,4 @@ pub fn spawn(future: impl std::future::Future<Output = ()> + Send + 'static) {
 pub mod clipboard;
 pub use input::key_mapping::{ScancodeMapState, ScancodeMapStatus};
 pub mod tray;
+pub mod window_style;

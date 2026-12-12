@@ -121,10 +121,15 @@ fn render(
         width: vp.viewport_px[0],
         height: vp.viewport_px[1],
     };
+    let background = match job.background {
+        RenderBackground::PageDefault => None,
+        RenderBackground::Transparent => Some(core_session::DocumentColor::TRANSPARENT),
+        RenderBackground::SolidRgba8([r, g, b, a]) => {
+            Some(core_session::DocumentColor::from_rgba8(r, g, b, a))
+        }
+    };
     let opts = figcraft_render::Options {
-        // None 实际会回退到 Page 背景（与上游字段注释不同）。
-        // 显式透明才能由 GPUI 背景做黑/白合成和预乘对照。
-        background: Some(core_session::DocumentColor::TRANSPARENT),
+        background,
         lod: job.quality == RenderQuality::InteractiveLod,
         ..Default::default()
     };
@@ -202,6 +207,7 @@ mod tests {
             },
             quality: RenderQuality::Full,
             alpha: AlphaMode::Straight,
+            background: RenderBackground::Transparent,
         };
         let mut invalid = job.clone();
         invalid.viewport.zoom = f32::NAN;
@@ -262,5 +268,51 @@ mod tests {
                 })
                 .is_err()
         );
+    }
+
+    #[test]
+    fn page_default_background_preserves_beautify_page_color() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let worker = RenderWorkerHandle::spawn(move || {
+            // 通知合并；接收端释放后不再需要通知。
+            let _ = tx.try_send(());
+        })
+        .unwrap();
+        let session = core_session::CoreSession::new();
+        let frame_id = session
+            .inject_screenshot(
+                &image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 30, 40, 255])),
+                1.0,
+                [40.0, 40.0],
+            )
+            .unwrap();
+        session
+            .run_command(
+                "capture.beautify",
+                &format!(r#"{{"frame":{},"preset":"soft"}}"#, frame_id.0),
+            )
+            .unwrap();
+        let input = session.current_render_input().unwrap();
+        worker
+            .submit(RenderJob {
+                generation: 1,
+                input,
+                viewport: ViewportState {
+                    origin_world: [0.0, 0.0],
+                    zoom: 1.0,
+                    viewport_px: [32, 32],
+                    scale_factor: 1.0,
+                },
+                quality: RenderQuality::Full,
+                alpha: AlphaMode::Straight,
+                background: RenderBackground::PageDefault,
+            })
+            .unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let rendered = worker.take_ready_frame().unwrap().unwrap().unwrap();
+        let bytes = rendered.image.as_bytes(0).unwrap();
+        // (0, 0) is outside the screenshot frame -> rendered with #E8EDF5 (BGRA: F5, ED, E8, FF)
+        assert_eq!(bytes[3], 255);
+        assert!(bytes[0] > 235 && bytes[1] > 230 && bytes[2] > 220);
     }
 }

@@ -6,5 +6,11 @@ publish.workspace = true
 
 [dependencies]
 gpui-kit.workspace = true
-
-# M0 仅验证 UI 栈；业务模块依赖在对应阶段接入。
+serde_json.workspace = true
+tracing.workspace = true
+image.workspace = true
+storage = { path = "../storage" }
+core-session = { path = "../core-session" }
+canvas-bridge = { path = "../canvas-bridge" }
+recorder = { path = "../recorder" }
+platform-win32 = { path = "../platform-win32" }

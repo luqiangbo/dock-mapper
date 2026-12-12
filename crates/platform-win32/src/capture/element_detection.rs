@@ -221,3 +221,127 @@ pub async fn query_capture_elements(
         }
     })
 }
+
+/// 面向极速截图 RawCapture 的零拷贝 UIA 元素探测（无需 BMP 缓冲）。
+#[derive(Clone)]
+pub struct ElementDetectMeta {
+    pub generation: u64,
+    pub physical_origin_x: i32,
+    pub physical_origin_y: i32,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub scale_factor: f64,
+    pub window_candidates: Vec<window_candidates::WindowCandidate>,
+}
+
+impl ElementDetectMeta {
+    pub fn from_raw(raw: &capture::RawScreenCapture) -> Self {
+        Self {
+            generation: raw.generation,
+            physical_origin_x: raw.screen.physical_origin_x,
+            physical_origin_y: raw.screen.physical_origin_y,
+            image_width: raw.frame.width,
+            image_height: raw.frame.height,
+            scale_factor: raw.scale_factor,
+            window_candidates: raw.window_candidates.clone(),
+        }
+    }
+
+    /// 同步快速命中顶层窗口候选框（用于 0ms 首帧悬停高亮）。
+    pub fn hit_window_candidate(&self, x: f64, y: f64) -> Option<&window_candidates::WindowCandidate> {
+        self.window_candidates
+            .iter()
+            .filter(|c| x >= c.x && y >= c.y && x < c.x + c.width && y < c.y + c.height)
+            .min_by_key(|c| c.z_index)
+    }
+}
+
+pub async fn query_elements_meta(
+    meta: &ElementDetectMeta,
+    x: f64,
+    y: f64,
+) -> Result<Vec<window_candidates::WindowCandidate>, String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("元素查询坐标无效".into());
+    }
+    let Some(candidate) = meta.hit_window_candidate(x, y).cloned() else {
+        return Ok(Vec::new());
+    };
+    let fallback = candidate.clone();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let query = ElementQuery {
+        generation: meta.generation,
+        x,
+        y,
+        physical_origin_x: meta.physical_origin_x,
+        physical_origin_y: meta.physical_origin_y,
+        image_width: meta.image_width,
+        image_height: meta.image_height,
+        scale_factor: meta.scale_factor,
+        candidate,
+        reply: reply_tx,
+    };
+    match worker_sender().try_send(query) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => return Ok(vec![fallback]),
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            return Err("UI 元素探测线程不可用，请重新启动应用".into());
+        }
+    }
+    let result = tokio::time::timeout(std::time::Duration::from_millis(200), reply_rx).await;
+    Ok(match result {
+        Ok(Ok(Ok(items))) => items,
+        Ok(Ok(Err(error))) => {
+            tracing::warn!(%error, "UIA 查询失败，回退到窗口吸附框");
+            vec![fallback]
+        }
+        Ok(Err(error)) => return Err(format!("UI 元素探测任务中断：{error}")),
+        Err(error) => {
+            tracing::debug!(%error, "UIA 查询超时，回退到窗口吸附框");
+            vec![fallback]
+        }
+    })
+}
+
+/// 供后台线程直接调用的同步 UIA 元素探测（复用同一 UIA 工作线程，无需调用方持有 tokio 运行时）。
+pub fn query_elements_meta_blocking(
+    meta: &ElementDetectMeta,
+    x: f64,
+    y: f64,
+) -> Result<Vec<window_candidates::WindowCandidate>, String> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err("元素查询坐标无效".into());
+    }
+    let Some(candidate) = meta.hit_window_candidate(x, y).cloned() else {
+        return Ok(Vec::new());
+    };
+    let fallback = candidate.clone();
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    let query = ElementQuery {
+        generation: meta.generation,
+        x,
+        y,
+        physical_origin_x: meta.physical_origin_x,
+        physical_origin_y: meta.physical_origin_y,
+        image_width: meta.image_width,
+        image_height: meta.image_height,
+        scale_factor: meta.scale_factor,
+        candidate,
+        reply: reply_tx,
+    };
+    match worker_sender().try_send(query) {
+        Ok(()) => {}
+        Err(mpsc::TrySendError::Full(_)) => return Ok(vec![fallback]),
+        Err(mpsc::TrySendError::Disconnected(_)) => {
+            return Err("UI 元素探测线程不可用，请重新启动应用".into());
+        }
+    }
+    match reply_rx.blocking_recv() {
+        Ok(Ok(items)) => Ok(items),
+        Ok(Err(error)) => {
+            tracing::warn!(%error, "UIA 查询失败，回退到窗口吸附框");
+            Ok(vec![fallback])
+        }
+        Err(error) => Err(format!("UI 元素探测任务中断：{error}")),
+    }
+}

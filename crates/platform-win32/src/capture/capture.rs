@@ -236,6 +236,129 @@ pub fn capture_active_screen(
     })
 }
 
+/// 零 BMP 编解码的原始 BGRA8 截屏结果（直接交给 `canvas_bridge::session_from_bgra` 与 UIA 元素探测）。
+pub struct RawScreenCapture {
+    pub frame: dxgi_capture::BgraFrame,
+    pub screen: ActiveScreen,
+    pub scale_factor: f64,
+    pub window_candidates: Vec<window_candidates::WindowCandidate>,
+    pub generation: u64,
+    pub backend: &'static str,
+}
+
+fn capture_gdi_bgra(rect: &ActiveScreen) -> Result<dxgi_capture::BgraFrame, String> {
+    unsafe {
+        let desktop = GetDC(None);
+        if desktop.0.is_null() {
+            return Err("GetDC failed".into());
+        }
+        let memory = CreateCompatibleDC(Some(desktop));
+        if memory.0.is_null() {
+            let _previous_state = ReleaseDC(None, desktop);
+            return Err("CreateCompatibleDC failed".into());
+        }
+        let mut pixels: *mut c_void = std::ptr::null_mut();
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: rect.physical_width as i32,
+                biHeight: -(rect.physical_height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut pixels, None, 0)
+            .map_err(|error| error.to_string())?;
+        if bitmap.0.is_null() || pixels.is_null() {
+            if !(DeleteDC(memory)).as_bool() {
+                tracing::warn!("DeleteDC failed");
+            }
+            let _previous_state = ReleaseDC(None, desktop);
+            return Err("CreateDIBSection failed".into());
+        }
+        let old = SelectObject(memory, HGDIOBJ(bitmap.0));
+        let result = BitBlt(
+            memory,
+            0,
+            0,
+            rect.physical_width as i32,
+            rect.physical_height as i32,
+            Some(desktop),
+            rect.physical_origin_x,
+            rect.physical_origin_y,
+            SRCCOPY | CAPTUREBLT,
+        )
+        .map_err(|error| error.to_string())
+        .and_then(|_| {
+            let length = rect.physical_width as usize * rect.physical_height as usize * 4;
+            let bytes = slice::from_raw_parts(pixels.cast::<u8>(), length);
+            if is_blank_bgra(rect.physical_width, rect.physical_height, bytes) {
+                return Err("Screen capture returned a blank image".into());
+            }
+            let mut out = bytes.to_vec();
+            for px in out.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            Ok(dxgi_capture::BgraFrame {
+                width: rect.physical_width,
+                height: rect.physical_height,
+                bytes: out,
+            })
+        });
+        let _previous_state = SelectObject(memory, old);
+        if !(DeleteObject(HGDIOBJ(bitmap.0))).as_bool() {
+            tracing::warn!("DeleteObject failed");
+        }
+        if !(DeleteDC(memory)).as_bool() {
+            tracing::warn!("DeleteDC failed");
+        }
+        let _previous_state = ReleaseDC(None, desktop);
+        result
+    }
+}
+
+pub fn capture_active_screen_bgra(
+    manager: &mut dxgi_capture::CaptureManager,
+    generation: u64,
+) -> Result<RawScreenCapture, String> {
+    let screen = active_screen()?;
+    let rect = dxgi_capture::MonitorRect {
+        x: screen.physical_origin_x,
+        y: screen.physical_origin_y,
+        width: screen.physical_width,
+        height: screen.physical_height,
+    };
+    let dxgi = manager.capture(rect, 35, None).map(|mut frame| {
+        for px in frame.bytes.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        frame
+    });
+    let (frame, backend) = capture_with_gdi_fallback(dxgi, |error| {
+        tracing::warn!(target: "dock_mapper::capture", %error, "falling back to native GDI BGRA capture");
+        capture_gdi_bgra(&screen)
+    })?;
+    let scale_factor = frame.width as f64 / screen.bounds.width.max(1.0);
+    let window_candidates = window_candidates::candidates_for_monitor(
+        screen.physical_origin_x,
+        screen.physical_origin_y,
+        frame.width,
+        frame.height,
+        scale_factor,
+    );
+    Ok(RawScreenCapture {
+        frame,
+        screen,
+        scale_factor,
+        window_candidates,
+        generation,
+        backend,
+    })
+}
+
 #[cfg(test)]
 mod monitor_identity_tests {
     use super::*;

@@ -493,3 +493,47 @@ paint_image 比计划骨架增加 image_bounds 参数，返回 anyhow::Result<()
 - `Encoder::finalize(self, timestamp_ms: i32) -> Result<WebPData, Error>` 要求至少已写入 1 帧且 `timestamp_ms >= previous_timestamp`；最后一帧持续时长为 `finalize_ts - last_frame_ts`。
 - 源码核对发现 `EncodingConfig::apply_to` 仅向 `libwebp` 写入 `lossless`、`quality` 与 `LossyEncodingConfig` 字段，未透传 `EncodingConfig.method` 字段（仍按规范设为 `method: 3`）。
 - `Decoder::new(buffer: &[u8])` 可在测试中逐帧解码校验帧数、尺寸与时间戳。
+
+## M4a GPUI Kit 0.13.0、窗口样式与 FigCraft 工作台 API 核对（2026-12-13）
+
+核对锁定版本：`gpui-kit =0.13.0`（`gpui-component 0.13.0` / `gpui-base 0.13.0` / `gpui-pre 0.3.16` / `gpui-pre-windows 0.3.16` / `gpui-kit-assets 0.13.0`）与 FigCraft `49f67ae`。
+
+### `gpui-kit 0.13.0` 应用与窗口 API
+- **资源与初始化**：`gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| { gpui_kit::init(cx); ... })`（未注入 `Assets` 时组件图标会空白）。
+- **窗口创建**：`gpui_kit::open_window(options: WindowOptions, cx: &mut App, build) -> Task<Result<(AnyWindowHandle, Entity<V>)>>` 自动包裹 `gpui_base::Root`，调用方必须保存或 `.detach_and_log_err(cx)`。
+- **窗口类型与 Win32 句柄**：
+  - `WindowKind::PopUp` 在 `gpui-pre-windows-0.3.16/src/window.rs:501` 中自动应用 `WS_EX_TOOLWINDOW | WS_EX_TOPMOST` 并隐藏 DWM 边框。
+  - `gpui::Window` 实现 `raw_window_handle::HasWindowHandle`（`gpui-pre-0.3.16/src/window.rs:8547`），`window.window_handle()` 返回 `RawWindowHandle::Win32(handle)`，可精确提取 `HWND` 用于补设 `WS_EX_TOOLWINDOW`、`HWND_TOPMOST`、全屏无边框几何与 `WDA_EXCLUDEFROMCAPTURE`。
+  - 系统原生文件对话框：`App::prompt_for_paths(&self, options: PathPromptOptions) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>>` 与 `App::prompt_for_new_path(&self, directory: &Path, suggested_name: Option<&str>) -> oneshot::Receiver<Result<Option<PathBuf>>>`（`gpui-pre-0.3.16/src/app.rs:2293-2308`）。
+  - 窗口控制：`Window::activate_window(&self)`、`Window::remove_window(&mut self)`、`Window::set_window_title(&mut self, &str)`、`Window::bounds(&self) -> Bounds<Pixels>`。
+
+### `gpui-component 0.13.0` 真实控件签名
+- **按钮 (`component::button::{Button, ButtonVariants}`)**:
+  - `Button::new(id: impl Into<ElementId>)`、`.label(impl Into<SharedString>)`、`.icon(impl Into<ButtonIcon>)`、`.tooltip(impl Into<SharedString>)`、`.primary()` / `.secondary()` / `.ghost()` / `.danger()` / `.outline()` / `.compact()` / `.toggled(bool)` / `.with_size(Size)` / `.on_click(|ev, window, cx| ...)`。
+- **输入框与数值框 (`component::input::{Input, InputState, InputEvent, NumberInput, NumberInputEvent}`)**:
+  - `InputState` 是 `gpui_base::input::InputBaseState<InputMode>` 的类型别名。
+  - 构造：`cx.new(|cx| InputState::new(window, cx).placeholder("...").default_value("..."))`；读取 `state.read(cx).value() -> SharedString`；更新 `state.update(cx, |s, cx| s.set_value(val, window, cx))`。
+  - 事件：`InputEvent::{Change, PressEnter { secondary, shift }, Focus, Blur}`。
+  - 渲染：`Input::new(&state).with_size(Size::Small)`、`NumberInput::new(&state).with_size(Size::Small)`。
+- **颜色选择器 (`component::color_picker::{ColorPicker, ColorPickerState, ColorPickerEvent}`)**:
+  - `ColorPickerState::new(window, cx).default_value(hsla)`、`.value() -> Option<Hsla>`、`.set_value(hsla, window, cx)`；渲染 `ColorPicker::new(&state).with_size(Size::Small)`。
+- **标签栏 (`component::tab::{TabBar, Tab, TabVariant}`)**:
+  - `TabBar::new(id).underline().selected_index(idx).on_click(|idx: &usize, window, cx| ...).children(...)`；`Tab::new().label(...)` / `.prefix(...)` / `.suffix(...)`。
+- **下拉菜单与弹出层 (`component::menu::{DropdownMenu, PopupMenu, PopupMenuItem}`, `component::popover::Popover`, `component::select::{Select, SelectState}`)**:
+  - `Button` 实现 `DropdownMenu`，可用 `btn.dropdown_menu(|menu: PopupMenu, window, cx| menu.item(PopupMenuItem::new("...").on_click(...)))`。
+  - `Popover::new(id).trigger(el).content(|popover_state, window, cx| ...)`。
+  - `SelectState::new(items, selected_index, window, cx)` 与 `Select::new(&state)`。
+- **主题与布局辅助**：`ActiveTheme::theme(&self)`（`cx.theme().background / secondary / border / foreground / muted_foreground / accent`）、`h_flex()` / `v_flex()`、`Sizable::with_size(Size::XSmall | Size::Small | Size::Medium)`、`Separator::horizontal() / vertical()`。
+
+### `figcraft-engine` 工作台命令与 `canvas-bridge` 背景修正
+- **文件与导入导出命令**（`crates/engine/src/cmd/file.rs`）：
+  - `file.open { path }`：支持 `.figcraft`、`.svg`、`.png`、`.jpg` 等。
+  - `file.save { path?, overwrite? }` / `file.saveAs { path }`（无扩展名自动补 `.figcraft`）。
+  - `file.import { path, x?, y?, center? }`：SVG 转为可编辑 Frame，图片转为图片图层。
+  - `file.export { ids?, format: "png"|"webp"|"svg"|"pdf", scale?, path }` 与 `file.exportSvg`、`file.exportFramesPdf`。
+- **工具、选区、页面与属性命令**：
+  - 工具切换：`tool.move`、`tool.hand`、`tool.frame`、`tool.rectangle`、`tool.ellipse`、`tool.line`、`tool.arrow`、`tool.text`、`tool.pencil`。
+  - 选区与编辑：`select.set { ids }`、`select.none`、`edit.undo`、`edit.redo`、`edit.delete`。
+  - 页面：`page.add { name? }`、`page.select { id | index }`、`page.setBackground { color }`。
+  - 节点属性 `node.set { id?, props: { name, visible, locked, opacity, x, y, width, height, rotation, fill, stroke, strokeWeight, cornerRadius, effects, characters, fontFamily, fontSize, fontWeight, textAlign } }`；其中模糊效果 tag 为 `"layerBlur"` / `"backgroundBlur"`（`{ "type": "layerBlur", "radius": r }`），阴影为 `"dropShadow"`（`{ "type": "dropShadow", "color": ..., "offset": [x, y], "radius": r }`）。
+- **`canvas-bridge` 背景渲染修正**：新增 `RenderBackground::{PageDefault, Transparent, Solid(DocumentColor)}`；正式工作台与截图美化模式默认 `PageDefault`（向 `figcraft_render::Options.background` 传 `None`，使文档 `Page.background` 生效，不再覆盖美化背景为透明）；M2 POC 示例显式启用 `Transparent` 与调试状态栏。

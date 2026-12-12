@@ -13,4 +13,9 @@ core-session = { path = "../../crates/core-session" }
 canvas-bridge = { path = "../../crates/canvas-bridge" }
 app-ui = { path = "../../crates/app-ui" }
 gpui-kit.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
+async-channel.workspace = true
+image.workspace = true
+tokio.workspace = true
+raw-window-handle = "0.6.2"

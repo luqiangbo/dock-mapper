@@ -16,6 +16,7 @@ pub struct RenderJob {
     pub viewport: ViewportState,
     pub quality: RenderQuality,
     pub alpha: AlphaMode,
+    pub background: RenderBackground,
 }
 
 #[derive(Clone)]
@@ -33,4 +34,17 @@ pub enum FrameSource {
         size_px: [u32; 2],
     },
     EngineFrame(RenderedFrame),
+}
+
+#[derive(Clone, Debug)]
+pub enum CanvasViewEvent {
+    /// 文档、选区或引擎状态可能已更新（供 Studio 图层树与右侧检查器刷新只读快照）
+    DocumentChanged,
+    /// 画布缩放或视口变化
+    ViewportChanged { zoom: f32 },
+    /// 当画布未将指针事件交给 FigCraft 引擎时（例如极速截图拉框阶段），转发给宿主壳层处理
+    Pointer {
+        event: CanvasPointerEvent,
+        viewport: ViewportState,
+    },
 }

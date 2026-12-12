@@ -85,6 +85,8 @@ fn main() -> Result<(), String> {
                 move |window, cx| {
                     let canvas = cx.new(|cx| {
                         FigCanvasView::new(CanvasMode::Studio, session, None, window, cx)
+                            .with_background(RenderBackground::Transparent)
+                            .with_debug_bar(true)
                     });
                     cx.new(|_| Poc { canvas })
                 },
