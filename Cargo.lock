@@ -1001,6 +1001,8 @@ dependencies = [
  "image",
  "platform-win32",
  "smallvec",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1389,7 +1391,10 @@ dependencies = [
  "figcraft-doc",
  "figcraft-engine",
  "figcraft-format",
+ "figcraft-render",
+ "image 0.25.10",
  "ocr-translate",
+ "serde",
  "serde_json",
  "storage",
  "thiserror 2.0.21",

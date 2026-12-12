@@ -10,5 +10,7 @@ figcraft-render.workspace = true
 image.workspace = true
 smallvec.workspace = true
 async-channel.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 core-session = { path = "../core-session" }
 platform-win32 = { path = "../platform-win32" }

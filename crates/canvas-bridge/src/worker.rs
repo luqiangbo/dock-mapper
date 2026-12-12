@@ -1,0 +1,266 @@
+use crate::{
+    pixel::{bgra_to_render_image, rgba_to_bgra},
+    protocol::*,
+};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+
+#[derive(Default)]
+struct State {
+    pending: Option<RenderJob>,
+    ready: Option<Result<RenderedFrame, String>>,
+    requested: u64,
+    shutdown: bool,
+}
+struct Slot {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+pub struct RenderWorkerHandle {
+    slot: Arc<Slot>,
+    join: Option<JoinHandle<()>>,
+}
+impl RenderWorkerHandle {
+    pub fn spawn(on_ready: impl Fn() + Send + 'static) -> Result<Self, String> {
+        let slot = Arc::new(Slot {
+            state: Mutex::new(State::default()),
+            wake: Condvar::new(),
+        });
+        let bg = slot.clone();
+        let join = thread::Builder::new()
+            .name("figcraft-render".into())
+            .spawn(move || {
+                let mut retained = figcraft_render::Retained::default();
+                loop {
+                    let job = {
+                        let mut s = match bg.state.lock() {
+                            Ok(s) => s,
+                            Err(e) => {
+                                tracing::warn!("render slot poisoned: {e}");
+                                return;
+                            }
+                        };
+                        while s.pending.is_none() && !s.shutdown {
+                            s = match bg.wake.wait(s) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    tracing::warn!("render wait poisoned: {e}");
+                                    return;
+                                }
+                            };
+                        }
+                        if s.shutdown {
+                            return;
+                        }
+                        match s.pending.take() {
+                            Some(j) => j,
+                            None => continue,
+                        }
+                    };
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        render(&mut retained, &job)
+                    }))
+                    .unwrap_or_else(|_| Err("渲染线程发生异常，请重新打开窗口".into()));
+                    let mut s = match bg.state.lock() {
+                        Ok(s) => s,
+                        Err(e) => {
+                            tracing::warn!("render result poisoned: {e}");
+                            return;
+                        }
+                    };
+                    // 已完成帧仍可按真实 View 重投影；若要求等于最新请求，
+                    // 输入比 CPU 渲染快时会一直饥饿，拖节点只剩覆盖框在动。
+                    if !s.shutdown {
+                        if let Err(e) = &result {
+                            tracing::warn!("render failed: {e}");
+                        }
+                        s.ready = Some(result);
+                        drop(s);
+                        on_ready();
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            slot,
+            join: Some(join),
+        })
+    }
+    pub fn submit(&self, job: RenderJob) -> Result<(), String> {
+        job.viewport.validate()?;
+        let mut s = self.slot.state.lock().map_err(|_| "渲染队列锁损坏")?;
+        if s.shutdown {
+            return Err("渲染线程已关闭".into());
+        }
+        if job.generation <= s.requested {
+            return Err("渲染代际必须递增".into());
+        }
+        s.requested = job.generation;
+        s.pending = Some(job);
+        self.slot.wake.notify_one();
+        Ok(())
+    }
+    pub fn take_ready_frame(&self) -> Result<Option<Result<RenderedFrame, String>>, String> {
+        Ok(self
+            .slot
+            .state
+            .lock()
+            .map_err(|_| "渲染结果锁损坏")?
+            .ready
+            .take())
+    }
+}
+fn render(
+    retained: &mut figcraft_render::Retained,
+    job: &RenderJob,
+) -> Result<RenderedFrame, String> {
+    let vp = job.viewport;
+    let view = figcraft_render::View {
+        origin: (vp.origin_world[0] as f64, vp.origin_world[1] as f64),
+        scale: vp.zoom as f64 * vp.scale_factor as f64,
+        width: vp.viewport_px[0],
+        height: vp.viewport_px[1],
+    };
+    let opts = figcraft_render::Options {
+        // None 实际会回退到 Page 背景（与上游字段注释不同）。
+        // 显式透明才能由 GPUI 背景做黑/白合成和预乘对照。
+        background: Some(core_session::DocumentColor::TRANSPARENT),
+        lod: job.quality == RenderQuality::InteractiveLod,
+        ..Default::default()
+    };
+    let (_, doc, page) = &job.input;
+    let (actual, pix, _) = retained
+        .render(doc, *page, &view, &opts)
+        .ok_or("FigCraft 无法分配画布帧")?;
+    // render 返回借用；保留 Retained 缓存，独立副本负责色彩转换与通道交换。
+    let mut pix = pix.clone();
+    figcraft_render::to_srgb(&mut pix, doc.color_profile);
+    let mut bytes = match job.alpha {
+        AlphaMode::Premultiplied => pix.data().to_vec(),
+        AlphaMode::Straight => figcraft_render::to_rgba8(&pix),
+    };
+    rgba_to_bgra(&mut bytes);
+    Ok(RenderedFrame {
+        generation: job.generation,
+        actual_view: actual,
+        image: bgra_to_render_image(pix.width(), pix.height(), bytes)?,
+    })
+}
+impl Drop for RenderWorkerHandle {
+    fn drop(&mut self) {
+        match self.slot.state.lock() {
+            Ok(mut s) => {
+                s.shutdown = true;
+                s.pending = None;
+                s.ready = None;
+                self.slot.wake.notify_one();
+            }
+            Err(e) => {
+                tracing::warn!("shutdown poisoned render worker: {e}");
+                self.slot.state.clear_poison();
+                let mut s = e.into_inner();
+                s.shutdown = true;
+                self.slot.wake.notify_one();
+            }
+        }
+        // 不在 UI 线程 join 正在执行的 CPU 帧；线程只持有 Slot，退出后自动释放 Retained。
+        self.join.take();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core_session::SessionPort;
+    #[test]
+    fn latest_job_wins_and_worker_survives_invalid_submission() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let worker = RenderWorkerHandle::spawn(move || {
+            // 通知合并；接收端释放后不再需要通知。
+            match tx.try_send(()) {
+                Ok(())
+                | Err(std::sync::mpsc::TrySendError::Full(()))
+                | Err(std::sync::mpsc::TrySendError::Disconnected(())) => {}
+            }
+            // 测试控制下一帧何时开始；退出测试时通道断开即放行。
+            if gate_rx.recv().is_err() {
+                return;
+            }
+        })
+        .unwrap();
+        let session = core_session::CoreSession::new();
+        let input = session.current_render_input().unwrap();
+        let job = RenderJob {
+            generation: 1,
+            input,
+            viewport: ViewportState {
+                origin_world: [0.125, 0.25],
+                zoom: 1.0,
+                viewport_px: [96, 64],
+                scale_factor: 1.5,
+            },
+            quality: RenderQuality::Full,
+            alpha: AlphaMode::Straight,
+        };
+        let mut invalid = job.clone();
+        invalid.viewport.zoom = f32::NAN;
+        assert!(worker.submit(invalid).is_err());
+        worker.submit(job.clone()).unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        // worker 暂停在首帧完成通知：模拟输入持续快于渲染。
+        for generation in 2..=25 {
+            worker
+                .submit(RenderJob {
+                    generation,
+                    ..job.clone()
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            worker
+                .take_ready_frame()
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .generation,
+            1,
+            "新请求不能抹去已完成帧，否则持续输入使画面饥饿"
+        );
+        assert_eq!(
+            worker
+                .slot
+                .state
+                .lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .unwrap()
+                .generation,
+            25
+        );
+        gate_tx.send(()).unwrap();
+        rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+        let frame = worker.take_ready_frame().unwrap().unwrap().unwrap();
+        assert_eq!(frame.generation, 25);
+        assert_eq!(frame.actual_view.scale, 1.5);
+        assert!(
+            frame
+                .image
+                .as_bytes(0)
+                .unwrap()
+                .chunks_exact(4)
+                .all(|p| p[3] == 0)
+        );
+        assert!((frame.actual_view.origin.0 * 1.5).fract().abs() < 1e-8);
+        gate_tx.send(()).unwrap();
+        assert!(
+            worker
+                .submit(RenderJob {
+                    generation: 24,
+                    ..job
+                })
+                .is_err()
+        );
+    }
+}

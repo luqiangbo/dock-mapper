@@ -444,3 +444,18 @@ paint_image 比计划骨架增加 image_bounds 参数，返回 anyhow::Result<()
 实测进程模块：onnxruntime.dll 未作为独立 DLL 加载；DirectML.dll 实际来自 C:\Windows\SYSTEM32\DirectML.dll；onnxruntime_providers_shared.dll 未加载。当前 ort-sys 默认下载/链接配置下测试可以运行，但这不能证明独立 DLL 打包或脱离开发机部署成功，也不代表启用了 DirectML GPU 推理。
 
 按前文 Cargo 1.100.1 兼容方式提前创建了 target/debug/build/examples 和 target/debug/build/deps，未修改注册表、PATH 或系统 DLL。最终门禁与清理记录见 M1_REPORT.md。
+
+## M2 新增源码核对（2026-12-13）
+
+- **更正上文背景语义**：锁定版 `render/src/lib.rs::render_one`（第 334 行）使用 `opts.background.or_else(Page.background)`；因此 `None` 实际回退页面底色，并非透明。桥接层传 `Some(core_session::DocumentColor::TRANSPARENT)`，让 GPUI 黑/白背景真正参与 alpha 合成。`DocumentColor` 来自 `figcraft_doc::color::Color` 再导出，无需新增或升级 figcraft-color。
+- `Session::grouped<T>(&mut self, label: &str, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T>` 位于 `engine/src/session/undo.rs:349`。组内命令不单独推历史；失败回滚，成功合为一次撤销。截图注入、美化和翻译组均使用此入口。
+- `engine::cmd::create::add_readable_image(&mut Document, Vec<u8>) -> Result<(String,u32,u32),String>` 验证解码并登记内容散列。截图用 `frame.create` 后把 `Paint::image(hash, ImageScaleMode::Fill)` 写入同一事务内的 Frame，不维护 UI 镜像文档。
+- `Node::new(id, NodeKind::Group, name, width, height)`、`Document::{alloc_id,insert,world_bounds}` 用于 TranslationLayer；其子节点仍经 `Session::execute("node.create", &Value)` 建立。文本 `width` 固定、`textAutoResize:"height"` 自动换行；`page.setBackground` 参数为 `{color}`，不是计划外假设的 `page.set`。
+- `EffectKind` 的 JSON tag 是 `"dropShadow"`；阴影位置是 `offset:[x,y]`，模糊为 `radius`。字段定义见 `doc/src/props.rs::{Shadow,EffectKind,Effect}`。
+- GPUI `Window::focus(&FocusHandle,&mut App)` 需要两个参数。`ScrollEvent` / `InteractiveElement::on_scroll` 是锁定版入口，旧 `ScrollWheelEvent` / `on_scroll_wheel` 已废弃。
+- `gpui_kit::open_window(options,cx,build)` 返回 `Task<Result<(AnyWindowHandle,Entity<V>)>>`，必须保存/await 或 `TaskExt::detach_and_log_err(cx)`，否则异步开窗被取消。源码 `gpui-kit-0.13.0/src/lib.rs:190`。
+- `RenderImage::new` 直接接收 `SmallVec<[image::Frame;1]>`；桥接层从借用 Pixmap 克隆副本，先 `to_srgb`，按模式用 `data()` 或 `to_rgba8()`，再 R/B 交换。`RenderedFrame.actual_view` 保存 `Retained::render` 返回的真实 View；重投影宽高为 `actual.width / actual.scale * current.zoom`，位移使用实际 origin。
+- 原计划将 SessionPort 放在 canvas-bridge 会与 core-session 的依赖方向冲突；共享协议实际定义于 core-session，并由 canvas-bridge 再导出。失败返回 `Result`，防止文档锁、命令或指针错误被当成“无变化”。后台渲染仍完全隔离在 canvas-bridge。
+- Latest-Wins 指尚未开始的任务单槽覆盖。已完成帧可以早于最新请求，按其真实 View 重投影；结果槽只保留最新已完成帧，UI 拒绝倒序/重复/未来代际。POC 连续输入实测表明，若强制完成代际等于最新请求，会在输入快于 CPU 渲染时饥饿。不能在每次 submit 时清掉已完成结果。
+
+本阶段验证与 POC 验收边界见 [M2_REPORT.md](M2_REPORT.md)。

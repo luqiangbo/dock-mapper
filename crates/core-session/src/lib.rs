@@ -1,9 +1,7 @@
-//! core-session 的 M0 crate 骨架；业务实现在后续里程碑接入。
-
-use figcraft_doc as _;
-use figcraft_engine as _;
-use figcraft_format as _;
-use ocr_translate as _;
-use serde_json as _;
-use storage as _;
-use thiserror as _;
+//! FigCraft 文档与历史的唯一所有者；UI 仅消费快照并派发命令。
+pub mod capture_doc;
+pub mod protocol;
+pub mod session;
+pub use figcraft_doc::color::Color as DocumentColor;
+pub use protocol::*;
+pub use session::CoreSession;
