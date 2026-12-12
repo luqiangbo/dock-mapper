@@ -11,8 +11,6 @@ members = [
     "crates/app-ui",
     "vendor/paddleocr_rs_onnx",
 ]
-# 旧 Tauri 工程保留至 M1 迁移结束。
-exclude = ["src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

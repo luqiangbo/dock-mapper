@@ -233,7 +233,11 @@ pub fn preprocess_region(
     } else {
         resized_w.max(4)
     };
-    let input_w = rec_width.unwrap_or(resized_w.max(4));
+    // Dynamic PP-OCR models still downsample width in convolutional stages.
+    // Keep the standard 320px minimum and align the padded canvas to 32px;
+    // an exact crop width can otherwise truncate the final recognition steps.
+    // Fixed-shape models retain their declared input width.
+    let input_w = rec_width.unwrap_or(resized_w.max(320).div_ceil(32) * 32);
 
     let resized = image::imageops::resize(
         &rectified, resized_w, rec_height,

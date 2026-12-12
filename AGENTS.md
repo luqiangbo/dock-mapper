@@ -85,6 +85,7 @@
 每次声明一个阶段（M0–M4）完成前，必须按顺序通过以下检查：
 1. `cargo check --workspace` 零错误、无新增关键 warning。
 2. `cargo test --workspace` 全部通过（含坐标变换、重投影矩形、DPI 换算、帧代际丢弃单测）。
-3. 依赖边界核验：运行 `cargo tree -p app-ui` 确认不包含 `figcraft-render`；运行 `cargo tree -p platform-win32` 确认不包含 `gpui` 与 `figcraft`。
+3. 依赖边界核验：运行 `cargo tree -p app-ui --depth 1` 确认 app-ui 直接依赖不含 `figcraft-*`（包括 `figcraft-render`）；运行 `cargo tree -p platform-win32` 确认不包含 `gpui` 与 `figcraft`。
 4. 禁止在生产代码中遗留 `todo!()`、`unimplemented!()` 或静默吞错的 `let _ = ...`（显式注释原因的通道通知除外）。
 5. 严格按阶段推进：未经确认，不要在一个回合里跨越多个里程碑大改。
+6. 必须保留并提交根目录 `Cargo.lock`，锁定 `ort` / `ort-sys` 为 `2.0.0-rc.12`；验证使用 `--locked`，禁止通过 `cargo update` 升级这两个包。

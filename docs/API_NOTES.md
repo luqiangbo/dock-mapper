@@ -421,3 +421,26 @@ paint_image 比计划骨架增加 image_bounds 参数，返回 anyhow::Result<()
 - 自研生产代码无 todo!()、unimplemented!() 或静默 let _ =；内部直接依赖符合红线。
 
 未做交互验证：M0 不创建窗口，不实现业务。仅运行最小入口也不会显示界面；真实截图、模型推理、坐标变换、半透明阴影、显存释放与录屏留各自后续里程碑验收，不能以本次检查替代。
+
+
+## M1 实际接口与运行时核对（2026-12-13）
+
+- M1 仅迁移底层能力，没有实现 M2 Session/画布、M3 录屏或 M4 工作台。`apps/dock-mapper` 仅增加管理员助手参数分派，普通启动仍无界面。
+- `platform_win32::events::EventBus::{subscribe,send,report}` 使用容量 256 的 tokio broadcast。无订阅者时允许丢弃通知，接收方必须处理 `RecvError::Lagged`；后台关键错误发 `AppEvent::ServiceError` 并记录日志。
+- `ClipboardCaptured.item_id` 使用 `String`，与保留的 SQLite `clipboard_items.id TEXT` 和 `ClipboardItem.id: String` 一致，修正计划骨架中的 i64。监听器通过注入的 `ClipboardSink` 保存后再发捕获事件，不直接依赖 storage；启动失败返回 Result。
+- `PinContext` 接受 `Arc<dyn PinRepository>`。仓储接口承接持久化、分组和导出，避免 platform-win32 反向依赖 storage。`image_path` 契约要求返回已存在的 PNG（可由 `storage::pin_archive::PinArchive::export_image` 导出）。贴图 OCR/保存交给 AppEvent 消费方处理，消费方通过 `native_pin::show_toast` 回传完成或失败状态。
+- 原生右键菜单的“在工作台编辑”先保存贴图，再发 `PinEvent::OpenInStudio { pin_id, image_path }`；保存/导出失败显示贴图 toast 并报告服务错误。关闭与后台保存共用互斥门禁，失败时保留窗口供重试。
+- `capture::dxgi_capture::CaptureManager::device(&mut self, MonitorRect) -> Result<ID3D11Device,String>` 返回同一适配器的设备。`with_desktop_texture<R>(&mut self, MonitorRect, u32, impl FnOnce(&ID3D11Device,&ID3D11DeviceContext,&ID3D11Texture2D)->Result<R,String>) -> Result<R,String>` 在 Acquire/Release 生命周期内借出桌面纹理，无 staging/Map/CPU 回读。回调必须在返回前提交 GPU copy，不得把桌面纹理留到 ReleaseFrame 后使用；RAII 处理回调错误与 unwind。M3 编码器仍未实现。
+- `storage::settings::LocalStorage::open(root)` 把历史、剪贴板、分组、贴图归档、运行日志接到同一个 `Database` / SQLite 连接。原文件日志的有界读取与脱敏函数保留为文件日志适配接口。资源/data 路径基于 current_exe，不再读取 Tauri 路径。
+- `ocr_translate::OcrService::new() -> Result<OcrService,String>` 懒加载模型；`recognize(Vec<u8>)` / `recognize_image(DynamicImage)` 异步返回文本及物理像素框。`resolve_resource_dir()` 先找 exe_dir/resources/ocr，仅 debug 构建允许 CARGO_MANIFEST_DIR/../../resources/ocr 回退。
+- 翻译配置 payload 用 `storage::config::AppConfig<TranslationConfig>` 保存，storage 不依赖 OCR 或 Win32。原 Baidu/DeepL/OpenAI、术语表、分块对齐、已验证凭据门禁、失败写盘不发布新状态等逻辑保留。
+
+### M1 OCR 实测及 vendor 修补
+
+显式运行 `cargo test -p ocr-translate --test model_inference --locked -- --ignored --nocapture`，读取仓库本地 PNG 和 PP-OCRv6_small 检测/识别模型与字典，CPU 推理。未修改模型/字典，未升级 ort/ort-sys，二者仍为 2.0.0-rc.12。
+
+第一次真实推理暴露动态识别宽度未补齐导致尾部字符丢失：年份只返回 202。`vendor/paddleocr_rs_onnx/src/rec.rs` 现在保留静态 shape 原宽度，动态 shape 使用至少 320px、32px 对齐的零填充画布；年份恢复为 2026，中文行恢复为“本地文字识别测试”。英文行实际输出 DockMapperOC，仍不是全字符准确识别，不把集成测试通过视为 OCR 准确率验收。此外修正 `recognize_text` 的错误路径，先归还 Session 到池再传播推理错误，避免连续失败耗尽 Session 池。
+
+实测进程模块：onnxruntime.dll 未作为独立 DLL 加载；DirectML.dll 实际来自 C:\Windows\SYSTEM32\DirectML.dll；onnxruntime_providers_shared.dll 未加载。当前 ort-sys 默认下载/链接配置下测试可以运行，但这不能证明独立 DLL 打包或脱离开发机部署成功，也不代表启用了 DirectML GPU 推理。
+
+按前文 Cargo 1.100.1 兼容方式提前创建了 target/debug/build/examples 和 target/debug/build/deps，未修改注册表、PATH 或系统 DLL。最终门禁与清理记录见 M1_REPORT.md。

@@ -6,7 +6,7 @@
   uv run --with onnx --with onnxruntime python scripts/quantize-ocr-models.py
 
 常用参数：
-  --input-dir  <目录>   原始 FP32 ONNX 模型目录（默认 src-tauri/resources/ocr）
+  --input-dir  <目录>   原始 FP32 ONNX 模型目录（默认 resources/ocr）
   --output-dir <目录>   输出目录（默认就地覆盖 input-dir，写入前先校验推理与相似度）
   --backup-dir <目录>   可选，量化前将原始模型备份到该目录
   --models <文件名...>  指定要量化的模型（默认 PP-OCRv6_small_det.onnx PP-OCRv6_small_rec.onnx）
@@ -151,7 +151,7 @@ def main() -> int:
     parser.add_argument(
         "--input-dir",
         type=Path,
-        default=Path("src-tauri/resources/ocr"),
+        default=Path("resources/ocr"),
         help="原始 FP32 模型目录",
     )
     parser.add_argument(

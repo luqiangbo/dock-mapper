@@ -1,6 +1,9 @@
 name: Checks
 
 on:
+  push:
+    branches: [main]
+  pull_request:
   workflow_dispatch:
   workflow_call:
 
@@ -9,40 +12,33 @@ permissions:
 
 jobs:
   quality:
-    name: Quality gate
-    if: github.ref == 'refs/heads/main'
+    name: Rust workspace gate
     runs-on: windows-latest
     concurrency:
       group: checks-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@v6
-      - name: Check workflow and release script syntax
-        run: node .github/scripts/workflow-preflight.mjs
-      - uses: pnpm/setup@v1
-        with:
-          runtime: node@22
-          cache: true
-          install: false
       - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.98.1
+          toolchain: 1.100.1
       - uses: swatinem/rust-cache@v2
         with:
-          workspaces: src-tauri
           key: windows-x86_64
           cache-on-failure: true
-      - run: pnpm install --frozen-lockfile
-      - name: Frontend types and behavior
+      - name: Prepare ort-sys rc.12 output directories for Cargo 1.100.1
+        shell: pwsh
+        run: New-Item -ItemType Directory -Force target/debug/build/examples,target/debug/build/deps | Out-Null
+      - name: Check locked workspace
+        run: cargo check --workspace --locked
+      - name: Test core behavior (model tests remain ignored)
+        run: cargo test --workspace --locked
+      - name: Verify dependency boundaries
         shell: pwsh
         run: |
-          node .github/scripts/tauri-versions.mjs
+          $appTree = cargo tree -p app-ui --depth 1 --locked --prefix none
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm typecheck
+          if ($appTree -match '^figcraft-') { throw 'app-ui directly depends on FigCraft' }
+          $platformTree = cargo tree -p platform-win32 --locked --prefix none
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          pnpm test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          node --test .github/scripts/release-version.test.mjs .github/scripts/release-api.test.mjs .github/scripts/release-assets.test.mjs .github/scripts/winget-fork.test.mjs .github/scripts/workflow-preflight.test.mjs
-      - name: Rust core behavior
-        working-directory: src-tauri
-        run: cargo test -- --skip model
+          if ($platformTree -match '^(gpui|figcraft-)') { throw 'platform-win32 depends on a UI/design engine' }

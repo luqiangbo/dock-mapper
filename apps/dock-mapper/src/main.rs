@@ -10,4 +10,8 @@ use recorder as _;
 use storage as _;
 use tracing_subscriber as _;
 
-fn main() {}
+fn main() {
+    if let Some(code) = platform_win32::input::admin::helper_exit_code_from_args(std::env::args()) {
+        std::process::exit(code);
+    }
+}

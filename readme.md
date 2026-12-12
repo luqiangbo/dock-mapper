@@ -1,84 +1,24 @@
 # DockMapper
 
-面向 Windows 11 的桌面效率工具：把系统信息、按键操作和截图标注放在一个轻量应用里。
+Windows 个人桌面工具的纯 Rust 重构工作区。当前完成 M0、M1：底层模块已去 Tauri 化；普通启动暂时不显示窗口，工作台和完整界面装配留 M2–M4。
 
-> 仅支持 Windows 11 x64。
+| 模块 | 内容 |
+| --- | --- |
+| platform-win32 | DXGI/GDI 抓屏、元素探测、原生贴图、热键、剪贴板监听、Quick Paste 原生操作、按键映射、遥测、托盘 |
+| storage | 共享 SQLite、截图历史与缩略图、剪贴板历史、贴图归档与分组、配置、日志 |
+| ocr-translate | 内置 PP-OCRv6_small 本地 OCR/坐标块、二维码、多源与 AI 分块翻译、术语表 |
+| core-session / canvas-bridge / recorder / app-ui | 后续里程碑的依赖骨架，尚未实现相应功能 |
 
-## 界面预览
-
-| 浅色主题                                     | 深色主题                                    |
-| -------------------------------------------- | ------------------------------------------- |
-| ![DockMapper 浅色主题](docs/theme-light.png) | ![DockMapper 深色主题](docs/theme-dark.png) |
-
-## 能做什么
-
-### 看见系统状态
-
-- 在 Windows 11 任务栏显示上传、下载、CPU、内存，以及按需开启的 **GPU 使用率与显存占用（默认上下组合）**。
-- 在仪表盘查看实时概览、最近 5 分钟的网络与资源趋势，以及保存在本机的滚动运行日志。
-- 查看最近 1 小时和 24 小时的本机采样趋势；任务栏继续显示自动汇总的网速。
-- 自由选择指标顺序、两两上下组合、图标/显示样式、采样间隔与网速单位。
-- 保存并切换任务栏挂件布局预设；空间不足时在设置页查看哪些指标已收起。
-
-### 剪贴板历史（独立模块）
-
-- 自动监听 Windows 剪贴板变化，支持**文本、图片、代码片段、OCR 识别结果与收藏**五大分类。
-- 基于嵌入式 SQLite + FTS5 全文检索，提供**瀑布流（默认）与表格**双视图切换、一键复制回剪贴板、收藏防清理、图片缩略图与保留策略配置。
-
-### 更顺手地使用键盘
-
-- 通过按键映射调整常用按键；应用映射后重新登录或重启 Windows 即可生效。
-- 用透明的「按键文本」悬浮窗展示最近输入；可筛选按键类别、调整字号、缩放和透明度。
-
-### 更快地完成截图与贴图
-
-- 支持窗口识别、自由框选、**选区实时尺寸标尺（`px` / `dip`）**、**延时 3 秒截图**、高 DPI 与多显示器截图。
-- 截图标注是一块有限白板：支持选择、矩形、椭圆、菱形、多点线、三类流程箭头（含随机化手绘曲线）、画笔、高亮、马赛克、文字、编号和对象橡皮擦。
-- 支持多选、框选、单层分组、八向缩放、旋转、图层调整、会话内复制粘贴、元素吸附和箭头端点绑定；形状可双击添加随容器变换的文字。
-- RoughJS 样式可分别设置实线/虚线/点线、无/纯色/排线/交叉排线填充、三档粗糙度、描边与填充色、线宽和透明度；各工具样式保存在本机。
-- 支持离线 OCR、**OCR 后自动翻译开关（默认关闭）**、**OCR 一键转 Markdown**、二维码识别、取色、复制、保存与本地截图历史。
-- 支持**多张截图同时贴图**、滚轮调节透明度、锁定/鼠标穿透，以及**贴图分组管理**（右键归组、整组显示/隐藏/关闭）。
-- 历史支持日期分组与 Ant Design 中文日期范围筛选，原图可用左右方向键切换。
-- 支持浅色/深色模式与多套完整配色方案（GitHub、VS Code、Catppuccin、Tokyo Night、Nord、One Dark、Gruvbox、Rosé Pine），同步切换背景、卡片、边框、图表与强调色。
-
-## 常用快捷键
-
-| 快捷键              | 操作                               |
-| ------------------- | ---------------------------------- |
-| `Ctrl+1`            | 打开冻结截图并框选                 |
-| `Ctrl+2`            | 将最近一次已确认的选区截图贴到屏幕 |
-| `Ctrl+3`            | 打开主窗口中的截图历史             |
-| `Ctrl+Alt+P`        | 隐藏或显示最近创建的贴图           |
-| `Ctrl+Shift+1`      | 快速 OCR：框选后立即识别并复制文本 |
-| `Ctrl+Z` / `Ctrl+Y` | 撤销 / 重做标注                    |
-| `Ctrl+A`            | 全选当前截图中的对象               |
-| `Ctrl+C/V` / `Ctrl+D` | 复制粘贴 / 快速复制所选对象      |
-| `Ctrl+G` / `Ctrl+Shift+G` | 分组 / 取消分组              |
-| `Ctrl+]` / `Ctrl+[` | 上移 / 下移一层（加 `Shift` 置顶 / 置底） |
-| `Delete` / `Backspace` | 删除所选对象                    |
-| `R`                 | 重复上一次选区                     |
-| `Enter`             | 完成截图并复制                     |
-| `Esc`               | 结束编辑或手势 → 清除选择 → 返回选择工具 → 取消截图 |
-| `Delete`            | 删除当前选中的文字或编号           |
-| `C`                 | 取色时复制不带 `#` 的 HEX 值       |
-
-## 本地优先
-
-截图、OCR、二维码识别、剪贴板历史、贴图分组、图片编解码与配置均在本机完成（嵌入式 SQLite WAL + 本地文件存储，无云端依赖或遥测）。按键文本只展示过滤后的键名，不拦截输入、不记录原始扫描码，也不会上传数据。
-
-## 开始开发
-
-需要 Windows 11 x64、Node.js、pnpm、Rust stable/Cargo 和 WebView2 Runtime。
+保留并提交 Cargo.lock；ort 与 ort-sys 固定为 2.0.0-rc.12。使用 Windows MSVC / Rust 1.100.1。
 
 ```powershell
-pnpm install
-pnpm tauri dev
+New-Item -ItemType Directory -Force target/debug/build/examples,target/debug/build/deps | Out-Null
+cargo check --workspace --locked
+cargo test --workspace --locked
+# 显式运行真实模型推理；日常测试保持 ignored
+cargo test -p ocr-translate --test model_inference --locked -- --ignored --nocapture
 ```
 
-## 文档
+开发期从 resources/ocr 读取模型；部署时资源位置为 exe_dir/resources/ocr，数据根目录为 exe_dir/data。独立部署运行时依赖打包尚未验证。仓库不再包含 Tauri、React、WebView 前端或旧自动发布脚本。
 
-- [技术概览](docs/technical-overview.md)：架构、实现边界、技术栈、验证与发布。
-- [桌面冒烟测试清单](docs/desktop-smoke-test.md)
-- [仪表盘与本机运行日志验收](docs/runtime-log-dashboard-acceptance.md)
-- [历史浏览与更新反馈历史记录](docs/daily-workflow-acceptance.md)
-- [发布与 Winget 指南](docs/winget-publish-guide.md)
+架构约束见 [AGENTS.md](AGENTS.md)，执行手册见 [REFACTOR_PLAN.md](docs/REFACTOR_PLAN.md)，实际 API 与 DLL 核对见 [API_NOTES.md](docs/API_NOTES.md)，M1 实测结果见 [M1_REPORT.md](docs/M1_REPORT.md)。
