@@ -14,6 +14,7 @@ pub use migration::{
 };
 pub use storage::load_for_build;
 pub use storage::{load, load_for_mutation, save, save_reset};
+pub use storage::write_atomic_file;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -217,6 +218,7 @@ pub struct CaptureExperience {
     pub shadow: u32,
     pub ruler: bool,
     pub auto_translate_after_ocr: bool,
+    pub auto_ocr_after_selection: bool,
 }
 
 impl Default for CaptureExperience {
@@ -247,6 +249,7 @@ impl Default for CaptureExperience {
             shadow: 0,
             ruler: false,
             auto_translate_after_ocr: false,
+            auto_ocr_after_selection: true,
         }
     }
 }
@@ -271,6 +274,12 @@ mod capture_experience_tests {
             serde_json::from_str(r#"{"experience":{"grid":false}}"#).unwrap();
         assert!(existing.experience.hide_main_window);
         assert!(!existing.experience.grid);
+        let value = serde_json::to_value(&existing).unwrap();
+        assert_eq!(value["experience"]["auto_ocr_after_selection"], true);
+        let disabled: ScreenshotConfig = serde_json::from_str(r#"{"experience":{"auto_ocr_after_selection":false,"grid":false}}"#).unwrap();
+        let restored: ScreenshotConfig = serde_json::from_str(&serde_json::to_string(&disabled).unwrap()).unwrap();
+        assert!(!restored.experience.auto_ocr_after_selection);
+        assert!(!restored.experience.grid);
     }
     #[test]
     fn capture_window_visibility_choice_survives_saving_and_reopening() {

@@ -1,0 +1,12 @@
+[
+  {
+    "path": "crates/render/src/draw.rs",
+    "function": "ts_path",
+    "source_sha256": "d1d7e79d5045ed4e08dbd392d6ba5c4732c3a66a732678fc610187712631e452"
+  },
+  {
+    "path": "crates/render/src/lib.rs",
+    "function": "to_rgba8",
+    "source_sha256": "7b9d0c3218d490e3bba838e6046a81730e3f6212440d11a5b72b2137caf4f5ca"
+  }
+]

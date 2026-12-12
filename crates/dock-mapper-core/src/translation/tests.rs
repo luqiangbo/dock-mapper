@@ -132,11 +132,13 @@ fn incompatible_old_translation_format_surfaces_warning_and_supports_one_click_r
     crate::config::normalize_loaded_config(&mut legacy_encrypted);
     assert_eq!(legacy_encrypted.translation_config.source, Language::Ko);
     assert!(legacy_encrypted.translation_config.deepl_key.is_none());
-    assert!(legacy_encrypted
-        .translation_config
-        .format_warning
-        .as_deref()
-        .is_some_and(|msg| msg.contains("旧版加密凭据")));
+    assert!(
+        legacy_encrypted
+            .translation_config
+            .format_warning
+            .as_deref()
+            .is_some_and(|msg| msg.contains("旧版加密凭据"))
+    );
 
     let mut legacy_ollama: crate::config::AppConfig = serde_json::from_value(
         json!({"translation_config":{"provider":"openai","openaiBaseUrl":"http://localhost:11434/v1","openaiModel":"qwen2.5:7b"}}),
@@ -144,11 +146,13 @@ fn incompatible_old_translation_format_surfaces_warning_and_supports_one_click_r
     .unwrap();
     crate::config::normalize_loaded_config(&mut legacy_ollama);
     assert!(legacy_ollama.translation_config.openai_base_url.is_empty());
-    assert!(legacy_ollama
-        .translation_config
-        .format_warning
-        .as_deref()
-        .is_some_and(|msg| msg.contains("接口地址")));
+    assert!(
+        legacy_ollama
+            .translation_config
+            .format_warning
+            .as_deref()
+            .is_some_and(|msg| msg.contains("接口地址"))
+    );
 
     // One-click reset clears legacy warnings and restores clean defaults atomically.
     let root = directory();
@@ -275,12 +279,14 @@ fn batched_results_match_source_lines_and_reject_partial_or_reordered_translatio
         .unwrap(),
         vec!["你好", "世界"]
     );
-    assert!(super::blocks::parse_batch(
-        Provider::Baidu,
-        &json!({"trans_result":[{"src":"world","dst":"世界"},{"src":"Hello","dst":"你好"}]}),
-        &texts
-    )
-    .is_err());
+    assert!(
+        super::blocks::parse_batch(
+            Provider::Baidu,
+            &json!({"trans_result":[{"src":"world","dst":"世界"},{"src":"Hello","dst":"你好"}]}),
+            &texts
+        )
+        .is_err()
+    );
     assert!(
         super::blocks::parse_batch(Provider::Baidu, &json!({"trans_result":[]}), &texts).is_err()
     );
@@ -322,21 +328,19 @@ fn baidu_sanitizes_control_breaks_normalizes_spaces_and_merges_single_block_segm
         .unwrap(),
         vec!["第一句。第二句。"]
     );
-    assert!(super::blocks::parse_batch(
-        Provider::Baidu,
-        &json!({"trans_result":[]}),
-        &["Hello".into()]
-    )
-    .is_err());
+    assert!(
+        super::blocks::parse_batch(
+            Provider::Baidu,
+            &json!({"trans_result":[]}),
+            &["Hello".into()]
+        )
+        .is_err()
+    );
 }
 
 #[tokio::test]
 async fn baidu_alignment_mismatch_splits_batch_automatically_while_fatal_errors_stop_immediately() {
-    let batch = vec![
-        (0, "Alpha".into()),
-        (1, "Beta".into()),
-        (2, "Gamma".into()),
-    ];
+    let batch = vec![(0, "Alpha".into()), (1, "Beta".into()), (2, "Gamma".into())];
     let mut attempts = 0usize;
     let resolved = super::blocks::resolve_baidu_batches(&batch, |texts| {
         attempts += 1;
@@ -566,3 +570,23 @@ async fn openai_parser_restores_ocr_source_strips_think_tags_and_splits_on_misma
     );
 }
 
+#[test]
+fn frozen_translation_keeps_credentials_provider_languages_and_discloses_text_only() {
+    let mut config = TranslationConfig::default();
+    config.provider = Provider::Openai;
+    config.source = Language::En;
+    config.target = Language::Zh;
+    config.openai_key = Some("snapshot-only-private-key".into());
+    let frozen = TranslationSnapshot {
+        config: config.clone(),
+    };
+    config.provider = Provider::Baidu;
+    config.target = Language::En;
+    config.openai_key = Some("changed".into());
+    assert_eq!(frozen.provider(), Provider::Openai);
+    assert_eq!(frozen.source(), Language::En);
+    assert_eq!(frozen.target(), Language::Zh);
+    assert_ne!(frozen.config.openai_key, config.openai_key);
+    assert!(frozen.disclosure().contains("不发送图片"));
+    assert!(!frozen.disclosure().contains("private-key"));
+}

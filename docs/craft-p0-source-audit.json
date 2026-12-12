@@ -1,0 +1,1004 @@
+{
+  "schema_version": 1,
+  "kind": "source_evidence_not_runtime_reuse",
+  "files": [
+    {
+      "repository": "figcraft",
+      "revision": "49f67aea67f2126983fb59cdf5a4783621e7ba9e",
+      "path": "Cargo.toml",
+      "url": "https://raw.githubusercontent.com/storytold/figcraft/49f67aea67f2126983fb59cdf5a4783621e7ba9e/Cargo.toml",
+      "sha256": "39af08afd60a477ba7207ba0704f4ce09eb6adf7b79a5a4178dbc115ff90b590",
+      "bytes": 17719,
+      "dependencies": [],
+      "features": {},
+      "workspace_git_dependencies": {
+        "craft-xml": {
+          "version": "0.1.0",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-svg": {
+          "version": "0.1.0",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a",
+          "default-features": false,
+          "features": [
+            "tree"
+          ]
+        },
+        "craft-vectordrawable": {
+          "version": "0.1.0",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-pdf": {
+          "version": "0.1.0",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-docpath": {
+          "version": "0.1.0",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-window": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-control": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a",
+          "features": [
+            "agents"
+          ]
+        },
+        "craft-automation": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-update": {
+          "git": "https://github.com/storytold/craft-libs",
+          "version": "=0.1.0",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a",
+          "features": [
+            "ui"
+          ]
+        },
+        "craft-font-store": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-font-catalog": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-tablet": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a",
+          "features": [
+            "egui",
+            "wayland"
+          ]
+        },
+        "craft-ui": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-host": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-keymap": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-theme": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-i18n": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-menu": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-settings": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-atomic": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-nightly": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-penpot": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-sketch": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-zip": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-fig": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-figcraft-format": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-figma-rest": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-jpeg": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-image-codecs": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a",
+          "default-features": false,
+          "features": [
+            "webp"
+          ]
+        },
+        "craft-heif": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-raw": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-develop": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-color-transform": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-crop-geom": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-gif": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a",
+          "features": [
+            "frames"
+          ]
+        },
+        "craft-media": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a",
+          "default-features": false,
+          "features": [
+            "isobmff",
+            "matroska"
+          ]
+        },
+        "craft-video": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a",
+          "features": [
+            "h264-decode",
+            "av1-decode"
+          ]
+        },
+        "craft-audio": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        },
+        "craft-color": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "6086036ba1adcaca4dc460da2810a870b02a837a"
+        }
+      }
+    },
+    {
+      "repository": "figcraft",
+      "revision": "49f67aea67f2126983fb59cdf5a4783621e7ba9e",
+      "path": "crates/engine/Cargo.toml",
+      "url": "https://raw.githubusercontent.com/storytold/figcraft/49f67aea67f2126983fb59cdf5a4783621e7ba9e/crates/engine/Cargo.toml",
+      "sha256": "4b2248492cc3d5f5e6ceb780c069e992fa1b30b2e10c1989744132f2fa6353fd",
+      "bytes": 2668,
+      "dependencies": [
+        "base64",
+        "chrono",
+        "craft-control",
+        "craft-docpath",
+        "deunicode",
+        "figcraft-collab",
+        "figcraft-color",
+        "figcraft-doc",
+        "figcraft-format",
+        "figcraft-geom",
+        "figcraft-layout",
+        "figcraft-pathops",
+        "figcraft-pdf",
+        "figcraft-plugin",
+        "figcraft-render",
+        "figcraft-svg",
+        "figcraft-text",
+        "figcraft-vectordrawable",
+        "log",
+        "regex",
+        "same-file",
+        "serde",
+        "serde_json",
+        "thiserror",
+        "web-time"
+      ],
+      "features": {},
+      "workspace_git_dependencies": {}
+    },
+    {
+      "repository": "figcraft",
+      "revision": "49f67aea67f2126983fb59cdf5a4783621e7ba9e",
+      "path": "crates/doc/Cargo.toml",
+      "url": "https://raw.githubusercontent.com/storytold/figcraft/49f67aea67f2126983fb59cdf5a4783621e7ba9e/crates/doc/Cargo.toml",
+      "sha256": "8a425b0901e56129874626df758e56e05b9d4bc5c47c9a02352fe56a6159ab4b",
+      "bytes": 924,
+      "dependencies": [
+        "figcraft-color",
+        "figcraft-geom",
+        "imbl",
+        "serde",
+        "serde_json",
+        "thiserror",
+        "unicode-segmentation"
+      ],
+      "features": {
+        "test-support": []
+      },
+      "workspace_git_dependencies": {}
+    },
+    {
+      "repository": "figcraft",
+      "revision": "49f67aea67f2126983fb59cdf5a4783621e7ba9e",
+      "path": "crates/text/Cargo.toml",
+      "url": "https://raw.githubusercontent.com/storytold/figcraft/49f67aea67f2126983fb59cdf5a4783621e7ba9e/crates/text/Cargo.toml",
+      "sha256": "05c439b2e6dbe2c5f9322889e8cf1ce354268b5afb1c7d7b5921b618208359cb",
+      "bytes": 2034,
+      "dependencies": [
+        "figcraft-doc",
+        "figcraft-geom",
+        "harfrust",
+        "icu_segmenter",
+        "log",
+        "png",
+        "skrifa",
+        "unicode-bidi",
+        "unicode-segmentation"
+      ],
+      "features": {},
+      "workspace_git_dependencies": {}
+    },
+    {
+      "repository": "figcraft",
+      "revision": "49f67aea67f2126983fb59cdf5a4783621e7ba9e",
+      "path": "crates/render/Cargo.toml",
+      "url": "https://raw.githubusercontent.com/storytold/figcraft/49f67aea67f2126983fb59cdf5a4783621e7ba9e/crates/render/Cargo.toml",
+      "sha256": "11e2f113f69eba6fe49c0dc6aa57f18c42bbcfb462e3089a3eddf770c4579af7",
+      "bytes": 1353,
+      "dependencies": [
+        "craft-gif",
+        "craft-image-codecs",
+        "crc32fast",
+        "figcraft-color",
+        "figcraft-doc",
+        "figcraft-format",
+        "figcraft-geom",
+        "figcraft-pathops",
+        "figcraft-text",
+        "image",
+        "log",
+        "moxcms",
+        "png",
+        "tiny-skia"
+      ],
+      "features": {},
+      "workspace_git_dependencies": {}
+    },
+    {
+      "repository": "figcraft",
+      "revision": "49f67aea67f2126983fb59cdf5a4783621e7ba9e",
+      "path": "crates/engine/src/session/undo.rs",
+      "url": "https://raw.githubusercontent.com/storytold/figcraft/49f67aea67f2126983fb59cdf5a4783621e7ba9e/crates/engine/src/session/undo.rs",
+      "sha256": "127d939c2cb5ae5bd70cec6362f951bef9b4d54e3c959128aff28b10931b3137",
+      "bytes": 24600
+    },
+    {
+      "repository": "vectorcraft",
+      "revision": "3f4b8713c7837bac301ddff3ea7f26b9b114778c",
+      "path": "Cargo.toml",
+      "url": "https://raw.githubusercontent.com/storytold/vectorcraft/3f4b8713c7837bac301ddff3ea7f26b9b114778c/Cargo.toml",
+      "sha256": "e9a1e454e97f506dc5cdf3eb62ed6e0a9ac92cf6f01c6217b62172332f9befb8",
+      "bytes": 16770,
+      "dependencies": [],
+      "features": {},
+      "workspace_git_dependencies": {
+        "craft-cms": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-pdf": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da",
+          "default-features": false,
+          "features": [
+            "interpret",
+            "write"
+          ]
+        },
+        "craft-docpath": {
+          "version": "0.1.0",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-proof": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-font-store": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-font-catalog": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-vectorcraft-format": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-gzip": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-doc": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da",
+          "features": [
+            "pcraft-pixels"
+          ]
+        },
+        "craft-affinity": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-cdr": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-svg": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da",
+          "features": [
+            "tree"
+          ]
+        },
+        "craft-mime": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-i18n": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-eps": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-plotter": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-dxf": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-dwg": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "acadrust": {
+          "git": "https://github.com/storytold/acadrust.git",
+          "rev": "468b9d8e317755209020d5d3f2f1c8a76210c47f"
+        },
+        "craft-metafile": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-xml": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-image-codecs": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-gif": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-tiff": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-ps": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da",
+          "default-features": false,
+          "features": [
+            "read",
+            "write"
+          ]
+        },
+        "craft-psd": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-stream-codecs": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-jxl": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-codepage": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-pbr": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-raster3d": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-geom": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-pathops": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-testkit": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da",
+          "features": [
+            "geom"
+          ]
+        },
+        "craft": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-color-ui": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-theme": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-fonts-build": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        },
+        "craft-nightly": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "bff87506f6fd5bd5457f1dff98613bac0a9777da"
+        }
+      }
+    },
+    {
+      "repository": "vectorcraft",
+      "revision": "3f4b8713c7837bac301ddff3ea7f26b9b114778c",
+      "path": "crates/tools/Cargo.toml",
+      "url": "https://raw.githubusercontent.com/storytold/vectorcraft/3f4b8713c7837bac301ddff3ea7f26b9b114778c/crates/tools/Cargo.toml",
+      "sha256": "b99b77cdeb47e15b4564a0ccb5c42be1cdfff87788bf2eba1f9fbcf5d73ea57e",
+      "bytes": 1137,
+      "dependencies": [
+        "craft-geom",
+        "craft-pathops",
+        "kurbo",
+        "serde",
+        "serde_json",
+        "vectorcraft-brush",
+        "vectorcraft-color",
+        "vectorcraft-doc",
+        "vectorcraft-effects",
+        "vectorcraft-text"
+      ],
+      "features": {
+        "testing": []
+      },
+      "workspace_git_dependencies": {}
+    },
+    {
+      "repository": "vectorcraft",
+      "revision": "3f4b8713c7837bac301ddff3ea7f26b9b114778c",
+      "path": "crates/tools/src/guides/snap.rs",
+      "url": "https://raw.githubusercontent.com/storytold/vectorcraft/3f4b8713c7837bac301ddff3ea7f26b9b114778c/crates/tools/src/guides/snap.rs",
+      "sha256": "4b5198da03022d76d438c6af7bc670f9332427d23c0ddc4458f10d70cbfaf1c5",
+      "bytes": 31592
+    },
+    {
+      "repository": "photocraft",
+      "revision": "a72d0250da6987b716238d6b8c31840e520e84de",
+      "path": "Cargo.toml",
+      "url": "https://raw.githubusercontent.com/storytold/photocraft/a72d0250da6987b716238d6b8c31840e520e84de/Cargo.toml",
+      "sha256": "b7dbb399a09aae60d95af6d6bccba9a4f26d082837605aef849e13b6e7eb556d",
+      "bytes": 21594,
+      "dependencies": [],
+      "features": {},
+      "workspace_git_dependencies": {
+        "craft": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a",
+          "default-features": false
+        },
+        "craft-font-catalog": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a",
+          "default-features": false
+        },
+        "craft-font-manager": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a",
+          "default-features": false
+        },
+        "craft-tracked": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-ui-macros": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-plist": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-psd": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "photocraft-codecs": {
+          "package": "craft-image-codecs",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "photocraft-formats": {
+          "package": "craft-file-formats",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a",
+          "features": [
+            "raster-codecs",
+            "pdf",
+            "svg",
+            "ora",
+            "kra",
+            "xcf",
+            "pdn",
+            "raw",
+            "psd",
+            "affinity",
+            "pcraft"
+          ]
+        },
+        "craft-affinity": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-tablet": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a",
+          "features": [
+            "egui",
+            "wayland",
+            "wintab"
+          ]
+        },
+        "craft-cms": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-win32": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-print": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-heif": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-pdf": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a",
+          "features": [
+            "raster",
+            "write-raster"
+          ]
+        },
+        "craft-xml": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-docpath": {
+          "version": "0.1.0",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-jpeg": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-pcraft-format": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-pcraft-bundle": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-zip": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-ora": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-kra": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-xcf": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-pdn": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-svg": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a",
+          "features": [
+            "tree-render",
+            "tree-render-system-fonts"
+          ]
+        },
+        "craft-raw": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-tiff": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-metadata": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-crs": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-develop": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-develop-model": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-i18n": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        },
+        "craft-update": {
+          "git": "https://github.com/storytold/craft-libs",
+          "version": "=0.1.0",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a",
+          "features": [
+            "ui"
+          ]
+        },
+        "craft-nightly": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "fe49a1892664a8a289088983a46a62cccb75149a"
+        }
+      }
+    },
+    {
+      "repository": "photocraft",
+      "revision": "a72d0250da6987b716238d6b8c31840e520e84de",
+      "path": "crates/algo/Cargo.toml",
+      "url": "https://raw.githubusercontent.com/storytold/photocraft/a72d0250da6987b716238d6b8c31840e520e84de/crates/algo/Cargo.toml",
+      "sha256": "31f69929693f80366eb1bbfbf4db832a2f17cd825a399752d5439bda0b5ec3c4",
+      "bytes": 1102,
+      "dependencies": [
+        "craft",
+        "craft-develop",
+        "craft-develop-model",
+        "craft-metadata",
+        "craft-xml",
+        "photocraft-color",
+        "photocraft-geom",
+        "photocraft-raster",
+        "rustfft",
+        "serde",
+        "serde_json"
+      ],
+      "features": {},
+      "workspace_git_dependencies": {}
+    },
+    {
+      "repository": "photocraft",
+      "revision": "a72d0250da6987b716238d6b8c31840e520e84de",
+      "path": "crates/algo/src/selection.rs",
+      "url": "https://raw.githubusercontent.com/storytold/photocraft/a72d0250da6987b716238d6b8c31840e520e84de/crates/algo/src/selection.rs",
+      "sha256": "da9b39dee404de7e79335551fdc720ebf52c8abfdf3c99754f42f189bafad431",
+      "bytes": 78753
+    },
+    {
+      "repository": "lightcraft",
+      "revision": "bb23c0d718c786d538b6de440dfb9464b9977c8e",
+      "path": "Cargo.toml",
+      "url": "https://raw.githubusercontent.com/storytold/lightcraft/bb23c0d718c786d538b6de440dfb9464b9977c8e/Cargo.toml",
+      "sha256": "7862cc5ff56eafa3088e9dd8fb40ce0f0b6ead637c18f839ebd186bc3805329a",
+      "bytes": 14490,
+      "dependencies": [],
+      "features": {},
+      "workspace_git_dependencies": {
+        "craft-cms-profile": {
+          "package": "craft-cms",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-plist": {
+          "version": "0.1.0",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-pdf-print": {
+          "package": "craft-pdf",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39",
+          "default-features": false,
+          "features": [
+            "write-raster"
+          ]
+        },
+        "craft": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "cbb530cb7ab92b65f4d9c684a4f9e82eeb1cd0f4",
+          "default-features": false,
+          "features": [
+            "ui",
+            "window",
+            "keymap"
+          ]
+        },
+        "craft-control": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "cbb530cb7ab92b65f4d9c684a4f9e82eeb1cd0f4",
+          "features": [
+            "agents"
+          ]
+        },
+        "craft-automation": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "cbb530cb7ab92b65f4d9c684a4f9e82eeb1cd0f4"
+        },
+        "craft-docpath": {
+          "version": "0.1.0",
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-crw": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-cms": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-color-transform": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-color": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-develop": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-develop-model": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-geom": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-mime": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39",
+          "version": "0.1.0"
+        },
+        "craft-nightly": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "8945bdb09b36245a1d442438ce8876377ef430d0"
+        },
+        "craft-gif": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39",
+          "features": [
+            "frames"
+          ]
+        },
+        "craft-jxl": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39",
+          "default-features": false,
+          "features": [
+            "decode",
+            "encode"
+          ]
+        },
+        "craft-metadata": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-jpeg": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-image-codecs": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-sniff": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-media": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39",
+          "default-features": false,
+          "features": [
+            "isobmff",
+            "matroska"
+          ]
+        },
+        "craft-video": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39",
+          "features": [
+            "av1",
+            "av1-large-encode",
+            "threads"
+          ]
+        },
+        "craft-xml": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-update": {
+          "git": "https://github.com/storytold/craft-libs",
+          "version": "=0.1.0",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39",
+          "features": [
+            "egui"
+          ]
+        },
+        "craft-window": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39",
+          "features": [
+            "egui"
+          ]
+        },
+        "craft-gainmap": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-psd": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-sqlite": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-naming": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "5f82a8131760d1ba737aa519436e14e346518ec3"
+        },
+        "craft-zip": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-tiff": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-raw": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39"
+        },
+        "craft-heif": {
+          "git": "https://github.com/storytold/craft-libs",
+          "rev": "b2d2a1e948c43d95aa769d4f0a06fe6b869edc39",
+          "default-features": false
+        }
+      }
+    },
+    {
+      "repository": "lightcraft",
+      "revision": "bb23c0d718c786d538b6de440dfb9464b9977c8e",
+      "path": "crates/preview/Cargo.toml",
+      "url": "https://raw.githubusercontent.com/storytold/lightcraft/bb23c0d718c786d538b6de440dfb9464b9977c8e/crates/preview/Cargo.toml",
+      "sha256": "cb17155ae8333c7d588f393a7393d08a01ebbbd67c531bd2576817d394e65645",
+      "bytes": 417,
+      "dependencies": [
+        "craft-image-codecs",
+        "lightcraft-raster",
+        "log",
+        "siphasher"
+      ],
+      "features": {},
+      "workspace_git_dependencies": {}
+    },
+    {
+      "repository": "lightcraft",
+      "revision": "bb23c0d718c786d538b6de440dfb9464b9977c8e",
+      "path": "crates/preview/src/lru.rs",
+      "url": "https://raw.githubusercontent.com/storytold/lightcraft/bb23c0d718c786d538b6de440dfb9464b9977c8e/crates/preview/src/lru.rs",
+      "sha256": "b5aa56e9f872e2c48f0301428a47552c338bc6654dfb76628b39d9dda4df1638",
+      "bytes": 3299
+    },
+    {
+      "repository": "lightcraft",
+      "revision": "bb23c0d718c786d538b6de440dfb9464b9977c8e",
+      "path": "crates/preview/src/pool.rs",
+      "url": "https://raw.githubusercontent.com/storytold/lightcraft/bb23c0d718c786d538b6de440dfb9464b9977c8e/crates/preview/src/pool.rs",
+      "sha256": "d0ceee6fc809f738e2504cef24dcd851ac87115364d7517d61189cdcf63f5b91",
+      "bytes": 14338
+    }
+  ],
+  "whole_engine_unconditional_dependencies": [
+    "figcraft-collab",
+    "figcraft-pdf",
+    "figcraft-plugin",
+    "figcraft-svg",
+    "figcraft-vectordrawable"
+  ],
+  "production_reuse_ratio": null,
+  "gate": "NOT_PASSED",
+  "reason": "File-level extraction and working editor/output proof are not completed."
+}

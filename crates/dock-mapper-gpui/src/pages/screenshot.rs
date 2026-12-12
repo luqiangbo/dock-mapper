@@ -1,6 +1,5 @@
 use crate::components::detail_sheets::{
     format_date_group, format_record_time, matches_local_date_bounds, open_ocr_result_sheet,
-    open_qr_result_sheet,
 };
 use crate::components::glossary_sheet::open_glossary_sheet;
 use crate::components::shortcut_select::ShortcutSelect;
@@ -14,7 +13,6 @@ use dock_mapper_core::{
     config::{CaptureSizeUnit, ColorCopyFormat, ScreenshotConfig, ScreenshotToolbarTool},
     events::{DomainEvent, UiCommand},
     modules::pin_groups,
-    ocr,
     translation::{
         self,
         settings::{Language, Provider, SettingsDraft, SettingsView},
@@ -69,7 +67,8 @@ pub struct ScreenshotPageInputs {
     pub history_fav_first: bool,
     pub history_cols: Option<usize>,
     pub history_visible_limit: usize,
-    pub ocr_busy_id: Option<String>,
+    pub ocr_busy_ids: std::collections::HashSet<String>,
+    pub ocr_requests: std::collections::HashMap<String,dock_mapper_core::ocr_tasks::TaskOwner>,
     pub pin_group_name: Entity<InputState>,
     pub pin_group_color_idx: usize,
     // Screenshot settings native controls
@@ -282,7 +281,8 @@ impl ScreenshotPageInputs {
             history_fav_first: true,
             history_cols: None,
             history_visible_limit: 48,
-            ocr_busy_id: None,
+            ocr_busy_ids: std::collections::HashSet::new(),
+            ocr_requests: std::collections::HashMap::new(),
             pin_group_name,
             pin_group_color_idx: 0,
             sc_capture,
@@ -449,7 +449,11 @@ fn render_shot_settings(
         .map(|c| c.screenshot_config.clone())
         .unwrap_or_default();
     let ocr_ready = ctx.ocr.is_some();
-    let groups = pin_groups::list_groups(&ctx.db).unwrap_or_default();
+    let (groups, group_error) = match pin_groups::list_groups(&ctx.db) {
+        Ok(groups) => (groups, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let pin_status = native_pin::runtime_status();
 
     let save_shot = {
         let ctx = ctx.clone();
@@ -586,9 +590,14 @@ fn render_shot_settings(
 
     // Screenshot Toolbar tool visibility & ordering editor
     let mut tools_list = div().flex().flex_wrap().gap_2();
-    let tools: Vec<ScreenshotToolbarTool> = cfg.toolbar_tools.clone();
+    let tools: Vec<(usize, ScreenshotToolbarTool)> = cfg.toolbar_tools.iter().cloned().enumerate()
+        .filter(|(_, tool)| !matches!(tool.id.as_str(), "ellipse" | "diamond" | "line" | "picker" | "ocr" | "qr"))
+        .collect();
     let tool_len = tools.len();
-    for (idx, tool) in tools.iter().enumerate() {
+    for (position, (idx, tool)) in tools.iter().enumerate() {
+        let idx = *idx;
+        let prev = position.checked_sub(1).map(|i| tools[i].0);
+        let next = tools.get(position + 1).map(|t| t.0);
         let sv_t = save_shot.clone();
         let sv_u = save_shot.clone();
         let sv_d = save_shot.clone();
@@ -627,7 +636,7 @@ fn render_shot_settings(
                         .text_color(p.text)
                         .child(toolbar_tool_label(&tid)),
                 )
-                .when(idx > 0, |d| {
+                .when(position > 0, |d| {
                     d.child(
                         Button::new(("tb-up", idx))
                             .xsmall()
@@ -637,8 +646,8 @@ fn render_shot_settings(
                             .on_click(move |_, w, cx| {
                                 sv_u(
                                     Box::new(move |cfg| {
-                                        if idx < cfg.toolbar_tools.len() {
-                                            cfg.toolbar_tools.swap(idx, idx - 1);
+                                        if let Some(prev) = prev.filter(|&prev| prev < cfg.toolbar_tools.len() && idx < cfg.toolbar_tools.len()) {
+                                            cfg.toolbar_tools.swap(idx, prev);
                                         }
                                     }),
                                     None,
@@ -648,7 +657,7 @@ fn render_shot_settings(
                             }),
                     )
                 })
-                .when(idx + 1 < tool_len, |d| {
+                .when(position + 1 < tool_len, |d| {
                     d.child(
                         Button::new(("tb-dn", idx))
                             .xsmall()
@@ -658,8 +667,8 @@ fn render_shot_settings(
                             .on_click(move |_, w, cx| {
                                 sv_d(
                                     Box::new(move |cfg| {
-                                        if idx + 1 < cfg.toolbar_tools.len() {
-                                            cfg.toolbar_tools.swap(idx, idx + 1);
+                                        if let Some(next) = next.filter(|&next| next < cfg.toolbar_tools.len() && idx < cfg.toolbar_tools.len()) {
+                                            cfg.toolbar_tools.swap(idx, next);
                                         }
                                     }),
                                     None,
@@ -681,6 +690,7 @@ fn render_shot_settings(
         let member_ids_hide = g.member_pin_ids.clone();
         let member_ids_close = g.member_pin_ids.clone();
         let member_count = g.member_pin_ids.len();
+        let open_count = g.member_pin_ids.iter().filter(|id| pin_status.open_ids.contains(id)).count();
         let ctx_del = ctx.clone();
         let cb_del = on_notify.clone();
         let cb_show = on_notify.clone();
@@ -704,7 +714,7 @@ fn render_shot_settings(
                     div()
                         .text_xs()
                         .text_color(p.text_secondary)
-                        .child(format!("{member_count} 张")),
+                        .child(format!("{member_count} 张 / 已打开 {open_count}")),
                 )
                 .child(
                     Button::new(("pg-show", idx))
@@ -713,8 +723,10 @@ fn render_shot_settings(
                         .icon(IconName::Eye)
                         .tooltip("显示该分组内所有贴图")
                         .on_click(move |_, w, cx| {
-                            native_pin::set_pins_visibility(member_ids_show.clone(), true);
-                            cb_show(Some("已显示该分组贴图".into()), false, w, cx);
+                            match native_pin::set_pins_visibility(member_ids_show.clone(), true) {
+                                Ok(()) => cb_show(Some("显示请求已提交，请查看贴图执行结果".into()), false, w, cx),
+                                Err(e) => cb_show(Some(e), true, w, cx),
+                            }
                         }),
                 )
                 .child(
@@ -724,8 +736,10 @@ fn render_shot_settings(
                         .icon(IconName::EyeOff)
                         .tooltip("隐藏该分组内所有贴图")
                         .on_click(move |_, w, cx| {
-                            native_pin::set_pins_visibility(member_ids_hide.clone(), false);
-                            cb_hide(Some("已隐藏该分组贴图".into()), false, w, cx);
+                            match native_pin::set_pins_visibility(member_ids_hide.clone(), false) {
+                                Ok(()) => cb_hide(Some("隐藏请求已提交，请查看贴图执行结果".into()), false, w, cx),
+                                Err(e) => cb_hide(Some(e), true, w, cx),
+                            }
                         }),
                 )
                 .child(
@@ -735,8 +749,10 @@ fn render_shot_settings(
                         .icon(IconName::Minus)
                         .tooltip("关闭该分组内打开的贴图（可恢复）")
                         .on_click(move |_, w, cx| {
-                            native_pin::close_pins_by_ids(member_ids_close.clone());
-                            cb_close(Some("已关闭该分组贴图".into()), false, w, cx);
+                            match native_pin::close_pins_by_ids(member_ids_close.clone()) {
+                                Ok(()) => cb_close(Some("关闭请求已提交，请查看贴图执行结果".into()), false, w, cx),
+                                Err(e) => cb_close(Some(e), true, w, cx),
+                            }
                         }),
                 )
                 .child(
@@ -1040,10 +1056,17 @@ fn render_shot_settings(
                     "exp-auto-tr",
                     IconName::Languages,
                     "OCR 识别后自动调用翻译服务",
-                    "识别完成后立即在浮层侧栏展示对照译文",
+                    "启用后仅发送 OCR 文字给下方已配置服务，不发送图片",
                     cfg.experience.auto_translate_after_ocr,
                     |c, v| c.experience.auto_translate_after_ocr = v,
-                )),
+                ))
+                .child(make_exp_toggle(
+                    "exp-auto-ocr", IconName::ScanText,
+                    "框选后自动识别文字", "离线后台识别；不自动复制、不展开面板、不触发翻译",
+                    cfg.experience.auto_ocr_after_selection,
+                    |c, v| c.experience.auto_ocr_after_selection = v,
+                ))
+                .child(div().text_xs().text_color(p.text_secondary).child(translation::TranslationSnapshot::capture(&ctx.state).map(|s|s.disclosure()).unwrap_or_else(|e|e))),
         ))
         .child(section_card(
             p,
@@ -1105,6 +1128,62 @@ fn render_shot_settings(
                 .flex()
                 .flex_col()
                 .gap_3()
+                .child(make_exp_toggle(
+                    "pin-restore-startup",
+                    IconName::Pin,
+                    "重启恢复桌面贴图",
+                    "下次启动恢复未关闭贴图；关闭此开关不会删除已保存的快照",
+                    cfg.experience.restore_pins,
+                    |c, v| c.experience.restore_pins = v,
+                ))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(p.text_secondary)
+                        .child(format!("已打开 {} 张 · {}", pin_status.open_ids.len(), pin_status.message)),
+                )
+                .child(Button::new("open-static-whiteboard").label("打开静态演示白板（新建空白）")
+                    .on_click({let ctx=ctx.clone();move|_,_,_|ctx.events.publish(DomainEvent::UiCommand(dock_mapper_core::events::UiCommand::OpenWhiteboard))}))
+                .child(div().text_xs().text_color(p.text_secondary).child("区域实时贴图：截图选区工具条点‘实时’，初始暂停，最高4 FPS；只读可见桌面，不跟随窗口。独立窗口采集、最小化保活和HDR未开放。"))
+                .children(pin_status.live_pins.iter().enumerate().map(|(index,live)|{
+                    let id=live.id.clone();let static_id=id.clone();
+                    div().flex().flex_col().gap_2()
+                        .child(div().text_sm().child(format!("区域 ({},{}) {}×{} · 已采集{}帧 / 覆盖丢弃{}帧 · {}",live.source.x,live.source.y,live.source.width,live.source.height,live.frames,live.replaced,live.message)))
+                        .child(div().flex().gap_2()
+                            .child(Button::new(("live-toggle",index)).label(if live.running{"暂停实时"}else{"启动 / 重试实时"})
+                                .on_click(move|_,w,cx|match native_pin::toggle_live_pin(id.clone()){Ok(())=>toast_info("请求已提交，请查看实时贴图执行状态",w,cx),Err(e)=>toast_error(e,w,cx)}))
+                            .child(Button::new(("live-static",index)).label("停止并转静态")
+                                .on_click(move|_,w,cx|match native_pin::make_live_pin_static(static_id.clone()){Ok(())=>toast_info("转静态请求已提交，请查看执行状态",w,cx),Err(e)=>toast_error(e,w,cx)})))
+                }))
+                .children(pin_status.ocr_results.iter().enumerate().map(|(index,(id,text))| {
+                    let text=text.clone();let ctx=ctx.clone();let p=*p;
+                    Button::new(("pin-ocr-result",index)).label(format!("编辑 / 复制贴图 OCR：{id}"))
+                        .on_click(move |_,w,cx|crate::components::detail_sheets::open_ocr_result_sheet(ctx.clone(),text.clone(),p,w,cx))
+                }))
+                .when(group_error.is_some() || !pin_status.errors.is_empty(), |d| {
+                    let mut errors = pin_status.errors.clone();
+                    if let Some(error) = &group_error {
+                        errors.push(error.clone());
+                    }
+                    d.child(div().text_sm().text_color(p.text).child(errors.join("\n")))
+                })
+                .child(
+                    Button::new("pin-retry-state")
+                        .label("重试读取与保存贴图")
+                        .on_click({
+                            let cb = on_notify.clone();
+                            move |_, w, cx| match native_pin::retry_persistence() {
+                                Ok(()) => cb(Some("重试请求已提交，请查看贴图执行结果".into()), false, w, cx),
+                                Err(e) => cb(Some(e), true, w, cx),
+                            }
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(p.text_secondary)
+                        .child("分组总数保留已关闭成员；关闭组不移除归属，删除组不关闭贴图。重启后隐藏和穿透会恢复为可操作。"),
+                )
                 .child(
                     div()
                         .flex()
@@ -1132,13 +1211,13 @@ fn render_shot_settings(
                                 .on_click(|_, w, cx| {
                                     confirm_danger(
                                         "关闭全部桌面贴图？",
-                                        "全部贴图将被归档关闭，后续可通过「恢复上一个关闭贴图」逐个找回。",
+                                        "全部贴图将关闭；本次会话最近 10 张可通过「恢复上一个关闭贴图」找回。",
                                         "确认关闭",
                                         w,
                                         cx,
                                         |w, cx| {
                                             native_pin::close_all_pins();
-                                            toast_info("已关闭全部桌面贴图", w, cx);
+                                            toast_info("关闭请求已提交，请查看贴图执行结果", w, cx);
                                         },
                                     );
                                 }),
@@ -1335,7 +1414,7 @@ fn render_shot_history(
     let cur_cols = inputs.history_cols;
     let ctx_clear = ctx.clone();
     let cb_clear = on_notify.clone();
-    let ocr_busy_id = inputs.ocr_busy_id.clone();
+    let ocr_busy_ids = inputs.ocr_busy_ids.clone();
 
     let mut groups_container = div().flex().flex_col().gap_4();
     if let Some(load_err) = history_load_error {
@@ -1469,7 +1548,7 @@ fn render_shot_history(
             let id_pin = entry.id.clone();
             let id_copy = entry.id.clone();
             let id_ocr = entry.id.clone();
-            let id_qr = entry.id.clone();
+
             let id_fav = entry.id.clone();
             let id_del = entry.id.clone();
             let fav = entry.favorite;
@@ -1477,16 +1556,16 @@ fn render_shot_history(
             let ctx_pin = ctx.clone();
             let ctx_copy = ctx.clone();
             let ctx_ocr = ctx.clone();
-            let ctx_qr = ctx.clone();
+
             let ctx_fav = ctx.clone();
             let ctx_del = ctx.clone();
             let cb_pin = on_notify.clone();
             let cb_copy = on_notify.clone();
-            let cb_qr = on_notify.clone();
+
             let cb_fav = on_notify.clone();
             let cb_del = on_notify.clone();
             let on_se_ocr = on_state_edit.clone();
-            let is_ocr_busy = ocr_busy_id.as_deref() == Some(entry.id.as_str());
+            let is_ocr_busy = ocr_busy_ids.contains(&entry.id);
             let thumb = thumb_cache.get_ready(&format!("shot:{}", entry.id));
             let ocr_preview = (!entry.ocr_text.trim().is_empty())
                 .then(|| entry.ocr_text.replace('\n', " "));
@@ -1686,7 +1765,7 @@ fn render_shot_history(
                                     .ghost()
                                     .icon(IconName::Ellipsis)
                                     .loading(is_ocr_busy)
-                                    .tooltip("更多操作（OCR、二维码、删除）")
+                                    .tooltip("更多操作（OCR、删除）")
                                     .dropdown_menu(move |menu, _, _| {
                                         let mut m = menu;
                                         if !show_pin_inline {
@@ -1712,28 +1791,32 @@ fn render_shot_history(
                                         let ctx_o = ctx_ocr.clone();
                                         let id_o = id_ocr.clone();
                                         let on_o = on_se_ocr.clone();
-                                        let ctx_q = ctx_qr.clone();
-                                        let id_q = id_qr.clone();
-                                        let cb_q = cb_qr.clone();
+
                                         let ctx_d = ctx_del.clone();
                                         let id_d = id_del.clone();
                                         let cb_d = cb_del.clone();
                                         m.item(
                                             PopupMenuItem::new(if is_ocr_busy {
-                                                "正在识别文字…"
+                                                "取消 OCR"
                                             } else {
                                                 "离线文字识别 (OCR)"
                                             })
                                             .icon(IconName::ScanText)
-                                            .disabled(is_ocr_busy)
                                             .on_click(move |_, w, cx| {
+                                                if is_ocr_busy {
+                                                    let id_cancel=id_o.clone();
+                                                    on_o(Box::new(move |st,_,_| {st.ocr_requests.remove(&id_cancel);st.ocr_busy_ids.remove(&id_cancel);}),w,cx);
+                                                    toast_info("已取消此图片的 OCR",w,cx);return;
+                                                }
                                                 let Some(ocr_svc) = ctx_o.ocr.clone() else {
                                                     toast_error("离线 OCR 引擎未就绪", w, cx);
                                                     return;
                                                 };
+                                                let owner=ocr_svc.request(dock_mapper_core::ocr_tasks::OcrSource::History(id_o.clone()),0);
+                                                let token=owner.token();
                                                 let id_set = id_o.clone();
                                                 on_o(
-                                                    Box::new(move |st, _, _| st.ocr_busy_id = Some(id_set)),
+                                                    Box::new(move |st, _, _| {st.ocr_busy_ids.insert(id_set.clone());st.ocr_requests.insert(id_set,owner);}),
                                                     w,
                                                     cx,
                                                 );
@@ -1744,41 +1827,32 @@ fn render_shot_history(
                                                 cx.spawn(async move |cx: &mut AsyncApp| {
                                                     let id_job = id_bg.clone();
                                                     let ctx_job = ctx_bg.clone();
+                                                    let task_token=token.clone();
                                                     let res = ctx_bg
                                                         .tokio_rt
                                                         .spawn(async move {
                                                             let bytes = ctx_job.state.history.image(&id_job)?;
-                                                            ocr_svc.recognize(bytes).await
+                                                            ocr_svc.recognize_for(task_token,bytes).await
                                                         })
                                                         .await;
                                                     let _ = cx.update_window(win_h, |_, w, cx| {
                                                         on_se_done(
-                                                            Box::new(|st, _, _| st.ocr_busy_id = None),
+                                                            Box::new({let id=id_bg.clone();let request_id=token.id;move |st,_,_| {
+                                                                if st.ocr_requests.get(&id).is_some_and(|o|o.token().id==request_id) {st.ocr_busy_ids.remove(&id);}
+                                                            }}),
                                                             w,
                                                             cx,
                                                         );
+                                                        if !token.is_current() {return;}
                                                         match res {
                                                             Ok(Ok(r)) if !r.text.trim().is_empty() => {
-                                                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                                                    let _ = cb.set_text(r.text.clone());
-                                                                }
-                                                                let _ = ctx_bg.state.history.save_ocr_text(&id_bg, &r.text);
-                                                                ctx_bg.events.publish(DomainEvent::HistoryUpdated);
-                                                                toast_success(
-                                                                    format!(
-                                                                        "OCR 已复制（{} 字）",
-                                                                        r.text.chars().count()
-                                                                    ),
-                                                                    w,
-                                                                    cx,
-                                                                );
-                                                                open_ocr_result_sheet(
-                                                                    ctx_bg.clone(),
-                                                                    r.text,
-                                                                    pal_menu,
-                                                                    w,
-                                                                    cx,
-                                                                );
+                                                                let saved=ctx_bg.state.history.save_ocr_text(&id_bg,&r.text);
+                                                                if saved.is_ok() {ctx_bg.events.publish(DomainEvent::HistoryUpdated);}
+                                                                let delivery=ctx_bg.clipboard.deliver_ocr_text(&ctx_bg.db,&ctx_bg.events,&r.text);
+                                                                let mut notice=delivery.message();
+                                                                if let Err(e)=saved {notice.push_str(&format!("；截图历史 OCR 保存失败：{e}"));}
+                                                                toast_info(notice.clone(),w,cx);
+                                                                crate::components::detail_sheets::open_history_ocr_result_sheet(ctx_bg.clone(),r.text,pal_menu,notice,id_bg.clone(),w,cx);
                                                             }
                                                             Ok(Ok(_)) => toast_info("未在截图中识别到文字", w, cx),
                                                             Ok(Err(e)) => toast_error(e, w, cx),
@@ -1788,33 +1862,6 @@ fn render_shot_history(
                                                 })
                                                 .detach();
                                             }),
-                                        )
-                                        .item(
-                                            PopupMenuItem::new("解码二维码")
-                                                .icon(IconName::QrCode)
-                                                .on_click(move |_, w, cx| {
-                                                    match ctx_q
-                                                        .state
-                                                        .history
-                                                        .image(&id_q)
-                                                        .and_then(ocr::decode_qr)
-                                                    {
-                                                        Ok(qr) if !qr.contents.is_empty() => {
-                                                            let joined = qr.contents.join("\n");
-                                                            if let Ok(mut cb) = arboard::Clipboard::new() {
-                                                                let _ = cb.set_text(joined);
-                                                            }
-                                                            toast_success(
-                                                                format!("已解码 {} 个二维码并复制", qr.contents.len()),
-                                                                w,
-                                                                cx,
-                                                            );
-                                                            open_qr_result_sheet(qr.contents, pal_menu, w, cx);
-                                                        }
-                                                        Ok(_) => toast_info("未检测到二维码", w, cx),
-                                                        Err(e) => cb_q(Some(e), true, w, cx),
-                                                    }
-                                                }),
                                         )
                                         .separator()
                                         .item(

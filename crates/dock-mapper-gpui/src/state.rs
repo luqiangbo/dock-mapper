@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 pub struct DockMapperGlobal {
     pub ctx: Arc<AppContext>,
+    pub capture_editor_backend: crate::windows::capture_editor::backend::Backend,
     pub shell: Arc<NativeShell>,
     pub capture_session: Arc<CaptureSessionState>,
     pub main_window: Arc<Mutex<Option<AnyWindowHandle>>>,

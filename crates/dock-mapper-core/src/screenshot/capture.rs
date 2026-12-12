@@ -257,6 +257,8 @@ pub fn capture_region_rgba(x: i32, y: i32, width: u32, height: u32) -> Result<im
     if width < 2 || height < 2 {
         return Err("捕获区域过小".into());
     }
+    super::capture_limits::validate_source(width,height)?;
+    let checked_len=super::capture_limits::rgba_bytes(width,height)?;
     unsafe {
         let desktop = GetDC(None);
         if desktop.0.is_null() {
@@ -280,9 +282,12 @@ pub fn capture_region_rgba(x: i32, y: i32, width: u32, height: u32) -> Result<im
             },
             ..Default::default()
         };
-        let bitmap = CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut pixels, None, 0)
-            .map_err(|error| error.to_string())?;
+        let bitmap = match CreateDIBSection(Some(memory), &info, DIB_RGB_COLORS, &mut pixels, None, 0) {
+            Ok(bitmap)=>bitmap,
+            Err(error)=>{let _=DeleteDC(memory);let _=ReleaseDC(None,desktop);return Err(error.to_string());}
+        };
         if bitmap.0.is_null() || pixels.is_null() {
+            if !bitmap.0.is_null(){let _=DeleteObject(HGDIOBJ(bitmap.0));}
             let _ = DeleteDC(memory);
             let _ = ReleaseDC(None, desktop);
             return Err("CreateDIBSection failed".into());
@@ -301,9 +306,11 @@ pub fn capture_region_rgba(x: i32, y: i32, width: u32, height: u32) -> Result<im
         )
         .map_err(|error| error.to_string())
         .and_then(|_| {
-            let len = (width as usize) * (height as usize) * 4;
+            let len = checked_len;
             let src = slice::from_raw_parts(pixels.cast::<u8>(), len);
-            let mut rgba = vec![0_u8; len];
+            let mut rgba=Vec::new();
+            rgba.try_reserve_exact(len).map_err(|_|"区域缓冲分配失败".to_string())?;
+            rgba.resize(len,0_u8);
             for (d, s) in rgba.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
                 d[0] = s[2];
                 d[1] = s[1];

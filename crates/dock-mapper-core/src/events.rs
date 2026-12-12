@@ -78,6 +78,7 @@ pub enum UiCommand {
     StartOcrMarkdown,
     StartDelayedCapture { delay_ms: u64 },
     StartScrollStitch { x: i32, y: i32, width: u32, height: u32 },
+    OpenWhiteboard,
     StartGifRecord { x: i32, y: i32, width: u32, height: u32 },
     ToggleQuickPaste,
     OpenHistoryPreview { id: String, session_ids: Vec<String> },

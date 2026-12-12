@@ -11,6 +11,7 @@ path = "src/main.rs"
 [dependencies]
 arboard.workspace = true
 dock-mapper-core = { path = "../dock-mapper-core" }
+dock-mapper-capture-engine = { path = "../dock-mapper-capture-engine" }
 dock-mapper-native-win = { path = "../dock-mapper-native-win" }
 gpui-kit.workspace = true
 image.workspace = true
@@ -20,3 +21,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 windows.workspace = true
+
+snow-draw-engine = { path = "../../third_party/snow-draw-engine/crates/snow-draw-engine" }
+unicode-segmentation = "1"
+snow-draw-engine-editor = { path = "../../third_party/snow-draw-engine/crates/snow-draw-engine-editor" }

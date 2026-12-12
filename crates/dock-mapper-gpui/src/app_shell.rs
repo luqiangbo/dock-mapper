@@ -612,6 +612,7 @@ impl MainShell {
                         DomainEvent::SysStatusUpdated(_)
                         | DomainEvent::ClipboardUpdated
                         | DomainEvent::HistoryUpdated
+                        | DomainEvent::PinsChanged
                         | DomainEvent::PinGroupsUpdated
                         | DomainEvent::KeyMappingChanged { .. }
                         | DomainEvent::WidgetConfigChanged(_),

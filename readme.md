@@ -4,6 +4,37 @@
 
 > 仅支持 Windows 11 x64。
 
+## 项目学习与重构约定（后续 AI 必读）
+
+**当前默认截图后端为 Craft。** 不带参数启动即可；也可显式使用 `--capture-editor=craft`。原先“≥80% 来源审计”要求已由用户取消，不再作为实现、验收或切换门槛。来源记录和许可证继续保留。
+
+```powershell
+cargo run -p dock-mapper-gpui --bin dock-mapper
+```
+
+旧实例不会自动切换。先从托盘退出正在运行的程序；若过去使用 `--capture-editor=community`，重启时移除该参数或改为 `--capture-editor=craft`。
+
+- `dock-mapper-capture-engine` 负责完整标注模型、状态与历史、拖动事务、命中/变换、像素处理和合成输出；GPUI 的 annotations 模块仅保留兼容导出。
+- 常规描边使用 Craft 路径轮廓和 CPU 光栅化，普通文字使用 FigCraft 字体排版。虚线、马赛克、高亮等保留现有语义的兼容算法；彩色/缺失字形通过原生文字适配处理。
+- 已提交场景的预览与输出共用内核合成路径；拖动临时反馈仍由 GPUI 绘制，后台合成按场景键合并并丢弃过期结果。
+- 保留原有完整截图窗口、自动 OCR、翻译、复制/保存/贴图、历史、长图、GIF、白板的业务与系统适配，不换成仅有三个工具的社区原型。
+- 标注数据继续使用兼容的 Annotation 表示；并未把现有全部工具数据改造成 FigCraft 的 Document/Node。四个 Craft 应用也没有整包引入。
+
+实现边界、兼容模式和验证记录见 [Craft 默认后端记录](docs/craft-backend-default.md)。自动化检查不能替代真实鼠标、中文输入法和多屏验收。
+
+外部学习来源仍仅限以下四个项目：
+
+| 来源 | 研究方向 |
+| --- | --- |
+| [PhotoCraft](https://github.com/storytold/photocraft) | 图像选区、蒙版、局部处理与合成 |
+| [VectorCraft](https://github.com/storytold/vectorcraft) | 对象操作、吸附与工具状态 |
+| [FigCraft](https://github.com/storytold/figcraft) | 文档、编辑事务、路径与文字 |
+| [LightCraft](https://github.com/storytold/lightcraft) | 缓存、任务代次与资源预算 |
+
+后续 AI 先读 AGENTS.md、[四项目源码学习记录](docs/storytold-craft-source-study.md)及默认后端记录。旧 P0、源码比例审计、C1～C5 和此前调研文档保留为历史，不得恢复已经取消的比例门槛，也不得把默认值改回 Legacy 来绕过问题。必要共享依赖可固定提交引入，不扩大学习来源。
+
+修改应保持 Windows 11 / 纯 Rust / GPUI / 原生 Win32 架构，保留现有配置和历史数据；按具体文件与调用链报告源码复用及本地适配。每次交付分别说明静态检查、单元测试和真机交互结果，未验证项明确列出。
+
 ## 界面预览
 
 | 浅色主题                                     | 深色主题                                    |

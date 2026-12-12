@@ -1,13 +1,14 @@
 //! DockMapper 内置的 ONNX 离线 OCR 服务。
 
+use crate::ocr_tasks::{OcrSource, TaskOwner, TaskRegistry, TaskToken, session_id};
 use paddleocr_rs_onnx::{OcrEngine, OrderBy};
 use serde::Serialize;
 use std::{
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-        mpsc::{self, RecvTimeoutError, SyncSender},
         Arc,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{self, RecvTimeoutError, SyncSender},
     },
     thread,
     time::{Duration, Instant},
@@ -256,8 +257,8 @@ fn normalize_dark_theme_for_ocr(image: image::DynamicImage) -> image::DynamicIma
     for y in (0..h).step_by(step_y as usize) {
         for x in (0..w).step_by(step_x as usize) {
             let p = rgb.get_pixel(x, y);
-            let luma = ((u32::from(p[0]) * 77 + u32::from(p[1]) * 150 + u32::from(p[2]) * 29) >> 8)
-                as u8;
+            let luma =
+                ((u32::from(p[0]) * 77 + u32::from(p[1]) * 150 + u32::from(p[2]) * 29) >> 8) as u8;
             lumas.push(luma);
         }
     }
@@ -466,7 +467,7 @@ enum OcrInput {
 
 enum OcrJob {
     Recognize {
-        generation: u64,
+        token: TaskToken,
         input: OcrInput,
         reply: oneshot::Sender<Result<OcrTextResult, String>>,
     },
@@ -475,22 +476,27 @@ enum OcrJob {
 
 pub struct OcrService {
     sender: SyncSender<OcrJob>,
-    generation: Arc<AtomicU64>,
+    tasks: TaskRegistry,
     queued: Arc<AtomicUsize>,
 }
 
 impl OcrService {
     pub fn new() -> Result<Self, String> {
         let root = resource_dir()?;
+        Self::with_engine(move || load_engine(&root), recognize_with_engine)
+    }
+
+    fn with_engine<E: Send + 'static>(
+        load: impl Fn() -> Result<E, String> + Send + 'static,
+        run: impl Fn(&mut E, OcrInput) -> Result<OcrTextResult, String> + Send + 'static,
+    ) -> Result<Self, String> {
         let (sender, receiver) = mpsc::sync_channel::<OcrJob>(OCR_QUEUE_CAPACITY);
-        let generation = Arc::new(AtomicU64::new(0));
-        let worker_generation = generation.clone();
         let queued = Arc::new(AtomicUsize::new(0));
         let worker_queued = queued.clone();
         thread::Builder::new()
             .name("dockmapper-ocr".into())
             .spawn(move || {
-                let mut engine = crate::ocr_engine_state::EngineState::<OcrEngine>::Empty;
+                let mut engine = crate::ocr_engine_state::EngineState::<E>::Empty;
                 let mut last_used = Instant::now();
                 loop {
                     let job = match receiver.recv_timeout(Duration::from_secs(30)) {
@@ -508,38 +514,39 @@ impl OcrService {
                         worker_queued.fetch_sub(1, Ordering::AcqRel);
                     }
                     if matches!(&job, OcrJob::Prepare) {
-                        let _ = engine.ensure(Instant::now(), true, || load_engine(&root));
+                        let _ = engine.ensure(Instant::now(), true, || load());
                         last_used = Instant::now();
                         continue;
                     }
-                    let OcrJob::Recognize { generation, input, reply } = job else { unreachable!() };
+                    let OcrJob::Recognize { token, input, reply } = job else { unreachable!() };
                     let span = tracing::info_span!(
                         target: "dock_mapper::ocr",
                         "ocr_job",
-                        generation
+                        request_id = token.id,
+                        version = token.version
                     );
                     let _entered = span.enter();
-                    if worker_generation.load(Ordering::Acquire) != generation {
+                    if !token.is_current() {
                         let _ = reply.send(Err("OCR 请求已取消".into()));
                         continue;
                     }
                     let result = engine.recognize(
                         Instant::now(),
-                        || worker_generation.load(Ordering::Acquire) == generation,
+                        || token.is_current(),
                         || {
                             let initialized = Instant::now();
-                            let loaded = load_engine(&root);
+                            let loaded = load();
                             tracing::info!(target: "dock_mapper::ocr", elapsed_ms = initialized.elapsed().as_millis(), success = loaded.is_ok(), "OCR engine initialization attempted");
                             loaded
                         },
-                        |engine| recognize_with_engine(engine, input),
+                        |engine| run(engine, input),
                     );
                     last_used = Instant::now();
                     match &result {
                         Ok(_) => tracing::info!(target: "dock_mapper::ocr", "OCR recognition completed"),
                         Err(error) => tracing::warn!(target: "dock_mapper::ocr", error = %crate::diagnostics::redact_sensitive_text(error), "OCR recognition failed or cancelled"),
                     }
-                    if worker_generation.load(Ordering::Acquire) == generation {
+                    if token.is_current() {
                         let _ = reply.send(result);
                     } else {
                         let _ = reply.send(Err("OCR 请求已取消".into()));
@@ -549,7 +556,7 @@ impl OcrService {
             .map_err(|error| format!("创建 OCR 工作线程失败：{error}"))?;
         Ok(Self {
             sender,
-            generation,
+            tasks: TaskRegistry::default(),
             queued,
         })
     }
@@ -558,34 +565,71 @@ impl OcrService {
         self.recognize_input(OcrInput::Png(png)).await
     }
 
-    pub async fn recognize_image(&self, image: image::DynamicImage) -> Result<OcrTextResult, String> {
+    pub async fn recognize_image(
+        &self,
+        image: image::DynamicImage,
+    ) -> Result<OcrTextResult, String> {
         self.recognize_input(OcrInput::Image(image)).await
     }
 
+    pub fn request(&self, source: OcrSource, version: u64) -> TaskOwner {
+        self.tasks.request(source, version)
+    }
+
+    pub async fn recognize_for(
+        &self,
+        token: TaskToken,
+        png: Vec<u8>,
+    ) -> Result<OcrTextResult, String> {
+        self.recognize_scoped(token, OcrInput::Png(png)).await
+    }
+
+    pub async fn recognize_image_for(&self, token: TaskToken, image: image::DynamicImage) -> Result<OcrTextResult, String> {
+        self.recognize_scoped(token, OcrInput::Image(image)).await
+    }
+
     async fn recognize_input(&self, input: OcrInput) -> Result<OcrTextResult, String> {
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let owner = self.request(OcrSource::Other(session_id()), 0);
+        self.recognize_scoped(owner.token(), input).await
+    }
+
+    fn enqueue(
+        &self,
+        token: TaskToken,
+        input: OcrInput,
+    ) -> Result<oneshot::Receiver<Result<OcrTextResult, String>>, String> {
+        if !token.is_current() {
+            return Err("OCR 请求已取消".into());
+        }
         let (reply, response) = oneshot::channel();
         self.queued.fetch_add(1, Ordering::AcqRel);
         if let Err(error) = self.sender.try_send(OcrJob::Recognize {
-            generation,
+            token,
             input,
             reply,
         }) {
             self.queued.fetch_sub(1, Ordering::AcqRel);
             return Err(match error {
-                mpsc::TrySendError::Full(_) => "OCR 队列繁忙，请稍后重试".to_string(),
-                mpsc::TrySendError::Disconnected(_) => "OCR 工作线程已停止".to_string(),
+                mpsc::TrySendError::Full(_) => "OCR 队列繁忙，请稍后重试".into(),
+                mpsc::TrySendError::Disconnected(_) => "OCR 工作线程已停止".into(),
             });
         }
-        tracing::debug!(
-            target: "dock_mapper::ocr",
-            generation,
-            queue_length = self.queued.load(Ordering::Acquire),
-            "OCR request queued"
-        );
-        response
+        Ok(response)
+    }
+
+    async fn recognize_scoped(
+        &self,
+        token: TaskToken,
+        input: OcrInput,
+    ) -> Result<OcrTextResult, String> {
+        let response = self.enqueue(token.clone(), input)?;
+        token
+            .run(async {
+                response
+                    .await
+                    .map_err(|_| "OCR 工作线程已停止".to_string())?
+            })
             .await
-            .map_err(|_| "OCR 工作线程已停止".to_string())?
     }
 
     pub fn prepare(&self) {
@@ -594,15 +638,15 @@ impl OcrService {
         let _ = self.sender.try_send(OcrJob::Prepare);
     }
 
-    pub fn cancel(&self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+    pub fn cancel(&self, token: &TaskToken) {
+        token.cancel();
     }
 }
 
 pub fn decode_qr(png: Vec<u8>) -> Result<QrDecodeResult, String> {
     let png = validate_png(png)?;
-    let image = image::load_from_memory(&png)
-        .map_err(|error| format!("读取二维码图片失败：{error}"))?;
+    let image =
+        image::load_from_memory(&png).map_err(|error| format!("读取二维码图片失败：{error}"))?;
     decode_qr_image(image)
 }
 
@@ -644,6 +688,97 @@ pub fn decode_qr_image(image: image::DynamicImage) -> Result<QrDecodeResult, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_worker_keeps_independent_sources_fifo_and_skips_cancelled_results() {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let loads = Arc::new(AtomicUsize::new(0));
+        let count = loads.clone();
+        let order = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = order.clone();
+        let service = OcrService::with_engine(
+            move || {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            },
+            move |_, input| {
+                let OcrInput::Png(data) = input else {
+                    panic!("unexpected image")
+                };
+                let id = data[0];
+                seen.lock().unwrap().push(id);
+                if id == 1 {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Ok(OcrTextResult {
+                    text: id.to_string(),
+                    engine: "fake".into(),
+                    blocks: vec![],
+                })
+            },
+        )
+        .unwrap();
+        let first = service.request(OcrSource::Screenshot(1), 1);
+        let a = service
+            .enqueue(first.token(), OcrInput::Png(vec![1]))
+            .unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut owners = Vec::new();
+        let mut replies = Vec::new();
+        for (id, source) in [
+            (2, OcrSource::History("h".into())),
+            (
+                3,
+                OcrSource::Pin {
+                    id: "p1".into(),
+                    instance: 1,
+                },
+            ),
+            (
+                4,
+                OcrSource::Pin {
+                    id: "p2".into(),
+                    instance: 2,
+                },
+            ),
+            (5, OcrSource::Screenshot(2)),
+        ] {
+            let owner = service.request(source, 1);
+            replies.push(
+                service
+                    .enqueue(owner.token(), OcrInput::Png(vec![id]))
+                    .unwrap(),
+            );
+            owners.push(owner);
+        }
+        let overflow = service.request(OcrSource::Other(9), 1);
+        assert!(
+            service
+                .enqueue(overflow.token(), OcrInput::Png(vec![6]))
+                .err()
+                .unwrap()
+                .contains("繁忙")
+        );
+        service.cancel(&first.token());
+        drop(owners.pop());
+        assert!(owners.iter().all(|o| o.token().is_current()));
+        release_tx.send(()).unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            assert!(a.await.unwrap().is_err());
+            for (i, reply) in replies.into_iter().enumerate() {
+                let result = reply.await.unwrap();
+                if i == 3 {
+                    assert!(result.is_err());
+                } else {
+                    assert_eq!(result.unwrap().text, (i + 2).to_string());
+                }
+            }
+        });
+        assert_eq!(*order.lock().unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn qr_center_uses_all_four_corners_in_physical_pixels() {
@@ -720,7 +855,8 @@ mod tests {
             .write_to(&mut png, image::ImageFormat::Png)
             .expect("encode fixture");
         let started = Instant::now();
-        let _ = recognize_with_engine(&mut engine, OcrInput::Png(png.into_inner())).expect("benchmark OCR");
+        let _ = recognize_with_engine(&mut engine, OcrInput::Png(png.into_inner()))
+            .expect("benchmark OCR");
         eprintln!("warm OCR benchmark: {} ms", started.elapsed().as_millis());
     }
 
@@ -783,7 +919,10 @@ mod tests {
         let (prepared, scale, pad) = prepare_for_onnx(image::DynamicImage::ImageRgb8(raw));
         assert!(prepared.width() > 200 + OCR_BORDER_PAD * 2);
         assert!(prepared.height() > 40 + OCR_BORDER_PAD * 2);
-        assert_eq!(prepared.to_rgb8().get_pixel(0, 0), &image::Rgb([32, 35, 40]));
+        assert_eq!(
+            prepared.to_rgb8().get_pixel(0, 0),
+            &image::Rgb([32, 35, 40])
+        );
         let mapped = unmap_text_block(
             "菜单".into(),
             0.95,
@@ -856,7 +995,10 @@ mod tests {
         }
         let normalized_dark =
             normalize_dark_theme_for_ocr(image::DynamicImage::ImageRgb8(dark)).to_rgb8();
-        assert_eq!(normalized_dark.get_pixel(0, 0), &image::Rgb([231, 227, 219]));
+        assert_eq!(
+            normalized_dark.get_pixel(0, 0),
+            &image::Rgb([231, 227, 219])
+        );
         assert_eq!(normalized_dark.get_pixel(12, 14), &image::Rgb([35, 31, 23]));
 
         let mut light = image::RgbImage::from_pixel(64, 32, image::Rgb([248, 248, 248]));
@@ -867,6 +1009,9 @@ mod tests {
         }
         let normalized_light =
             normalize_dark_theme_for_ocr(image::DynamicImage::ImageRgb8(light)).to_rgb8();
-        assert_eq!(normalized_light.get_pixel(0, 0), &image::Rgb([248, 248, 248]));
+        assert_eq!(
+            normalized_light.get_pixel(0, 0),
+            &image::Rgb([248, 248, 248])
+        );
     }
 }

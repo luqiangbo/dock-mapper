@@ -30,6 +30,7 @@ use windows::{
     quick_paste::QuickPasteView,
     region_capture::{PhysicalRegion, RegionCaptureBarView, RegionCaptureMode},
     screenshot_overlay::ScreenshotOverlayView,
+    capture_editor::{CommunityCaptureView, backend::Backend as CaptureEditorBackend},
 };
 
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/icon-32.png");
@@ -179,6 +180,8 @@ fn open_screenshot_overlay(mode: CaptureMode, cx: &mut App) {
         return;
     };
     let ctx = global.ctx.clone();
+    let community_editor = global.capture_editor_backend.community_for(mode);
+    windows::legacy_text_raster::install(global.capture_editor_backend == CaptureEditorBackend::Legacy);
     let session = global.capture_session.clone();
     let overlay_slot = global.overlay_window.clone();
     let main_slot = global.main_window.clone();
@@ -267,32 +270,90 @@ fn open_screenshot_overlay(mode: CaptureMode, cx: &mut App) {
             kind: WindowKind::PopUp,
             ..Default::default()
         };
-        let open_res = cx.update(|cx| {
-            let ctx_win = ctx.clone();
-            open_window(options, cx, move |window, cx| {
-                cx.new(|cx| {
-                    ScreenshotOverlayView::from_prepared(
-                        ctx_win,
-                        cap,
-                        bg_image,
-                        bgra_pixels,
-                        window,
-                        cx,
-                    )
-                })
-            })
-        });
-        if let Ok((handle, _)) = open_res.await {
-            if session
-                .capture_generation
-                .load(std::sync::atomic::Ordering::Acquire)
-                == req_gen
-            {
-                if let Ok(mut g) = overlay_slot.lock() {
-                    *g = Some(handle);
+        let opened = if community_editor {
+            let editor_session = match CommunityCaptureView::prepare_session(&cap) {
+                Ok(editor) => editor,
+                Err(error) => {
+                    tracing::error!(%error,"社区截图原型初始化失败");
+                    let _ = cx.update(|cx|open_or_focus_main(Some(PageKey::Screenshot),None,cx));
+                    rfd::MessageDialog::new().set_title("截图原型启动失败").set_description(error).show();
+                    return;
                 }
+            };
+            let open_res = cx.update(|cx| {
+                let ctx_win=ctx.clone();
+                open_window(options,cx,move|window,cx|cx.new(|cx| {
+                    CommunityCaptureView::from_prepared(ctx_win,cap,bg_image,bgra_pixels,editor_session,window,cx)
+                }))
+            });
+            open_res.await.map(|(handle,_)|handle)
+        } else {
+            let open_res = cx.update(|cx| {
+                let ctx_win = ctx.clone();
+                open_window(options, cx, move |window, cx| {
+                    cx.new(|cx| {
+                        ScreenshotOverlayView::from_prepared(
+                            ctx_win,
+                            cap,
+                            bg_image,
+                            bgra_pixels,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+            });
+            open_res.await.map(|(handle,_)|handle)
+        };
+        let handle = match opened {
+            Ok(handle) => handle,
+            Err(error) => {
+                tracing::error!(%error, "打开截图窗口失败");
+                let _ = cx.update(|cx| open_or_focus_main(Some(PageKey::Screenshot), None, cx));
+                rfd::MessageDialog::new()
+                    .set_title("无法打开截图窗口")
+                    .set_description(error.to_string())
+                    .show();
+                return;
             }
+        };
+        if session.capture_generation.load(std::sync::atomic::Ordering::Acquire) == req_gen {
+            if let Ok(mut slot) = overlay_slot.lock() { *slot = Some(handle); }
+        } else {
+            let _ = cx.update_window(handle, |_, window, _| window.remove_window());
         }
+
+    })
+    .detach();
+}
+
+fn open_whiteboard(cx: &mut App) {
+    let Some(global) = cx.try_global::<DockMapperGlobal>() else {
+        return;
+    };
+    let ctx = global.ctx.clone();
+    let (available_w, available_h) = capture::active_screen()
+        .map(|screen| (screen.bounds.width as f32, screen.bounds.height as f32))
+        .unwrap_or((900., 700.));
+    let width = (available_w - 64.).clamp(320., 960.) as u32;
+    let height = (available_h - 220.).clamp(180., 540.) as u32;
+    let budget = dock_mapper_core::screenshot::capture_limits::reserve_canvas();
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(width as f32 + 24.), px(height as f32 + 180.)),
+            cx,
+        ))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("DockMapper - 静态演示白板".into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    open_window(options, cx, move |window, cx| {
+        cx.new(|cx| {
+            windows::whiteboard::WhiteboardView::new(ctx, width, height, budget, window, cx)
+        })
     })
     .detach();
 }
@@ -352,6 +413,25 @@ pub(crate) fn compute_region_bar_pos(
     (logical_x, logical_y)
 }
 
+/// Round outward to conservatively reject even one physical pixel of overlap.
+pub(crate) fn region_bar_is_outside(
+    region: &PhysicalRegion,
+    x: f32,
+    y: f32,
+    scale: f32,
+    width: f32,
+    height: f32,
+) -> bool {
+    let left = (x * scale).floor() as i64;
+    let top = (y * scale).floor() as i64;
+    let right = ((x + width) * scale).ceil() as i64;
+    let bottom = ((y + height) * scale).ceil() as i64;
+    right <= i64::from(region.x)
+        || bottom <= i64::from(region.y)
+        || left >= i64::from(region.x) + i64::from(region.width)
+        || top >= i64::from(region.y) + i64::from(region.height)
+}
+
 fn open_region_capture_bar(mode: RegionCaptureMode, region: PhysicalRegion, cx: &mut App) {
     let Some(global) = cx.try_global::<DockMapperGlobal>() else {
         return;
@@ -363,9 +443,10 @@ fn open_region_capture_bar(mode: RegionCaptureMode, region: PhysicalRegion, cx: 
     let cy_phys = region.y.saturating_add((region.height / 2) as i32);
     let scale = dock_mapper_native_win::d2d_layered::monitor_scale_at(cx_phys, cy_phys);
     let work_phys = dock_mapper_native_win::d2d_layered::monitor_work_area_at(cx_phys, cy_phys);
-    let bar_w = if mode == RegionCaptureMode::ScrollStitch { 580.0 } else { 480.0 };
-    let bar_h = 84.0;
+    let bar_w = (work_phys.2 as f32 / scale - 24.0).clamp(280.0, 720.0);
+    let bar_h = if bar_w < 600.0 { 260.0 } else { 200.0 };
     let (logical_x, bar_y) = compute_region_bar_pos(&region, work_phys, scale, bar_w, bar_h);
+    let blocked = (!region_bar_is_outside(&region,logical_x,bar_y,scale,bar_w,bar_h)).then(||"控制条无法完整放在选区外：为避免自捕获，尚未开始采集。请关闭并缩小选区，留出控制条空间。".to_string());
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds {
             origin: point(px(logical_x), px(bar_y)),
@@ -376,7 +457,7 @@ fn open_region_capture_bar(mode: RegionCaptureMode, region: PhysicalRegion, cx: 
         ..Default::default()
     };
     open_window(options, cx, move |_, cx| {
-        cx.new(|cx| RegionCaptureBarView::new(ctx, mode, region, cx))
+        cx.new(|cx| RegionCaptureBarView::new(ctx, mode, region, blocked, cx))
     })
     .detach();
 }
@@ -446,6 +527,10 @@ fn main() {
         std::process::exit(exit_code);
     }
 
+    let capture_editor_backend = match CaptureEditorBackend::parse(std::env::args()) {
+        Ok(backend) => backend,
+        Err(error) => { eprintln!("{error}"); std::process::exit(2); }
+    };
     let autostart_silent = std::env::args().any(|a| a == "--autostart");
     let ctx = CoreContext::initialize().expect("DockMapper core 初始化失败");
     let Some(native_shell) =
@@ -484,6 +569,7 @@ fn main() {
             let main_window = Arc::new(Mutex::new(None));
             cx.set_global(DockMapperGlobal {
                 ctx: ctx.clone(),
+                capture_editor_backend,
                 shell: native_shell.clone(),
                 capture_session: capture_session.clone(),
                 main_window: main_window.clone(),
@@ -567,6 +653,7 @@ fn main() {
                                         cx,
                                     );
                                 }
+                                UiCommand::OpenWhiteboard => open_whiteboard(cx),
                                 UiCommand::StartGifRecord { x, y, width, height } => {
                                     open_region_capture_bar(
                                         RegionCaptureMode::GifRecord,
@@ -591,7 +678,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::compute_region_bar_pos;
+    use super::{compute_region_bar_pos,region_bar_is_outside};
     use crate::windows::region_capture::PhysicalRegion;
 
     #[test]
@@ -612,4 +699,18 @@ mod tests {
         assert!((bx - (mon_left + 100.0)).abs() < 0.5);
         assert!(by >= 12.0 && by + 84.0 <= mon_bottom - 8.0);
     }
+    #[test]
+    fn region_bar_rejects_fullscreen_overlap_and_keeps_fractional_negative_origin_separate(){
+        for scale in [1.,1.5,2.] {
+            let region=PhysicalRegion{x:-1800,y:100,width:800,height:400};
+            let (x,y)=compute_region_bar_pos(&region,(-1920,0,1920,1040),scale,600.,120.);
+            assert!(region_bar_is_outside(&region,x,y,scale,600.,120.));
+            let full=PhysicalRegion{x:-1920,y:0,width:1920,height:1040};
+            let (x,y)=compute_region_bar_pos(&full,(-1920,0,1920,1040),scale,600.,120.);
+            assert!(!region_bar_is_outside(&full,x,y,scale,600.,120.));
+        }
+        let r=PhysicalRegion{x:0,y:100,width:100,height:100};
+        assert!(!region_bar_is_outside(&r,0.,0.1,1.5,60.,66.7));
+    }
+
 }

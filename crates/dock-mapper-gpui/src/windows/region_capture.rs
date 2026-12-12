@@ -1,15 +1,14 @@
-//! Floating GPUI control bar for Scroll Stitch (long screenshot) and Region GIF Recording.
-//!
-//! Positioned outside the selected screen region so it never intrudes on captured pixels,
-//! running all screen capture, vertical stitching (`stitch_vertical`), and parallel GIF89a
-//! quantization (`encode_gif_frames`) off the UI thread.
-
+//! Region capture controls. Pixel work belongs to the Core session/encoding workers.
+pub use dock_mapper_core::screenshot::region_session::SessionMode as RegionCaptureMode;
 use dock_mapper_core::{
     events::DomainEvent,
-    screenshot::{capture, gif_recorder, stitch},
+    screenshot::{
+        capture, clipboard,
+        region_session::{Phase, RegionSession},
+    },
     AppContext as CoreContext,
 };
-use dock_mapper_native_win::native_pin;
+use dock_mapper_native_win::{native_pin, pin_request::PinRequestControl};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     button::{Button, ButtonGroup, ButtonVariants},
@@ -17,20 +16,13 @@ use gpui_kit::component::{
     Disableable, Sizable,
 };
 use gpui_kit::*;
-use image::{ImageFormat, RgbaImage};
-use std::io::Cursor;
-use std::sync::{
-    atomic::{AtomicBool, AtomicU16, Ordering},
-    Arc, Mutex,
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
-use std::time::Duration;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RegionCaptureMode {
-    ScrollStitch,
-    GifRecord,
-}
-
 #[derive(Clone, Copy, Debug)]
 pub struct PhysicalRegion {
     pub x: i32,
@@ -38,416 +30,216 @@ pub struct PhysicalRegion {
     pub width: u32,
     pub height: u32,
 }
-
-struct SharedCaptureData {
-    stitched: Option<RgbaImage>,
-    stitch_frames: usize,
-    gif_frames: Vec<RgbaImage>,
-    encoded_gif: Option<Vec<u8>>,
-    status: String,
-    encoding: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputAction {
+    Save,
+    Copy,
+    Pin,
 }
-
 pub struct RegionCaptureBarView {
     ctx: Arc<CoreContext>,
     mode: RegionCaptureMode,
     region: PhysicalRegion,
-    running: Arc<AtomicBool>,
-    stopped: Arc<AtomicBool>,
-    fps: Arc<AtomicU16>,
-    shared: Arc<Mutex<SharedCaptureData>>,
+    session: Option<Arc<RegionSession>>,
+    blocked: Option<String>,
+    notice: String,
+    closed: Arc<AtomicBool>,
+    output_busy: bool,
+    pending_pin: Option<PinRequestControl>,
+    pending_history: Option<Arc<Vec<u8>>>,
+    generation: u64,
 }
-
 impl RegionCaptureBarView {
     pub fn new(
         ctx: Arc<CoreContext>,
         mode: RegionCaptureMode,
         region: PhysicalRegion,
+        blocked: Option<String>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let initial_frame = capture::capture_region_rgba(
-            region.x,
-            region.y,
-            region.width,
-            region.height,
-        )
-        .ok();
-        let initial_status = match mode {
-            RegionCaptureMode::ScrollStitch => {
-                if initial_frame.is_some() {
-                    "请向下滚动目标窗口，自动拼接中…".into()
-                } else {
-                    "首帧捕获失败，请点击重试".into()
-                }
-            }
-            RegionCaptureMode::GifRecord => "就绪：点击「开始录制」录制选定区域".into(),
-        };
-        let running = Arc::new(AtomicBool::new(mode == RegionCaptureMode::ScrollStitch));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Mutex::new(SharedCaptureData {
-            stitched: if mode == RegionCaptureMode::ScrollStitch {
-                initial_frame
-            } else {
-                None
-            },
-            stitch_frames: if mode == RegionCaptureMode::ScrollStitch { 1 } else { 0 },
-            gif_frames: Vec::new(),
-            encoded_gif: None,
-            status: initial_status,
-            encoding: false,
-        }));
-
-        // Background capture loop
-        let run_flag = running.clone();
-        let stop_flag = stopped.clone();
-        let sh = shared.clone();
-        let fps_atomic = Arc::new(AtomicU16::new(10));
-        let fps_bg = fps_atomic.clone();
-        std::thread::Builder::new()
-            .name("dockmapper-region-capture".into())
-            .spawn(move || {
-                while !stop_flag.load(Ordering::Acquire) {
-                    if !run_flag.load(Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(60));
-                        continue;
-                    }
-                    match mode {
-                        RegionCaptureMode::ScrollStitch => {
-                            if let Ok(frame) = capture::capture_region_rgba(
-                                region.x,
-                                region.y,
-                                region.width,
-                                region.height,
-                            ) {
-                                if let Ok(mut g) = sh.lock() {
-                                    if let Some(acc) = &g.stitched {
-                                        if let Some(merged) = stitch::stitch_vertical(acc, &frame) {
-                                            let h = merged.height();
-                                            let w = merged.width();
-                                            g.stitched = Some(merged);
-                                            g.stitch_frames += 1;
-                                            g.status = format!(
-                                                "已拼接 {} 帧 · {}×{} px",
-                                                g.stitch_frames, w, h
-                                            );
-                                        }
-                                    } else {
-                                        let h = frame.height();
-                                        let w = frame.width();
-                                        g.stitched = Some(frame);
-                                        g.stitch_frames = 1;
-                                        g.status = format!("首帧已捕获 · {w}×{h} px");
-                                    }
-                                }
-                            }
-                            std::thread::sleep(Duration::from_millis(320));
-                        }
-                        RegionCaptureMode::GifRecord => {
-                            let fps_now = fps_bg.load(Ordering::Acquire).clamp(5, 15);
-                            let cap_reached = sh
-                                .lock()
-                                .map(|g| g.gif_frames.len() >= 300)
-                                .unwrap_or(true);
-                            if cap_reached {
-                                run_flag.store(false, Ordering::Release);
-                                if let Ok(mut g) = sh.lock() {
-                                    g.status = "已达最大帧数上限（300 帧），请保存 GIF".into();
-                                }
-                                continue;
-                            }
-                            if let Ok(mut frame) = capture::capture_region_rgba(
-                                region.x,
-                                region.y,
-                                region.width,
-                                region.height,
-                            ) {
-                                // Downscale wide frames to max 720px width to bound GIF memory
-                                if frame.width() > 720 {
-                                    let new_w = 720u32;
-                                    let new_h = ((frame.height() as f64 * 720.0) / frame.width() as f64)
-                                        .round()
-                                        .max(1.0) as u32;
-                                    frame = image::imageops::resize(
-                                        &frame,
-                                        new_w,
-                                        new_h,
-                                        image::imageops::FilterType::Triangle,
-                                    );
-                                }
-                                if let Ok(mut g) = sh.lock() {
-                                    g.gif_frames.push(frame);
-                                    g.encoded_gif = None;
-                                    let count = g.gif_frames.len();
-                                    let secs = count as f32 / fps_now as f32;
-                                    g.status = format!("录制中 · {count}/300 帧 ({secs:.1}s · {fps_now} FPS)");
-                                }
-                            }
-                            std::thread::sleep(Duration::from_millis(1000 / u64::from(fps_now)));
-                        }
-                    }
-                }
-            })
-            .ok();
-
-        // Periodic UI refresh timer while bar is open
-        let stop_ui = stopped.clone();
+        let closed = Arc::new(AtomicBool::new(false));
+        let stop = closed.clone();
         let rt = ctx.tokio_rt.clone();
-        cx.spawn(async move |this: WeakEntity<RegionCaptureBarView>, cx: &mut AsyncApp| {
-            while !stop_ui.load(Ordering::Acquire) {
+        cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            while !stop.load(Ordering::Acquire) {
                 let _ = rt
                     .spawn(async {
                         tokio::time::sleep(Duration::from_millis(180)).await;
                     })
                     .await;
-                let ok = this.update(cx, |_, cx| cx.notify()).is_ok();
-                if !ok {
+                if weak.update(cx, |_, cx| cx.notify()).is_err() {
                     break;
                 }
             }
         })
         .detach();
-
-        Self {
+        let mut view = Self {
             ctx,
             mode,
             region,
-            running,
-            stopped,
-            fps: fps_atomic,
-            shared,
+            session: None,
+            notice: blocked.clone().unwrap_or_default(),
+            blocked,
+            closed,
+            output_busy: false,
+            pending_pin: None,
+            pending_history: None,
+            generation: 0,
+        };
+        if view.blocked.is_none() {
+            view.start_session();
+        }
+        view
+    }
+    fn start_session(&mut self) {
+        let region = self.region;
+        match RegionSession::spawn(self.mode, region.width, region.height, move || {
+            capture::capture_region_rgba(region.x, region.y, region.width, region.height)
+        }) {
+            Ok(session) => {
+                self.session = Some(session);
+                self.notice.clear();
+            }
+            Err(error) => self.notice = format!("{error}；可重试启动或关闭后重新选区"),
         }
     }
-
-    fn close_bar(&self, window: &mut Window) {
-        self.running.store(false, Ordering::Release);
-        self.stopped.store(true, Ordering::Release);
+    fn close_bar(&mut self, window: &mut Window) {
+        self.closed.store(true, Ordering::Release);
+        self.pending_pin = None;
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(session) = &self.session {
+            session.close();
+        }
         window.remove_window();
     }
-
-    fn encode_png(rgba: &RgbaImage) -> Result<Vec<u8>, String> {
-        let mut out = Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(rgba.clone())
-            .write_to(&mut out, ImageFormat::Png)
-            .map_err(|e| format!("编码 PNG 失败：{e}"))?;
-        Ok(out.into_inner())
-    }
-
-    fn finish_stitch_copy(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.running.store(false, Ordering::Release);
-        let Some(rgba) = self.shared.lock().ok().and_then(|g| g.stitched.clone()) else {
-            if let Ok(mut g) = self.shared.lock() {
-                g.status = "尚无已拼接图像，请先采帧".into();
-            }
-            cx.notify();
-            return;
-        };
-        let png_res = Self::encode_png(&rgba);
-        let (w, h) = rgba.dimensions();
-        let copy_res = arboard::Clipboard::new()
-            .map_err(|e| format!("无法访问剪贴板：{e}"))
-            .and_then(|mut cb| {
-                cb.set_image(arboard::ImageData {
-                    width: w as usize,
-                    height: h as usize,
-                    bytes: std::borrow::Cow::Owned(rgba.into_raw()),
-                })
-                .map_err(|e| format!("写入剪贴板失败：{e}"))
-            });
-        if let Err(e) = copy_res {
-            if let Ok(mut g) = self.shared.lock() {
-                g.status = format!("{e}（长图已保留，可重试）");
-            }
-            cx.notify();
+    fn finish(&mut self, action: OutputAction, window: &mut Window, cx: &mut Context<Self>) {
+        if self.output_busy || self.pending_history.is_some() {
             return;
         }
-        match png_res.and_then(|png| self.ctx.state.history.create(&png)) {
-            Ok(_) => self.ctx.events.publish(DomainEvent::HistoryUpdated),
-            Err(e) => tracing::warn!(%e, "长截图复制成功，但写入历史失败"),
-        }
-        self.close_bar(window);
-    }
-
-    fn finish_stitch_pin(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.running.store(false, Ordering::Release);
-        let Some(rgba) = self.shared.lock().ok().and_then(|g| g.stitched.clone()) else {
-            if let Ok(mut g) = self.shared.lock() {
-                g.status = "尚无已拼接图像，请先采帧".into();
-            }
-            cx.notify();
+        let Some(session) = self.session.clone() else {
             return;
         };
-        let png = match Self::encode_png(&rgba) {
-            Ok(p) => p,
+        if let Some(bytes) = session.cached() {
+            self.perform_output(bytes, action, window, cx);
+            return;
+        }
+        let work = match session.prepare_export() {
+            Ok(work) => work,
             Err(e) => {
-                if let Ok(mut g) = self.shared.lock() {
-                    g.status = e;
-                }
+                self.notice = e;
                 cx.notify();
                 return;
             }
         };
-        if let Err(e) = native_pin::pin_png_bytes(&png, Some(self.region.x), Some(self.region.y)) {
-            if let Ok(mut g) = self.shared.lock() {
-                g.status = format!("创建贴图失败：{e}（长图已保留，可重试）");
-            }
-            cx.notify();
-            return;
-        }
-        match self.ctx.state.history.create(&png) {
-            Ok(_) => self.ctx.events.publish(DomainEvent::HistoryUpdated),
-            Err(e) => tracing::warn!(%e, "长截图贴图成功，但写入历史失败"),
-        }
-        self.close_bar(window);
-    }
-
-    fn finish_stitch_save(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.running.store(false, Ordering::Release);
-        let img = {
-            let Ok(mut g) = self.shared.lock() else { return };
-            if g.encoding {
-                return;
-            }
-            let Some(rgba) = g.stitched.clone() else {
-                g.status = "尚无已拼接图像，请先采帧".into();
-                cx.notify();
-                return;
-            };
-            g.encoding = true;
-            g.status = "请选择长图保存路径…".into();
-            rgba
-        };
-        cx.notify();
-
-        let png = match Self::encode_png(&img) {
-            Ok(p) => p,
-            Err(e) => {
-                if let Ok(mut g) = self.shared.lock() {
-                    g.encoding = false;
-                    g.status = e;
-                }
-                cx.notify();
-                return;
-            }
-        };
-        let save_dir = self
-            .ctx
-            .state
-            .config
-            .lock()
-            .ok()
-            .and_then(|c| c.screenshot_config.save_directory.clone());
-        let ctx = self.ctx.clone();
-        let shared = self.shared.clone();
-        let stopped = self.stopped.clone();
-        let win_handle = window.window_handle();
-        let rt = ctx.tokio_rt.clone();
-        cx.spawn(async move |this: WeakEntity<RegionCaptureBarView>, cx: &mut AsyncApp| {
-            let res = rt
+        self.output_busy = true;
+        self.notice.clear();
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let rt = self.ctx.tokio_rt.clone();
+        let handle = window.window_handle();
+        cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = rt
                 .spawn_blocking(move || {
-                    let mut dlg = rfd::FileDialog::new()
-                        .set_file_name("dockmapper-long-screenshot.png")
-                        .add_filter("PNG", &["png"]);
-                    if let Some(d) = save_dir.filter(|s| !s.trim().is_empty()) {
-                        dlg = dlg.set_directory(d);
-                    }
-                    let Some(path) = dlg.save_file() else {
-                        return Ok(None);
-                    };
-                    std::fs::write(&path, &png)
-                        .map_err(|e| format!("写入长图失败：{e}"))?;
-                    Ok::<Option<Vec<u8>>, String>(Some(png))
+                    let result = work.encode();
+                    session.publish_export(&work, result)
                 })
                 .await;
-            match res {
-                Ok(Ok(Some(saved_png))) => {
-                    match ctx.state.history.create(&saved_png) {
-                        Ok(_) => ctx.events.publish(DomainEvent::HistoryUpdated),
-                        Err(e) => tracing::warn!(%e, "长截图保存成功，但写入历史失败"),
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.closed.load(Ordering::Acquire) || this.generation != generation {
+                        return;
                     }
-                    stopped.store(true, Ordering::Release);
-                    let _ = cx.update_window(win_handle, |_, w, _| w.remove_window());
-                }
-                Ok(Ok(None)) => {
-                    if let Ok(mut g) = shared.lock() {
-                        g.encoding = false;
-                        g.status = "已取消保存，长图仍可继续拼接或重新保存".into();
+                    this.output_busy = false;
+                    match result {
+                        Ok(Ok(bytes)) => this.perform_output(bytes, action, window, cx),
+                        Ok(Err(e)) => {
+                            this.notice = format!("{e}；已有内容保留，可重试");
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            if let Some(s) = &this.session {
+                                s.encoding_failed();
+                            }
+                            this.notice = "编码任务异常，已有内容保留；可重试编码".into();
+                            cx.notify();
+                        }
                     }
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                }
-                Ok(Err(e)) => {
-                    if let Ok(mut g) = shared.lock() {
-                        g.encoding = false;
-                        g.status = format!("{e}（长图已保留，可重试保存）");
-                    }
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                }
-                Err(e) => {
-                    if let Ok(mut g) = shared.lock() {
-                        g.encoding = false;
-                        g.status = format!("保存任务异常：{e}");
-                    }
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                }
-            }
+                });
+            });
         })
         .detach();
+        cx.notify();
     }
-
-    fn manual_stitch_step(&self, cx: &mut Context<Self>) {
-        if let Ok(frame) = capture::capture_region_rgba(
-            self.region.x,
-            self.region.y,
-            self.region.width,
-            self.region.height,
-        ) {
-            if let Ok(mut g) = self.shared.lock() {
-                if let Some(acc) = &g.stitched {
-                    if let Some(merged) = stitch::stitch_vertical(acc, &frame) {
-                        let h = merged.height();
-                        let w = merged.width();
-                        g.stitched = Some(merged);
-                        g.stitch_frames += 1;
-                        g.status = format!("已手动拼接 {} 帧 · {}×{} px", g.stitch_frames, w, h);
-                    } else {
-                        g.status = "画面变化不足，请继续滚动后再试".into();
-                    }
-                } else {
-                    g.stitched = Some(frame);
-                    g.stitch_frames = 1;
-                    g.status = "首帧已捕获".into();
-                }
-            }
+    fn perform_output(
+        &mut self,
+        bytes: Arc<Vec<u8>>,
+        action: OutputAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
         }
-        cx.notify();
-    }
-
-    fn finish_gif_save(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.running.store(false, Ordering::Release);
-        let (cached_bytes, frames_to_encode) = {
-            let Ok(mut g) = self.shared.lock() else {
-                return;
+        if action == OutputAction::Pin {
+            let (control, reply) = match native_pin::pin_png_bytes_confirmed(
+                bytes.as_ref().clone(),
+                self.region.x,
+                self.region.y,
+            ) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.notice = format!("创建贴图失败：{e}；长图保留，可重试");
+                    cx.notify();
+                    return;
+                }
             };
-            if g.encoding {
-                return;
-            }
-            if let Some(bytes) = g.encoded_gif.clone() {
-                g.encoding = true;
-                g.status = "请选择 GIF 保存路径…".into();
-                (Some(bytes), Vec::new())
-            } else if g.gif_frames.is_empty() {
-                g.status = "请先录制至少 1 帧".into();
-                cx.notify();
-                return;
-            } else {
-                g.encoding = true;
-                g.status = format!("正在并行编码 GIF（{} 帧）…", g.gif_frames.len());
-                // Clone instead of take so frames are preserved if encoding or saving fails
-                (None, g.gif_frames.clone())
-            }
-        };
-        cx.notify();
-
-        let delay_cs = (100 / self.fps.load(Ordering::Acquire).clamp(5, 15)).max(2);
+            self.pending_pin = Some(control);
+            self.output_busy = true;
+            self.notice = "等待原生贴图首帧确认；可关闭取消".into();
+            self.generation = self.generation.wrapping_add(1);
+            let generation = self.generation;
+            let handle = window.window_handle();
+            let budget = self.session.as_ref().map(|s| s.hold_budget());
+            cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+                let _budget = budget;
+                let result = reply
+                    .await
+                    .unwrap_or_else(|_| Err("贴图确认通道关闭".into()));
+                let _ = cx.update_window(handle, |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        if this.closed.load(Ordering::Acquire)
+                            || this.generation != generation
+                            || this.pending_pin.is_none()
+                        {
+                            return;
+                        }
+                        this.output_busy = false;
+                        match result {
+                            Ok(created) => {
+                                created.accept();
+                                this.pending_pin = None;
+                                this.after_primary(bytes, window, cx);
+                            }
+                            Err(e) => {
+                                this.pending_pin = None;
+                                this.notice = format!("贴图失败：{e}；长图保留，可重试");
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        self.output_busy = true;
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        let handle = window.window_handle();
+        let rt = self.ctx.tokio_rt.clone();
+        let closed = self.closed.clone();
+        let gif = self.mode == RegionCaptureMode::GifRecord;
         let save_dir = self
             .ctx
             .state
@@ -455,213 +247,325 @@ impl RegionCaptureBarView {
             .lock()
             .ok()
             .and_then(|c| c.screenshot_config.save_directory.clone());
-        let shared = self.shared.clone();
-        let stopped = self.stopped.clone();
-        let win_handle = window.window_handle();
-
-        let rt = self.ctx.tokio_rt.clone();
-        cx.spawn(async move |this: WeakEntity<RegionCaptureBarView>, cx: &mut AsyncApp| {
-            let encoded_res = if let Some(bytes) = cached_bytes {
-                Ok(Ok(bytes))
-            } else {
-                rt.spawn_blocking(move || gif_recorder::encode_gif_frames(&frames_to_encode, delay_cs))
-                    .await
-            };
-            let bytes = match encoded_res {
-                Ok(Ok(b)) => {
-                    if let Ok(mut g) = shared.lock() {
-                        g.encoded_gif = Some(b.clone());
-                        g.status = "GIF 编码完成，请选择保存路径…".into();
-                    }
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                    b
-                }
-                Ok(Err(e)) => {
-                    if let Ok(mut g) = shared.lock() {
-                        g.encoding = false;
-                        g.status = format!("GIF 编码失败：{e}（已保留录制帧，可重试）");
-                    }
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                    return;
-                }
-                Err(e) => {
-                    if let Ok(mut g) = shared.lock() {
-                        g.encoding = false;
-                        g.status = format!("GIF 编码任务异常：{e}（已保留录制帧，可重试）");
-                    }
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                    return;
-                }
-            };
-
-            let write_res = rt
+        let payload = bytes.clone();
+        let budget = self.session.as_ref().map(|s| s.hold_budget());
+        self.notice = if action == OutputAction::Save {
+            "请选择保存路径；取消会保留编码结果".into()
+        } else {
+            "正在复制已完成长图…".into()
+        };
+        cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = rt
                 .spawn_blocking(move || {
-                    let mut dlg = rfd::FileDialog::new()
-                        .set_file_name("dockmapper-recording.gif")
-                        .add_filter("GIF 动画", &["gif"]);
-                    if let Some(d) = save_dir.filter(|s| !s.trim().is_empty()) {
-                        dlg = dlg.set_directory(d);
+                    let _budget = budget;
+                    if closed.load(Ordering::Acquire) {
+                        return Ok(false);
                     }
-                    let Some(path) = dlg.save_file() else {
+                    if action == OutputAction::Copy {
+                        clipboard::write_png(&payload)?;
+                        return Ok(true);
+                    }
+                    let mut dialog = if gif {
+                        rfd::FileDialog::new()
+                            .set_file_name("dockmapper-recording.gif")
+                            .add_filter("GIF 动画", &["gif"])
+                    } else {
+                        rfd::FileDialog::new()
+                            .set_file_name("dockmapper-long-screenshot.png")
+                            .add_filter("PNG", &["png"])
+                    };
+                    if let Some(dir) = save_dir.filter(|s| !s.trim().is_empty()) {
+                        dialog = dialog.set_directory(dir);
+                    }
+                    if closed.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                    let Some(path) = dialog.save_file() else {
                         return Ok(false);
                     };
-                    std::fs::write(&path, &bytes).map_err(|e| format!("写入 GIF 失败：{e}"))?;
+                    if closed.load(Ordering::Acquire) {
+                        return Ok(false);
+                    }
+                    dock_mapper_core::config::write_atomic_file(&path, &payload)?;
                     Ok::<bool, String>(true)
                 })
                 .await;
-
-            match write_res {
-                Ok(Ok(true)) => {
-                    stopped.store(true, Ordering::Release);
-                    let _ = cx.update_window(win_handle, |_, w, _| w.remove_window());
-                }
-                Ok(Ok(false)) => {
-                    if let Ok(mut g) = shared.lock() {
-                        g.encoding = false;
-                        g.status = "已取消保存，GIF 结果已保留，可再次保存".into();
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.closed.load(Ordering::Acquire) || this.generation != generation {
+                        return;
                     }
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                }
-                Ok(Err(e)) => {
-                    if let Ok(mut g) = shared.lock() {
-                        g.encoding = false;
-                        g.status = format!("{e}（已保留编码结果，可重试保存）");
+                    this.output_busy = false;
+                    match result {
+                        Ok(Ok(true)) => {
+                            if this.mode == RegionCaptureMode::GifRecord {
+                                this.close_bar(window);
+                            } else {
+                                this.after_primary(bytes, window, cx);
+                            }
+                        }
+                        Ok(Ok(false)) => {
+                            this.notice =
+                                "已取消保存；编码结果保留，可再次保存（GIF 已停止，不能继续收帧）"
+                                    .into();
+                            cx.notify();
+                        }
+                        Ok(Err(e)) => {
+                            this.notice = format!("{e}；结果保留，可重试输出");
+                            cx.notify();
+                        }
+                        Err(_) => {
+                            this.notice = "输出任务异常；结果保留，可重试".into();
+                            cx.notify();
+                        }
                     }
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                }
-                Err(e) => {
-                    if let Ok(mut g) = shared.lock() {
-                        g.encoding = false;
-                        g.status = format!("保存任务异常：{e}");
-                    }
-                    let _ = this.update(cx, |_, cx| cx.notify());
-                }
-            }
+                });
+            });
         })
         .detach();
+        cx.notify();
+    }
+    fn after_primary(&mut self, bytes: Arc<Vec<u8>>, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_history = Some(bytes);
+        self.retry_history(window, cx);
+    }
+    fn retry_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bytes) = self.pending_history.clone() else {
+            return;
+        };
+        if self.output_busy {
+            return;
+        }
+        self.output_busy = true;
+        self.notice = "主输出已完成，正在保存截图历史…".into();
+        let handle = window.window_handle();
+        let budget = self.session.as_ref().map(|s| s.hold_budget());
+        let ctx = self.ctx.clone();
+        let closed = self.closed.clone();
+        let rt = ctx.tokio_rt.clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = rt
+                .spawn_blocking(move || {
+                    let _budget = budget;
+                    if closed.load(Ordering::Acquire) {
+                        return Err("已关闭，不再写入历史".to_string());
+                    }
+                    ctx.state.history.create(&bytes).map(|_| {
+                        ctx.events.publish(DomainEvent::HistoryUpdated);
+                    })
+                })
+                .await;
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.closed.load(Ordering::Acquire) {
+                        return;
+                    }
+                    this.output_busy = false;
+                    match result {
+                        Ok(Ok(())) => {
+                            this.pending_history = None;
+                            this.close_bar(window);
+                            return;
+                        }
+                        Ok(Err(e)) => {
+                            this.notice =
+                                format!("主输出已成功，但历史失败：{e}；仅重试历史或完成退出")
+                        }
+                        Err(_) => {
+                            this.notice =
+                                "主输出已成功，但历史任务异常；仅重试历史或完成退出".into()
+                        }
+                    };
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
     }
 }
-
 impl Drop for RegionCaptureBarView {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Release);
-        self.stopped.store(true, Ordering::Release);
+        self.closed.store(true, Ordering::Release);
+        self.pending_pin = None;
+        if let Some(session) = self.session.take() {
+            session.close();
+            self.ctx.tokio_rt.spawn_blocking(move||{session.wait_for_worker();tracing::info!(target:"dock_mapper::capture","Region capture worker joined after close");});
+        }
     }
 }
-
 impl Render for RegionCaptureBarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let is_running = self.running.load(Ordering::Acquire);
-        let (status, encoding) = self
-            .shared
-            .lock()
-            .map(|g| (g.status.clone(), g.encoding))
-            .unwrap_or_else(|_| (String::new(), false));
-
-        let title = match self.mode {
-            RegionCaptureMode::ScrollStitch => "滚动长截图",
-            RegionCaptureMode::GifRecord => "区域 GIF 录屏",
+        let state = self.session.as_ref().map(|s| s.status());
+        let phase = state.as_ref().map(|s| s.phase).unwrap_or(Phase::Ready);
+        let running = phase == Phase::Running;
+        let unavailable =
+            self.session.is_none() || self.output_busy || self.pending_history.is_some();
+        let fps = state.as_ref().map(|s| s.fps).unwrap_or(10);
+        let frozen = state.as_ref().is_some_and(|s| s.fps_frozen);
+        let message = if !self.notice.is_empty() {
+            self.notice.clone()
+        } else {
+            state
+                .as_ref()
+                .map(|s| s.message.clone())
+                .unwrap_or_default()
         };
-
-        let mut actions = div().flex().items_center().gap_2();
-        match self.mode {
-            RegionCaptureMode::ScrollStitch => {
-                actions = actions
-                    .child(
-                        Button::new("rc-toggle")
-                            .icon(if is_running { IconName::Pause } else { IconName::Play })
-                            .label(if is_running { "暂停自动" } else { "继续自动" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = !this.running.load(Ordering::Acquire);
-                                this.running.store(next, Ordering::Release);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("rc-step")
-                            .icon(IconName::Plus)
-                            .label("手动采帧")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.manual_stitch_step(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("rc-pin")
-                            .icon(IconName::Pin)
-                            .label("贴图")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.finish_stitch_pin(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("rc-save")
-                            .icon(IconName::Save)
-                            .label("保存")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.finish_stitch_save(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("rc-copy")
-                            .primary()
-                            .icon(IconName::Check)
-                            .label("完成并复制")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.finish_stitch_copy(window, cx);
-                            })),
-                    );
-            }
-            RegionCaptureMode::GifRecord => {
-                let cur_fps = self.fps.load(Ordering::Acquire).clamp(5, 15);
-                let is_recording = self.running.load(Ordering::Acquire);
-                let mut fps_group = ButtonGroup::new("rc-fps-group").small();
-                for opt in [5_u16, 10, 15] {
-                    let mut b = Button::new(("rc-fps", opt as usize))
-                        .label(format!("{opt} FPS"))
-                        .disabled(is_recording);
-                    if cur_fps == opt {
-                        b = b.primary();
-                    }
-                    fps_group = fps_group.child(b.on_click(cx.listener(move |this, _, _, cx| {
-                        if !this.running.load(Ordering::Acquire) {
-                            this.fps.store(opt, Ordering::Release);
-                            cx.notify();
-                        }
-                    })));
+        let mut actions = div().flex().flex_wrap().items_center().gap_2();
+        if self.session.is_none() {
+            actions = actions.child(
+                Button::new("rc-retry-start")
+                    .label("重试启动")
+                    .disabled(self.blocked.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_session();
+                        cx.notify();
+                    })),
+            );
+        }
+        if self.session.is_some() {
+            match self.mode {
+                RegionCaptureMode::ScrollStitch => {
+                    actions = actions
+                        .child(
+                            Button::new("rc-toggle")
+                                .label(if running {
+                                    "暂停自动"
+                                } else {
+                                    "继续自动 / 重试"
+                                })
+                                .disabled(unavailable)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(s) = &this.session {
+                                        s.toggle();
+                                        this.notice.clear();
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("rc-step")
+                                .label("手动采帧")
+                                .disabled(
+                                    unavailable || !matches!(phase, Phase::Running | Phase::Paused),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(s) = &this.session {
+                                        s.manual_step();
+                                        this.notice.clear();
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("rc-pin")
+                                .label("贴图")
+                                .disabled(unavailable)
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.finish(OutputAction::Pin, w, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("rc-save")
+                                .label("保存")
+                                .disabled(unavailable)
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.finish(OutputAction::Save, w, cx)
+                                })),
+                        )
+                        .child(
+                            Button::new("rc-copy")
+                                .primary()
+                                .label("完成并复制")
+                                .disabled(unavailable)
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.finish(OutputAction::Copy, w, cx)
+                                })),
+                        );
                 }
-                actions = actions
-                    .child(fps_group)
-                    .child(
-                        Button::new("rc-rec")
-                            .primary()
-                            .icon(if is_running { IconName::Pause } else { IconName::Play })
-                            .label(if is_running { "暂停录制" } else { "开始录制" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = !this.running.load(Ordering::Acquire);
-                                this.running.store(next, Ordering::Release);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("rc-gif-save")
-                            .icon(IconName::Save)
-                            .label(if encoding { "编码中…" } else { "停止并保存 GIF" })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.finish_gif_save(window, cx);
-                            })),
-                    );
+                RegionCaptureMode::GifRecord => {
+                    let mut group = ButtonGroup::new("rc-fps").small();
+                    for opt in [5_u16, 10, 15] {
+                        let mut b = Button::new(("rc-fps", opt as usize))
+                            .label(format!("{opt} FPS"))
+                            .tooltip("第一次开始后锁定帧率；暂停不解锁")
+                            .disabled(unavailable || frozen);
+                        if fps == opt {
+                            b = b.primary();
+                        }
+                        group = group.child(b.on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(s) = &this.session {
+                                s.set_fps(opt);
+                            }
+                            cx.notify();
+                        })));
+                    }
+                    actions = actions
+                        .child(group)
+                        .child(
+                            Button::new("rc-rec")
+                                .label(if running {
+                                    "暂停录制"
+                                } else {
+                                    "开始 / 继续"
+                                })
+                                .disabled(
+                                    unavailable
+                                        || matches!(
+                                            phase,
+                                            Phase::Stopped | Phase::Encoding | Phase::ReadyToSave
+                                        ),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(s) = &this.session {
+                                        s.toggle();
+                                        this.notice.clear();
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("rc-gif-save")
+                                .label("停止并保存 GIF / 重试")
+                                .disabled(unavailable)
+                                .on_click(cx.listener(|this, _, w, cx| {
+                                    this.finish(OutputAction::Save, w, cx)
+                                })),
+                        );
+                }
             }
         }
+        if phase == Phase::Encoding {
+            actions = actions.child(Button::new("rc-cancel-encode").label("取消编码").on_click(
+                cx.listener(|this, _, _, cx| {
+                    if let Some(s) = &this.session {
+                        s.cancel_encoding();
+                        this.notice.clear();
+                    }
+                    cx.notify();
+                }),
+            ));
+        }
+        if self.pending_history.is_some() {
+            actions = actions.child(
+                Button::new("rc-history-retry")
+                    .label("仅重试历史")
+                    .disabled(self.output_busy)
+                    .on_click(cx.listener(|this, _, w, cx| this.retry_history(w, cx))),
+            );
+        }
         actions = actions.child(
-            Button::new("rc-cancel")
+            Button::new("rc-close")
                 .icon(IconName::X)
-                .label("取消")
-                .on_click(cx.listener(|this, _, window, _| {
-                    this.close_bar(window);
-                })),
+                .label("完成 / 关闭")
+                .on_click(cx.listener(|this, _, w, _| this.close_bar(w))),
         );
-
+        let title = if self.mode == RegionCaptureMode::ScrollStitch {
+            "滚动长截图 · 仅向下"
+        } else {
+            "区域 GIF · 不含光标 / 音频 · 最多 300 帧 / 96 MiB"
+        };
         div()
             .size_full()
             .flex()
@@ -673,43 +577,23 @@ impl Render for RegionCaptureBarView {
             .bg(theme.background)
             .text_color(theme.foreground)
             .border_1()
-            .border_color(rgb(0x38bdf8))
+            .border_color(theme.border)
             .rounded_lg()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .w(px(8.0))
-                                    .h(px(8.0))
-                                    .rounded_full()
-                                    .bg(if is_running { rgb(0xef4444) } else { rgb(0x38bdf8) }),
-                            )
-                            .child(div().text_sm().font_weight(FontWeight::BOLD).child(title))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "区域 {}×{}",
-                                        self.region.width, self.region.height
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(0x38bdf8))
-                            .child(status),
-                    ),
-            )
+            .child(div().text_sm().font_weight(FontWeight::BOLD).child(title))
+            .child(div().text_xs().child(format!(
+                    "源区域 {}×{} · 输出 {}×{} · {} 帧 · {:.1} MiB · {}",
+                    self.region.width,
+                    self.region.height,
+                    state.as_ref().map(|s| s.dimensions.0).unwrap_or(0),
+                    state.as_ref().map(|s| s.dimensions.1).unwrap_or(0),
+                    state.as_ref().map(|s| s.frames).unwrap_or(0),
+                    state
+                        .as_ref()
+                        .map(|s| s.retained_bytes as f64 / (1024. * 1024.))
+                        .unwrap_or(0.),
+                    phase.label()
+                )))
+            .child(div().text_xs().child(message))
             .child(actions)
     }
 }

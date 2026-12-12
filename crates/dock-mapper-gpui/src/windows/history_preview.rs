@@ -13,7 +13,6 @@
 //!   anchored zoom (up to 800%), aspect-ratio-faithful manual sizing, and bounded pan clamping.
 //! - Drag sessions end cleanly on window deactivation or mouse-up outside the viewport.
 
-use crate::components::detail_sheets::open_ocr_result_sheet;
 use crate::theme_tokens::{resolve_palette, toast_error, toast_info, toast_success};
 use dock_mapper_core::{events::DomainEvent, AppContext as CoreContext};
 use dock_mapper_native_win::native_pin;
@@ -141,6 +140,7 @@ pub struct HistoryPreviewView {
     is_fullscreen: bool,
     ocr_busy: bool,
     ocr_generation: u64,
+    ocr_owner: Option<dock_mapper_core::ocr_tasks::TaskOwner>,
     _subs: Vec<Subscription>,
 }
 
@@ -190,6 +190,7 @@ impl HistoryPreviewView {
             is_fullscreen: false,
             ocr_busy: false,
             ocr_generation: 0,
+            ocr_owner: None,
             _subs: vec![sub],
         };
         view.request_index(index, cx);
@@ -202,6 +203,7 @@ impl HistoryPreviewView {
 
     /// P3-01: Request loading `target_index` off the UI thread with monotonic generation guard.
     fn request_index(&mut self, target_index: usize, cx: &mut Context<Self>) {
+        self.ocr_owner=None;self.ocr_busy=false;self.ocr_generation=self.ocr_generation.wrapping_add(1);
         let Some(id) = self.ids.get(target_index).cloned() else {
             self.load_error = Some((String::new(), target_index, "未找到历史截图".into()));
             cx.notify();
@@ -527,12 +529,12 @@ impl Render for HistoryPreviewView {
                                     .small()
                                     .disabled(!has_displayed)
                                     .icon(IconName::ScanText)
-                                    .loading(ocr_busy)
+                                    .loading(false)
                                     .tooltip("异步运行离线 OCR 并在侧边抽屉查看结果")
-                                    .label("OCR")
+                                    .label(if ocr_busy {"取消 OCR"} else {"OCR / 重试"})
                                     .on_click(cx.listener(|this, _, w, cx| {
                                         if this.ocr_busy {
-                                            return;
+                                            this.ocr_owner=None;this.ocr_busy=false;this.ocr_generation=this.ocr_generation.wrapping_add(1);cx.notify();return;
                                         }
                                         let Some(id) = this.displayed_id().map(ToOwned::to_owned) else {
                                             return;
@@ -544,6 +546,8 @@ impl Render for HistoryPreviewView {
                                         this.ocr_busy = true;
                                         this.ocr_generation = this.ocr_generation.wrapping_add(1);
                                         let my_gen = this.ocr_generation;
+                                        let owner=ocr_svc.request(dock_mapper_core::ocr_tasks::OcrSource::History(id.clone()),this.load_generation);
+                                        let token=owner.token();this.ocr_owner=Some(owner);
                                         cx.notify();
                                         let win_h = w.window_handle();
                                         let ctx_bg = this.ctx.clone();
@@ -560,32 +564,21 @@ impl Render for HistoryPreviewView {
                                         cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
                                             let id_job = id.clone();
                                             let ctx_job = ctx_bg.clone();
+                                            let task_token=token.clone();
                                             let res = ctx_bg
                                                 .tokio_rt
                                                 .spawn(async move {
                                                     let bytes = ctx_job.state.history.image(&id_job)?;
-                                                    ocr_svc.recognize(bytes).await
+                                                    ocr_svc.recognize_for(task_token,bytes).await
                                                 })
                                                 .await;
-
-                                            // P3-02: Always archive recognized text to its original record ID
-                                            let mut archive_err: Option<String> = None;
-                                            if let Ok(Ok(ref r)) = res {
-                                                if !r.text.trim().is_empty() {
-                                                    if let Err(e) = ctx_bg.state.history.save_ocr_text(&id, &r.text) {
-                                                        archive_err = Some(e);
-                                                    } else {
-                                                        ctx_bg.events.publish(DomainEvent::HistoryUpdated);
-                                                    }
-                                                }
-                                            }
 
                                             // Verify window still displays the same image & generation before UI side effects
                                             let mut still_matching = false;
                                             let _ = weak.update(cx, |this, cx| {
                                                 if this.ocr_generation == my_gen {
                                                     this.ocr_busy = false;
-                                                    still_matching = this.displayed_id() == Some(id.as_str());
+                                                    still_matching = token.is_current() && this.displayed_id() == Some(id.as_str());
                                                 }
                                                 cx.notify();
                                             });
@@ -595,34 +588,13 @@ impl Render for HistoryPreviewView {
 
                                             let _ = cx.update_window(win_h, |_, w, cx| match res {
                                                 Ok(Ok(r)) if !r.text.trim().is_empty() => {
-                                                    let copy_res = arboard::Clipboard::new()
-                                                        .map_err(|e| e.to_string())
-                                                        .and_then(|mut cb| {
-                                                            cb.set_text(r.text.clone())
-                                                                .map_err(|e| e.to_string())
-                                                        });
-                                                    match (copy_res, archive_err) {
-                                                        (Ok(()), None) => {
-                                                            toast_success("OCR 识别完成并已复制", w, cx);
-                                                        }
-                                                        (Ok(()), Some(ae)) => {
-                                                            toast_info(
-                                                                format!("OCR 已复制，但写入历史索引失败：{ae}"),
-                                                                w,
-                                                                cx,
-                                                            );
-                                                        }
-                                                        (Err(ce), _) => {
-                                                            toast_error(
-                                                                format!(
-                                                                    "OCR 识别成功，但复制失败：{ce}（可在抽屉重试复制）"
-                                                                ),
-                                                                w,
-                                                                cx,
-                                                            );
-                                                        }
-                                                    }
-                                                    open_ocr_result_sheet(ctx_bg.clone(), r.text, pal, w, cx);
+                                                    let archive_err=ctx_bg.state.history.save_ocr_text(&id,&r.text).err();
+                                                    if archive_err.is_none() {ctx_bg.events.publish(DomainEvent::HistoryUpdated);}
+                                                    let delivery=ctx_bg.clipboard.deliver_ocr_text(&ctx_bg.db,&ctx_bg.events,&r.text);
+                                                    let mut notice=delivery.message();
+                                                    if let Some(error)=archive_err {notice.push_str(&format!("；截图历史 OCR 保存失败：{error}"));}
+                                                    toast_info(notice.clone(),w,cx);
+                                                    crate::components::detail_sheets::open_history_ocr_result_sheet(ctx_bg.clone(),r.text,pal,notice,id.clone(),w,cx);
                                                 }
                                                 Ok(Ok(_)) => toast_info("未在截图中识别到文字", w, cx),
                                                 Ok(Err(e)) => toast_error(e, w, cx),

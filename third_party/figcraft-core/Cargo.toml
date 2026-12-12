@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = ["crates/geom", "crates/color", "crates/doc", "crates/text", "crates/pathops"]
+
+[workspace.package]
+version = "0.20.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+repository = "https://github.com/storytold/figcraft"
+
+[workspace.dependencies]
+figcraft-geom = { path = "crates/geom" }
+figcraft-color = { path = "crates/color" }
+figcraft-doc = { path = "crates/doc" }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+kurbo = { version = "0.13", features = ["serde"] }
+thiserror = "2"
+imbl = { version = "7", features = ["serde"] }
+unicode-segmentation = "1.13"
+moxcms = "0.8"
+skrifa = "0.47"
+harfrust = "0.13"
+png = "0.18"
+unicode-bidi = "0.3"
+icu_segmenter = { version = "2.3", default-features = false, features = ["compiled_data"] }
+log = "0.4"
+flate2 = "1"
+linesweeper = "0.5"
+craft-font-catalog = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a", default-features = false }
+
+[workspace.lints]

@@ -1,0 +1,128 @@
+{
+  "queried_on": "2026-12-12",
+  "timezone": "Asia/Singapore",
+  "scope": "Sampled repositories, not a global ranking; tree SHA pins inspected source, pushed_at does not prove maintained releases",
+  "repositories": [
+    {
+      "full_name": "0hgawa/Clipo",
+      "stargazers_count": 18,
+      "pushed_at": "2026-09-16T14:59:15Z",
+      "archived": false,
+      "default_branch": "main",
+      "language": "Rust",
+      "description": "Fast, lightweight Windows screenshot & screen recorder in Rust + Slint. Capture, annotate, share.",
+      "sha": "d7e2c9e0db9a9dda60a486f7ff809accdeae92c4",
+      "api_url": "https://api.github.com/repos/0hgawa/Clipo"
+    },
+    {
+      "full_name": "aiaimimi0920/Otter",
+      "stargazers_count": 15,
+      "pushed_at": "2026-12-12T06:20:12Z",
+      "archived": false,
+      "default_branch": "main",
+      "language": "Rust",
+      "description": "A free and open-source screenshot tool that integrates screenshot, annotation, organization, and sharing into daily work. 免费开源的截图工具，让截图、标注、整理与分享融入日常工作。",
+      "sha": "04bd07b5cb94ba2e4f3914f2bc89d6253523e13e",
+      "api_url": "https://api.github.com/repos/aiaimimi0920/Otter"
+    },
+    {
+      "full_name": "AlekMel/Screenorust",
+      "stargazers_count": 0,
+      "pushed_at": "2026-02-11T07:51:21Z",
+      "archived": false,
+      "default_branch": "main",
+      "language": "Rust",
+      "description": "Screenorust is a modern, cross-platform screenshot tool built with Rust. It provides a fast, lightweight way to capture your screen, annotate it instantly, and save or copy the result.",
+      "sha": "0df848f03ad9c542058f1d97f3106cc85b8fc9db",
+      "api_url": "https://api.github.com/repos/AlekMel/Screenorust"
+    },
+    {
+      "full_name": "dhiorns15/rust-screenshot",
+      "stargazers_count": 2,
+      "pushed_at": "2026-12-11T16:16:29Z",
+      "archived": false,
+      "default_branch": "main",
+      "language": "Rust",
+      "description": "Open-source screenshot, annotation and screen-recording tool for Windows and Linux, written in Rust",
+      "sha": "d6d5e0bee199fec0bc8282758d626d75ad07c5e6",
+      "api_url": "https://api.github.com/repos/dhiorns15/rust-screenshot"
+    },
+    {
+      "full_name": "emersion/grim",
+      "stargazers_count": 1004,
+      "pushed_at": "2022-03-30T08:20:08Z",
+      "archived": true,
+      "default_branch": "master",
+      "language": "C",
+      "description": "Grab images from a Wayland compositor",
+      "sha": "47e2658619c6b5a790732c5876fb84e8273f08a9",
+      "api_url": "https://api.github.com/repos/emersion/grim"
+    },
+    {
+      "full_name": "jswysnemc/mark-shot",
+      "stargazers_count": 541,
+      "pushed_at": "2026-12-08T19:05:18Z",
+      "archived": false,
+      "default_branch": "main",
+      "language": "Rust",
+      "description": "Native screenshot, annotation, pin, local OCR and screen recording tool in Rust for Linux and Windows",
+      "sha": "786d7043ea218393ae0818b3a7bb6a2f8cee990f",
+      "api_url": "https://api.github.com/repos/jswysnemc/mark-shot"
+    },
+    {
+      "full_name": "mg-chao/snow-shot",
+      "stargazers_count": 8609,
+      "pushed_at": "2026-12-11T15:00:26Z",
+      "archived": false,
+      "default_branch": "main",
+      "language": "C++",
+      "description": "Snow Shot is free, open-source screenshot software and a screen recording tool for Windows and macOS, with annotation, scrolling screenshots, offline OCR and image pinning. 免费开源截图软件，支持截图标注、滚动长截图、离线 OCR、贴图与录屏。",
+      "sha": "c2f142c6ce2acbec78ed20735743490fbaf1ac6a",
+      "api_url": "https://api.github.com/repos/mg-chao/snow-shot"
+    },
+    {
+      "full_name": "mmartinez/shotcraft",
+      "stargazers_count": 7,
+      "pushed_at": "2026-12-11T03:44:04Z",
+      "archived": false,
+      "default_branch": "main",
+      "language": "Rust",
+      "description": "Capture, annotate, redact and share screenshots. A cross-platform screenshot tool in pure Rust with a native egui UI for Linux, Windows and macOS.",
+      "sha": "4f4ddeb62708b5d622f5e5106177528e9f0c7640",
+      "api_url": "https://api.github.com/repos/mmartinez/shotcraft"
+    },
+    {
+      "full_name": "Satty-org/Satty",
+      "stargazers_count": 2546,
+      "pushed_at": "2026-12-08T01:22:59Z",
+      "archived": false,
+      "default_branch": "main",
+      "language": "Rust",
+      "description": "Satty - Modern Screenshot Annotation.",
+      "sha": "6a110fda4ba2bbf3a54e7a1d78dd20c8023e2fac",
+      "api_url": "https://api.github.com/repos/Satty-org/Satty"
+    },
+    {
+      "full_name": "TSA3000/capturecraft",
+      "stargazers_count": 1,
+      "pushed_at": "2026-10-20T05:59:23Z",
+      "archived": false,
+      "default_branch": "main",
+      "language": "Rust",
+      "description": "Open-source Rust screen capture and image editing app, a Snagit alternative.",
+      "sha": "241bf42faf07f2e55d26b84d1576d570c88a5de1",
+      "api_url": "https://api.github.com/repos/TSA3000/capturecraft"
+    },
+    {
+      "full_name": "waycrate/wayshot",
+      "stargazers_count": 199,
+      "pushed_at": "2026-12-10T07:32:52Z",
+      "archived": false,
+      "default_branch": "main",
+      "language": "Rust",
+      "description": "screenshot tool for wayland compositors.",
+      "sha": "b11061d106a1a1244b25a9b35afcc5890956026e",
+      "api_url": "https://api.github.com/repos/waycrate/wayshot"
+    }
+  ]
+}

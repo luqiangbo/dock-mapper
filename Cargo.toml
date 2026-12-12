@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
+exclude = ["third_party/snow-draw-engine", "third_party/figcraft-core"]
 members = [
+    "crates/dock-mapper-capture-engine",
     "crates/dock-mapper-core",
     "crates/dock-mapper-native-win",
     "crates/dock-mapper-gpui",

@@ -128,6 +128,30 @@ fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+/// Same-volume, synced replacement, shared by local JSON/PNG stores. Callers
+/// serialize writes to a given path and validate any existing data first.
+pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    // Serialize the commit too: two exporters may select the same new target.
+    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("创建存储目录失败：{e}"))?;
+    }
+    let (temporary, mut file) = loop {
+        let temporary = path.with_extension(format!("dockmapper-{}-{}.tmp", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+        match OpenOptions::new().write(true).create_new(true).open(&temporary) {
+            Ok(file) => break (temporary, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("创建输出临时文件失败：{e}")),
+        }
+    };
+    file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| format!("写入输出失败：{e}"))?;
+    drop(file);
+    let _writer = WRITER.lock().map_err(|_| "输出写入状态损坏")?;
+    replace_file(path, &temporary)
+}
+
 fn backup_path(path: &Path) -> PathBuf {
     path.with_extension("json.bak")
 }
@@ -135,6 +159,24 @@ fn backup_path(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod installation_tests {
     use super::*;
+    #[test]
+    fn export_preserves_neighbor_temporary_file_and_concurrent_payloads() {
+        let dir = root("export-neighbor");
+        let path = dir.join("x.png");
+        let neighbor = dir.join("x.png.tmp");
+        fs::write(&neighbor, b"user-owned").unwrap();
+        write_atomic_file(&path, b"first").unwrap();
+        assert_eq!(fs::read(&neighbor).unwrap(), b"user-owned");
+        std::thread::scope(|s| {
+            for byte in [12u8, 34u8] {
+                let path = &path;
+                s.spawn(move || write_atomic_file(path, &vec![byte; 4096]).unwrap());
+            }
+        });
+        let result = fs::read(path).unwrap();
+        assert!(result == vec![12; 4096] || result == vec![34; 4096]);
+        assert_eq!(fs::read(neighbor).unwrap(), b"user-owned");
+    }
     fn root(label: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
             "dockmapper-{label}-{}-{}",

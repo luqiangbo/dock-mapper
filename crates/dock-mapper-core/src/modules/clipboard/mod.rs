@@ -190,6 +190,24 @@ impl ClipboardRuntime {
         Ok(item)
     }
 
+    /// Record an OCR clipboard item only after the system write succeeds.
+    pub fn deliver_ocr_text(
+        &self,
+        db: &Database,
+        events: &EventBus,
+        text: &str,
+    ) -> crate::ocr_delivery::OcrDelivery {
+        crate::ocr_delivery::deliver(
+            || {
+                let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+                clipboard.set_text(text.to_string()).map_err(|e| e.to_string())?;
+                self.self_seq.store(listener::current_clipboard_sequence(), Ordering::Release);
+                Ok(())
+            },
+            || self.record_ocr_entry(db, events, text, Some("DockMapper OCR")).map(|_| ()),
+        )
+    }
+
     pub fn read_image_bytes(
         &self,
         db: &Database,

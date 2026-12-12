@@ -12,6 +12,9 @@ pub mod clipboard;
 pub mod cursor_capture;
 pub mod element_detection;
 pub mod gif_recorder;
+pub mod capture_limits;
+pub mod region_session;
+pub mod live_capture;
 #[allow(dead_code)]
 pub mod pin_geometry;
 #[allow(dead_code)]

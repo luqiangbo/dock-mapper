@@ -4,6 +4,12 @@
 
 本文件适用于整个仓库。子目录存在更具体的 `AGENTS.md` 时，以更近的规则为准。
 
+## 外部项目学习与重构
+
+最新用户指令：取消“≥80% 来源审计”门槛，默认截图后端使用 Craft；先读 `docs/craft-backend-default.md`。旧 P0/比例审计仅作历史，不得以该门槛阻止接入或将默认恢复成 Legacy。默认后端的兼容表示、平台适配及未验证项必须如实说明。
+
+开始外部源码学习、复用或编辑器重构前，先读根 `readme.md` 的“项目学习与重构约定”和 `docs/storytold-craft-source-study.md`。当前学习来源仅限 storytold 的 PhotoCraft、VectorCraft、FigCraft、LightCraft；此前候选调研为历史记录，不再作为新接入依据。既有实现与基础依赖不因该规则自动删除。实现与验收状态须分别记录，不能把学习计划写成已实现能力。
+
 ## 项目概况
 
 - 目标平台为 Windows 11 x64，使用 PowerShell，不使用 WSL。

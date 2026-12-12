@@ -1,9 +1,10 @@
 //! Zero-copy GPUI full-screen screenshot capture, selection, interactive vector annotation,
 //! object secondary editing & eraser, per-tool frosted secondary menus, wheel sizing,
 //! full keyboard shortcuts, in-place OCR block selection & translated overlay export,
-//! QR decode, pixel magnifier with attached info card, and native Win32 pin overlay.
+//! Pixel magnifier with attached info card, and native Win32 pin overlay.
 
 use crate::state::DockMapperGlobal;
+use super::ocr_experience::{AutomaticOcr, RecognitionPurpose};
 use crate::windows::annotations::{
     annotation_bounds, apply_explicit_selection_size, apply_selection_drag_constrained,
     arrow_polyline, compute_toolbar_placement, decorate_output_rgba, fit_rect_to_aspect,
@@ -21,16 +22,18 @@ use dock_mapper_core::{
         AnnotationToolStyleConfig, CaptureSizeUnit, ColorCopyFormat, MosaicEffect,
     },
     events::{DomainEvent, UiCommand},
-    ocr::{self, OcrTextBlock},
+    ocr::OcrTextBlock,
     screenshot::{CaptureData, CaptureMode},
-    translation::{self, BlockTranslationRequest, TranslationBlock, TranslationRequest},
+    translation::{self, TranslationBlock},
+    ocr_tasks::{OcrSource, TaskOwner, TaskRegistry, session_id},
     AppContext as CoreContext,
 };
-use dock_mapper_native_win::{native_pin, shell};
+use dock_mapper_native_win::native_pin;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{GlobalState, SelectableText, TextSelection};
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     tooltip::Tooltip,
     Disableable, Sizable,
 };
@@ -82,6 +85,32 @@ fn code_to_tool(code: u8) -> AnnotationTool {
     }
 }
 
+/// Old settings remain readable, but new captures use the compact tool set.
+fn compact_tool(tool: AnnotationTool) -> AnnotationTool {
+    match tool {
+        AnnotationTool::Ellipse | AnnotationTool::Diamond => AnnotationTool::Rect,
+        AnnotationTool::Line => AnnotationTool::Arrow,
+        AnnotationTool::Picker => AnnotationTool::Select,
+        other => other,
+    }
+}
+
+const CAPTURE_PALETTE: &[[u8; 4]] = &[
+    [245, 34, 45, 255], [250, 84, 28, 255], [250, 173, 20, 255],
+    [250, 219, 20, 255], [82, 196, 26, 255], [19, 194, 194, 255],
+    [22, 119, 255, 255], [47, 84, 235, 255], [114, 46, 209, 255],
+    [235, 47, 150, 255], [255, 255, 255, 255], [24, 24, 27, 255],
+];
+
+fn submits_canvas_text(key: &str, shift: bool, alt: bool, composing: bool) -> bool {
+    key == "enter" && !shift && !alt && !composing
+}
+
+/// Selection edges, annotations and Space-pan have priority over OCR text.
+fn yields_to_ocr(tool: AnnotationTool, pan: bool, object: bool, edge: bool) -> bool {
+    tool == AnnotationTool::Select && !pan && !object && !edge
+}
+
 fn config_id_to_tool(id: &str) -> Option<AnnotationTool> {
     match id {
         "select" => Some(AnnotationTool::Select),
@@ -114,13 +143,13 @@ fn tool_meta(tool: AnnotationTool) -> (IconName, &'static str) {
         AnnotationTool::Highlighter => (IconName::Highlighter, "荧光笔"),
         AnnotationTool::Mosaic => (IconName::Grid2x2, "马赛克 / 模糊"),
         AnnotationTool::StepNumber => (IconName::ListOrdered, "步骤序号"),
-        AnnotationTool::Text => (IconName::Type, "文字批注"),
+        AnnotationTool::Text => (IconName::Type, "文字：点击输入，Enter 完成；Shift+Enter 换行；拖动移动，双击编辑"),
         AnnotationTool::Eraser => (IconName::Eraser, "对象橡皮擦"),
         AnnotationTool::Picker => (IconName::Pipette, "像素取色器"),
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct SelectionRect {
     x0: f32,
     y0: f32,
@@ -129,6 +158,30 @@ struct SelectionRect {
 }
 
 impl SelectionRect {
+    /// Overlay-local DIP -> screenshot-local half-open pixel bounds. Round each
+    /// edge (Rust round: ties away from zero), clamp, then subtract; never round
+    /// the logical width separately. Desktop origin is deliberately absent.
+    fn image_rect(self, scale: f32, width: u32, height: u32) -> Result<ImageSelectionRect, String> {
+        if !scale.is_finite()
+            || scale <= 0.0
+            || ![self.x0, self.y0, self.x1, self.y1]
+                .iter()
+                .all(|v| v.is_finite())
+        {
+            return Err("无效的选区坐标或缩放".into());
+        }
+        let (l, t, r, b) = self.normalized();
+        let edge = |v: f32, limit: u32| (v * scale).round().clamp(0.0, limit as f32) as u32;
+        let x = edge(l, width);
+        let y = edge(t, height);
+        Ok(ImageSelectionRect {
+            x,
+            y,
+            width: edge(r, width) - x,
+            height: edge(b, height) - y,
+        })
+    }
+
     fn normalized(self) -> (f32, f32, f32, f32) {
         (
             self.x0.min(self.x1),
@@ -142,6 +195,108 @@ impl SelectionRect {
         let (l, t, r, b) = self.normalized();
         ((r - l).max(0.0), (b - t).max(0.0))
     }
+}
+
+/// Geometry is shared; admission limits preserve existing entry-point behavior.
+#[derive(Clone, Copy)]
+enum SelectionUse {
+    Export,
+    RegionCapture,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ImageSelectionRect {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+}
+
+fn scene_pixels(rect: ImageSelectionRect, bgra: &[u8], width: u32, scale: f32,
+    annotations: &[Annotation], translations: &[TranslatedOverlayBlock]) -> RgbaImage {
+    let mut rgba = rect.crop_rgba(bgra, width);
+    rasterize_translated_blocks_onto_crop(&mut rgba, translations);
+    rasterize_annotations_onto_crop(&mut rgba, annotations, rect.x as i32, rect.y as i32, scale);
+    rgba
+}
+
+fn recognition_pixels(
+    rect: ImageSelectionRect,
+    bgra: &[u8],
+    image_width: u32,
+    scale: f32,
+    input: RecognitionInput,
+    annotations: &[Annotation],
+) -> RgbaImage {
+    scene_pixels(rect, bgra, image_width, scale,
+        if input == RecognitionInput::Annotated { annotations } else { &[] }, &[])
+}
+fn recognition_block_origin(origin: (f32, f32), block: (f32, f32), scale: f32) -> (f32, f32) {
+    (origin.0 + block.0 / scale, origin.1 + block.1 / scale)
+}
+
+impl ImageSelectionRect {
+    fn validate(self, usage: SelectionUse) -> Result<Self, String> {
+        let min = match usage {
+            SelectionUse::Export => 2,
+            SelectionUse::RegionCapture => 4,
+        };
+        if self.width < min || self.height < min {
+            Err("选区过小".into())
+        } else {
+            Ok(self)
+        }
+    }
+
+    fn desktop_origin(self, origin_x: i32, origin_y: i32) -> (i32, i32) {
+        (origin_x + self.x as i32, origin_y + self.y as i32)
+    }
+
+    fn crop_rgba(self, bgra_pixels: &[u8], image_width: u32) -> RgbaImage {
+        let mut rgba = RgbaImage::new(self.width, self.height);
+        for row in 0..self.height {
+            for col in 0..self.width {
+                let off =
+                    ((self.y + row) as usize * image_width as usize + (self.x + col) as usize) * 4;
+                let bgra = &bgra_pixels[off..off + 4];
+                rgba.put_pixel(col, row, image::Rgba([bgra[2], bgra[1], bgra[0], 255]));
+            }
+        }
+        rgba
+    }
+}
+
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum RecognitionInput { Original, Annotated }
+
+#[derive(Default)]
+struct SelectionGesture {
+    baseline: Option<Option<SelectionRect>>,
+}
+impl SelectionGesture {
+    fn begin(&mut self, selection: Option<SelectionRect>) {
+        if self.baseline.is_none() {
+            self.baseline = Some(selection);
+        }
+    }
+    fn cancel(&mut self) -> Option<Option<SelectionRect>> {
+        self.baseline.take()
+    }
+    fn commit(&mut self, selection: Option<SelectionRect>, scale: f32, w: u32, h: u32) -> bool {
+        self.baseline
+            .take()
+            .is_some_and(|before| physical_selection_changed(before, selection, scale, w, h))
+    }
+}
+fn physical_selection_changed(
+    before: Option<SelectionRect>,
+    after: Option<SelectionRect>,
+    scale: f32,
+    w: u32,
+    h: u32,
+) -> bool {
+    let pixels = |s: Option<SelectionRect>| s.and_then(|s| s.image_rect(scale, w, h).ok());
+    pixels(before) != pixels(after)
 }
 
 /// V4 S01: First-pick state holding press origin & candidate snapshot until drag exceeds 3px
@@ -162,6 +317,32 @@ struct SelectionDrag {
     started: bool,
 }
 
+impl SelectionDrag {
+    fn preview(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        ratio: Option<f32>,
+    ) -> Option<SelectionRect> {
+        let dx = x - self.start_x;
+        let dy = y - self.start_y;
+        self.started |= dx * dx + dy * dy > 9.0;
+        if !self.started {
+            return None;
+        }
+        let (l, t, r, b) =
+            apply_selection_drag_constrained(self.handle, self.orig, dx, dy, w, h, ratio);
+        Some(SelectionRect {
+            x0: l,
+            y0: t,
+            x1: r,
+            y1: b,
+        })
+    }
+}
+
 #[derive(Clone, Debug)]
 struct AnnotationDrag {
     id: u64,
@@ -172,12 +353,16 @@ struct AnnotationDrag {
     moved: bool,
 }
 
+type OcrInputKey = (ImageSelectionRect, u64, bool);
+
 pub struct ScreenshotOverlayView {
+    canvas_focus: FocusHandle,
     ctx: Arc<CoreContext>,
     capture: CaptureData,
     bg_image: Arc<RenderImage>,
-    bgra_pixels: Vec<u8>,
+    bgra_pixels: Arc<[u8]>,
     selection: Option<SelectionRect>,
+    selection_gesture: SelectionGesture,
     selecting: bool,
     pending_first_pick: Option<PendingFirstPick>,
     sel_drag: Option<SelectionDrag>,
@@ -217,8 +402,11 @@ pub struct ScreenshotOverlayView {
     text_editor_pos: Option<(f32, f32)>,
     editing_text_id: Option<u64>,
     text_input: Entity<TextareaState>,
+    _text_input_sub: Subscription,
+    text_font_override: Option<String>,
     // UI popovers & transient modes
     show_more_tools: bool,
+    show_color_palette: bool,
     show_size_popover: bool,
     aspect_preset: AspectRatioPreset,
     /// V4 S06: Optional custom aspect ratio (overrides preset when set) & editable size inputs
@@ -238,11 +426,31 @@ pub struct ScreenshotOverlayView {
     space_pan_active: bool,
     // OCR & in-place Translation overlay
     output_busy: bool,
+    output_generation: u64,
+    pending_pin: Option<dock_mapper_native_win::pin_request::PinRequestControl>,
+    pending_history: Option<(Vec<u8>, String)>,
+    automatic_ocr: AutomaticOcr<OcrInputKey>,
+    text_mode: bool,
+    result_text: Entity<TextareaState>,
+    mosaic_key: Option<(ImageSelectionRect, Vec<Annotation>, Vec<TranslatedOverlayBlock>)>,
+    mosaic_preview: Option<(ImageSelectionRect, Arc<RenderImage>)>,
+    mosaic_rendering: bool,
+    mosaic_failed: bool,
+    mosaic_rendered_scene: Option<(ImageSelectionRect, Vec<Annotation>, Vec<TranslatedOverlayBlock>)>,
     ocr_generation: u64,
+    ocr_session: u64,
+    ocr_owner: Option<TaskOwner>,
+    translation_owner: Option<TaskOwner>,
+    recognition_input: RecognitionInput,
+    ocr_scene_revision: u64,
     translate_generation: u64,
     ocr_running: bool,
+    background_ocr_status: String,
     ocr_status: String,
     ocr_result_text: Option<String>,
+    workflow:Option<dock_mapper_core::local_workflow::LocalWorkflow>,
+    workflow_text:Entity<TextareaState>,
+    ocr_copy_status: String,
     ocr_blocks: Vec<OcrTextBlock>,
     ocr_crop_origin: (f32, f32), // logical top-left of selection when OCR ran
     translated_text: Option<String>,
@@ -250,8 +458,6 @@ pub struct ScreenshotOverlayView {
     show_translation_overlay: bool,
     peeking_original: bool,
     translating: bool,
-    /// E3-06: Ordered QR decode payloads for per-item copy & open-URL actions
-    qr_results: Vec<String>,
 }
 
 impl ScreenshotOverlayView {
@@ -270,6 +476,9 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let legacy = cx.try_global::<DockMapperGlobal>().is_some_and(|global|
+            global.capture_editor_backend == super::capture_editor::backend::Backend::Legacy);
+        window.set_window_title(if legacy { "DockMapper - 截图（兼容文字渲染）" } else { "DockMapper - Craft 截图" });
         let (initial_tool, picker_format, num_app, num_macaron) = ctx
             .state
             .config
@@ -277,7 +486,7 @@ impl ScreenshotOverlayView {
             .map(|c| {
                 let sc = &c.screenshot_config;
                 let t = if sc.experience.remember_tool {
-                    code_to_tool(LAST_ANNOTATION_TOOL.load(Ordering::Relaxed))
+                    compact_tool(code_to_tool(LAST_ANNOTATION_TOOL.load(Ordering::Relaxed)))
                 } else {
                     AnnotationTool::Select
                 };
@@ -296,51 +505,36 @@ impl ScreenshotOverlayView {
             ));
         let text_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("输入标注文字（Enter 换行，Ctrl+Enter 确认）…")
-                .rows(3)
-                .soft_wrap(true)
+                .placeholder("输入文字")
+                .rows(1)
+                .soft_wrap(false)
         });
+        let text_input_sub = cx.subscribe(&text_input, |_, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) { cx.notify(); }
+        });
+        let result_text = cx.new(|cx| TextareaState::new(window, cx).rows(6).soft_wrap(true));
+        let workflow_text=cx.new(|cx|TextareaState::new(window,cx).rows(6).soft_wrap(true));
         let size_w_input = cx.new(|cx| InputState::new(window, cx).placeholder("宽"));
         let size_h_input = cx.new(|cx| InputState::new(window, cx).placeholder("高"));
         let custom_ratio_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("自定义如 3:2"));
         let win_sub = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
-                let mut changed = false;
-                if let Some(drag) = this.sel_drag.take() {
-                    this.selection = Some(SelectionRect {
-                        x0: drag.orig.0,
-                        y0: drag.orig.1,
-                        x1: drag.orig.2,
-                        y1: drag.orig.3,
-                    });
-                    changed = true;
-                }
-                if this.pending_first_pick.take().is_some()
-                    || this.selecting
-                    || this.ann_drag.take().is_some()
-                    || this.active_shape.take().is_some()
-                    || this.space_pan_active
-                    || this.peeking_original
-                {
-                    this.selecting = false;
-                    this.erasing_drag = false;
-                    this.space_pan_active = false;
-                    this.peeking_original = false;
-                    changed = true;
-                }
-                if changed {
-                    cx.notify();
-                }
+                this.cancel_pointer_gesture();
+                this.space_pan_active = false;
+                this.peeking_original = false;
+                cx.notify();
             }
         });
 
         let mut view = Self {
+            canvas_focus: cx.focus_handle(),
             ctx,
             capture,
             bg_image,
-            bgra_pixels,
+            bgra_pixels: bgra_pixels.into(),
             selection: None,
+            selection_gesture: SelectionGesture::default(),
             selecting: false,
             pending_first_pick: None,
             sel_drag: None,
@@ -376,7 +570,10 @@ impl ScreenshotOverlayView {
             text_editor_pos: None,
             editing_text_id: None,
             text_input,
+            _text_input_sub: text_input_sub,
+            text_font_override: None,
             show_more_tools: false,
+            show_color_palette: false,
             show_size_popover: false,
             aspect_preset: AspectRatioPreset::Free,
             custom_aspect_ratio: None,
@@ -391,11 +588,30 @@ impl ScreenshotOverlayView {
             pending_copy_path: None,
             space_pan_active: false,
             output_busy: false,
+            output_generation: 0,
+            pending_pin: None,
+            pending_history: None,
+            automatic_ocr: AutomaticOcr::default(),
+            text_mode: false,
+            result_text,
+            mosaic_key: None,
+            mosaic_preview: None,
+            mosaic_rendering: false,
+            mosaic_failed: false,
+            mosaic_rendered_scene: None,
             ocr_generation: 0,
+            ocr_session: session_id(),
+            ocr_owner: None,
+            translation_owner: None,
+            recognition_input: RecognitionInput::Annotated,
+            ocr_scene_revision: 0,
             translate_generation: 0,
             ocr_running: false,
+            background_ocr_status: String::new(),
             ocr_status: String::new(),
             ocr_result_text: None,
+            workflow:None,workflow_text,
+            ocr_copy_status: String::new(),
             ocr_blocks: Vec::new(),
             ocr_crop_origin: (0.0, 0.0),
             translated_text: None,
@@ -403,9 +619,20 @@ impl ScreenshotOverlayView {
             show_translation_overlay: false,
             peeking_original: false,
             translating: false,
-            qr_results: Vec::new(),
         };
         view.load_style_for_tool(initial_tool);
+        view.canvas_focus.focus(window, cx);
+        let handle = window.window_handle();
+        let rt = view.ctx.tokio_rt.clone();
+        cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            loop {
+                let _ = rt.spawn(async { tokio::time::sleep(std::time::Duration::from_millis(100)).await }).await;
+                let alive = cx.update_window(handle, |_, window, cx| {
+                    weak.update(cx, |this, cx| this.tick_automatic_ocr(window, cx))
+                });
+                if !matches!(alive, Ok(Ok(()))) { break; }
+            }
+        }).detach();
         view
     }
 
@@ -444,6 +671,7 @@ impl ScreenshotOverlayView {
     }
 
     fn load_style_for_tool(&mut self, tool: AnnotationTool) {
+        self.text_font_override = None;
         if matches!(
             tool,
             AnnotationTool::Select | AnnotationTool::Eraser | AnnotationTool::Picker
@@ -459,12 +687,8 @@ impl ScreenshotOverlayView {
             self.line_style = st.stroke_style;
             self.fill_style = st.fill_style;
             self.opacity = (st.opacity as f32).clamp(0.15, 1.0);
-            self.arrow_type = st.arrow_type;
-            self.end_head = if st.end_arrowhead == AnnotationArrowhead::None {
-                AnnotationArrowhead::Arrow
-            } else {
-                st.end_arrowhead
-            };
+            self.arrow_type = AnnotationArrowType::Sharp;
+            self.end_head = AnnotationArrowhead::Arrow;
             self.mosaic_effect = st.mosaic_effect;
             self.mosaic_block = st.block_size.clamp(6, 32);
             self.blur_radius = st.blur_radius.clamp(4, 32);
@@ -564,10 +788,12 @@ impl ScreenshotOverlayView {
             }
             AnnotationShape::Text {
                 font_size,
+                font_family,
                 bold,
                 backdrop,
                 ..
             } => {
+                self.text_font_override = Some(font_family);
                 self.text_font_size = font_size;
                 self.text_bold = bold;
                 self.text_backdrop = backdrop;
@@ -577,6 +803,7 @@ impl ScreenshotOverlayView {
     }
 
     fn apply_style_to_selected_ann(&mut self, mutate: impl FnOnce(&mut Annotation)) {
+        if self.output_busy || self.pending_history.is_some() { return; }
         if let Some(id) = self.selected_ann_id {
             self.annotations.checkpoint();
             if let Some(ann) = self.annotations.get_mut(id) {
@@ -587,7 +814,11 @@ impl ScreenshotOverlayView {
     }
 
     fn select_tool(&mut self, next: AnnotationTool, cx: &mut Context<Self>) {
+        if self.output_busy || self.pending_history.is_some() { return; }
+        self.cancel_pointer_gesture();
+        let next = compact_tool(next);
         self.tool = next;
+        self.show_color_palette = false;
         if next != AnnotationTool::Select {
             self.selected_ann_id = None;
             LAST_ANNOTATION_TOOL.store(tool_to_code(next), Ordering::Relaxed);
@@ -597,7 +828,15 @@ impl ScreenshotOverlayView {
         cx.notify();
     }
 
-    fn close_overlay(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.output_busy {
+            if self.pending_pin.take().is_some() {
+                self.output_generation = self.output_generation.wrapping_add(1);
+                self.output_busy = false;
+            } else { self.ocr_status = "请先完成或取消保存对话框".into();cx.notify();return; }
+        }
+        self.cancel_pointer_gesture();
+        self.ocr_owner=None;self.translation_owner=None;
         if let Some(global) = cx.try_global::<DockMapperGlobal>() {
             if let Ok(mut g) = global.overlay_window.lock() {
                 *g = None;
@@ -607,6 +846,7 @@ impl ScreenshotOverlayView {
     }
 
     fn active_font_family(&self) -> String {
+        if let Some(font) = &self.text_font_override { return font.clone(); }
         self.ctx
             .state
             .config
@@ -665,59 +905,32 @@ impl ScreenshotOverlayView {
         )
     }
 
-    fn physical_selection_rect(&self) -> Result<(i32, i32, u32, u32), String> {
+    fn image_selection_rect(&self, usage: SelectionUse) -> Result<ImageSelectionRect, String> {
         let sel = self.selection.ok_or_else(|| "请先框选截图区域".to_string())?;
-        let (l, t, r, b) = sel.normalized();
-        let scale = self.capture.scale_factor as f32;
-        let x0 = (l * scale).round().clamp(0.0, self.capture.image_width as f32) as u32;
-        let y0 = (t * scale).round().clamp(0.0, self.capture.image_height as f32) as u32;
-        let x1 = (r * scale).round().clamp(0.0, self.capture.image_width as f32) as u32;
-        let y1 = (b * scale).round().clamp(0.0, self.capture.image_height as f32) as u32;
-        let cw = x1.saturating_sub(x0);
-        let ch = y1.saturating_sub(y0);
-        if cw < 4 || ch < 4 {
-            return Err("选区过小".into());
-        }
-        Ok((
-            self.capture.physical_origin_x + x0 as i32,
-            self.capture.physical_origin_y + y0 as i32,
-            cw,
-            ch,
-        ))
+        sel.image_rect(
+            self.capture.scale_factor as f32,
+            self.capture.image_width,
+            self.capture.image_height,
+        )?
+        .validate(usage)
     }
 
-    fn export_selection_rgba(&self) -> Result<(RgbaImage, i32, i32), String> {
-        let sel = self.selection.ok_or_else(|| "请先框选截图区域".to_string())?;
-        let (l, t, r, b) = sel.normalized();
-        let scale = self.capture.scale_factor as f32;
-        let x0 = (l * scale).round().clamp(0.0, self.capture.image_width as f32) as u32;
-        let y0 = (t * scale).round().clamp(0.0, self.capture.image_height as f32) as u32;
-        let x1 = (r * scale).round().clamp(0.0, self.capture.image_width as f32) as u32;
-        let y1 = (b * scale).round().clamp(0.0, self.capture.image_height as f32) as u32;
-        let cw = x1.saturating_sub(x0);
-        let ch = y1.saturating_sub(y0);
-        if cw < 2 || ch < 2 {
-            return Err("选区过小".into());
-        }
-        let mut rgba = RgbaImage::new(cw, ch);
-        let stride = self.capture.image_width as usize;
-        for row in 0..ch {
-            for col in 0..cw {
-                let off = ((y0 + row) as usize * stride + (x0 + col) as usize) * 4;
-                let bgra = &self.bgra_pixels[off..off + 4];
-                rgba.put_pixel(col, row, image::Rgba([bgra[2], bgra[1], bgra[0], 255]));
-            }
-        }
-        if self.show_translation_overlay && !self.peeking_original && !self.translated_blocks.is_empty() {
-            rasterize_translated_blocks_onto_crop(&mut rgba, &self.translated_blocks);
-        }
-        rasterize_annotations_onto_crop(
-            &mut rgba,
-            self.annotations.items(),
-            x0 as i32,
-            y0 as i32,
-            scale,
+    fn physical_selection_rect(&self) -> Result<(i32, i32, u32, u32), String> {
+        let rect = self.image_selection_rect(SelectionUse::RegionCapture)?;
+        let (x, y) = rect.desktop_origin(
+            self.capture.physical_origin_x,
+            self.capture.physical_origin_y,
         );
+        Ok((x, y, rect.width, rect.height))
+    }
+
+
+    fn export_selection_rgba(&self) -> Result<(RgbaImage, i32, i32), String> {
+        let rect = self.image_selection_rect(SelectionUse::Export)?;
+        let scale = self.capture.scale_factor as f32;
+        let translations = if self.show_translation_overlay && !self.peeking_original { self.translated_blocks.as_slice() } else { &[] };
+        let rgba = scene_pixels(rect, &self.bgra_pixels, self.capture.image_width, scale,
+            self.annotations.items(), translations);
         // C03: Apply unified output decoration (rounded corners, border, shadow) across Copy/Save/Pin/History
         let dec = self
             .ctx
@@ -731,11 +944,11 @@ impl ScreenshotOverlayView {
             })
             .unwrap_or_default();
         let rgba = decorate_output_rgba(rgba, dec, scale);
-        Ok((
-            rgba,
-            self.capture.physical_origin_x + x0 as i32,
-            self.capture.physical_origin_y + y0 as i32,
-        ))
+        let (x, y) = rect.desktop_origin(
+            self.capture.physical_origin_x,
+            self.capture.physical_origin_y,
+        );
+        Ok((rgba, x, y))
     }
 
     fn encode_png(rgba: &RgbaImage) -> Result<Vec<u8>, String> {
@@ -789,10 +1002,14 @@ impl ScreenshotOverlayView {
                         self.stroke_width,
                     );
                     ann.opacity = self.opacity;
-                    self.annotations.push(ann);
+                    self.selected_ann_id = Some(self.annotations.push(ann));
                 }
+            } else if let Some(id) = editing_id {
+                self.annotations.remove_by_id(id, false, 1);
+                self.selected_ann_id = None;
             }
             self.text_input.update(cx, |s, cx| s.set_value("", window, cx));
+            self.canvas_focus.focus(window,cx);
             cx.notify();
         }
     }
@@ -806,23 +1023,393 @@ impl ScreenshotOverlayView {
         ann
     }
 
+    fn finish_pointer(&mut self, x: f32, y: f32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.output_busy || self.pending_history.is_some() {
+            return;
+        }
+        if self.pointer_gesture_active() {
+            self.preview_pointer(x, y);
+        }
+        self.annotations.finish_edit(true);
+        self.erasing_drag = false;
+        if self.ann_drag.is_some() {
+            self.ann_drag = None;
+        } else if let Some(drag) = self.sel_drag.take() {
+            if drag.started {
+                self.last_drag_commit_at = Some(std::time::Instant::now());
+            }
+            self.commit_selection_gesture();
+        } else if let Some(pending) = self.pending_first_pick.take() {
+            // V4 S01: Click / micro-jitter (<= 3px) adopts the candidate snapshotted at mouse-down
+            if let Some((l, t, r, b)) = pending.candidate {
+                self.selection = Some(SelectionRect {
+                    x0: l,
+                    y0: t,
+                    x1: r,
+                    y1: b,
+                });
+            }
+            self.commit_selection_gesture();
+            if self.selection.is_some() {
+                match self.capture.mode {
+                    CaptureMode::QuickOcr => {
+                        self.action_ocr(true, false, false, window, cx);
+                        return;
+                    }
+                    CaptureMode::OcrMarkdown => {
+                        self.action_ocr(true, false, true, window, cx);
+                        return;
+                    }
+                    CaptureMode::SavePath => {
+                        self.action_save_and_copy_path(window, cx);
+                        return;
+                    }
+                    CaptureMode::Screenshot => {}
+                }
+            }
+        } else if self.selecting {
+            self.selecting = false;
+            self.last_drag_commit_at = Some(std::time::Instant::now());
+
+            if let Some(sel) = self.selection {
+                let (w, h) = sel.size();
+                if w < 8.0 && h < 8.0 {
+                    self.selection = None;
+                }
+            }
+            self.commit_selection_gesture();
+            if self.selection.is_some() {
+                match self.capture.mode {
+                    CaptureMode::QuickOcr => {
+                        self.action_ocr(true, false, false, window, cx);
+                        return;
+                    }
+                    CaptureMode::OcrMarkdown => {
+                        self.action_ocr(true, false, true, window, cx);
+                        return;
+                    }
+                    CaptureMode::SavePath => {
+                        self.action_save_and_copy_path(window, cx);
+                        return;
+                    }
+                    CaptureMode::Screenshot => {}
+                }
+            }
+        } else if let Some(shape) = self.active_shape.take() {
+            let ann = self.make_annotation(shape);
+            self.annotations.push(ann);
+        }
+        cx.notify();
+    }
+
+    fn preview_pointer(&mut self, x: f32, y: f32) {
+        let cap_w = self.capture.bounds.width as f32;
+        let cap_h = self.capture.bounds.height as f32;
+        self.cursor_pos = (x, y);
+        if let Some(drag) = &mut self.ann_drag {
+            let dx = x - drag.start_x;
+            let dy = y - drag.start_y;
+            if !drag.moved && (dx.abs() > 2.0 || dy.abs() > 2.0) {
+                self.annotations.checkpoint();
+                drag.moved = true;
+            }
+            if drag.moved {
+                let id = drag.id;
+                let handle = drag.handle;
+                let orig = drag.orig.clone();
+                if let Err(error) = self.annotations.preview_edit(|items| {
+                    let ann = items.iter_mut().find(|ann| ann.id == id).ok_or("拖动对象已不存在")?;
+                    resize_annotation_from_snapshot(ann, &orig, handle, dx, dy);
+                    Ok(())
+                }) {
+                    self.ocr_status = format!("标注拖动失败：{error}；编辑内容已保留");
+                }
+            }
+        } else if let Some(mut drag) = self.sel_drag {
+            if let Some(rect) = drag.preview(
+                x,
+                y,
+                cap_w,
+                cap_h,
+                self.custom_aspect_ratio
+                    .or_else(|| self.aspect_preset.ratio()),
+            ) {
+                self.selection = Some(rect);
+            }
+            self.sel_drag = Some(drag);
+        } else if let Some(pending) = self.pending_first_pick {
+            let dx = x - pending.start_x;
+            let dy = y - pending.start_y;
+            // V4 S01: Transition from candidate pick to manual free-drag only when movement > 3 logical px
+            if (dx * dx + dy * dy).sqrt() > 3.0 {
+                self.pending_first_pick = None;
+                self.selecting = true;
+                self.selection = Some(SelectionRect {
+                    x0: pending.start_x,
+                    y0: pending.start_y,
+                    x1: x.clamp(0.0, cap_w),
+                    y1: y.clamp(0.0, cap_h),
+                });
+            }
+        } else if self.selecting {
+            if let Some(sel) = &mut self.selection {
+                sel.x1 = x.clamp(0.0, cap_w);
+                sel.y1 = y.clamp(0.0, cap_h);
+            }
+        } else if self.tool == AnnotationTool::Eraser {
+            let hit = hit_test_annotation(self.annotations.items(), x, y, 8.0);
+            if self.erasing_drag {
+                if let Some(id) = hit {
+                    let (start, _, renumber) = self.number_experience();
+                    self.annotations.remove_by_id(id, renumber, start);
+                    self.eraser_hover_id = None;
+                }
+            } else {
+                self.eraser_hover_id = hit;
+            }
+        } else if let Some(shape) = &mut self.active_shape {
+            match shape {
+                AnnotationShape::Rect { x1, y1, .. }
+                | AnnotationShape::Ellipse { x1, y1, .. }
+                | AnnotationShape::Diamond { x1, y1, .. }
+                | AnnotationShape::Line { x1, y1, .. }
+                | AnnotationShape::Arrow { x1, y1, .. }
+                | AnnotationShape::Mosaic { x1, y1, .. } => {
+                    *x1 = x;
+                    *y1 = y;
+                }
+                AnnotationShape::Pen { points } | AnnotationShape::Highlighter { points } => {
+                    points.push((x, y))
+                }
+                AnnotationShape::StepNumber { .. } | AnnotationShape::Text { .. } => {}
+            }
+        } else if self.selection.is_none() {
+            self.hovered_candidate = self
+                .capture
+                .window_candidates
+                .iter()
+                .filter(|c| {
+                    f64::from(x) >= c.x
+                        && f64::from(y) >= c.y
+                        && f64::from(x) < c.x + c.width
+                        && f64::from(y) < c.y + c.height
+                })
+                .min_by_key(|c| c.z_index)
+                .map(|c| {
+                    (
+                        c.x as f32,
+                        c.y as f32,
+                        (c.x + c.width) as f32,
+                        (c.y + c.height) as f32,
+                    )
+                });
+        }
+    }
+
+    fn pointer_gesture_active(&self) -> bool {
+        self.selection_gesture.baseline.is_some()
+            || self.sel_drag.is_some()
+            || self.pending_first_pick.is_some()
+            || self.selecting
+            || self.ann_drag.is_some()
+            || self.active_shape.is_some()
+            || self.erasing_drag
+    }
+    fn cancel_pointer_gesture(&mut self) -> bool {
+        let active = self.pointer_gesture_active();
+        if let Some(before) = self.selection_gesture.cancel() {
+            self.selection = before;
+        }
+        self.sel_drag = None;
+        self.pending_first_pick = None;
+        self.selecting = false;
+        self.ann_drag = None;
+        self.active_shape = None;
+        self.erasing_drag = false;
+        self.annotations.finish_edit(false);
+        active
+    }
+    fn commit_selection_gesture(&mut self) {
+        if self.selection_gesture.commit(
+            self.selection,
+            self.capture.scale_factor as f32,
+            self.capture.image_width,
+            self.capture.image_height,
+        ) {
+            self.invalidate_async_recognition();
+        }
+    }
+    fn set_selection(&mut self, selection: Option<SelectionRect>) {
+        let changed = physical_selection_changed(
+            self.selection,
+            selection,
+            self.capture.scale_factor as f32,
+            self.capture.image_width,
+            self.capture.image_height,
+        );
+        self.selection = selection;
+        if changed {
+            self.invalidate_async_recognition();
+        }
+    }
+
+    // Craft committed scenes share the export compositor. Transient pointer drafts
+    // retain GPU feedback; mosaic always samples lower layers through the compositor.
+    // One background job coalesces changes and rejects results for an obsolete key.
+    fn refresh_mosaic_preview(&mut self, scene: &[Annotation], cx: &mut Context<Self>) -> bool {
+        let has_mosaic = scene.iter().any(|a| matches!(a.shape, AnnotationShape::Mosaic { .. }));
+        let rect = self.image_selection_rect(SelectionUse::Export).ok();
+        let translations = if self.show_translation_overlay && !self.peeking_original { self.translated_blocks.clone() } else { Vec::new() };
+        let craft = cx.try_global::<DockMapperGlobal>().is_none_or(|global|
+            global.capture_editor_backend == super::capture_editor::backend::Backend::Craft);
+        let use_compositor = has_mosaic || (craft && !self.pointer_gesture_active()
+            && (!scene.is_empty() || !translations.is_empty()));
+        let key = rect.filter(|_| use_compositor).map(|r| (r, scene.to_vec(), translations));
+        if self.mosaic_key != key {
+            self.mosaic_key = key.clone();
+            self.mosaic_failed = false;
+            if self.mosaic_preview.as_ref().is_some_and(|(r,_)| Some(*r) != rect) { self.mosaic_preview = None; }
+        }
+        if !use_compositor { self.mosaic_preview = None; self.mosaic_rendered_scene = None; return false; }
+        if !self.mosaic_rendering && !self.mosaic_failed {
+            if let Some(key) = key {
+                // Reuse the current immutable render until a newer scene has completed.
+                if self.mosaic_preview.as_ref().is_some_and(|_| self.mosaic_key.as_ref() == Some(&key))
+                    && self.mosaic_rendered_scene.as_ref() == Some(&key) { return true; }
+                self.mosaic_rendering = true;
+                let pixels = self.bgra_pixels.clone();
+                let width = self.capture.image_width;
+                let scale = self.capture.scale_factor as f32;
+                let rt = self.ctx.tokio_rt.clone();
+                cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+                    let job_key = key.clone();
+                    let result = rt.spawn_blocking(move || {
+                        let mut image = scene_pixels(job_key.0, &pixels, width, scale, &job_key.1, &job_key.2);
+                        // GPUI RenderImage stores BGRA bytes.
+                        for p in image.pixels_mut() { p.0.swap(0, 2); }
+                        Arc::new(RenderImage::new(vec![image::Frame::new(image)]))
+                    }).await;
+                    let _ = weak.update(cx, |this, cx| {
+                        this.mosaic_rendering = false;
+                        if this.mosaic_key.as_ref() == Some(&key) {
+                            match result {
+                                Ok(image) => { this.mosaic_preview = Some((key.0, image)); this.mosaic_rendered_scene = Some(key); }
+                                Err(_) => { this.mosaic_failed = true; this.ocr_status = "标注预览合成失败；编辑内容保留，请重新调整或重试截图".into(); }
+                            }
+                        }
+                        cx.notify();
+                    });
+                }).detach();
+            }
+        }
+        true
+    }
+
+    fn ocr_input_key(&self) -> Option<OcrInputKey> {
+        let rect = self.image_selection_rect(SelectionUse::Export).ok()?;
+        let annotated = self.recognition_input == RecognitionInput::Annotated;
+        Some((rect, if annotated { self.annotations.revision() } else { 0 }, annotated))
+    }
+
+    fn tick_automatic_ocr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let enabled = self.ctx.state.config.lock()
+            .map(|c| c.screenshot_config.experience.auto_ocr_after_selection).unwrap_or(true);
+        if self.capture.mode != CaptureMode::Screenshot || self.workflow.is_some() { return; }
+        if self.pointer_gesture_active() || self.text_editor_pos.is_some() || self.output_busy || self.pending_history.is_some() { return; }
+        let now = std::time::Instant::now();
+        self.automatic_ocr.observe(if enabled { self.ocr_input_key() } else { None }, now);
+        if !self.ocr_running && self.automatic_ocr.take_due(now) {
+            self.start_ocr(RecognitionPurpose::Background, false, false, window, cx);
+        }
+    }
+
+    fn open_text_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.text_mode = !self.text_mode;
+        if self.text_mode && self.ocr_result_text.is_none() && !self.ocr_running {
+            self.start_ocr(RecognitionPurpose::Background, false, false, window, cx);
+        }
+        cx.notify();
+    }
+
     fn invalidate_async_recognition(&mut self) {
+        self.text_mode = false;
+        self.background_ocr_status.clear();
+        self.workflow=None;
+        self.ocr_owner=None;
+        self.translation_owner=None;
         self.ocr_generation = self.ocr_generation.wrapping_add(1);
         self.translate_generation = self.translate_generation.wrapping_add(1);
         self.ocr_running = false;
         self.translating = false;
         self.ocr_blocks.clear();
+        self.ocr_copy_status.clear();
         self.ocr_result_text = None;
         self.translated_text = None;
         self.translated_blocks.clear();
         self.show_translation_overlay = false;
     }
 
+    fn prepare_output(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.output_busy || self.pending_history.is_some() {
+            return false;
+        }
+        if self.text_editor_pos.is_some() && self.text_input.read(cx).is_composing() {
+            self.ocr_status = "请先完成输入法组字，再输出截图".into();
+            cx.notify();
+            return false;
+        }
+        self.cancel_pointer_gesture();
+        self.commit_text_editor(window, cx);
+        true
+    }
+
+    fn complete_output(
+        &mut self,
+        png: Vec<u8>,
+        label: &str,
+        history_error: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.output_busy = false;
+        if let Some(error) = history_error {
+            self.ocr_status = format!(
+                "{label}，但历史保存失败：{error}。主操作已完成，可仅重试历史或点击完成退出"
+            );
+            self.pending_history = Some((png, label.into()));
+            cx.notify();
+        } else {
+            self.ctx.events.publish(DomainEvent::HistoryUpdated);
+            self.close_overlay(window, cx);
+        }
+    }
+
+    fn retry_output_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((png, label)) = self.pending_history.as_ref() else {
+            return;
+        };
+        match self.ctx.state.history.create(png) {
+            Ok(_) => {
+                self.pending_history = None;
+                self.ctx.events.publish(DomainEvent::HistoryUpdated);
+                if self.pending_copy_path.is_none() {
+                    self.close_overlay(window, cx);
+                } else {
+                    self.ocr_status = "历史已保存；按 Enter 仅重试复制已保存文件的路径".into();
+                    cx.notify();
+                }
+            }
+            Err(error) => {
+                self.ocr_status = format!("{label}，历史重试仍失败：{error}");
+                cx.notify();
+            }
+        }
+    }
+
     fn action_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.output_busy {
+        if !self.prepare_output(window, cx) {
             return;
         }
-        self.commit_text_editor(window, cx);
         let (rgba, _, _) = match self.export_selection_rgba() {
             Ok(v) => v,
             Err(e) => {
@@ -831,37 +1418,47 @@ impl ScreenshotOverlayView {
                 return;
             }
         };
-        let png_res = Self::encode_png(&rgba);
+        let png = match Self::encode_png(&rgba) {
+            Ok(png) => png,
+            Err(e) => {
+                self.ocr_status = e;
+                cx.notify();
+                return;
+            }
+        };
+        self.output_busy = true;
         let (w, h) = rgba.dimensions();
-        let copy_res = arboard::Clipboard::new()
-            .map_err(|e| format!("无法访问系统剪贴板：{e}"))
-            .and_then(|mut cb| {
-                cb.set_image(arboard::ImageData {
-                    width: w as usize,
-                    height: h as usize,
-                    bytes: std::borrow::Cow::Owned(rgba.into_raw()),
-                })
-                .map_err(|e| format!("写入剪贴板失败：{e}"))
-            });
-        if let Err(e) = copy_res {
-            self.ocr_status = format!("{e}（选区与标注已保留，可重试）");
-            cx.notify();
-            return;
+        let result = super::screenshot_output::run_output(
+            || {
+                arboard::Clipboard::new()
+                    .map_err(|e| format!("无法访问系统剪贴板：{e}"))?
+                    .set_image(arboard::ImageData {
+                        width: w as usize,
+                        height: h as usize,
+                        bytes: std::borrow::Cow::Owned(rgba.into_raw()),
+                    })
+                    .map_err(|e| format!("写入剪贴板失败：{e}"))
+            },
+            || self.ctx.state.history.create(&png).map(|_| ()),
+        );
+        match result {
+            Ok(history_error) => self.complete_output(png, "已复制", history_error, window, cx),
+            Err(e) => {
+                self.output_busy = false;
+                self.ocr_status = format!("{e}（选区与标注已保留，可重试）");
+                cx.notify();
+            }
         }
-        // Primary action succeeded; record history best-effort without failing the copy
-        match png_res.and_then(|png| self.ctx.state.history.create(&png)) {
-            Ok(_) => self.ctx.events.publish(DomainEvent::HistoryUpdated),
-            Err(e) => tracing::warn!(%e, "截图复制成功，但写入历史记录失败"),
-        }
-        self.close_overlay(window, cx);
     }
 
     fn action_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.output_busy {
+        if !self.prepare_output(window, cx) {
             return;
         }
-        self.commit_text_editor(window, cx);
-        let (rgba, px, py) = match self.export_selection_rgba() {
+        let (png, x, y) = match self
+            .export_selection_rgba()
+            .and_then(|(rgba, x, y)| Self::encode_png(&rgba).map(|png| (png, x, y)))
+        {
             Ok(v) => v,
             Err(e) => {
                 self.ocr_status = e;
@@ -869,31 +1466,130 @@ impl ScreenshotOverlayView {
                 return;
             }
         };
-        let png = match Self::encode_png(&rgba) {
-            Ok(p) => p,
+        let (control, reply) = match native_pin::pin_png_bytes_confirmed(png.clone(), x, y) {
+            Ok(v) => v,
+            Err(e) => {
+                self.ocr_status = format!("创建贴图失败：{e}（选区与标注已保留）");
+                cx.notify();
+                return;
+            }
+        };
+        self.pending_pin = Some(control);
+        self.output_busy = true;
+        self.output_generation = self.output_generation.wrapping_add(1);
+        let generation = self.output_generation;
+        self.ocr_status = "正在创建贴图，等待原生首帧确认…（Esc 可取消）".into();
+        cx.notify();
+        let handle = window.window_handle();
+        cx.spawn(
+            async move |this: WeakEntity<ScreenshotOverlayView>, cx: &mut AsyncApp| {
+                let result = reply
+                    .await
+                    .unwrap_or_else(|_| Err("原生贴图确认通道已关闭".into()));
+                // Dropping an unaccepted receipt on a closed/stale UI disposes its window.
+                let _ = cx.update_window(handle, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.output_generation != generation || this.pending_pin.is_none() {
+                            return;
+                        }
+                        this.output_busy = false;
+                        match result {
+                            Ok(created) => {
+                                let _id = created.accept();
+                                this.pending_pin = None;
+                                let history_error = this.ctx.state.history.create(&png).err();
+                                this.complete_output(png, "已创建贴图", history_error, window, cx);
+                            }
+                            Err(e) => {
+                                this.pending_pin = None;
+                                this.ocr_status =
+                                    format!("创建贴图失败：{e}（选区与标注已保留，可重试）");
+                                cx.notify();
+                            }
+                        }
+                    });
+                });
+            },
+        )
+        .detach();
+    }
+
+    fn action_live_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.prepare_output(window, cx) {
+            return;
+        }
+        let prepared = (|| {
+            let rect = self.image_selection_rect(SelectionUse::RegionCapture)?;
+            let (x, y) = rect.desktop_origin(
+                self.capture.physical_origin_x,
+                self.capture.physical_origin_y,
+            );
+            let source = dock_mapper_core::screenshot::live_capture::SourceRegion {
+                x,
+                y,
+                width: rect.width,
+                height: rect.height,
+            };
+            source.validate()?;
+            let image = rect.crop_rgba(&self.bgra_pixels, self.capture.image_width);
+            Ok::<_, String>((Self::encode_png(&image)?, source))
+        })();
+        let (png, source) = match prepared {
+            Ok(v) => v,
             Err(e) => {
                 self.ocr_status = e;
                 cx.notify();
                 return;
             }
         };
-        if let Err(e) = native_pin::pin_png_bytes(&png, Some(px), Some(py)) {
-            self.ocr_status = format!("创建贴图失败：{e}（选区与标注已保留，可重试）");
-            cx.notify();
-            return;
-        }
-        match self.ctx.state.history.create(&png) {
-            Ok(_) => self.ctx.events.publish(DomainEvent::HistoryUpdated),
-            Err(e) => tracing::warn!(%e, "贴图创建成功，但写入历史记录失败"),
-        }
-        self.close_overlay(window, cx);
+        let (control, reply) = match native_pin::pin_live_region_confirmed(png, source) {
+            Ok(v) => v,
+            Err(e) => {
+                self.ocr_status = e;
+                cx.notify();
+                return;
+            }
+        };
+        self.pending_pin = Some(control);
+        self.output_busy = true;
+        self.output_generation = self.output_generation.wrapping_add(1);
+        let generation = self.output_generation;
+        self.ocr_status =
+            "创建区域实时贴图（初始暂停）；仅识别可见桌面，不跟随窗口，不含光标/音频".into();
+        let handle = window.window_handle();
+        cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let result = reply
+                .await
+                .unwrap_or_else(|_| Err("实时贴图创建通道关闭".into()));
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.output_generation != generation || this.pending_pin.is_none() {
+                        return;
+                    }
+                    this.output_busy = false;
+                    match result {
+                        Ok(created) => {
+                            created.accept();
+                            this.pending_pin = None;
+                            this.close_overlay(window, cx);
+                        }
+                        Err(e) => {
+                            this.pending_pin = None;
+                            this.ocr_status = format!("实时贴图未创建：{e}；原选区保留，可重试");
+                            cx.notify();
+                        }
+                    }
+                });
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn action_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.output_busy {
+        if !self.prepare_output(window, cx) {
             return;
         }
-        self.commit_text_editor(window, cx);
         let (save_dir, prefix) = self
             .ctx
             .state
@@ -927,92 +1623,68 @@ impl ScreenshotOverlayView {
             .unwrap_or(0);
         let filename = format!(
             "{}-{ts}.png",
-            if prefix.is_empty() { "screenshot" } else { &prefix }
+            if prefix.is_empty() {
+                "screenshot"
+            } else {
+                &prefix
+            }
         );
         let ctx = self.ctx.clone();
         let rt = ctx.tokio_rt.clone();
         let win_handle = window.window_handle();
-        cx.spawn(async move |this: WeakEntity<ScreenshotOverlayView>, cx: &mut AsyncApp| {
-            // Step 1: Pick path while overlay stays open; cancel returns to editing with no history created
-            let dialog_res = rt
-                .spawn_blocking(move || {
-                    let mut dialog = rfd::FileDialog::new()
-                        .set_file_name(filename)
-                        .add_filter("PNG", &["png"]);
-                    if let Some(dir) = save_dir.filter(|s| !s.trim().is_empty()) {
-                        dialog = dialog.set_directory(dir);
-                    }
-                    let Some(path) = dialog.save_file() else {
-                        return Ok(None);
-                    };
-                    std::fs::write(&path, &png)
-                        .map_err(|e| format!("写入文件失败：{e}"))?;
-                    Ok::<Option<Vec<u8>>, String>(Some(png))
-                })
-                .await;
+        cx.spawn(
+            async move |this: WeakEntity<ScreenshotOverlayView>, cx: &mut AsyncApp| {
+                // Step 1: Pick path while overlay stays open; cancel returns to editing with no history created
+                let dialog_res = rt
+                    .spawn_blocking(move || {
+                        let mut dialog = rfd::FileDialog::new()
+                            .set_file_name(filename)
+                            .add_filter("PNG", &["png"]);
+                        if let Some(dir) = save_dir.filter(|s| !s.trim().is_empty()) {
+                            dialog = dialog.set_directory(dir);
+                        }
+                        let Some(path) = dialog.save_file() else {
+                            return Ok(None);
+                        };
+                        std::fs::write(&path, &png).map_err(|e| format!("写入文件失败：{e}"))?;
+                        Ok::<Option<Vec<u8>>, String>(Some(png))
+                    })
+                    .await;
 
-            let _ = cx.update_window(win_handle, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.output_busy = false;
-                    match dialog_res {
-                        Ok(Ok(Some(saved_png))) => {
-                            match ctx.state.history.create(&saved_png) {
-                                Ok(_) => ctx.events.publish(DomainEvent::HistoryUpdated),
-                                Err(e) => tracing::warn!(%e, "截图保存成功，但写入历史记录失败"),
+                let _ = cx.update_window(win_handle, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.output_busy = false;
+                        match dialog_res {
+                            Ok(Ok(Some(saved_png))) => {
+                                let history_error = ctx.state.history.create(&saved_png).err();
+                                this.complete_output(
+                                    saved_png,
+                                    "已保存",
+                                    history_error,
+                                    window,
+                                    cx,
+                                );
                             }
-                            this.close_overlay(window, cx);
+                            Ok(Ok(None)) => {
+                                // User cancelled dialog: keep overlay & annotations intact
+                                this.ocr_status.clear();
+                                cx.notify();
+                            }
+                            Ok(Err(e)) => {
+                                this.ocr_status = format!("{e}（选区与标注已保留，可重试保存）");
+                                cx.notify();
+                            }
+                            Err(e) => {
+                                this.ocr_status = format!("保存任务异常：{e}（可重试）");
+                                cx.notify();
+                            }
                         }
-                        Ok(Ok(None)) => {
-                            // User cancelled dialog: keep overlay & annotations intact
-                            this.ocr_status.clear();
-                            cx.notify();
-                        }
-                        Ok(Err(e)) => {
-                            this.ocr_status = format!("{e}（选区与标注已保留，可重试保存）");
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            this.ocr_status = format!("保存任务异常：{e}（可重试）");
-                            cx.notify();
-                        }
-                    }
+                    });
                 });
-            });
-        })
+            },
+        )
         .detach();
     }
-
-    fn action_qr(&mut self, cx: &mut Context<Self>) {
-        match self
-            .export_selection_rgba()
-            .and_then(|(rgba, _, _)| Self::encode_png(&rgba))
-            .and_then(ocr::decode_qr)
-        {
-            Ok(res) if !res.contents.is_empty() => {
-                // E3-06: Preserve ordered multi-QR entries for per-item copy and URL open
-                let count = res.contents.len();
-                let joined = res.contents.join("\n");
-                let copy_res = arboard::Clipboard::new()
-                    .map_err(|e| format!("{e}"))
-                    .and_then(|mut cb| cb.set_text(joined).map_err(|e| format!("{e}")));
-                self.qr_results = res.contents;
-                self.ocr_status = match copy_res {
-                    Ok(()) => format!("识别到 {count} 个二维码并已复制全部（可在下方逐条复制或打开链接）"),
-                    Err(e) => format!("识别到 {count} 个二维码，但复制失败（{e}），可在下方逐条重试"),
-                };
-            }
-            Ok(_) => {
-                self.qr_results.clear();
-                self.ocr_status = "选区内未检测到二维码".into();
-            }
-            Err(e) => {
-                self.qr_results.clear();
-                self.ocr_status = e;
-            }
-        }
-        cx.notify();
-    }
-
     fn action_toggle_translate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.translating {
             return;
@@ -1035,17 +1707,24 @@ impl ScreenshotOverlayView {
     }
 
     fn action_translate_ocr(&mut self, cx: &mut Context<Self>) {
+        if self.workflow.is_some(){self.ocr_status="当前为离线核对流程；退出流程面板后可手动翻译".into();cx.notify();return;}
+        match translation::TranslationSnapshot::capture(&self.ctx.state) {
+            Ok(snapshot) => self.translate_with_snapshot(snapshot, cx),
+            Err(e) => {
+                self.ocr_status = format!("无法读取翻译配置：{e}");
+                cx.notify();
+            }
+        }
+    }
+
+    fn translate_with_snapshot(
+        &mut self,
+        snapshot: translation::TranslationSnapshot,
+        cx: &mut Context<Self>,
+    ) {
         if self.translating {
             return;
         }
-        let (provider, source, target) = match self.ctx.state.config.lock() {
-            Ok(c) => (
-                c.translation_config.provider,
-                c.translation_config.source,
-                c.translation_config.target,
-            ),
-            Err(_) => return,
-        };
         let blocks = self.ocr_blocks.clone();
         let fallback_text = self.ocr_result_text.clone().unwrap_or_default();
         if blocks.is_empty() && fallback_text.trim().is_empty() {
@@ -1054,125 +1733,128 @@ impl ScreenshotOverlayView {
         self.translating = true;
         self.translate_generation = self.translate_generation.wrapping_add(1);
         let req_gen = self.translate_generation;
-        self.ocr_status = "正在翻译选区文字…".into();
+        self.translation_owner = None;
+        let owner = TaskRegistry::default().request(
+            OcrSource::Translation(self.ocr_session),
+            self.ocr_generation,
+        );
+        let token = owner.token();
+        self.translation_owner = Some(owner);
+        let input_generation = self.ocr_generation;
+        self.ocr_status = format!("{}；正在翻译…", snapshot.disclosure());
         cx.notify();
 
         let ctx = self.ctx.clone();
         let rt = ctx.tokio_rt.clone();
         let scale = self.capture.scale_factor as f32;
         let crop_origin = self.ocr_crop_origin;
-        cx.spawn(async move |this: WeakEntity<ScreenshotOverlayView>, cx: &mut AsyncApp| {
-            let res: Result<(String, Vec<(u32, String)>), String> = if !blocks.is_empty() {
-                let req_blocks: Vec<TranslationBlock> = blocks
-                    .iter()
-                    .enumerate()
-                    .map(|(i, b)| TranslationBlock {
-                        id: i as u32,
-                        text: b.text.clone(),
-                        fixed_source: None,
-                    })
-                    .collect();
-                match rt
-                    .spawn(async move {
-                        translation::translate_ocr_blocks(
-                            &ctx.state,
-                            BlockTranslationRequest {
-                                blocks: req_blocks,
-                                provider,
-                                source,
-                                target,
-                            },
-                        )
+        let scene = self.annotations.items().to_vec();
+        let input = self.recognition_input;
+        cx.spawn(
+            async move |this: WeakEntity<ScreenshotOverlayView>, cx: &mut AsyncApp| {
+                let task_token = token.clone();
+                let res: Result<(String, Vec<(u32, String)>), String> = if !blocks.is_empty() {
+                    let req_blocks: Vec<TranslationBlock> = blocks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, b)| TranslationBlock {
+                            id: i as u32,
+                            text: b.text.clone(),
+                            fixed_source: None,
+                        })
+                        .collect();
+                    match rt
+                        .spawn(async move { task_token.run(snapshot.blocks(req_blocks)).await })
                         .await
-                    })
-                    .await
-                {
-                    Ok(Ok(out_blocks)) => {
-                        let joined = out_blocks
-                            .iter()
-                            .map(|b| b.text.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        let pairs = out_blocks.into_iter().map(|b| (b.id, b.text)).collect();
-                        Ok((joined, pairs))
-                    }
-                    Ok(Err(e)) => Err(e),
-                    Err(e) => Err(format!("翻译任务异常：{e}")),
-                }
-            } else {
-                match rt
-                    .spawn(async move {
-                        translation::translate_text(
-                            &ctx.state,
-                            TranslationRequest {
-                                text: fallback_text,
-                                provider,
-                                source,
-                                target,
-                            },
-                        )
-                        .await
-                    })
-                    .await
-                {
-                    Ok(Ok(t)) => Ok((t, Vec::new())),
-                    Ok(Err(e)) => Err(e),
-                    Err(e) => Err(format!("翻译任务异常：{e}")),
-                }
-            };
-
-            let _ = this.update(cx, |this, cx| {
-                if this.translate_generation != req_gen {
-                    return;
-                }
-                this.translating = false;
-                match res {
-                    Ok((joined, pairs)) => {
-                        this.translated_text = Some(joined);
-                        let mut overlay_blocks = Vec::new();
-                        for (id, tr_text) in pairs {
-                            if let Some(ob) = this.ocr_blocks.get(id as usize) {
-                                // Sample local background color around block edges
-                                let lx = crop_origin.0 + ob.x / scale;
-                                let ly = crop_origin.1 + ob.y / scale;
-                                let (r, g, b) = this.sample_rgb_at(lx, ly);
-                                let bg = [r, g, b, 238];
-                                let fg = if is_light_color(bg) {
-                                    [24, 24, 27, 255]
-                                } else {
-                                    [248, 250, 252, 255]
-                                };
-                                overlay_blocks.push(TranslatedOverlayBlock {
-                                    x: ob.x,
-                                    y: ob.y,
-                                    width: ob.width,
-                                    height: ob.height,
-                                    original: ob.text.clone(),
-                                    translated: tr_text,
-                                    bg_color: bg,
-                                    fg_color: fg,
-                                });
-                            }
+                    {
+                        Ok(Ok(out_blocks)) => {
+                            let joined = out_blocks
+                                .iter()
+                                .map(|b| b.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let pairs = out_blocks.into_iter().map(|b| (b.id, b.text)).collect();
+                            Ok((joined, pairs))
                         }
-                        this.translated_blocks = overlay_blocks;
-                        this.show_translation_overlay = !this.translated_blocks.is_empty();
-                        this.ocr_status = if this.show_translation_overlay {
-                            "翻译完成 · 原位译文已叠加（按住 Space 透视原文）".into()
-                        } else {
-                            "翻译完成".into()
-                        };
+                        Ok(Err(e)) => Err(e),
+                        Err(e) => Err(format!("翻译任务异常：{e}")),
                     }
-                    Err(e) => {
-                        this.ocr_status = format!("翻译失败：{e}");
+                } else {
+                    match rt
+                        .spawn(async move { task_token.run(snapshot.text(fallback_text)).await })
+                        .await
+                    {
+                        Ok(Ok(t)) => Ok((t, Vec::new())),
+                        Ok(Err(e)) => Err(e),
+                        Err(e) => Err(format!("翻译任务异常：{e}")),
                     }
-                }
-                cx.notify();
-            });
-        })
+                };
+
+                let _ = this.update(cx, |this, cx| {
+                    if this.translate_generation != req_gen
+                        || this.ocr_generation != input_generation
+                        || !token.is_current()
+                    {
+                        return;
+                    }
+                    this.translating = false;
+                    if input == RecognitionInput::Annotated
+                        && this.annotations.items() != scene.as_slice()
+                    {
+                        this.ocr_status = "编辑内容已变化，请重新识别和翻译".into();
+                        this.translation_owner = None;
+                        cx.notify();
+                        return;
+                    }
+                    match res {
+                        Ok((joined, pairs)) => {
+                            this.translated_text = Some(joined);
+                            let mut overlay_blocks = Vec::new();
+                            for (id, tr_text) in pairs {
+                                if let Some(ob) = this.ocr_blocks.get(id as usize) {
+                                    // Sample local background color around block edges
+                                    let (lx, ly) =
+                                        recognition_block_origin(crop_origin, (ob.x, ob.y), scale);
+                                    let (r, g, b) = this.sample_rgb_at(lx, ly);
+                                    let bg = [r, g, b, 238];
+                                    let fg = if is_light_color(bg) {
+                                        [24, 24, 27, 255]
+                                    } else {
+                                        [248, 250, 252, 255]
+                                    };
+                                    overlay_blocks.push(TranslatedOverlayBlock {
+                                        x: ob.x,
+                                        y: ob.y,
+                                        width: ob.width,
+                                        height: ob.height,
+                                        original: ob.text.clone(),
+                                        translated: tr_text,
+                                        bg_color: bg,
+                                        fg_color: fg,
+                                    });
+                                }
+                            }
+                            this.translated_blocks = overlay_blocks;
+                            this.show_translation_overlay = !this.translated_blocks.is_empty();
+                            this.ocr_status = if this.show_translation_overlay {
+                                "翻译完成 · 原位译文已叠加（按住 Space 透视原文）".into()
+                            } else {
+                                "翻译完成".into()
+                            };
+                        }
+                        Err(e) => {
+                            this.ocr_status = format!("翻译失败：{e}");
+                        }
+                    }
+                    cx.notify();
+                });
+            },
+        )
         .detach();
     }
 
     fn action_save_and_copy_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.output_busy { return; }
         // C04: If file was already saved and only clipboard copy failed, retry copy without duplicating file
         if let Some(existing_path) = self.pending_copy_path.clone() {
             match arboard::Clipboard::new()
@@ -1181,7 +1863,8 @@ impl ScreenshotOverlayView {
             {
                 Ok(()) => {
                     self.pending_copy_path = None;
-                    self.close_overlay(window, cx);
+                    if self.pending_history.is_none() { self.close_overlay(window,cx); }
+                    else { self.ocr_status="路径已复制，但历史保存失败；可仅重试历史或完成退出".into();cx.notify(); }
                 }
                 Err(e) => {
                     self.ocr_status = format!("文件已保存至 {existing_path}，复制路径仍失败：{e}");
@@ -1190,7 +1873,7 @@ impl ScreenshotOverlayView {
             }
             return;
         }
-        self.commit_text_editor(window, cx);
+        if !self.prepare_output(window,cx) { return; }
         let (save_dir, prefix) = self
             .ctx
             .state
@@ -1218,41 +1901,63 @@ impl ScreenshotOverlayView {
             .filter(|s| !s.trim().is_empty())
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| self.ctx.app_data_dir.join("captures"));
+        self.output_busy = true;
         if let Err(e) = std::fs::create_dir_all(&target_dir) {
+            self.output_busy = false;
             self.ocr_status = format!("创建保存目录失败：{e}");
             cx.notify();
             return;
         }
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
+            .map(|d| d.as_nanos())
             .unwrap_or(0);
         let filename = format!(
             "{}-{ts}.png",
             if prefix.is_empty() { "screenshot" } else { &prefix }
         );
         let full_path = target_dir.join(filename);
-        if let Err(e) = std::fs::write(&full_path, &png) {
+        let write_result = (|| {
+            use std::io::Write;
+            let mut file=std::fs::OpenOptions::new().create_new(true).write(true).open(&full_path)?;
+            file.write_all(&png)?;
+            file.sync_all()
+        })();
+        if let Err(e) = write_result {
+            self.output_busy = false;
             self.ocr_status = format!("保存截图失败：{e}（可重试）");
             cx.notify();
             return;
         }
-        match self.ctx.state.history.create(&png) {
-            Ok(_) => self.ctx.events.publish(DomainEvent::HistoryUpdated),
-            Err(e) => tracing::warn!(%e, "保存路径截图成功，但写入历史失败"),
-        }
+        let history_error = self.ctx.state.history.create(&png).err();
+        if let Some(e) = &history_error { self.pending_history=Some((png.clone(), "文件已保存".into())); self.ocr_status=e.clone(); }
+        else { self.ctx.events.publish(DomainEvent::HistoryUpdated); }
         let path_str = full_path.to_string_lossy().to_string();
         match arboard::Clipboard::new()
             .map_err(|e| format!("{e}"))
             .and_then(|mut cb| cb.set_text(path_str.clone()).map_err(|e| format!("{e}")))
         {
-            Ok(()) => self.close_overlay(window, cx),
+            Ok(()) => self.complete_output(png,"文件已保存，路径已复制",history_error,window,cx),
             Err(e) => {
+                self.output_busy = false;
                 self.pending_copy_path = Some(path_str.clone());
-                self.ocr_status = format!("已保存至 {path_str}，但复制路径失败（{e}），按 Enter 仅重试复制");
+                let history_note = history_error.map(|e|format!("；历史保存也失败：{e}")).unwrap_or_default();
+                self.ocr_status = format!("已保存至 {path_str}，但复制路径失败（{e}），按 Enter 仅重试复制{history_note}");
                 cx.notify();
             }
         }
+    }
+
+    fn start_local_workflow(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if !self.prepare_output(window,cx){return;}
+        self.invalidate_async_recognition();self.workflow_text.update(cx,|input,cx|input.set_value("",window,cx));self.workflow=Some(Default::default());self.action_ocr(false,false,false,window,cx);
+    }
+    fn confirm_workflow_copy(&mut self,cx:&mut Context<Self>){
+        if self.workflow_text.read(cx).is_composing(){self.ocr_status="请先完成输入法组字，再确认复制".into();cx.notify();return;}
+        let text=self.workflow_text.read(cx).value().to_string();let ctx=self.ctx.clone();let version=self.ocr_generation;
+        let Some(flow)=&mut self.workflow else{return;};
+        let result=flow.copy(version,text,|text|{let delivery=ctx.clipboard.deliver_ocr_text(&ctx.db,&ctx.events,text);if let Some(e)=delivery.copy_error{return Err(e);}if let Some(e)=delivery.record_error{self.ocr_copy_status=format!("文字已复制，但剪贴板历史失败：{e}；不会自动重复复制");}else{self.ocr_copy_status="已核对并复制".into();}Ok(())});
+        self.ocr_status=match result{Ok(())=>flow.message().into(),Err(e)=>format!("{e}；原文/核对文字保留")};cx.notify();
     }
 
     fn action_ocr(
@@ -1263,115 +1968,172 @@ impl ScreenshotOverlayView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let purpose = if self.workflow.is_some() { RecognitionPurpose::Review }
+            else if close_on_done { RecognitionPurpose::Quick } else { RecognitionPurpose::Explicit };
+        // An explicit action replaces passive work, rather than being silently ignored.
         if self.ocr_running {
+            self.ocr_owner = None;
+            self.ocr_generation = self.ocr_generation.wrapping_add(1);
+            self.ocr_running = false;
+        }
+        self.start_ocr(purpose, force_translate, as_markdown, window, cx);
+    }
+
+    fn recognition_status(&mut self, purpose: RecognitionPurpose, status: String) {
+        if purpose == RecognitionPurpose::Background { self.background_ocr_status = status; }
+        else { self.background_ocr_status.clear(); self.ocr_status = status; }
+    }
+
+    fn start_ocr(&mut self, purpose: RecognitionPurpose, force_translate: bool, as_markdown: bool,
+        window: &mut Window, cx: &mut Context<Self>) {
+        if self.ocr_running || self.output_busy || self.pending_history.is_some() { return; }
+        if purpose != RecognitionPurpose::Background && !self.prepare_output(window, cx) {
             return;
         }
-        let Some(ocr_svc) = self.ctx.ocr.clone() else {
-            self.ocr_status = "OCR 引擎不可用（未找到模型文件）".into();
+        let Some(service) = self.ctx.ocr.clone() else {
+            self.recognition_status(purpose, "OCR 引擎不可用，可重试或检查模型文件".into());
             cx.notify();
             return;
         };
-        let Some(sel) = self.selection else {
-            self.ocr_status = "请先选择需要识别的区域".into();
-            cx.notify();
-            return;
+        let rect = match self.image_selection_rect(SelectionUse::Export) {
+            Ok(v) => v,
+            Err(e) => {
+                self.recognition_status(purpose, e);
+                cx.notify();
+                return;
+            }
         };
-        let (sl, st, _, _) = sel.normalized();
-        let Ok((rgba, _, _)) = self.export_selection_rgba() else {
-            self.ocr_status = "请先选择需要识别的区域".into();
-            cx.notify();
-            return;
-        };
-        let Ok(png) = Self::encode_png(&rgba) else {
-            return;
-        };
-        let auto_translate = force_translate
-            || self
+        let scale = self.capture.scale_factor as f32;
+        let origin = (rect.x as f32 / scale, rect.y as f32 / scale);
+        let pixels = self.bgra_pixels.clone();
+        let width = self.capture.image_width;
+        let auto_translate = purpose.translate(self
                 .ctx
                 .state
                 .config
                 .lock()
                 .map(|c| c.screenshot_config.experience.auto_translate_after_ocr)
-                .unwrap_or(false);
-        self.ocr_running = true;
+                .unwrap_or(false), force_translate);
+        let close_on_done = purpose == RecognitionPurpose::Quick;
+        if let Some(key) = self.ocr_input_key() { self.automatic_ocr.started(key); }
+        if purpose != RecognitionPurpose::Background { self.text_mode = true; }
+        let request_key = self.ocr_input_key();
+        let auto_snapshot =
+            auto_translate.then(|| translation::TranslationSnapshot::capture(&self.ctx.state));
+        self.translation_owner = None;
+        self.translate_generation = self.translate_generation.wrapping_add(1);
+        self.translating = false;
         self.ocr_generation = self.ocr_generation.wrapping_add(1);
-        let req_gen = self.ocr_generation;
-        self.ocr_status = "正在离线 OCR 识别中…".into();
-        self.ocr_crop_origin = (sl, st);
-        self.translated_text = None;
-        self.translated_blocks.clear();
-        self.show_translation_overlay = false;
+        let generation = self.ocr_generation;
+        if let Some(flow)=&mut self.workflow{flow.begin_ocr(generation);}
+        let owner = service.request(OcrSource::Screenshot(self.ocr_session), generation);
+        let token = owner.token();
+        self.ocr_owner = Some(owner);
+        self.ocr_running = true;
+        self.ocr_crop_origin = origin;
+        self.ocr_scene_revision = self.annotations.revision();
+        let scene = self.annotations.items().to_vec();
+        let input = self.recognition_input;
+        let status = format!(
+            "正在离线识别{}（不含译文与输出装饰）…{}",
+            if input == RecognitionInput::Annotated {
+                "已编辑选区"
+            } else {
+                "原图选区"
+            },
+            auto_snapshot
+                .as_ref()
+                .and_then(|s| s.as_ref().ok())
+                .map(|s| format!("；{}", s.disclosure()))
+                .unwrap_or_default()
+        );
+        self.recognition_status(purpose, status);
         cx.notify();
-
         let ctx = self.ctx.clone();
         let rt = ctx.tokio_rt.clone();
-        let close_after = close_on_done;
-        let win_handle = window.window_handle();
-        cx.spawn(async move |this: WeakEntity<ScreenshotOverlayView>, cx: &mut AsyncApp| {
-            let res = rt.spawn(async move { ocr_svc.recognize(png).await }).await;
-            let ocr_res = match res {
-                Ok(Ok(r)) => Ok(r),
-                Ok(Err(e)) => Err(e),
-                Err(e) => Err(format!("OCR 后台任务异常：{e}")),
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.ocr_generation != req_gen {
-                    return;
-                }
-                this.ocr_running = false;
-                match ocr_res {
-                    Ok(r) if !r.text.trim().is_empty() => {
-                        let copy_text = if as_markdown {
-                            format_ocr_as_markdown(&r.blocks, &r.text)
-                        } else {
-                            r.text.clone()
-                        };
-                        let copy_ok = arboard::Clipboard::new()
-                            .and_then(|mut cb| cb.set_text(copy_text.clone()))
-                            .is_ok();
-                        let _ = ctx.clipboard.record_ocr_entry(
-                            &ctx.db,
-                            &ctx.events,
-                            &copy_text,
-                            Some(if as_markdown {
-                                "DockMapper OCR Markdown"
+        let handle = window.window_handle();
+        cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let job_token = token.clone();
+            let frozen_scene = scene.clone();
+            let render_token = job_token.clone();
+            let result = rt.spawn(async move {
+                let image = tokio::task::spawn_blocking(move || {
+                    if !render_token.is_current() { return Err("OCR 已取消".to_string()); }
+                    Ok(recognition_pixels(rect, &pixels, width, scale, input, &frozen_scene))
+                }).await.map_err(|e| format!("OCR 输入准备失败：{e}"))??;
+                service.recognize_image_for(job_token, image::DynamicImage::ImageRgba8(image)).await
+            }).await;
+            let _ = cx.update_window(handle, |_, window, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    if this.ocr_generation != generation || !token.is_current() {
+                        return;
+                    }
+                    this.ocr_running = false;
+                    if this.ocr_input_key() != request_key || this.pointer_gesture_active()
+                        || input == RecognitionInput::Annotated && this.annotations.items() != scene {
+                        this.ocr_owner = None;
+                        this.automatic_ocr.observe(None, std::time::Instant::now());
+                        this.recognition_status(purpose, "选区或编辑内容正在变化，将重新识别".into());
+                        cx.notify();
+                        return;
+                    }
+                    match result {
+                        Ok(Ok(result)) if !result.text.trim().is_empty() => {
+                            let copy_text = if as_markdown {
+                                format_ocr_as_markdown(&result.blocks, &result.text)
                             } else {
-                                "DockMapper OCR"
-                            }),
-                        );
-                        this.ocr_blocks = r.blocks;
-                        this.ocr_result_text = Some(copy_text.clone());
-                        this.ocr_status = if copy_ok {
-                            format!(
-                                "{}已复制（{} 字）",
-                                if as_markdown { "Markdown OCR " } else { "OCR " },
-                                copy_text.chars().count()
-                            )
-                        } else {
-                            format!(
-                                "OCR 完成（{} 字），但写入剪贴板失败，请在右侧面板手动复制",
-                                copy_text.chars().count()
-                            )
-                        };
-                        if close_after && copy_ok {
-                            let _ = cx.update_window(win_handle, |_, w, _| w.remove_window());
-                            return;
+                                result.text.clone()
+                            };
+                            this.result_text.update(cx, |input, cx| input.set_value(result.text.clone(), window, cx));
+                            if let Some(flow)=&mut this.workflow {
+                                if flow.accept_ocr(generation,result.text.clone()) {
+                                    this.workflow_text.update(cx,|input,cx|input.set_value(result.text.clone(),window,cx));
+                                    this.ocr_blocks=result.blocks;this.ocr_result_text=Some(result.text);this.ocr_status=flow.message().into();
+                                }
+                                cx.notify();return;
+                            }
+                            let delivery = purpose.deliver(|| ctx.clipboard.deliver_ocr_text(&ctx.db, &ctx.events, &copy_text));
+                            this.translated_text = None;
+                            this.translated_blocks.clear();
+                            this.show_translation_overlay = false;
+                            this.ocr_blocks = result.blocks;
+                            this.ocr_result_text = Some(result.text);
+                            this.ocr_copy_status = delivery.as_ref().map(|d| d.message()).unwrap_or_else(|| "文字已就绪，点击文本块或复制全文".into());
+                            this.recognition_status(purpose, this.ocr_copy_status.clone());
+                            if as_markdown {
+                                this.ocr_status
+                                    .push_str("；Markdown 为段落/列表启发式，原文已保留");
+                            }
+                            if close_on_done && !as_markdown && !auto_translate && delivery.as_ref().is_some_and(|d| d.complete()) {
+                                this.close_overlay(window, cx);
+                                return;
+                            }
+                            match auto_snapshot {
+                                Some(Ok(snapshot)) => this.translate_with_snapshot(snapshot, cx),
+                                Some(Err(e)) => {
+                                    this.ocr_status.push_str(&format!("；自动翻译未启动：{e}"));
+                                    cx.notify();
+                                }
+                                None => cx.notify(),
+                            }
                         }
-                        if auto_translate {
-                            this.action_translate_ocr(cx);
-                        } else {
+                        Ok(Ok(_)) => {
+                            if let Some(flow)=&mut this.workflow{flow.fail_ocr(generation);}
+                            this.recognition_status(purpose, "未识别到文字；可重试或继续标注".into());
+                            cx.notify();
+                        }
+                        Ok(Err(e)) => {
+                            if let Some(flow)=&mut this.workflow{flow.fail_ocr(generation);}
+                            this.recognition_status(purpose, format!("OCR 失败：{e}（可重试）"));
+                            cx.notify();
+                        }
+                        Err(e) => {
+                            if let Some(flow)=&mut this.workflow{flow.fail_ocr(generation);}
+                            this.recognition_status(purpose, format!("OCR 后台任务异常：{e}"));
                             cx.notify();
                         }
                     }
-                    Ok(_) => {
-                        this.ocr_status = "未在选区中识别到文字".into();
-                        cx.notify();
-                    }
-                    Err(e) => {
-                        this.ocr_status = e;
-                        cx.notify();
-                    }
-                }
+                });
             });
         })
         .detach();
@@ -1416,35 +2178,21 @@ impl ScreenshotOverlayView {
     }
 
     fn handle_layered_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // V4 S04 / K01: Highest priority — cancel active drag/selection and restore baseline rect
-        if let Some(drag) = self.sel_drag.take() {
-            self.selection = Some(SelectionRect {
-                x0: drag.orig.0,
-                y0: drag.orig.1,
-                x1: drag.orig.2,
-                y1: drag.orig.3,
-            });
-            cx.notify();
-            return;
+        if self.show_color_palette { self.show_color_palette = false; cx.notify(); return; }
+        if self.text_mode { self.text_mode = false; self.show_translation_overlay = false; cx.notify(); return; }
+        if self.output_busy {
+            if self.pending_pin.take().is_some() {
+                self.output_generation = self.output_generation.wrapping_add(1);
+                self.output_busy = false;
+                self.ocr_status = "已取消贴图请求，迟到的窗口会释放；可重试".into();
+            } else { self.ocr_status = "请先完成或取消保存对话框".into(); }
+            cx.notify(); return;
         }
-        if self.pending_first_pick.take().is_some() || self.selecting {
-            self.selecting = false;
-            self.selection = None;
-            cx.notify();
-            return;
-        }
-        if self.active_shape.take().is_some() {
-            cx.notify();
-            return;
-        }
+        if self.pending_history.is_some() { self.close_overlay(window, cx); return; }
+        if self.cancel_pointer_gesture() { cx.notify(); return; }
         if self.text_editor_pos.is_some() {
             self.text_editor_pos = None;
             self.editing_text_id = None;
-            cx.notify();
-            return;
-        }
-        if !self.qr_results.is_empty() {
-            self.qr_results.clear();
             cx.notify();
             return;
         }
@@ -1474,11 +2222,7 @@ impl ScreenshotOverlayView {
             return;
         }
         if self.selection.is_some() && self.annotations.items().is_empty() {
-            self.selection = None;
-            self.ocr_blocks.clear();
-            self.ocr_result_text = None;
-            self.translated_blocks.clear();
-            self.show_translation_overlay = false;
+            self.set_selection(None);
             cx.notify();
             return;
         }
@@ -1591,7 +2335,7 @@ fn paint_styled_path(
     }
 }
 
-fn paint_annotation_live(
+pub(super) fn paint_annotation_live(
     window: &mut Window,
     ann: &Annotation,
     bgra: &[u8],
@@ -1814,11 +2558,18 @@ fn paint_arrowhead_live(
 }
 
 impl Render for ScreenshotOverlayView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.recognition_input==RecognitionInput::Annotated && self.ocr_scene_revision!=self.annotations.revision() {
+            self.invalidate_async_recognition();
+            self.ocr_scene_revision=self.annotations.revision();
+        }
         let sel = self.selection;
         let hovered = self.hovered_candidate;
         let committed = self.annotations.items().to_vec();
         let active_draft = self.active_shape.clone().map(|s| self.make_annotation(s));
+        let mut preview_scene: Vec<_> = committed.iter().filter(|a| Some(a.id) != self.editing_text_id).cloned().collect();
+        if let Some(draft) = &active_draft { preview_scene.push(draft.clone()); }
+        let raster_scene = self.refresh_mosaic_preview(&preview_scene, cx);
         let selected_ann_id = self.selected_ann_id;
         let eraser_hover_id = self.eraser_hover_id;
         let scale = self.capture.scale_factor as f32;
@@ -1861,10 +2612,7 @@ impl Render for ScreenshotOverlayView {
                 vec!["Microsoft YaHei UI".into()],
             ));
         let color_label = format_pixel_color(cr, cg, cb, self.picker_format);
-        let active_text_font = fav_fonts
-            .get(self.text_font_idx % fav_fonts.len().max(1))
-            .cloned()
-            .unwrap_or_else(|| "Microsoft YaHei UI".to_string());
+        let active_text_font = self.active_font_family();
         let fav_fonts_len = fav_fonts.len().max(1);
 
         // 11x11 Magnifier when picking color, selecting, or before selection is finalized
@@ -1892,7 +2640,6 @@ impl Render for ScreenshotOverlayView {
         let cap_h = self.capture.bounds.height as f32;
         let img_w = self.capture.image_width;
         let img_h = self.capture.image_height;
-        let bgra_for_canvas = self.bgra_pixels.clone();
         let committed_for_canvas = committed.clone();
 
         // Compute magnifier anchor so attached info card aligns seamlessly right below it
@@ -1914,7 +2661,14 @@ impl Render for ScreenshotOverlayView {
         let effective_aspect = self.custom_aspect_ratio.or_else(|| self.aspect_preset.ratio());
         let aspect_locked = effective_aspect.is_some();
         let hover_cursor_pos = self.cursor_pos;
-        let active_sel_handle = if self.tool == AnnotationTool::Select && self.selected_ann_id.is_none() {
+        let active_ann_handle = if self.tool == AnnotationTool::Select {
+            self.selected_ann_id.and_then(|id| self.annotations.get(id)).and_then(|ann| {
+                let (l,t,r,b)=annotation_bounds(ann);
+                hit_test_selection_handle(l-4.0,t-4.0,r+4.0,b+4.0,hover_cursor_pos.0,hover_cursor_pos.1,8.0)
+            }).or_else(|| hit_test_annotation(self.annotations.items(),hover_cursor_pos.0,hover_cursor_pos.1,8.0)
+                .map(|_| SelectionHandle::Move))
+        } else { None };
+        let active_sel_handle = if self.tool == AnnotationTool::Select && active_ann_handle.is_none() {
             sel.and_then(|s| {
                 let (l, t, r, b) = s.normalized();
                 hit_test_selection_handle_with_mode(
@@ -1945,7 +2699,7 @@ impl Render for ScreenshotOverlayView {
                 SelectionHandle::E | SelectionHandle::W => CursorStyle::ResizeLeftRight,
                 SelectionHandle::Move => CursorStyle::ClosedHand,
             }
-        } else if let Some(h) = active_sel_handle {
+        } else if let Some(h) = self.ann_drag.as_ref().map(|drag|drag.handle).or(active_ann_handle).or(active_sel_handle) {
             match h {
                 SelectionHandle::NW | SelectionHandle::SE => CursorStyle::ResizeUpLeftDownRight,
                 SelectionHandle::NE | SelectionHandle::SW => CursorStyle::ResizeUpRightDownLeft,
@@ -1966,28 +2720,6 @@ impl Render for ScreenshotOverlayView {
                 let bh = f32::from(bounds.size.height);
                 // V4 A01: Restore v1 mask alpha = 0.70 for crisp figure-ground contrast
                 let shade = hsla(0.0, 0.0, 0.0, 0.70);
-
-                // 1. Paint committed & active vector annotations FIRST, then shade outside selection
-                // so annotations are cleanly clipped to the selection viewport!
-                for ann in &committed_for_canvas {
-                    let override_c = if eraser_hover_id == Some(ann.id) {
-                        Some(rgb(0xef4444).into())
-                    } else {
-                        None
-                    };
-                    paint_annotation_live(
-                        window,
-                        ann,
-                        &bgra_for_canvas,
-                        img_w,
-                        img_h,
-                        scale,
-                        override_c,
-                    );
-                }
-                if let Some(ref draft) = active_draft {
-                    paint_annotation_live(window, draft, &bgra_for_canvas, img_w, img_h, scale, None);
-                }
 
                 // 2. Shade outside selection + draw selection border, guides & 8 handles
                 if let Some(s) = sel {
@@ -2214,15 +2946,25 @@ impl Render for ScreenshotOverlayView {
         .size_full();
 
         // Live overlays clipped to selection: StepNumber badges, Text annotations, in-place OCR blocks & Translation overlay
-        let mut live_overlays = div().absolute().inset_0();
+        let mut live_overlays = div().absolute().w(px(cap_w)).h(px(cap_h));
+        if raster_scene {
+            if let Some((rect, image)) = &self.mosaic_preview {
+                live_overlays = live_overlays.child(img(image.clone()).absolute()
+                    .left(px(rect.x as f32 / scale)).top(px(rect.y as f32 / scale))
+                    .w(px(rect.width as f32 / scale)).h(px(rect.height as f32 / scale)));
+            }
+            if self.mosaic_rendering {
+                live_overlays = live_overlays.child(div().absolute().right(px(12.)).bottom(px(12.))
+                    .text_xs().text_color(rgb(0xffffff)).child("正在更新标注预览…"));
+            }
+        }
 
         // In-place OCR clickable boxes & Translated overlay blocks
-        if let Some(s) = sel {
-            let (sl, st, _, _) = s.normalized();
+        if sel.is_some() && (!raster_scene || !self.show_translation_overlay || self.peeking_original) {
+            let (sl, st) = self.ocr_crop_origin;
             if self.show_translation_overlay && !self.peeking_original && !self.translated_blocks.is_empty() {
                 for (idx, blk) in self.translated_blocks.iter().enumerate() {
-                    let bx = sl + blk.x / scale;
-                    let by = st + blk.y / scale;
+                    let (bx,by)=recognition_block_origin((sl,st),(blk.x,blk.y),scale);
                     let bw = (blk.width / scale).max(20.0);
                     let bh = (blk.height / scale).max(16.0);
                     let font_px = (bh * 0.72).clamp(11.0, 28.0);
@@ -2245,51 +2987,42 @@ impl Render for ScreenshotOverlayView {
                             .tooltip(move |w, cx| Tooltip::new(orig_tip.clone()).build(w, cx))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                    let _ = cb.set_text(tr_copy.clone());
-                                    this.ocr_status = "已复制该行译文".into();
-                                    cx.notify();
-                                }
+                                this.ocr_copy_status=this.ctx.clipboard.deliver_ocr_text(&this.ctx.db,&this.ctx.events,&tr_copy).message();cx.notify();
                             }))
                             .child(blk.translated.clone()),
                     );
                 }
-            } else if !self.ocr_blocks.is_empty() && self.tool == AnnotationTool::Select {
+            } else if self.workflow.is_none() && !self.ocr_blocks.is_empty()
+                && self.tool == AnnotationTool::Select && self.text_editor_pos.is_none()
+                && !self.pointer_gesture_active() {
                 for (idx, blk) in self.ocr_blocks.iter().enumerate() {
-                    let bx = sl + blk.x / scale;
-                    let by = st + blk.y / scale;
-                    let bw = (blk.width / scale).max(12.0);
-                    let bh = (blk.height / scale).max(12.0);
-                    let txt = blk.text.clone();
+                    let (bx, by) = recognition_block_origin((sl, st), (blk.x, blk.y), scale);
+                    let bw = (blk.width / scale).max(1.0);
+                    let bh = (blk.height / scale).max(1.0);
+                    // The bitmap remains visible. Only the selection highlight is painted.
+                    // Shape at a known font size then fit the glyph run to the OCR bounds.
+                    let text = blk.text.replace(['\n', '\r'], " ");
+                    if text.is_empty() { continue; }
+                    let run = TextRun {
+                        len: text.len(), font: font("Microsoft YaHei UI"),
+                        color: rgba(0x00000000).into(), background_color: None,
+                        underline: None, strikethrough: None,
+                    };
+                    let line = window.text_system().shape_line(text.clone().into(), px(bh), &[run], None);
+                    let font_px = (bh * bw / f32::from(line.width).max(1.0)).clamp(1.0, 512.0);
                     live_overlays = live_overlays.child(
-                        div()
-                            .id(("ov-ocr-blk", idx))
-                            .absolute()
-                            .left(px(bx))
-                            .top(px(by))
-                            .w(px(bw))
-                            .h(px(bh))
-                            .rounded(px(2.0))
-                            .bg(rgba(0x38bdf81c))
-                            .border_1()
-                            .border_color(rgba(0x38bdf866))
-                            .cursor_pointer()
-                            .tooltip(move |w, cx| Tooltip::new("点击复制此 OCR 文本块").build(w, cx))
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                    let _ = cb.set_text(txt.clone());
-                                    this.ocr_status = format!("已复制：{txt}");
-                                    cx.notify();
-                                }
-                            })),
+                        div().absolute().left(px(bx)).top(px(by)).w(px(bw)).h(px(bh))
+                            .text_size(px(font_px)).line_height(px(bh)).text_color(rgba(0x00000000))
+                            .cursor(CursorStyle::IBeam)
+                            .child(SelectableText::new(SharedString::from(format!("ov-ocr-{}-{idx}", self.ocr_generation)), text)
+                                .document_order(idx as u64).selection_color(rgba(0x1677ff66).into())),
                     );
                 }
             }
         }
 
         // Committed StepNumber badges & Text annotations
-        for (idx, ann) in committed.iter().enumerate() {
+        for (idx, ann) in committed.iter().enumerate().filter(|_| !raster_scene) {
             let is_erasing = eraser_hover_id == Some(ann.id);
             match &ann.shape {
                 AnnotationShape::StepNumber {
@@ -2366,11 +3099,12 @@ impl Render for ScreenshotOverlayView {
                         .left(px(*x))
                         .top(px(*y))
                         .text_size(px(*font_size))
+                        .line_height(px(*font_size * 1.32))
                         .font_family(font_family.clone())
                         .font_weight(if *bold {
                             FontWeight::BOLD
                         } else {
-                            FontWeight::SEMIBOLD
+                            FontWeight::NORMAL
                         })
                         .text_color(col)
                         .child(content.clone());
@@ -2387,8 +3121,22 @@ impl Render for ScreenshotOverlayView {
                     }
                     live_overlays = live_overlays.child(el);
                 }
-                _ => {}
+                _ => {
+                    let ann = ann.clone();
+                    let pixels = self.bgra_pixels.clone();
+                    live_overlays = live_overlays.child(canvas(|_,_,_| (), move |_,_,window,_| {
+                        let override_color = if is_erasing { Some(rgb(0xef4444).into()) } else { None };
+                        paint_annotation_live(window,&ann,&pixels,img_w,img_h,scale,override_color);
+                    }).absolute().size_full());
+                }
             }
+        }
+
+        if let Some(draft) = active_draft.filter(|_| !raster_scene) {
+            let pixels = self.bgra_pixels.clone();
+            live_overlays = live_overlays.child(canvas(|_,_,_| (), move |_,_,window,_| {
+                paint_annotation_live(window,&draft,&pixels,img_w,img_h,scale,None);
+            }).absolute().size_full());
         }
 
         // Hover preview badge for StepNumber tool inside selection
@@ -2436,6 +3184,14 @@ impl Render for ScreenshotOverlayView {
                 }
             }
         }
+
+        let crop = sel.and_then(|s| s.image_rect(scale,img_w,img_h).ok());
+        let (clip_x, clip_y, clip_w, clip_h) = crop.map(|r|
+            (r.x as f32 / scale,r.y as f32 / scale,r.width as f32 / scale,r.height as f32 / scale)
+        ).unwrap_or((0.0,0.0,0.0,0.0));
+        let live_overlays = div().absolute().left(px(clip_x)).top(px(clip_y))
+            .w(px(clip_w)).h(px(clip_h)).overflow_hidden()
+            .child(live_overlays.left(px(-clip_x)).top(px(-clip_y)));
 
         // Attached compact info card directly below 11x11 Magnifier
         let picker_locked = self.locked_picker_phys.is_some();
@@ -2500,12 +3256,13 @@ impl Render for ScreenshotOverlayView {
                 let (w, h) = s.size();
                 w >= 6.0 && h >= 6.0
             })
-            .map(|s| {
+            .and_then(|s| s.image_rect(scale, img_w, img_h).ok().map(|rect| (s, rect)))
+            .map(|(s, rect)| {
                 let (l, t, _, _) = s.normalized();
                 let (w, h) = s.size();
                 let (dw, dh, unit_str) = match size_unit {
                     CaptureSizeUnit::Dip => (w.round(), h.round(), "DIP"),
-                    CaptureSizeUnit::Px => ((w * scale).round(), (h * scale).round(), "PX"),
+                    CaptureSizeUnit::Px => (rect.width as f32, rect.height as f32, "PX"),
                 };
                 let bx = l.clamp(8.0, (cap_w - 180.0).max(8.0));
                 let by = if t >= 34.0 { t - 30.0 } else { t + 8.0 };
@@ -2578,13 +3335,13 @@ impl Render for ScreenshotOverlayView {
                                     {
                                         let (nl, nt, nr, nb) =
                                             fit_rect_to_aspect(cur.normalized(), ratio, cap_w, cap_h);
-                                        this.selection = Some(SelectionRect {
+                                        this.set_selection(Some(SelectionRect {
                                             x0: nl,
                                             y0: nt,
                                             x1: nr,
                                             y1: nb,
-                                        });
-                                        this.invalidate_async_recognition();
+                                        }));
+                                        
                                     }
                                     this.show_size_popover = false;
                                     cx.notify();
@@ -2615,7 +3372,7 @@ impl Render for ScreenshotOverlayView {
                                         Button::new("ov-size-apply")
                                             .xsmall()
                                             .primary()
-                                            .label("应用")
+                                            .icon(IconName::Check).tooltip("应用选区尺寸")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let w_raw: Result<f32, _> =
                                                     this.size_w_input.read(cx).value().trim().parse();
@@ -2633,15 +3390,15 @@ impl Render for ScreenshotOverlayView {
                                                             cap_h,
                                                         ) {
                                                             Ok((nl, nt, nr, nb)) => {
-                                                                this.selection = Some(SelectionRect {
+                                                                this.set_selection(Some(SelectionRect {
                                                                     x0: nl,
                                                                     y0: nt,
                                                                     x1: nr,
                                                                     y1: nb,
-                                                                });
+                                                                }));
                                                                 this.size_input_err = None;
                                                                 this.show_size_popover = false;
-                                                                this.invalidate_async_recognition();
+                                                                
                                                             }
                                                             Err(err) => {
                                                                 this.size_input_err = Some(err);
@@ -2671,7 +3428,7 @@ impl Render for ScreenshotOverlayView {
                                     .child(
                                         Button::new("ov-ratio-apply")
                                             .xsmall()
-                                            .label("锁定比例")
+                                            .icon(IconName::Maximize2).tooltip("锁定比例")
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 let raw = this
                                                     .custom_ratio_input
@@ -2688,13 +3445,13 @@ impl Render for ScreenshotOverlayView {
                                                             cap_w,
                                                             cap_h,
                                                         );
-                                                        this.selection = Some(SelectionRect {
+                                                        this.set_selection(Some(SelectionRect {
                                                             x0: nl,
                                                             y0: nt,
                                                             x1: nr,
                                                             y1: nb,
-                                                        });
-                                                        this.invalidate_async_recognition();
+                                                        }));
+                                                        
                                                     }
                                                     this.show_size_popover = false;
                                                 } else {
@@ -2712,74 +3469,22 @@ impl Render for ScreenshotOverlayView {
                     })
             });
 
-        // Inline Multi-line Text Editor popup (A05)
+        // In-place text editing: the same origin/font/color as the committed annotation.
         let text_editor_el = self.text_editor_pos.map(|(tx, ty)| {
-            div()
-                .absolute()
-                .left(px(tx.clamp(8.0, (cap_w - 340.0).max(8.0))))
-                .top(px(ty.clamp(8.0, (cap_h - 130.0).max(8.0))))
-                .w(px(320.0))
-                .flex()
-                .flex_col()
-                .gap_1p5()
-                .p_2()
-                .rounded_md()
-                .bg(rgba(0x121a24f2))
-                .border_1()
-                .border_color(rgb(0x38bdf8))
-                .shadow_lg()
+            let lines = self.text_input.read(cx).value().lines().count().max(1) as f32;
+            div().absolute().left(px(tx - 4.0)).top(px(ty))
+                .w(px((cap_w - tx).max(24.0)))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(Textarea::new(&self.text_input).h(px(72.0)))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
-                        .child(
-                            Button::new("ov-txt-font")
-                                .xsmall()
-                                .ghost()
-                                .tooltip("点击在常用标注字体之间切换")
-                                .label(active_text_font.clone())
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.text_font_idx = (this.text_font_idx + 1) % fav_fonts_len;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Button::new("ov-txt-cancel")
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(IconName::X)
-                                        .tooltip("取消 (Esc)")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.text_editor_pos = None;
-                                            this.editing_text_id = None;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("ov-txt-ok")
-                                        .xsmall()
-                                        .primary()
-                                        .icon(IconName::Check)
-                                        .tooltip("确认文字 (Enter 提交 · Shift+Enter 换行 · Esc 取消)")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.commit_text_editor(window, cx);
-                                        })),
-                                ),
-                        ),
-                )
+                .child(Textarea::new(&self.text_input).xsmall().appearance(false).bordered(false)
+                    .h(px((lines * self.text_font_size * 1.32 + 4.0).min((cap_h - ty).max(24.0))))
+                    .text_size(px(self.text_font_size)).line_height(px(self.text_font_size * 1.32))
+                    .font_family(active_text_font.clone())
+                    .font_weight(if self.text_bold { FontWeight::BOLD } else { FontWeight::NORMAL })
+                    .text_color(rgba_to_hsla(self.color_rgba)))
         });
 
         // Floating OCR & Translation side panel (for full-text copy & comparison)
-        let ocr_panel_el = self.ocr_result_text.clone().map(|ocr_txt| {
+        let ocr_panel_el = self.ocr_result_text.clone().filter(|_|self.text_mode && self.workflow.is_none()).map(|ocr_txt| {
             let panel_x = sel
                 .map(|s| {
                     let (_l, _t, r, _b) = s.normalized();
@@ -2814,6 +3519,15 @@ impl Render for ScreenshotOverlayView {
                 .shadow_lg()
                 .text_color(rgb(0xf4f4f5))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().text_xs().text_color(rgb(0xf4f4f5)).child(self.ocr_copy_status.clone()))
+                .child(Button::new("ocr-edit-original").icon(IconName::Type).tooltip("编辑 / 复制原文")
+                    .on_click(cx.listener(|this,_,window,cx| {
+                        if let Some(text)=this.ocr_result_text.clone() {
+                            let (preset,accent)=this.ctx.state.config.lock().map(|c|(c.theme_preset.clone(),c.theme_accent.clone())).unwrap_or_default();
+                            let palette=crate::theme_tokens::resolve_palette(&preset,accent.as_deref(),true);
+                            crate::components::detail_sheets::open_ocr_result_sheet(this.ctx.clone(),text,palette,window,cx);
+                        }
+                    })))
                 .child(
                     div()
                         .flex()
@@ -2837,11 +3551,7 @@ impl Render for ScreenshotOverlayView {
                                         .icon(IconName::Copy)
                                         .tooltip("复制全部 OCR 原文")
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Ok(mut cb) = arboard::Clipboard::new() {
-                                                let _ = cb.set_text(txt_copy.clone());
-                                                this.ocr_status = "已复制 OCR 原文".into();
-                                                cx.notify();
-                                            }
+                                            this.ocr_copy_status=this.ctx.clipboard.deliver_ocr_text(&this.ctx.db,&this.ctx.events,&txt_copy).message();cx.notify();
                                         })),
                                 )
                                 .child(
@@ -2850,7 +3560,7 @@ impl Render for ScreenshotOverlayView {
                                         .primary()
                                         .loading(translating)
                                         .icon(IconName::Languages)
-                                        .tooltip("翻译并原位叠加译文")
+                                        .tooltip(translation::TranslationSnapshot::capture(&self.ctx.state).map(|s|s.disclosure()).unwrap_or_else(|e|e))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.action_toggle_translate(window, cx);
                                         })),
@@ -2862,10 +3572,7 @@ impl Render for ScreenshotOverlayView {
                                         .icon(IconName::X)
                                         .tooltip("关闭识别面板")
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ocr_result_text = None;
-                                            this.ocr_blocks.clear();
-                                            this.translated_text = None;
-                                            this.translated_blocks.clear();
+                                            this.text_mode = false;
                                             this.show_translation_overlay = false;
                                             cx.notify();
                                         })),
@@ -2878,7 +3585,7 @@ impl Render for ScreenshotOverlayView {
                         .rounded_md()
                         .bg(rgba(0x00000048))
                         .text_xs()
-                        .child(ocr_txt),
+                        .child(Textarea::new(&self.result_text).readonly(true).h(px(150.0))),
                 )
                 .when_some(tr_opt, |this, tr_text| {
                     let tr_copy = tr_text.clone();
@@ -2906,11 +3613,7 @@ impl Render for ScreenshotOverlayView {
                                             .icon(IconName::Copy)
                                             .tooltip("复制全部译文")
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                                    let _ = cb.set_text(tr_copy.clone());
-                                                    this.ocr_status = "已复制译文".into();
-                                                    cx.notify();
-                                                }
+                                                this.ocr_copy_status=this.ctx.clipboard.deliver_ocr_text(&this.ctx.db,&this.ctx.events,&tr_copy).message(); cx.notify();
                                             })),
                                     ),
                             )
@@ -2930,7 +3633,8 @@ impl Render for ScreenshotOverlayView {
         let toolbar_el = sel
             .filter(|s| {
                 let (w, h) = s.size();
-                !self.selecting && self.sel_drag.is_none() && w >= 8.0 && h >= 8.0
+                !self.output_busy && self.pending_history.is_none()
+                    && !self.selecting && self.sel_drag.is_none() && w >= 8.0 && h >= 8.0
             })
             .map(|s| {
                 let (l, t, r, b) = s.normalized();
@@ -2954,7 +3658,6 @@ impl Render for ScreenshotOverlayView {
                 const PRIMARY_DEFAULTS: &[AnnotationTool] = &[
                     AnnotationTool::Select,
                     AnnotationTool::Rect,
-                    AnnotationTool::Ellipse,
                     AnnotationTool::Arrow,
                     AnnotationTool::Pen,
                     AnnotationTool::Highlighter,
@@ -2963,15 +3666,13 @@ impl Render for ScreenshotOverlayView {
                     AnnotationTool::Text,
                 ];
                 const EXTRA_TOOLS: &[AnnotationTool] = &[
-                    AnnotationTool::Diamond,
-                    AnnotationTool::Line,
                     AnnotationTool::Eraser,
-                    AnnotationTool::Picker,
                 ];
                 let mut visible_tools: Vec<AnnotationTool> = Vec::new();
                 let mut hidden_tools: Vec<AnnotationTool> = Vec::new();
                 for cfg_tool in &toolbar_tools_cfg {
                     if let Some(kind) = config_id_to_tool(&cfg_tool.id) {
+                        if compact_tool(kind) != kind { continue; }
                         if cfg_tool.visible {
                             if !visible_tools.contains(&kind) {
                                 visible_tools.push(kind);
@@ -3005,7 +3706,8 @@ impl Render for ScreenshotOverlayView {
                     } else {
                         btn.ghost()
                     };
-                    primary_row = primary_row.child(btn.on_click(cx.listener(move |this, _, _, cx| {
+                    primary_row = primary_row.child(btn.on_click(cx.listener(move |this, _, window, cx| {
+                        this.commit_text_editor(window,cx);
                         this.select_tool(tool_kind, cx);
                     })));
                 }
@@ -3013,7 +3715,7 @@ impl Render for ScreenshotOverlayView {
                 let mut more_btn = Button::new("ov-more-tools")
                     .small()
                     .icon(IconName::Ellipsis)
-                    .tooltip("更多工具（菱形 / 直线 / 橡皮擦 / 取色器）");
+                    .tooltip("更多工具、识别选项与实时贴图");
                 more_btn = if more_active {
                     more_btn.primary()
                 } else {
@@ -3030,11 +3732,7 @@ impl Render for ScreenshotOverlayView {
                     .small()
                     .loading(tr_busy)
                     .icon(IconName::Languages)
-                    .tooltip(if tr_active {
-                        "切回原文（当前显示原位译文）"
-                    } else {
-                        "原位翻译选区文字"
-                    });
+                    .tooltip(translation::TranslationSnapshot::capture(&self.ctx.state).map(|s|s.disclosure()).unwrap_or_else(|e|e));
                 tr_btn = if tr_active { tr_btn.primary() } else { tr_btn.ghost() };
 
                 primary_row = primary_row
@@ -3068,29 +3766,9 @@ impl Render for ScreenshotOverlayView {
                             })),
                     )
                     .child(div().w(px(1.0)).h(px(18.0)).bg(rgba(0xffffff26)).mx_1())
-                    .child(
-                        Button::new("ov-ocr")
-                            .small()
-                            .ghost()
-                            .icon(IconName::ScanText)
-                            .tooltip("离线文字识别 (OCR)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.action_ocr(false, false, false, window, cx);
-                            })),
-                    )
                     .child(tr_btn.on_click(cx.listener(|this, _, window, cx| {
                         this.action_toggle_translate(window, cx);
                     })))
-                    .child(
-                        Button::new("ov-qr")
-                            .small()
-                            .ghost()
-                            .icon(IconName::QrCode)
-                            .tooltip("识别二维码")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.action_qr(cx);
-                            })),
-                    )
                     .child(
                         Button::new("ov-stitch")
                             .small()
@@ -3198,7 +3876,8 @@ impl Render for ScreenshotOverlayView {
                                 btn.ghost()
                             };
                             hidden_row = hidden_row.child(btn.on_click(cx.listener(
-                                move |this, _, _, cx| {
+                                move |this, _, window, cx| {
+                                    this.commit_text_editor(window,cx);
                                     this.select_tool(tool_kind, cx);
                                     this.show_more_tools = false;
                                 },
@@ -3208,6 +3887,23 @@ impl Render for ScreenshotOverlayView {
                         if show_style_bar {
                             sec = sec.child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff26)));
                         }
+                    }
+
+                    if self.show_more_tools {
+                        sec = sec.flex_wrap()
+                            .child(Button::new("ov-live-pin").small().icon(IconName::Pin)
+                                .tooltip("实验：只读可见桌面区域，初始暂停；不跟随窗口")
+                                .on_click(cx.listener(|this,_,window,cx|this.action_live_pin(window,cx))))
+                            .child(Button::new("ocr-advanced-input").small().icon(IconName::ScanText).tooltip(if self.recognition_input == RecognitionInput::Annotated { "改为识别原图（忽略遮挡）" } else { "改为识别已编辑内容" })
+                                .on_click(cx.listener(|this,_,window,cx| {
+                                    this.recognition_input = if this.recognition_input == RecognitionInput::Annotated { RecognitionInput::Original } else { RecognitionInput::Annotated };
+                                    this.invalidate_async_recognition(); this.text_mode = true;
+                                    this.start_ocr(RecognitionPurpose::Background, false, false, window, cx);
+                                })))
+                            .child(Button::new("ocr-advanced-markdown").small().icon(IconName::FileText).tooltip("复制为 Markdown")
+                                .on_click(cx.listener(|this,_,window,cx| this.action_ocr(false,false,true,window,cx))))
+                            .child(Button::new("ocr-advanced-review").small().icon(IconName::Check).tooltip("核对识别文字")
+                                .on_click(cx.listener(|this,_,window,cx| this.start_local_workflow(window,cx))));
                     }
 
                     if show_style_bar {
@@ -3255,68 +3951,43 @@ impl Render for ScreenshotOverlayView {
                             row
                         };
 
-                        // Reusable 8-color swatches
                         let make_swatches = |cur_rgba: [u8; 4]| {
-                            let mut row = div().flex().items_center().gap(px(5.0)).px_1();
-                            for (idx, col) in PALETTE_SWATCHES.iter().copied().enumerate() {
-                                let selected = cur_rgba[0] == col[0]
-                                    && cur_rgba[1] == col[1]
-                                    && cur_rgba[2] == col[2];
-                                row = row.child(
-                                    div()
-                                        .id(("ov-col", idx))
-                                        .w(px(16.0))
-                                        .h(px(16.0))
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(rgba_to_hsla(col))
-                                        .border_2()
-                                        .border_color(if selected {
-                                            rgb(0x38bdf8)
-                                        } else {
-                                            rgba(0xffffff38)
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.color_rgba = col;
-                                            this.number_macaron = false;
-                                            this.apply_style_to_selected_ann(|a| {
-                                                a.color = col;
-                                                a.fill_color = col;
-                                                if let AnnotationShape::StepNumber { text_color, .. } = &mut a.shape {
-                                                    *text_color = if is_light_color(col) {
-                                                        [24, 24, 27, 255]
-                                                    } else {
-                                                        [255, 255, 255, 255]
-                                                    };
-                                                }
-                                            });
-                                            cx.notify();
-                                        })),
-                                );
+                            let mut palette = div().flex().flex_wrap().gap(px(8.0)).w(px(172.0)).p_2()
+                                .rounded_md().bg(rgb(0x202328)).border_1().border_color(rgba(0xffffff38)).shadow_md();
+                            for (idx, col) in CAPTURE_PALETTE.iter().copied().enumerate() {
+                                palette = palette.child(div().id(("ov-col", idx)).size(px(18.0))
+                                    .rounded(px(4.0)).cursor_pointer().bg(rgba_to_hsla(col))
+                                    .border_2().border_color(if cur_rgba == col { rgb(0x1677ff) } else { rgba(0xffffff38) })
+                                    .tooltip(move |w, cx| Tooltip::new(rgba_to_hex(col)).build(w, cx))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.color_rgba = col;
+                                        this.number_macaron = false;
+                                        this.show_color_palette = false;
+                                        this.apply_style_to_selected_ann(|a| {
+                                            a.color = col; a.fill_color = col;
+                                            if let AnnotationShape::StepNumber { text_color, .. } = &mut a.shape {
+                                                *text_color = if is_light_color(col) { [24,24,27,255] } else { [255,255,255,255] };
+                                            }
+                                        });
+                                        cx.notify();
+                                    })));
                             }
-                            row
+                            div().relative().child(div().id("ov-color-picker").size(px(24.0)).p_1()
+                                .rounded(px(5.0)).cursor_pointer()
+                                .tooltip(|w,cx| Tooltip::new("标注颜色").build(w,cx))
+                                .on_click(cx.listener(|this,_,_,cx| { this.show_color_palette = !this.show_color_palette; cx.notify(); }))
+                                .child(div().size_full().rounded(px(3.0)).bg(rgba_to_hsla(cur_rgba)).border_1().border_color(rgba(0xffffff88))))
+                                .when(self.show_color_palette, |d| d.child(div().absolute().right_0()
+                                    .when(placement.secondary_pos.is_some_and(|(_,sy)| sy + 130.0 > cap_h), |d| d.bottom(px(30.0)))
+                                    .when(!placement.secondary_pos.is_some_and(|(_,sy)| sy + 130.0 > cap_h), |d| d.top(px(30.0)))
+                                    .child(palette)))
                         };
 
                         match style_tool {
                             AnnotationTool::Rect
                             | AnnotationTool::Ellipse
                             | AnnotationTool::Diamond => {
-                                // Shape switcher + roundness + line style + fill + stroke dots + swatches
-                                let mut shapes = div().flex().items_center().gap(px(2.0));
-                                for (idx, (sk, ic, tip)) in [
-                                    (AnnotationTool::Rect, IconName::Square, "矩形"),
-                                    (AnnotationTool::Ellipse, IconName::Circle, "椭圆"),
-                                    (AnnotationTool::Diamond, IconName::Shield, "菱形"),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                {
-                                    let mut b = Button::new(("ov-sh", idx)).xsmall().icon(ic).tooltip(tip);
-                                    b = if style_tool == sk { b.primary() } else { b.ghost() };
-                                    shapes = shapes.child(b.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.select_tool(sk, cx);
-                                    })));
-                                }
+                                // Rectangle: roundness, line style, fill, width and one color trigger
                                 let next_ls = match self.line_style {
                                     AnnotationStrokeStyle::Solid => AnnotationStrokeStyle::Dashed,
                                     AnnotationStrokeStyle::Dashed => AnnotationStrokeStyle::Dotted,
@@ -3341,8 +4012,6 @@ impl Render for ScreenshotOverlayView {
                                 round_btn = if self.rect_round { round_btn.primary() } else { round_btn.ghost() };
 
                                 sec = sec
-                                    .child(shapes)
-                                    .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff26)))
                                     .child(make_stroke_dots(self.stroke_width))
                                     .child(
                                         Button::new("ov-ls")
@@ -3382,68 +4051,7 @@ impl Render for ScreenshotOverlayView {
                                     .child(make_swatches(self.color_rgba));
                             }
                             AnnotationTool::Arrow | AnnotationTool::Line => {
-                                let next_at = match self.arrow_type {
-                                    AnnotationArrowType::Sharp => AnnotationArrowType::Round,
-                                    AnnotationArrowType::Round => AnnotationArrowType::Elbow,
-                                    _ => AnnotationArrowType::Sharp,
-                                };
-                                let at_tip = match self.arrow_type {
-                                    AnnotationArrowType::Round => "曲线箭头（点击切换肘形）",
-                                    AnnotationArrowType::Elbow => "肘形折线箭头（点击切换直线）",
-                                    _ => "直线箭头（点击切换曲线）",
-                                };
-                                let next_hd = match self.end_head {
-                                    AnnotationArrowhead::Arrow => AnnotationArrowhead::Triangle,
-                                    AnnotationArrowhead::Triangle => AnnotationArrowhead::Circle,
-                                    AnnotationArrowhead::Circle => AnnotationArrowhead::Bar,
-                                    _ => AnnotationArrowhead::Arrow,
-                                };
-                                let hd_tip = match self.end_head {
-                                    AnnotationArrowhead::Triangle => "端点：实心三角（点击切换圆点）",
-                                    AnnotationArrowhead::Circle => "端点：实心圆点（点击切换横杠）",
-                                    AnnotationArrowhead::Bar => "端点：横杠（点击切换标准箭头）",
-                                    _ => "端点：标准箭头（点击切换实心三角）",
-                                };
                                 sec = sec
-                                    .when(style_tool == AnnotationTool::Arrow, |el| {
-                                        el.child(
-                                            Button::new("ov-atype")
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::ArrowUpRight)
-                                                .tooltip(at_tip)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.arrow_type = next_at;
-                                                    this.apply_style_to_selected_ann(|a| {
-                                                        if let AnnotationShape::Arrow { arrow_type, .. } =
-                                                            &mut a.shape
-                                                        {
-                                                            *arrow_type = next_at;
-                                                        }
-                                                    });
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("ov-ahead")
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::Play)
-                                                .tooltip(hd_tip)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.end_head = next_hd;
-                                                    this.apply_style_to_selected_ann(|a| {
-                                                        if let AnnotationShape::Arrow { end_head, .. } =
-                                                            &mut a.shape
-                                                        {
-                                                            *end_head = next_hd;
-                                                        }
-                                                    });
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff26)))
-                                    })
                                     .child(make_stroke_dots(self.stroke_width))
                                     .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff26)))
                                     .child(make_swatches(self.color_rgba));
@@ -3682,6 +4290,13 @@ impl Render for ScreenshotOverlayView {
                                 bg_btn = if self.text_backdrop { bg_btn.primary() } else { bg_btn.ghost() };
 
                                 sec = sec
+                                    .child(Button::new("ov-text-font").xsmall().ghost().icon(IconName::Type)
+                                        .tooltip(format!("字体：{}；点击切换", active_text_font))
+                                        .on_click(cx.listener(move |this,_,_,cx| { this.text_font_override = None;
+                                            this.text_font_idx = (this.text_font_idx + 1) % fav_fonts_len;
+                                            let font = this.active_font_family();
+                                            this.apply_style_to_selected_ann(|a| { if let AnnotationShape::Text { font_family, .. } = &mut a.shape { *font_family = font; } });
+                                            cx.notify(); })))
                                     .child(sizes)
                                     .child(bold_btn.on_click(cx.listener(|this, _, _, cx| {
                                         this.text_bold = !this.text_bold;
@@ -3705,53 +4320,6 @@ impl Render for ScreenshotOverlayView {
                                     })))
                                     .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xffffff26)))
                                     .child(make_swatches(self.color_rgba));
-                            }
-                            AnnotationTool::Picker => {
-                                let mut fmts = div().flex().items_center().gap(px(2.0));
-                                for (idx, (fmt, lbl)) in [
-                                    (ColorCopyFormat::Hex, "HEX"),
-                                    (ColorCopyFormat::Rgb, "RGB"),
-                                    (ColorCopyFormat::Hsl, "HSL"),
-                                    (ColorCopyFormat::Hsv, "HSV"),
-                                    (ColorCopyFormat::Css, "CSS"),
-                                ]
-                                .into_iter()
-                                .enumerate()
-                                {
-                                    let mut b = Button::new(("ov-pfmt", idx)).xsmall().label(lbl);
-                                    b = if self.picker_format == fmt { b.primary() } else { b.ghost() };
-                                    fmts = fmts.child(b.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.picker_format = fmt;
-                                        this.persist_current_tool_style();
-                                        cx.notify();
-                                    })));
-                                }
-                                let col_copy = color_label.clone();
-                                sec = sec
-                                    .child(
-                                        div()
-                                            .w(px(16.0))
-                                            .h(px(16.0))
-                                            .rounded(px(4.0))
-                                            .bg(rgba_to_hsla([cr, cg, cb, 255]))
-                                            .border_1()
-                                            .border_color(rgba(0xffffff66)),
-                                    )
-                                    .child(fmts)
-                                    .child(
-                                        Button::new("ov-pcopy")
-                                            .xsmall()
-                                            .primary()
-                                            .icon(IconName::Copy)
-                                            .tooltip("复制当前色值")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                                    let _ = cb.set_text(col_copy.clone());
-                                                    this.ocr_status = format!("已复制颜色：{col_copy}");
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    );
                             }
                             _ => {
                                 // Pen / Highlighter
@@ -3839,14 +4407,29 @@ impl Render for ScreenshotOverlayView {
             });
 
         let color_for_key = color_label.clone();
-        let qr_items = self.qr_results.clone();
         let show_top_notice = !self.ocr_status.is_empty() || (show_hints && sel.is_none());
 
         div()
+            .id("screenshot-editor-root")
+            .track_focus(&self.canvas_focus)
             .relative()
             .size_full()
             .cursor(overlay_cursor)
+            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if this.text_editor_pos.is_none() { return; }
+                let composing = this.text_input.read(cx).is_composing();
+                if submits_canvas_text(&ev.keystroke.key, ev.keystroke.modifiers.shift,
+                    ev.keystroke.modifiers.alt, composing) {
+                    this.commit_text_editor(window, cx);
+                    window.prevent_default(); cx.stop_propagation();
+                } else if !composing && ev.keystroke.key.as_str() == "escape" {
+                    this.text_editor_pos = None; this.editing_text_id = None;
+                    this.canvas_focus.focus(window,cx); cx.notify();
+                    window.prevent_default(); cx.stop_propagation();
+                }
+            }))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                if this.output_busy || this.pending_history.is_some() || this.pointer_gesture_active() { return; }
                 if this.text_editor_pos.is_some() {
                     return;
                 }
@@ -3922,28 +4505,60 @@ impl Render for ScreenshotOverlayView {
                 cx.notify();
             }))
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
-                if this.text_editor_pos.is_some() {
-                    // E3-02: Plain Enter commits; Shift+Enter / Ctrl+Enter insert newline inside Textarea; Esc cancels
-                    if ev.keystroke.key.as_str() == "enter"
-                        && !ev.keystroke.modifiers.shift
-                        && !ev.keystroke.modifiers.control
-                        && !ev.keystroke.modifiers.alt
-                    {
-                        this.commit_text_editor(window, cx);
-                    } else if ev.keystroke.key.as_str() == "escape" {
-                        this.text_editor_pos = None;
-                        this.editing_text_id = None;
-                        cx.notify();
+                if TextSelection::has_selection(window,cx) && this.text_editor_pos.is_none() {
+                    if ev.keystroke.key.as_str() == "c" && ev.keystroke.modifiers.control
+                        && !ev.keystroke.modifiers.shift && !ev.keystroke.modifiers.alt {
+                        let text = TextSelection::selected_text(window,cx);
+                        if text.is_empty() {
+                            this.ocr_status = "请先拖动选中文字，再复制".into();
+                            window.prevent_default(); cx.stop_propagation(); cx.notify(); return;
+                        }
+                        let delivery = this.ctx.clipboard.deliver_ocr_text(&this.ctx.db, &this.ctx.events, &text);
+                        this.ocr_copy_status = delivery.message();
+                        if !delivery.complete() { this.ocr_status = this.ocr_copy_status.clone(); }
+                        window.prevent_default(); cx.stop_propagation(); cx.notify(); return;
+                    }
+                    if ev.keystroke.key.as_str() == "escape" { TextSelection::clear(window,cx); cx.notify(); return; }
+                }
+                if this.text_mode && ev.keystroke.key.as_str() == "escape" && this.workflow.is_none() {
+                    this.text_mode = false; this.show_translation_overlay = false;
+                    this.canvas_focus.focus(window, cx); cx.notify(); return;
+                }
+                if this.text_mode && this.result_text.read(cx).focus_handle(cx).is_focused(window) { return; }
+                if this.workflow.is_some(){
+                    if ev.keystroke.key.as_str()=="escape" && !this.workflow_text.read(cx).is_composing(){
+                        let cancelled=this.workflow.as_ref().is_some_and(|flow|flow.step==dock_mapper_core::local_workflow::Step::Cancelled);
+                        if cancelled{this.close_overlay(window,cx);}else{this.ocr_owner=None;this.translation_owner=None;this.ocr_generation=this.ocr_generation.wrapping_add(1);this.ocr_running=false;if let Some(flow)=&mut this.workflow{flow.cancel();}this.ocr_status="本地流程已取消，原文保留；再次Esc退出截图".into();cx.notify();}
                     }
                     return;
                 }
+                if this.text_editor_pos.is_some() {
+                    // The input owns ordinary text keys; commit/cancel is handled in capture phase.
+                    return;
+                }
+                if this.output_busy || this.pending_history.is_some() {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => this.handle_layered_cancel(window, cx),
+                        "enter" if this.pending_copy_path.is_some() => this.action_save_and_copy_path(window,cx),
+                        "enter" if this.pending_history.is_some() => this.close_overlay(window, cx),
+                        _ => {}
+                    }
+                    return;
+                }
+                if this.pointer_gesture_active() && !matches!(ev.keystroke.key.as_str(), "escape" | "space") { return; }
                 // V4 S06: Do not steal keyboard events while editing size/custom-ratio inputs
                 if this.show_size_popover {
+                    if this.size_w_input.read(cx).is_composing() || this.size_h_input.read(cx).is_composing()
+                        || this.custom_ratio_input.read(cx).is_composing() { return; }
                     if ev.keystroke.key.as_str() == "escape" {
                         this.show_size_popover = false;
                         this.size_input_err = None;
                         cx.notify();
                     }
+                    return;
+                }
+                if this.show_more_tools {
+                    if ev.keystroke.key.as_str() == "escape" { this.show_more_tools=false;cx.notify(); }
                     return;
                 }
                 let ctrl = ev.keystroke.modifiers.control;
@@ -3981,7 +4596,7 @@ impl Render for ScreenshotOverlayView {
                         _ => {}
                     }
                 }
-                let px_step = (1.0 / scale).max(0.5);
+                let px_step = 1.0 / scale;
                 match ev.keystroke.key.as_str() {
                     "escape" => this.handle_layered_cancel(window, cx),
                     "enter" => {
@@ -4036,7 +4651,7 @@ impl Render for ScreenshotOverlayView {
                         }
                     }
                     "left" | "right" | "up" | "down" => {
-                        if let Some(s) = &mut this.selection {
+                        if let Some(s) = this.selection {
                             let (mut l, mut t, mut r, mut b) = s.normalized();
                             match (ev.keystroke.key.as_str(), shift, ctrl) {
                                 ("left", false, false) => {
@@ -4069,17 +4684,18 @@ impl Render for ScreenshotOverlayView {
                                 ("down", false, true) => b = (b + px_step).min(cap_h),
                                 _ => {}
                             }
-                            *s = SelectionRect {
-                                x0: l,
-                                y0: t,
-                                x1: r,
-                                y1: b,
-                            };
+                            this.set_selection(Some(SelectionRect { x0: l, y0: t, x1: r, y1: b }));
                             cx.notify();
                         }
                     }
                     "s" if ctrl && !shift => this.action_save(window, cx),
                     "t" if ctrl && !shift => this.action_pin(window, cx),
+                    "c" if ctrl && !shift && this.text_mode => {
+                        if let Some(text) = this.ocr_result_text.as_ref() {
+                            this.ocr_copy_status = this.ctx.clipboard.deliver_ocr_text(&this.ctx.db, &this.ctx.events, text).message();
+                            cx.notify();
+                        }
+                    }
                     "c" if ctrl && !shift => {
                         // V4 K02: If an annotation is selected, Ctrl+C duplicates it; otherwise copy screenshot image
                         if let Some(id) = this.selected_ann_id {
@@ -4115,13 +4731,7 @@ impl Render for ScreenshotOverlayView {
                         // V4 K02: In translation overlay mode Shift+C copies original OCR text; otherwise starts OCR
                         if this.show_translation_overlay {
                             if let Some(ref orig_txt) = this.ocr_result_text {
-                                match arboard::Clipboard::new()
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|mut cb| cb.set_text(orig_txt.clone()).map_err(|e| e.to_string()))
-                                {
-                                    Ok(()) => this.ocr_status = "已复制原文".into(),
-                                    Err(e) => this.ocr_status = format!("复制原文失败：{e}"),
-                                }
+                                this.ocr_copy_status=this.ctx.clipboard.deliver_ocr_text(&this.ctx.db,&this.ctx.events,orig_txt).message();
                                 cx.notify();
                                 return;
                             }
@@ -4132,13 +4742,7 @@ impl Render for ScreenshotOverlayView {
                         // V4 K02 / K04: Translation overlay copies translated text; otherwise copies color with real clipboard verification
                         if this.show_translation_overlay {
                             if let Some(ref tr_txt) = this.translated_text {
-                                match arboard::Clipboard::new()
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|mut cb| cb.set_text(tr_txt.clone()).map_err(|e| e.to_string()))
-                                {
-                                    Ok(()) => this.ocr_status = "已复制译文".into(),
-                                    Err(e) => this.ocr_status = format!("复制译文失败：{e}"),
-                                }
+                                this.ocr_copy_status=this.ctx.clipboard.deliver_ocr_text(&this.ctx.db,&this.ctx.events,tr_txt).message();
                                 cx.notify();
                                 return;
                             }
@@ -4154,7 +4758,6 @@ impl Render for ScreenshotOverlayView {
                     }
                     // V4 K03: Digit & Shift+Digit quick tool switching
                     "1" | "!" if !ctrl && !alt => this.select_tool(AnnotationTool::Rect, cx),
-                    "2" | "@" if !ctrl && !alt => this.select_tool(AnnotationTool::Ellipse, cx),
                     "3" | "#" if !ctrl && !alt => this.select_tool(AnnotationTool::Arrow, cx),
                     "4" | "$" if !ctrl && !alt => this.select_tool(AnnotationTool::Pen, cx),
                     "5" | "%" if !ctrl && !alt => this.select_tool(AnnotationTool::Highlighter, cx),
@@ -4165,17 +4768,13 @@ impl Render for ScreenshotOverlayView {
                     // Single-key tool switching (v1 parity)
                     "v" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::Select, cx),
                     "r" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::Rect, cx),
-                    "o" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::Ellipse, cx),
-                    "d" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::Diamond, cx),
                     "a" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::Arrow, cx),
-                    "l" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::Line, cx),
                     "p" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::Pen, cx),
                     "h" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::Highlighter, cx),
                     "m" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::Mosaic, cx),
                     "t" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::Text, cx),
                     "n" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::StepNumber, cx),
                     "e" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::Eraser, cx),
-                    "i" if !ctrl && !alt && !shift => this.select_tool(AnnotationTool::Picker, cx),
                     _ => {}
                 }
             }))
@@ -4197,6 +4796,19 @@ impl Render for ScreenshotOverlayView {
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     let x = f32::from(ev.position.x);
                     let y = f32::from(ev.position.y);
+                    if this.output_busy || this.pending_history.is_some() { return; }
+                    let object_hit = hit_test_annotation(this.annotations.items(), x, y, 8.0).is_some();
+                    let edge_hit = this.selection.is_some_and(|s| {
+                        let (l,t,r,b) = s.normalized();
+                        hit_test_selection_handle(l,t,r,b,x,y,8.0).is_some_and(|h| h != SelectionHandle::Move)
+                    });
+                    if yields_to_ocr(this.tool, this.space_pan_active, object_hit, edge_hit)
+                        && TextSelection::is_selectable_at(ev.position, window, cx) { return; }
+                    // The global selection layer must not also claim an object/selection drag.
+                    GlobalState::suppress_text_selection(cx);
+                    this.cancel_pointer_gesture();
+                    this.show_color_palette = false;
+                    this.canvas_focus.focus(window,cx);
                     this.cursor_pos = (x, y);
                     this.show_size_popover = false;
 
@@ -4207,6 +4819,7 @@ impl Render for ScreenshotOverlayView {
                     // Space-hold temporary selection pan in any tool
                     if this.space_pan_active {
                         if let Some(s) = this.selection {
+                            this.selection_gesture.begin(this.selection);
                             this.sel_drag = Some(SelectionDrag {
                                 handle: SelectionHandle::Move,
                                 orig: s.normalized(),
@@ -4243,6 +4856,7 @@ impl Render for ScreenshotOverlayView {
 
                     // Eraser tool: click or drag-sweep deletes hit annotations
                     if this.tool == AnnotationTool::Eraser && this.selection.is_some() {
+                        this.annotations.begin_edit();
                         this.erasing_drag = true;
                         if let Some(hit_id) = hit_test_annotation(this.annotations.items(), x, y, 8.0) {
                             let (start, _, renumber) = this.number_experience();
@@ -4255,13 +4869,14 @@ impl Render for ScreenshotOverlayView {
 
                     if this.selection.is_none() {
                         // V4 S01: Snapshot hovered candidate at press; only switch to manual drag after > 3 logical px
+                        this.selection_gesture.begin(this.selection);
                         this.pending_first_pick = Some(PendingFirstPick {
                             start_x: x,
                             start_y: y,
                             candidate: this.hovered_candidate,
                         });
                         this.selecting = false;
-                    } else if this.tool == AnnotationTool::Select {
+                    } else if this.tool == AnnotationTool::Select || (this.tool == AnnotationTool::Text && hit_test_annotation(this.annotations.items(), x, y, 8.0).and_then(|id| this.annotations.get(id)).is_some_and(|a| matches!(a.shape, AnnotationShape::Text { .. }))) {
                         // 1. Check handles of currently selected annotation
                         if let Some(sel_id) = this.selected_ann_id {
                             if let Some(orig) = this.annotations.get(sel_id).cloned() {
@@ -4295,6 +4910,7 @@ impl Render for ScreenshotOverlayView {
                                             return;
                                         }
                                     }
+                                    this.annotations.begin_edit();
                                     this.ann_drag = Some(AnnotationDrag {
                                         id: sel_id,
                                         handle: h,
@@ -4333,7 +4949,8 @@ impl Render for ScreenshotOverlayView {
                                         return;
                                     }
                                 }
-                                this.ann_drag = Some(AnnotationDrag {
+                                this.annotations.begin_edit();
+                                    this.ann_drag = Some(AnnotationDrag {
                                     id: hit_id,
                                     handle: SelectionHandle::Move,
                                     orig,
@@ -4378,7 +4995,8 @@ impl Render for ScreenshotOverlayView {
                                 8.0,
                                 corners_only,
                             ) {
-                                this.sel_drag = Some(SelectionDrag {
+                                this.selection_gesture.begin(this.selection);
+                            this.sel_drag = Some(SelectionDrag {
                                     handle,
                                     orig: norm,
                                     start_x: x,
@@ -4386,7 +5004,8 @@ impl Render for ScreenshotOverlayView {
                                     started: false,
                                 });
                             } else {
-                                this.pending_first_pick = Some(PendingFirstPick {
+                                this.selection_gesture.begin(this.selection);
+                        this.pending_first_pick = Some(PendingFirstPick {
                                     start_x: x,
                                     start_y: y,
                                     candidate: None,
@@ -4425,6 +5044,7 @@ impl Render for ScreenshotOverlayView {
                         this.annotations.push(ann);
                     } else if this.tool == AnnotationTool::Text {
                         this.editing_text_id = None;
+                        this.selected_ann_id = None;
                         this.text_editor_pos = Some((x, y));
                         this.text_input.update(cx, |s, cx| {
                             s.set_value("", window, cx);
@@ -4462,9 +5082,9 @@ impl Render for ScreenshotOverlayView {
                                 y0: y,
                                 x1: x,
                                 y1: y,
-                                arrow_type: this.arrow_type,
+                                arrow_type: AnnotationArrowType::Sharp,
                                 start_head: AnnotationArrowhead::None,
-                                end_head: this.end_head,
+                                end_head: AnnotationArrowhead::Arrow,
                             },
                             AnnotationTool::Pen => AnnotationShape::Pen {
                                 points: vec![(x, y)],
@@ -4493,227 +5113,70 @@ impl Render for ScreenshotOverlayView {
                     cx.notify();
                 }),
             )
-            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _window, cx| {
-                let x = f32::from(ev.position.x);
-                let y = f32::from(ev.position.y);
-                this.cursor_pos = (x, y);
-                if let Some(drag) = &mut this.ann_drag {
-                    let dx = x - drag.start_x;
-                    let dy = y - drag.start_y;
-                    if !drag.moved && (dx.abs() > 2.0 || dy.abs() > 2.0) {
-                        this.annotations.checkpoint();
-                        drag.moved = true;
-                    }
-                    if drag.moved {
-                        let id = drag.id;
-                        let handle = drag.handle;
-                        let orig = drag.orig.clone();
-                        if let Some(ann) = this.annotations.get_mut(id) {
-                            resize_annotation_from_snapshot(ann, &orig, handle, dx, dy);
-                        }
-                    }
-                } else if let Some(mut drag) = this.sel_drag {
-                    // V4 S04: If button was released outside overlay, roll back cleanly
-                    if ev.pressed_button != Some(MouseButton::Left) {
-                        this.sel_drag = None;
-                        this.selection = Some(SelectionRect {
-                            x0: drag.orig.0,
-                            y0: drag.orig.1,
-                            x1: drag.orig.2,
-                            y1: drag.orig.3,
-                        });
-                        cx.notify();
-                        return;
-                    }
-                    let dx = x - drag.start_x;
-                    let dy = y - drag.start_y;
-                    // V4 S02: Only start selection preview once pointer moves strictly > 3 logical px
-                    if !drag.started && (dx * dx + dy * dy).sqrt() > 3.0 {
-                        drag.started = true;
-                        this.sel_drag = Some(drag);
-                    }
-                    if drag.started {
-                        let (l, t, r, b) = apply_selection_drag_constrained(
-                            drag.handle,
-                            drag.orig,
-                            dx,
-                            dy,
-                            cap_w,
-                            cap_h,
-                            this.custom_aspect_ratio.or_else(|| this.aspect_preset.ratio()),
-                        );
-                        this.selection = Some(SelectionRect {
-                            x0: l,
-                            y0: t,
-                            x1: r,
-                            y1: b,
-                        });
-                    }
-                } else if let Some(pending) = this.pending_first_pick {
-                    if ev.pressed_button != Some(MouseButton::Left) {
-                        this.pending_first_pick = None;
-                        cx.notify();
-                        return;
-                    }
-                    let dx = x - pending.start_x;
-                    let dy = y - pending.start_y;
-                    // V4 S01: Transition from candidate pick to manual free-drag only when movement > 3 logical px
-                    if (dx * dx + dy * dy).sqrt() > 3.0 {
-                        this.pending_first_pick = None;
-                        this.selecting = true;
-                        this.selection = Some(SelectionRect {
-                            x0: pending.start_x,
-                            y0: pending.start_y,
-                            x1: x,
-                            y1: y,
-                        });
-                    }
-                } else if this.selecting {
-                    if let Some(sel) = &mut this.selection {
-                        sel.x1 = x;
-                        sel.y1 = y;
-                    }
-                } else if this.tool == AnnotationTool::Eraser {
-                    let hit = hit_test_annotation(this.annotations.items(), x, y, 8.0);
-                    if this.erasing_drag {
-                        if let Some(id) = hit {
-                            let (start, _, renumber) = this.number_experience();
-                            this.annotations.remove_by_id(id, renumber, start);
-                            this.eraser_hover_id = None;
-                        }
-                    } else {
-                        this.eraser_hover_id = hit;
-                    }
-                } else if let Some(shape) = &mut this.active_shape {
-                    match shape {
-                        AnnotationShape::Rect { x1, y1, .. }
-                        | AnnotationShape::Ellipse { x1, y1, .. }
-                        | AnnotationShape::Diamond { x1, y1, .. }
-                        | AnnotationShape::Line { x1, y1, .. }
-                        | AnnotationShape::Arrow { x1, y1, .. }
-                        | AnnotationShape::Mosaic { x1, y1, .. } => {
-                            *x1 = x;
-                            *y1 = y;
-                        }
-                        AnnotationShape::Pen { points }
-                        | AnnotationShape::Highlighter { points } => points.push((x, y)),
-                        AnnotationShape::StepNumber { .. } | AnnotationShape::Text { .. } => {}
-                    }
-                } else if this.selection.is_none() {
-                    this.hovered_candidate = this
-                        .capture
-                        .window_candidates
-                        .iter()
-                        .filter(|c| {
-                            f64::from(x) >= c.x
-                                && f64::from(y) >= c.y
-                                && f64::from(x) < c.x + c.width
-                                && f64::from(y) < c.y + c.height
-                        })
-                        .min_by_key(|c| c.z_index)
-                        .map(|c| {
-                            (
-                                c.x as f32,
-                                c.y as f32,
-                                (c.x + c.width) as f32,
-                                (c.y + c.height) as f32,
-                            )
-                        });
-                }
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if this.output_busy || this.pending_history.is_some() { return; }
+                if this.pointer_gesture_active() && ev.pressed_button != Some(MouseButton::Left) {
+                    this.cancel_pointer_gesture();
+                } else { this.preview_pointer(f32::from(ev.position.x), f32::from(ev.position.y)); }
                 cx.notify();
             }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _ev: &MouseUpEvent, window, cx| {
-                    this.erasing_drag = false;
-                    if this.ann_drag.is_some() {
-                        this.ann_drag = None;
-                    } else if let Some(drag) = this.sel_drag.take() {
-                        // V4 S02/S04: Only commit & invalidate OCR if selection actually moved/resized
-                        let changed = drag.started
-                            && this.selection.is_some_and(|s| {
-                                let n = s.normalized();
-                                (n.0 - drag.orig.0).abs() > 0.5
-                                    || (n.1 - drag.orig.1).abs() > 0.5
-                                    || (n.2 - drag.orig.2).abs() > 0.5
-                                    || (n.3 - drag.orig.3).abs() > 0.5
-                            });
-                        if changed {
-                            this.last_drag_commit_at = Some(std::time::Instant::now());
-                            this.invalidate_async_recognition();
-                        }
-                    } else if let Some(pending) = this.pending_first_pick.take() {
-                        // V4 S01: Click / micro-jitter (<= 3px) adopts the candidate snapshotted at mouse-down
-                        if let Some((l, t, r, b)) = pending.candidate {
-                            this.selection = Some(SelectionRect {
-                                x0: l,
-                                y0: t,
-                                x1: r,
-                                y1: b,
-                            });
-                            this.invalidate_async_recognition();
-                        }
-                        if this.selection.is_some() {
-                            match this.capture.mode {
-                                CaptureMode::QuickOcr => {
-                                    this.action_ocr(true, false, false, window, cx);
-                                    return;
-                                }
-                                CaptureMode::OcrMarkdown => {
-                                    this.action_ocr(true, false, true, window, cx);
-                                    return;
-                                }
-                                CaptureMode::SavePath => {
-                                    this.action_save_and_copy_path(window, cx);
-                                    return;
-                                }
-                                CaptureMode::Screenshot => {}
-                            }
-                        }
-                    } else if this.selecting {
-                        this.selecting = false;
-                        this.last_drag_commit_at = Some(std::time::Instant::now());
-                        this.invalidate_async_recognition();
-                        if let Some(sel) = this.selection {
-                            let (w, h) = sel.size();
-                            if w < 8.0 && h < 8.0 {
-                                this.selection = None;
-                            }
-                        }
-                        if this.selection.is_some() {
-                            match this.capture.mode {
-                                CaptureMode::QuickOcr => {
-                                    this.action_ocr(true, false, false, window, cx);
-                                    return;
-                                }
-                                CaptureMode::OcrMarkdown => {
-                                    this.action_ocr(true, false, true, window, cx);
-                                    return;
-                                }
-                                CaptureMode::SavePath => {
-                                    this.action_save_and_copy_path(window, cx);
-                                    return;
-                                }
-                                CaptureMode::Screenshot => {}
-                            }
-                        }
-                    } else if let Some(shape) = this.active_shape.take() {
-                        let ann = this.make_annotation(shape);
-                        this.annotations.push(ann);
-                    }
-                    cx.notify();
-                }),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                this.finish_pointer(f32::from(ev.position.x), f32::from(ev.position.y), window, cx);
+            }))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                if this.cancel_pointer_gesture() { cx.notify(); }
+            }))
             .child(
                 div()
                     .absolute()
                     .inset_0()
                     .child(img(self.bg_image.clone()).size_full()),
             )
-            .child(div().absolute().inset_0().child(overlay_canvas))
             .child(live_overlays)
+            .child(div().absolute().inset_0().child(overlay_canvas))
             .when_some(mag_info_el, |this, el| this.child(el))
             .when_some(size_badge_el, |this, el| this.child(el))
+            .when_some(sel.filter(|_| !self.selecting && self.workflow.is_none()), |d, s| {
+                let (_, t, r, b) = s.normalized();
+                let top = if t >= 38.0 { t - 36.0 } else { (t + 8.0).min((b - 28.0).max(t)) };
+                let tip = if self.ocr_running { "正在离线识别文字；点击查看".to_string() }
+                    else if self.ocr_result_text.is_some() { "文字已识别，可直接拖动选字；点击查看全文".to_string() }
+                    else if !self.background_ocr_status.is_empty() { format!("{}；点击重试", self.background_ocr_status) }
+                    else { "离线识别文字".into() };
+                d.child(div().absolute().left(px((r - 32.0).clamp(4.0,(cap_w - 36.0).max(4.0)))).top(px(top))
+                    .rounded_md().bg(rgba(0x202328eb))
+                    .on_mouse_down(MouseButton::Left, |_,_,cx|cx.stop_propagation())
+                    .child(Button::new("ov-selection-ocr").small().ghost()
+                        .icon(if self.ocr_running { IconName::Ellipsis }
+                            else if self.ocr_result_text.is_some() { IconName::Check }
+                            else if !self.background_ocr_status.is_empty() { IconName::X }
+                            else { IconName::ScanText })
+                        .when(self.ocr_running, |b| b.primary()).tooltip(tip)
+                        .on_click(cx.listener(|this,_,window,cx|this.open_text_mode(window,cx)))))
+            })
+            .when(self.text_mode && self.ocr_result_text.is_none(), |d| d.child(
+                div().absolute().right(px(12.)).top(px(54.)).p_2().rounded_md()
+                    .bg(rgba(0x121a24ee)).text_color(rgb(0xffffff)).text_sm()
+                    .on_mouse_down(MouseButton::Left, |_,_,cx| cx.stop_propagation())
+                    .child(if self.background_ocr_status.is_empty() { self.ocr_status.clone() } else { self.background_ocr_status.clone() })
+                    .child(Button::new("ocr-mode-retry").small()
+                        .icon(if self.ocr_running { IconName::X } else { IconName::ScanText })
+                        .tooltip(if self.ocr_running { "取消识别" } else { "重试识别" })
+                        .on_click(cx.listener(|this,_,window,cx| {
+                            if this.ocr_running {
+                                this.ocr_owner = None; this.ocr_generation = this.ocr_generation.wrapping_add(1);
+                                this.ocr_running = false; this.background_ocr_status = "识别已取消；可重试".into(); cx.notify();
+                            } else { this.start_ocr(RecognitionPurpose::Background, false, false, window, cx); }
+                        })))
+            ))
+            .when(self.pending_history.is_some(), |d| d.child(
+                div().absolute().left(px(12.0)).top(px(54.0)).flex().gap_2()
+                    .on_mouse_down(MouseButton::Left, |_,_,cx| cx.stop_propagation())
+                    .child(Button::new("output-history-retry").icon(IconName::Save).tooltip("仅重试历史")
+                        .on_click(cx.listener(|this,_,window,cx|this.retry_output_history(window,cx))))
+                    .child(Button::new("output-history-done").icon(IconName::Check).tooltip("完成")
+                        .on_click(cx.listener(|this,_,window,cx|this.close_overlay(window,cx))))
+            ))
             .when(show_top_notice, |this| {
                 this.child(
                     div()
@@ -4739,148 +5202,424 @@ impl Render for ScreenshotOverlayView {
                         }),
                 )
             })
-            .when(!qr_items.is_empty(), |this| {
-                // E3-06: Per-item multi-QR results floating card with individual Copy & Open Link
-                let joined_all = qr_items.join("\n");
-                let mut rows = div().flex().flex_col().gap_1p5();
-                for (q_idx, payload) in qr_items.iter().enumerate() {
-                    let text_copy = payload.clone();
-                    let is_url =
-                        payload.starts_with("http://") || payload.starts_with("https://");
-                    let url_open = payload.clone();
-                    let preview: String = payload.chars().take(64).collect();
-                    rows = rows.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(6.0))
-                            .bg(rgba(0x1e293bd8))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_xs()
-                                    .text_color(rgb(0xf4f4f5))
-                                    .child(format!("{}. {}", q_idx + 1, preview)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(
-                                        Button::new(("ov-qr-copy", q_idx))
-                                            .xsmall()
-                                            .ghost()
-                                            .label("复制")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                match arboard::Clipboard::new()
-                                                    .map_err(|e| e.to_string())
-                                                    .and_then(|mut cb| {
-                                                        cb.set_text(text_copy.clone())
-                                                            .map_err(|e| e.to_string())
-                                                    }) {
-                                                    Ok(()) => {
-                                                        this.ocr_status =
-                                                            format!("已复制第 {} 条二维码内容", q_idx + 1);
-                                                    }
-                                                    Err(e) => {
-                                                        this.ocr_status = format!("复制失败：{e}");
-                                                    }
-                                                }
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .when(is_url, |d| {
-                                        d.child(
-                                            Button::new(("ov-qr-open", q_idx))
-                                                .xsmall()
-                                                .primary()
-                                                .label("打开链接")
-                                                .on_click(move |_, _, _| {
-                                                    let _ = shell::open_external_url(&url_open);
-                                                }),
-                                        )
-                                    }),
-                            ),
-                    );
-                }
-                this.child(
-                    div()
-                        .absolute()
-                        .left(px(12.0))
-                        .top(px(50.0))
-                        .w(px(420.0))
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_3()
-                        .rounded(px(10.0))
-                        .bg(rgba(0x121a24f0))
-                        .border_1()
-                        .border_color(rgba(0xffffff2c))
-                        .shadow_lg()
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(0xf4f4f5))
-                                        .child(format!("识别到 {} 个二维码", qr_items.len())),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Button::new("ov-qr-copy-all")
-                                                .xsmall()
-                                                .label("复制全部")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    match arboard::Clipboard::new()
-                                                        .map_err(|e| e.to_string())
-                                                        .and_then(|mut cb| {
-                                                            cb.set_text(joined_all.clone())
-                                                                .map_err(|e| e.to_string())
-                                                        }) {
-                                                        Ok(()) => {
-                                                            this.ocr_status = "已复制全部二维码内容".into();
-                                                        }
-                                                        Err(e) => {
-                                                            this.ocr_status = format!("复制全部失败：{e}");
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("ov-qr-close")
-                                                .xsmall()
-                                                .ghost()
-                                                .icon(IconName::X)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.qr_results.clear();
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .child(rows),
-                )
-            })
             .when_some(text_editor_el, |this, el| this.child(el))
+            .when(self.workflow.is_some(),|d|d.child(
+                div().absolute().right(px(12.)).top(px(88.)).w(px(360.)).max_h(px(500.)).overflow_hidden().p_3().bg(rgb(0x18202c)).text_color(rgb(0xffffff)).flex().flex_col().gap_2()
+                    .on_mouse_down(MouseButton::Left,|_,_,cx|cx.stop_propagation())
+                    .child(div().text_sm().child(self.workflow.as_ref().map(|f|f.message()).unwrap_or_default()))
+                    .child(Textarea::new(&self.workflow_text).h(px(180.)))
+                    .child(Button::new("workflow-confirm").icon(IconName::Copy).tooltip("已核对，复制 / 重试复制")
+                        .disabled(!self.workflow.as_ref().is_some_and(|f|matches!(f.step,dock_mapper_core::local_workflow::Step::Review|dock_mapper_core::local_workflow::Step::CopyFailed)))
+                        .on_click(cx.listener(|this,_,_,cx|this.confirm_workflow_copy(cx))))
+                    .child(div().text_xs().child(self.ocr_copy_status.clone()))
+                    .child(Button::new("workflow-exit").icon(IconName::Check).tooltip("退出流程面板，仅保留识别原文")
+                        .on_click(cx.listener(|this,_,_,cx|{this.ocr_owner=None;this.translation_owner=None;this.ocr_generation=this.ocr_generation.wrapping_add(1);this.ocr_running=false;this.workflow=None;this.ocr_status="已退出本地流程；识别原文保留，未触发复制或翻译".into();cx.notify();})))
+                    .child(Button::new("workflow-cancel").icon(IconName::X).tooltip("取消流程（保留原文）")
+                        .on_click(cx.listener(|this,_,_,cx|{this.ocr_owner=None;this.translation_owner=None;this.ocr_generation=this.ocr_generation.wrapping_add(1);this.ocr_running=false;if let Some(flow)=&mut this.workflow{flow.cancel();}this.ocr_status="本地流程已取消；保留原文，不撤回已完成的复制".into();cx.notify();})))
+            ))
             .when_some(ocr_panel_el, |this, el| this.child(el))
             .when_some(toolbar_el, |this, (prim, sec_opt)| {
                 this.child(prim).when_some(sec_opt, |d, sec| d.child(sec))
             })
+    }
+}
+
+#[cfg(test)]
+mod selection_crop_tests {
+    use super::{
+        ImageSelectionRect, SelectionDrag, SelectionGesture, SelectionHandle, SelectionRect,
+        SelectionUse,
+    };
+
+    fn selection(x0: f32, y0: f32, x1: f32, y1: f32) -> SelectionRect {
+        SelectionRect { x0, y0, x1, y1 }
+    }
+
+    #[test]
+    fn gesture_jitter_cancel_boundary_move_and_repeated_finish_keep_one_baseline() {
+        let base = selection(10.0, 10.0, 30.0, 25.0);
+        let mut session = SelectionGesture::default();
+        let mut drag = SelectionDrag {
+            handle: SelectionHandle::Move,
+            orig: base.normalized(),
+            start_x: 15.0,
+            start_y: 15.0,
+            started: false,
+        };
+        session.begin(Some(base));
+        assert!(drag.preview(18.0, 15.0, 40.0, 30.0, None).is_none());
+        let preview = drag.preview(20.0, 15.0, 40.0, 30.0, None).unwrap();
+        session.begin(Some(preview)); // An extra begin cannot replace the press baseline.
+        assert_eq!(session.cancel(), Some(Some(base)));
+        assert_eq!(session.cancel(), None);
+        session.begin(Some(base));
+        let edge = drag.preview(100.0, 100.0, 40.0, 30.0, None).unwrap();
+        assert_eq!(edge.normalized(), (20.0, 15.0, 40.0, 30.0));
+        // Space-pan continues to calculate from its press snapshot after clamping.
+        assert_eq!(
+            drag.preview(20.0, 15.0, 40.0, 30.0, None)
+                .unwrap()
+                .normalized(),
+            (15.0, 10.0, 35.0, 25.0)
+        );
+        assert!(session.commit(Some(edge), 1.5, 60, 45));
+        assert!(!session.commit(Some(edge), 1.5, 60, 45));
+    }
+
+    #[test]
+    fn reselect_cancel_restores_old_frame_and_only_physical_changes_commit() {
+        let base = selection(1.0, 2.0, 4.0, 7.0);
+        let mut session = SelectionGesture::default();
+        session.begin(Some(base));
+        assert_eq!(session.cancel(), Some(Some(base)));
+        session.begin(None);
+        assert_eq!(session.cancel(), Some(None));
+        session.begin(Some(base));
+        assert!(!session.commit(Some(selection(1.1, 2.0, 4.1, 7.0)), 1.5, 30, 30));
+        session.begin(Some(base));
+        assert!(session.commit(Some(selection(1.4, 2.0, 4.4, 7.0)), 1.5, 30, 30));
+        session.begin(Some(base));
+        assert!(!session.commit(Some(base), 2.0, 40, 40));
+    }
+
+    #[test]
+    fn selection_crop_rounds_edges_at_each_scale_in_all_drag_directions() {
+        // At 150%, rounding width=3 separately would incorrectly produce 5.
+        for (scale, expected) in [
+            (
+                1.0,
+                ImageSelectionRect {
+                    x: 1,
+                    y: 2,
+                    width: 3,
+                    height: 5,
+                },
+            ),
+            (
+                1.25,
+                ImageSelectionRect {
+                    x: 1,
+                    y: 3,
+                    width: 4,
+                    height: 6,
+                },
+            ),
+            (
+                1.5,
+                ImageSelectionRect {
+                    x: 2,
+                    y: 3,
+                    width: 4,
+                    height: 8,
+                },
+            ),
+            (
+                2.0,
+                ImageSelectionRect {
+                    x: 2,
+                    y: 4,
+                    width: 6,
+                    height: 10,
+                },
+            ),
+        ] {
+            for sel in [
+                selection(1.0, 2.0, 4.0, 7.0),
+                selection(4.0, 2.0, 1.0, 7.0),
+                selection(1.0, 7.0, 4.0, 2.0),
+                selection(4.0, 7.0, 1.0, 2.0),
+            ] {
+                assert_eq!(sel.image_rect(scale, 20, 20).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn selection_crop_clamps_all_edges_and_preserves_last_row_and_column() {
+        for scale in [1.0, 1.5, 2.0] {
+            let full = ImageSelectionRect {
+                x: 0,
+                y: 0,
+                width: 12,
+                height: 10,
+            };
+            assert_eq!(
+                selection(-4.0, -5.0, 30.0, 40.0)
+                    .image_rect(scale, 12, 10)
+                    .unwrap(),
+                full
+            );
+            assert_eq!(
+                selection(0.0, 0.0, 12.0 / scale, 10.0 / scale)
+                    .image_rect(scale, 12, 10)
+                    .unwrap(),
+                full
+            );
+        }
+        assert_eq!(
+            selection(10.0, 8.0, 15.0, 15.0)
+                .image_rect(1.0, 12, 10)
+                .unwrap(),
+            ImageSelectionRect {
+                x: 10,
+                y: 8,
+                width: 2,
+                height: 2
+            }
+        );
+    }
+
+    #[test]
+    fn selection_crop_preserves_export_and_region_minimums_after_clamping() {
+        for scale in [1.0, 1.5, 2.0] {
+            for edge in 0..=4 {
+                for (w, h) in [(edge, 6), (6, edge)] {
+                    let rect = selection(0.0, 0.0, w as f32 / scale, h as f32 / scale)
+                        .image_rect(scale, 10, 10)
+                        .unwrap();
+                    assert_eq!(rect.validate(SelectionUse::Export).is_ok(), edge >= 2);
+                    assert_eq!(
+                        rect.validate(SelectionUse::RegionCapture).is_ok(),
+                        edge >= 4
+                    );
+                }
+            }
+        }
+        for sel in [
+            selection(-5.0, 0.0, 1.0, 8.0),
+            selection(20.0, 20.0, 30.0, 30.0),
+        ] {
+            assert_eq!(
+                sel.image_rect(1.0, 10, 10)
+                    .unwrap()
+                    .validate(SelectionUse::Export),
+                Err("选区过小".into())
+            );
+        }
+    }
+
+    #[test]
+    fn selection_crop_rejects_invalid_coordinates_and_scale() {
+        for scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            assert!(selection(0.0, 0.0, 5.0, 5.0)
+                .image_rect(scale, 10, 10)
+                .is_err());
+        }
+        for sel in [
+            selection(f32::NAN, 0.0, 5.0, 5.0),
+            selection(0.0, f32::INFINITY, 5.0, 5.0),
+            selection(0.0, 0.0, f32::NEG_INFINITY, 5.0),
+            selection(0.0, 0.0, 5.0, f32::NAN),
+        ] {
+            assert!(sel.image_rect(1.0, 10, 10).is_err());
+        }
+        assert!(selection(0.0, 0.0, 5.0, 5.0)
+            .image_rect(1.0, 0, 0)
+            .unwrap()
+            .validate(SelectionUse::Export)
+            .is_err());
+    }
+
+    #[test]
+    fn selection_crop_pixels_and_desktop_origin_share_the_same_rect() {
+        // Encode source x/y in BGRA to detect wrong stride, offset or channel order.
+        let pixels: Vec<u8> = (0..12_u8)
+            .flat_map(|y| (0..12_u8).flat_map(move |x| [x, y, x + y, 0]))
+            .collect();
+        let rect = selection(1.0, 2.0, 4.0, 7.0)
+            .image_rect(1.5, 12, 12)
+            .unwrap();
+        let export = rect.validate(SelectionUse::Export).unwrap();
+        let capture = rect.validate(SelectionUse::RegionCapture).unwrap();
+        assert_eq!(export, capture);
+        let rgba = export.crop_rgba(&pixels, 12);
+        assert_eq!(rgba.dimensions(), (4, 8));
+        for y in 0..8 {
+            for x in 0..4 {
+                assert_eq!(
+                    rgba.get_pixel(x, y).0,
+                    [(x + y + 5) as u8, (y + 3) as u8, (x + 2) as u8, 255]
+                );
+            }
+        }
+        for (origin, expected) in [((0, 0), (2, 3)), ((-1920, -1080), (-1918, -1077))] {
+            assert_eq!(export.desktop_origin(origin.0, origin.1), expected);
+            assert_eq!(capture.desktop_origin(origin.0, origin.1), expected);
+        }
+    }
+}
+
+#[cfg(test)]
+mod recognition_contract_tests {
+    use super::{Annotation,AnnotationShape,AnnotationFillStyle,SelectionRect,RecognitionInput,OutputDecoration,recognition_pixels,recognition_block_origin,decorate_output_rgba};
+    #[test]
+    fn translated_background_is_below_mosaic_but_not_in_recognition_input() {
+        let bgra = vec![255; 100 * 100 * 4];
+        let rect = SelectionRect { x0: 0., y0: 0., x1: 100., y1: 100. }.image_rect(1., 100, 100).unwrap();
+        let translation = super::TranslatedOverlayBlock {
+            x: 20., y: 20., width: 60., height: 60., original: String::new(), translated: String::new(),
+            bg_color: [0, 0, 255, 255], fg_color: [255; 4],
+        };
+        let mosaic = Annotation::new(1, AnnotationShape::Mosaic {
+            x0: 30., y0: 30., x1: 70., y1: 70.,
+            effect: dock_mapper_core::config::MosaicEffect::Pixelate, block: 8, blur_radius: 8,
+        }, [0, 0, 0, 255], 2.);
+        let preview = super::scene_pixels(rect, &bgra, 100, 1., &[mosaic.clone()], &[translation]);
+        assert_eq!(preview.get_pixel(50, 50).0, [0, 0, 255, 255]);
+        let ocr = recognition_pixels(rect, &bgra, 100, 1., RecognitionInput::Annotated, &[mosaic]);
+        assert_eq!(ocr.get_pixel(50, 50).0, [255; 4]);
+    }
+    #[test]
+    fn composited_mosaic_scene_preserves_lower_color_instead_of_sampling_white_base() {
+        let bgra = vec![255; 200 * 200 * 4];
+        let mut lower = Annotation::new(1, AnnotationShape::Rect {
+            x0: 20., y0: 20., x1: 80., y1: 80., round: false,
+        }, [255, 0, 0, 255], 2.);
+        lower.fill_style = AnnotationFillStyle::Solid;
+        lower.fill_color = [255, 0, 0, 255];
+        for effect in [dock_mapper_core::config::MosaicEffect::Pixelate,
+            dock_mapper_core::config::MosaicEffect::RandomPixelate,
+            dock_mapper_core::config::MosaicEffect::Blur] {
+            let mosaic = Annotation::new(2, AnnotationShape::Mosaic {
+                x0: 30., y0: 30., x1: 70., y1: 70., effect, block: 8, blur_radius: 8,
+            }, [0, 0, 0, 255], 2.);
+            for scale in [1., 1.5, 2.] {
+                let rect = SelectionRect { x0: 10., y0: 10., x1: 90., y1: 90. }.image_rect(scale, 200, 200).unwrap();
+                // This is also the CPU scene uploaded for the mosaic preview.
+                let scene = recognition_pixels(rect, &bgra, 200, scale, RecognitionInput::Annotated, &[lower.clone(), mosaic.clone()]);
+                let center = (40. * scale) as u32;
+                assert_eq!(scene.get_pixel(center, center).0, [255, 183, 183, 255]);
+            }
+        }
+    }
+    #[test]
+    fn annotated_input_changes_pixels_while_original_keeps_the_frozen_capture() {
+        let bgra = vec![255; 100 * 100 * 4];
+        let mut annotation = Annotation::new(
+            1,
+            AnnotationShape::Rect {
+                x0: 20.,
+                y0: 20.,
+                x1: 40.,
+                y1: 40.,
+                round: false,
+            },
+            [200, 40, 60, 255],
+            2.,
+        );
+        annotation.fill_style = AnnotationFillStyle::Solid;
+        for scale in [1., 1.5, 2.] {
+            let rect = SelectionRect {
+                x0: 10.,
+                y0: 10.,
+                x1: 45.,
+                y1: 45.,
+            }
+            .image_rect(scale, 100, 100)
+            .unwrap();
+            let original = recognition_pixels(
+                rect,
+                &bgra,
+                100,
+                scale,
+                RecognitionInput::Original,
+                &[annotation.clone()],
+            );
+            let edited = recognition_pixels(
+                rect,
+                &bgra,
+                100,
+                scale,
+                RecognitionInput::Annotated,
+                &[annotation.clone()],
+            );
+            let sample = ((30. * scale) as u32 - rect.x, (30. * scale) as u32 - rect.y);
+            assert_eq!(original.get_pixel(sample.0, sample.1).0, [255; 4]);
+            // Existing filled annotations use alpha 72 over the frozen white base.
+            assert_eq!(edited.get_pixel(sample.0, sample.1).0, [239, 194, 199, 255]);
+            assert_eq!(original.dimensions(), edited.dimensions());
+        }
+    }
+    #[test]
+    fn four_corner_blocks_use_rounded_crop_pixels_at_all_scales() {
+        let bgra = vec![255; 400 * 300 * 4];
+        for scale in [1., 1.5, 2.] {
+            let rect = SelectionRect {
+                x0: 10.2,
+                y0: 20.4,
+                x1: 110.6,
+                y1: 100.8,
+            }
+            .image_rect(scale, 400, 300)
+            .unwrap();
+            let origin = (rect.x as f32 / scale, rect.y as f32 / scale);
+            for input in [RecognitionInput::Original, RecognitionInput::Annotated] {
+                let image = recognition_pixels(rect, &bgra, 400, scale, input, &[]);
+                assert_eq!(image.dimensions(), (rect.width, rect.height));
+                for (x, y) in [
+                    (0., 0.),
+                    (rect.width as f32, 0.),
+                    (0., rect.height as f32),
+                    (rect.width as f32, rect.height as f32),
+                ] {
+                    let (lx, ly) = recognition_block_origin(origin, (x, y), scale);
+                    assert!((lx * scale - (rect.x as f32 + x)).abs() < 0.001);
+                    assert!((ly * scale - (rect.y as f32 + y)).abs() < 0.001);
+                }
+                // Share/export decoration can grow the image, but is never an OCR input.
+                let decorated = decorate_output_rgba(
+                    image.clone(),
+                    OutputDecoration {
+                        radius: 8,
+                        border: 2,
+                        shadow: 16,
+                    },
+                    scale,
+                );
+                assert_ne!(image.dimensions(), decorated.dimensions());
+                assert_eq!(recognition_block_origin(origin, (0., 0.), scale), origin);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod compact_interaction_tests {
+    use super::{compact_tool, code_to_tool, config_id_to_tool, submits_canvas_text,
+        tool_to_code, yields_to_ocr, AnnotationTool};
+
+    #[test]
+    fn old_preferences_cannot_restore_removed_tools() {
+        for (id, expected) in [("ellipse", AnnotationTool::Rect), ("diamond", AnnotationTool::Rect),
+            ("line", AnnotationTool::Arrow), ("picker", AnnotationTool::Select)] {
+            let tool = config_id_to_tool(id).unwrap();
+            assert_eq!(compact_tool(tool), expected);
+            assert_eq!(compact_tool(code_to_tool(tool_to_code(tool))), expected);
+        }
+        for tool in [AnnotationTool::Rect, AnnotationTool::Arrow, AnnotationTool::Text,
+            AnnotationTool::Pen, AnnotationTool::Highlighter, AnnotationTool::Mosaic,
+            AnnotationTool::StepNumber, AnnotationTool::Eraser, AnnotationTool::Select] {
+            assert_eq!(compact_tool(tool), tool);
+        }
+    }
+
+    #[test]
+    fn enter_finishes_text_but_composition_and_shift_enter_belong_to_input() {
+        assert!(submits_canvas_text("enter", false, false, false));
+        assert!(!submits_canvas_text("enter", false, false, true));
+        assert!(!submits_canvas_text("enter", true, false, false));
+        assert!(!submits_canvas_text("enter", false, true, false));
+        assert!(!submits_canvas_text("t", false, false, false));
+    }
+
+    #[test]
+    fn ocr_selection_yields_to_annotation_selection_edges_and_space_pan() {
+        assert!(yields_to_ocr(AnnotationTool::Select, false, false, false));
+        assert!(!yields_to_ocr(AnnotationTool::Select, true, false, false));
+        assert!(!yields_to_ocr(AnnotationTool::Select, false, true, false));
+        assert!(!yields_to_ocr(AnnotationTool::Select, false, false, true));
+        for tool in [AnnotationTool::Text, AnnotationTool::Rect, AnnotationTool::Arrow, AnnotationTool::Mosaic] {
+            assert!(!yields_to_ocr(tool, false, false, false));
+        }
     }
 }

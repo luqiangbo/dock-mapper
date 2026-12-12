@@ -6,8 +6,8 @@ pub mod settings;
 mod tests;
 
 use crate::{
-    events::{DomainEvent, EventBus},
     AppState,
+    events::{DomainEvent, EventBus},
 };
 use serde::{Deserialize, Serialize};
 use settings::{Language, Provider, SettingsDraft, SettingsView, TranslationConfig};
@@ -28,6 +28,81 @@ fn snapshot(state: &AppState) -> Result<TranslationConfig, String> {
         .map_err(|_| "配置状态已损坏")?
         .translation_config
         .clone())
+}
+
+/// Frozen credentials, service and languages for one user-confirmed input.
+#[derive(Clone)]
+pub struct TranslationSnapshot {
+    config: TranslationConfig,
+}
+impl TranslationSnapshot {
+    pub fn capture(state: &AppState) -> Result<Self, String> {
+        Ok(Self {
+            config: snapshot(state)?,
+        })
+    }
+    pub fn provider(&self) -> Provider {
+        self.config.provider
+    }
+    pub fn source(&self) -> Language {
+        self.config.source
+    }
+    pub fn target(&self) -> Language {
+        self.config.target
+    }
+    pub fn disclosure(&self) -> String {
+        let provider = match self.provider() {
+            Provider::Baidu => "百度翻译",
+            Provider::Deepl => "DeepL",
+            Provider::Openai => "已配置的 OpenAI 兼容服务",
+        };
+        format!(
+            "在线翻译仅发送 OCR/编辑文字给 {provider}（{:?} → {:?}），不发送图片",
+            self.source(),
+            self.target()
+        )
+    }
+    pub async fn text(&self, text: String) -> Result<String, String> {
+        if !settings::verified(&self.config, self.provider()) {
+            return Err("请先在翻译设置中测试并保存此服务".into());
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            providers::translate(
+                &self.config,
+                TranslationRequest {
+                    text,
+                    provider: self.provider(),
+                    source: self.source(),
+                    target: self.target(),
+                },
+            ),
+        )
+        .await
+        .map_err(|_| "翻译超时，请重试（原文保留）".to_string())?
+    }
+    pub async fn blocks(
+        &self,
+        blocks: Vec<TranslationBlock>,
+    ) -> Result<Vec<TranslationBlock>, String> {
+        if !settings::verified(&self.config, self.provider()) {
+            return Err("请先在翻译设置中测试并保存此服务".into());
+        }
+        tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            blocks::translate_many(
+                &self.config,
+                BlockTranslationRequest {
+                    blocks,
+                    provider: self.provider(),
+                    source: self.source(),
+                    target: self.target(),
+                },
+            ),
+        )
+        .await
+        .map_err(|_| "翻译超时，请重试（原文保留）".to_string())?
+    }
 }
 
 pub fn get_translation_settings(state: &AppState) -> Result<SettingsView, String> {

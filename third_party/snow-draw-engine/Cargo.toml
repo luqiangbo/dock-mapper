@@ -1,0 +1,21 @@
+[workspace]
+members = [
+    "crates/snow-draw-engine-core",
+    "crates/snow-draw-engine-document",
+    "crates/snow-draw-engine-interaction",
+    "crates/snow-draw-engine-model",
+    "crates/snow-draw-engine-editor",
+    "crates/snow-draw-engine-display",
+    "crates/snow-draw-engine-scene",
+    "crates/snow-draw-engine",
+]
+resolver = "2"
+
+[workspace.package]
+edition = "2024"
+license = "Apache-2.0"
+version = "0.2.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+

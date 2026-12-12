@@ -5,20 +5,22 @@
 //! - Screenshot QR decode payloads with one-click copy & open URL
 //! Also provides lightweight code language detection and local date-group labeling.
 
-use crate::theme_tokens::{lucide, pill_tag, toast_error, toast_info, toast_success, ResolvedPalette};
+use crate::theme_tokens::{
+    ResolvedPalette, lucide, pill_tag, toast_error, toast_info, toast_success,
+};
 use crate::windows::history_preview::decode_render_image;
 use dock_mapper_core::{
-    modules::clipboard::store::ClipboardItem,
-    translation::{self, TranslationRequest},
     AppContext as CoreContext,
+    modules::clipboard::store::ClipboardItem,
+    translation::{self},
 };
-use dock_mapper_native_win::{native_pin, shell};
+use dock_mapper_native_win::native_pin;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants},
-    input::{Editor, EditorState, Textarea, TextareaState},
-    scroll::ScrollableElement,
     Sizable, WindowExt,
+    button::{Button, ButtonVariants},
+    input::{Editor, EditorState, InputEvent, Textarea, TextareaState},
+    scroll::ScrollableElement,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -82,7 +84,11 @@ pub fn parse_ymd(input: &str) -> Option<(i64, u32, u32)> {
     let y: i64 = parts.next()?.parse().ok()?;
     let m: u32 = parts.next()?.parse().ok()?;
     let d: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1970..=2100).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if parts.next().is_some()
+        || !(1970..=2100).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=31).contains(&d)
+    {
         return None;
     }
     Some((y, m, d))
@@ -390,7 +396,10 @@ pub fn open_clipboard_detail_sheet(
                     .icon(IconName::Trash)
                     .label("删除")
                     .on_click(move |_, w, cx| {
-                        match ctx_del.clipboard.delete_item(&ctx_del.db, &ctx_del.events, &id_del) {
+                        match ctx_del
+                            .clipboard
+                            .delete_item(&ctx_del.db, &ctx_del.events, &id_del)
+                        {
                             Ok(_) => {
                                 w.close_sheet(cx);
                                 cb_del(Some("已删除剪贴板记录".into()), false, w, cx);
@@ -410,12 +419,17 @@ pub fn open_clipboard_detail_sheet(
                             .icon(IconName::Star)
                             .label(if is_fav { "取消收藏" } else { "收藏" })
                             .on_click(move |_, w, cx| {
-                                match ctx_fav
-                                    .clipboard
-                                    .toggle_favorite(&ctx_fav.db, &ctx_fav.events, &id_fav)
-                                {
+                                match ctx_fav.clipboard.toggle_favorite(
+                                    &ctx_fav.db,
+                                    &ctx_fav.events,
+                                    &id_fav,
+                                ) {
                                     Ok(now) => {
-                                        let msg = if now { "已加入收藏" } else { "已取消收藏" };
+                                        let msg = if now {
+                                            "已加入收藏"
+                                        } else {
+                                            "已取消收藏"
+                                        };
                                         cb_fav(Some(msg.into()), false, w, cx);
                                     }
                                     Err(e) => toast_error(e, w, cx),
@@ -432,8 +446,9 @@ pub fn open_clipboard_detail_sheet(
                                     match ctx_pin
                                         .clipboard
                                         .read_image_bytes(&ctx_pin.db, &id_pin, false)
-                                        .and_then(|bytes| native_pin::pin_png_bytes(&bytes, None, None))
-                                    {
+                                        .and_then(|bytes| {
+                                            native_pin::pin_png_bytes(&bytes, None, None)
+                                        }) {
                                         Ok(_) => toast_info("已置顶为桌面原生贴图", w, cx),
                                         Err(e) => toast_error(e, w, cx),
                                     }
@@ -490,199 +505,273 @@ struct OcrResultSheetView {
     ctx: Arc<CoreContext>,
     p: ResolvedPalette,
     ocr_textarea: Entity<TextareaState>,
+    original: String,
     translated: Option<String>,
     translating: bool,
+    translation_owner: Option<dock_mapper_core::ocr_tasks::TaskOwner>,
+    status: String,
+    history_id: Option<String>,
+    _text_subscription: Subscription,
 }
-
 impl OcrResultSheetView {
     fn new(
         ctx: Arc<CoreContext>,
         text: String,
         p: ResolvedPalette,
+        status: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let ocr_textarea = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .default_value(text)
+                .default_value(text.clone())
                 .rows(12)
                 .soft_wrap(true)
+        });
+        let subscription = cx.subscribe(&ocr_textarea, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                if this.translating {
+                    this.status = "文字已修改，已取消旧翻译；已发送文字无法撤回".into();
+                }
+                this.translation_owner = None;
+                this.translating = false;
+                this.translated = None;
+                cx.notify();
+            }
         });
         Self {
             ctx,
             p,
             ocr_textarea,
+            original: text,
             translated: None,
             translating: false,
+            translation_owner: None,
+            status,
+            history_id: None,
+            _text_subscription: subscription,
         }
     }
-
-    fn run_translate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.translating {
-            return;
-        }
-        let text = self.ocr_textarea.read(cx).value().trim().to_string();
-        if text.is_empty() {
-            toast_error("没有可翻译的识别文本", window, cx);
-            return;
-        }
-        self.translating = true;
-        cx.notify();
-
-        let ctx_c = self.ctx.clone();
-        let rt = self.ctx.tokio_rt.clone();
-        let win_h = window.window_handle();
-        let req = self
+    fn copy(&mut self, text: String, cx: &mut Context<Self>) {
+        self.status = self
             .ctx
-            .state
-            .config
-            .lock()
-            .map(|g| TranslationRequest {
-                text: text.clone(),
-                provider: g.translation_config.provider,
-                source: g.translation_config.source,
-                target: g.translation_config.target,
-            })
-            .unwrap_or_else(|_| TranslationRequest {
-                text,
-                provider: translation::settings::Provider::Baidu,
-                source: translation::settings::Language::Auto,
-                target: translation::settings::Language::Zh,
-            });
+            .clipboard
+            .deliver_ocr_text(&self.ctx.db, &self.ctx.events, &text)
+            .message();
+        cx.notify();
+    }
+    fn run_translate(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.translating {
+            self.translation_owner = None;
+            self.translating = false;
+            self.status = "已取消翻译；已发送的文字无法撤回，原文保留".into();
+            cx.notify();
+            return;
+        }
+        let text = self.ocr_textarea.read(cx).value().to_string();
+        if text.trim().is_empty() {
+            self.status = "没有可翻译的识别文本".into();
+            cx.notify();
+            return;
+        }
+        let snapshot = match translation::TranslationSnapshot::capture(&self.ctx.state) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status = e;
+                cx.notify();
+                return;
+            }
+        };
+        self.status = snapshot.disclosure();
+        self.translated = None;
+        self.translating = true;
+        let owner = dock_mapper_core::ocr_tasks::TaskRegistry::default().request(
+            dock_mapper_core::ocr_tasks::OcrSource::Translation(
+                dock_mapper_core::ocr_tasks::session_id(),
+            ),
+            0,
+        );
+        let token = owner.token();
+        self.translation_owner = Some(owner);
+        let rt = self.ctx.tokio_rt.clone();
+        let sent = text.clone();
         cx.spawn(async move |weak: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let task_token = token.clone();
             let res = rt
-                .spawn(async move { translation::translate_text(&ctx_c.state, req).await })
+                .spawn(async move { task_token.run(snapshot.text(text)).await })
                 .await;
             let _ = weak.update(cx, |this, cx| {
+                if !token.is_current() {
+                    return;
+                }
                 this.translating = false;
-                if let Ok(Ok(out)) = &res {
-                    this.translated = Some(out.clone());
+                if this.ocr_textarea.read(cx).value().as_ref() != sent.as_str() {
+                    this.status = "文字已修改，请重新翻译".into();
+                    this.translated = None;
+                    cx.notify();
+                    return;
+                }
+                match res {
+                    Ok(Ok(out)) if !out.trim().is_empty() => {
+                        this.translated = Some(out);
+                        this.status = "翻译完成，OCR 原文保留".into();
+                    }
+                    Ok(Ok(_)) => this.status = "服务返回空译文，可重试".into(),
+                    Ok(Err(e)) => this.status = format!("翻译失败：{e}；原文保留，可重试"),
+                    Err(_) => this.status = "翻译任务异常，原文保留，可重试".into(),
                 }
                 cx.notify();
             });
-            let _ = cx.update_window(win_h, |_, w, cx| match res {
-                Ok(Ok(_)) => toast_success("翻译完成", w, cx),
-                Ok(Err(e)) => toast_error(e, w, cx),
-                Err(e) => toast_error(format!("翻译任务异常：{e}"), w, cx),
-            });
         })
         .detach();
+        cx.notify();
     }
 }
-
 impl Render for OcrResultSheetView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.p;
-        let current_text = self.ocr_textarea.read(cx).value().to_string();
-        let char_count = current_text.chars().count();
-        let translated_opt = self.translated.clone();
-        let translating = self.translating;
-
+        let disclosure = translation::TranslationSnapshot::capture(&self.ctx.state)
+            .map(|s| s.disclosure())
+            .unwrap_or_else(|e| e);
         div()
             .flex()
             .flex_col()
             .gap_3()
             .h_full()
+            .child(div().text_xs().text_color(p.text).child(disclosure))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(p.text)
+                    .child(self.status.clone()),
+            )
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
                     .gap_2()
-                    .child(pill_tag(
-                        format!("共识别 {char_count} 字符"),
-                        Some(IconName::ScanText),
-                        p.primary,
-                        p.primary_soft,
-                    ))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Button::new("ocr-sheet-tr")
-                                    .small()
-                                    .icon(IconName::Languages)
-                                    .loading(translating)
-                                    .label(if translating { "翻译中…" } else { "在线翻译" })
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.run_translate(w, cx);
-                                    })),
-                            )
-                            .child({
-                                let copy_txt = current_text.clone();
-                                Button::new("ocr-sheet-copy")
-                                    .small()
-                                    .primary()
-                                    .icon(IconName::Copy)
-                                    .label("复制全文")
-                                    .on_click(move |_, w, cx| {
-                                        if let Ok(mut cb) = arboard::Clipboard::new() {
-                                            let _ = cb.set_text(copy_txt.clone());
-                                            toast_success("已复制 OCR 识别文本", w, cx);
-                                        }
-                                    })
-                            }),
+                        Button::new("ocr-sheet-tr")
+                            .small()
+                            .label(if self.translating {
+                                "取消翻译"
+                            } else {
+                                "在线翻译 / 重试"
+                            })
+                            .on_click(cx.listener(|this, _, w, cx| this.run_translate(w, cx))),
+                    )
+                    .child(
+                        Button::new("ocr-sheet-copy")
+                            .small()
+                            .label("复制全文 / 重试")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let text = this.ocr_textarea.read(cx).value().to_string();
+                                this.copy(text, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("ocr-sheet-original")
+                            .small()
+                            .label("恢复识别原文")
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.translation_owner = None;
+                                this.translating = false;
+                                this.translated = None;
+                                this.ocr_textarea
+                                    .update(cx, |s, cx| s.set_value(this.original.clone(), w, cx));
+                                cx.notify();
+                            })),
                     ),
             )
+            .when(self.history_id.is_some(), |d| {
+                d.child(
+                    Button::new("ocr-save-history")
+                        .small()
+                        .label("保存文字到此截图 / 重试保存")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(id) = &this.history_id {
+                                let text = this.ocr_textarea.read(cx).value().to_string();
+                                this.status = match this.ctx.state.history.save_ocr_text(id, &text)
+                                {
+                                    Ok(()) => {
+                                        this.ctx
+                                            .events
+                                            .publish(dock_mapper_core::DomainEvent::HistoryUpdated);
+                                        "已保存到此截图的 OCR 字段".into()
+                                    }
+                                    Err(e) => {
+                                        format!("截图历史 OCR 保存失败：{e}；原文保留，可重试")
+                                    }
+                                };
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .child(Textarea::new(&self.ocr_textarea).h(px(280.0)))
-            .when_some(translated_opt, |d, tr_text| {
-                let tr_copy = tr_text.clone();
+            .when_some(self.translated.clone(), |d, text| {
                 d.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .p_3()
-                        .rounded(px(8.0))
-                        .bg(p.control_bg)
-                        .border_1()
-                        .border_color(p.border)
                         .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .text_xs()
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(p.primary)
-                                        .child(lucide(IconName::Languages, 13.0, p.primary))
-                                        .child("对照译文"),
-                                )
-                                .child(
-                                    Button::new("ocr-sheet-copy-tr")
-                                        .xsmall()
-                                        .icon(IconName::Copy)
-                                        .label("复制译文")
-                                        .on_click(move |_, w, cx| {
-                                            if let Ok(mut cb) = arboard::Clipboard::new() {
-                                                let _ = cb.set_text(tr_copy.clone());
-                                                toast_success("已复制译文", w, cx);
-                                            }
-                                        }),
+                            Button::new("ocr-sheet-copy-tr")
+                                .small()
+                                .label("复制译文 / 重试")
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.copy(text.clone(), cx)),
                                 ),
                         )
                         .child(
                             div()
                                 .id("ocr-tr-scroll")
-                                .max_h(px(180.0))
+                                .max_h(px(180.))
                                 .overflow_y_scrollbar()
                                 .text_sm()
-                                .text_color(p.text)
-                                .child(tr_text),
+                                .child(self.translated.clone().unwrap_or_default()),
                         ),
                 )
             })
     }
 }
-
-/// Open a right-side `Sheet` showing full OCR result text with copy & live async translation.
+/// OCR 原文与复制失败状态一起保留；关闭抽屉会丢弃翻译任务所有权。
+pub fn open_ocr_result_sheet_with_status(
+    ctx: Arc<CoreContext>,
+    text: String,
+    p: ResolvedPalette,
+    status: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let view = cx.new(|cx| OcrResultSheetView::new(ctx, text, p, status, window, cx));
+    window.open_sheet(cx, move |sheet, _, _| {
+        sheet
+            .size(px(500.))
+            .title("离线 OCR 识别结果")
+            .child(view.clone())
+    });
+}
+pub fn open_history_ocr_result_sheet(
+    ctx: Arc<CoreContext>,
+    text: String,
+    p: ResolvedPalette,
+    status: String,
+    id: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let view = cx.new(|cx| {
+        let mut view = OcrResultSheetView::new(ctx, text, p, status, window, cx);
+        view.history_id = Some(id);
+        view
+    });
+    window.open_sheet(cx, move |sheet, _, _| {
+        sheet
+            .size(px(500.))
+            .title("离线 OCR 识别结果")
+            .child(view.clone())
+    });
+}
 pub fn open_ocr_result_sheet(
     ctx: Arc<CoreContext>,
     text: String,
@@ -690,120 +779,14 @@ pub fn open_ocr_result_sheet(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let view = cx.new(|cx| OcrResultSheetView::new(ctx, text, p, window, cx));
-    window.open_sheet(cx, move |sheet, _, _| {
-        sheet
-            .size(px(500.0))
-            .title(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(lucide(IconName::ScanText, 18.0, p.primary))
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .child("离线 OCR 识别结果"),
-                    ),
-            )
-            .child(view.clone())
-    });
-}
-
-/// Open a right-side `Sheet` listing decoded QR payloads with Copy & Open URL buttons.
-pub fn open_qr_result_sheet(
-    payloads: Vec<String>,
-    p: ResolvedPalette,
-    window: &mut Window,
-    cx: &mut App,
-) {
-    window.open_sheet(cx, move |sheet, _, _| {
-        let mut list = div().flex().flex_col().gap_3();
-        for (idx, payload) in payloads.iter().enumerate() {
-            let is_url = payload.starts_with("http://") || payload.starts_with("https://");
-            let copy_val = payload.clone();
-            let open_val = payload.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(8.0))
-                    .bg(p.control_bg)
-                    .border_1()
-                    .border_color(p.border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(pill_tag(
-                                format!("二维码 #{}", idx + 1),
-                                Some(IconName::QrCode),
-                                p.primary,
-                                p.primary_soft,
-                            ))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .when(is_url, |d| {
-                                        d.child(
-                                            Button::new(("qr-open", idx))
-                                                .xsmall()
-                                                .icon(IconName::ExternalLink)
-                                                .label("打开链接")
-                                                .on_click(move |_, _, _| {
-                                                    let _ = shell::open_external_url(&open_val);
-                                                }),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new(("qr-copy", idx))
-                                            .xsmall()
-                                            .primary()
-                                            .icon(IconName::Copy)
-                                            .label("复制")
-                                            .on_click(move |_, w, cx| {
-                                                if let Ok(mut cb) = arboard::Clipboard::new() {
-                                                    let _ = cb.set_text(copy_val.clone());
-                                                    toast_success("已复制二维码内容", w, cx);
-                                                }
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(div().text_sm().text_color(p.text).child(payload.clone())),
-            );
-        }
-
-        sheet
-            .size(px(460.0))
-            .title(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(lucide(IconName::QrCode, 18.0, p.primary))
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::BOLD)
-                            .child(format!("识别到 {} 个二维码", payloads.len())),
-                    ),
-            )
-            .child(
-                div()
-                    .id("qr-list-scroll")
-                    .max_h(px(520.0))
-                    .overflow_y_scrollbar()
-                    .pr_2()
-                    .child(list),
-            )
-    });
+    open_ocr_result_sheet_with_status(
+        ctx,
+        text,
+        p,
+        "识别原文可编辑；复制成功后记录到剪贴板历史".into(),
+        window,
+        cx,
+    );
 }
 
 #[cfg(test)]
@@ -814,10 +797,22 @@ mod tests {
     fn custom_date_bounds_support_single_sided_and_reject_reversed_range() {
         // 2026-06-15T12:00:00Z (well inside 2026-06-15 in UTC-11..UTC+11)
         let mid_ms: i64 = 1_781_524_800_000;
-        assert_eq!(matches_local_date_bounds(mid_ms, "2026-06-15", ""), Ok(true));
-        assert_eq!(matches_local_date_bounds(mid_ms, "2026-06-16", ""), Ok(false));
-        assert_eq!(matches_local_date_bounds(mid_ms, "", "2026-06-15"), Ok(true));
-        assert_eq!(matches_local_date_bounds(mid_ms, "", "2026-06-14"), Ok(false));
+        assert_eq!(
+            matches_local_date_bounds(mid_ms, "2026-06-15", ""),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_local_date_bounds(mid_ms, "2026-06-16", ""),
+            Ok(false)
+        );
+        assert_eq!(
+            matches_local_date_bounds(mid_ms, "", "2026-06-15"),
+            Ok(true)
+        );
+        assert_eq!(
+            matches_local_date_bounds(mid_ms, "", "2026-06-14"),
+            Ok(false)
+        );
         assert_eq!(
             matches_local_date_bounds(mid_ms, "2026-06-10", "2026-06-20"),
             Ok(true)

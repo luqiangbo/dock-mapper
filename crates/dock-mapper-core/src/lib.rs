@@ -16,6 +16,8 @@ pub mod legacy_key_mapping;
 pub mod modules;
 pub mod network_monitor;
 pub mod ocr;
+pub mod ocr_delivery;
+pub mod ocr_tasks;
 pub mod ocr_engine_state;
 pub mod ocr_spacing;
 pub mod paths;
@@ -37,3 +39,5 @@ pub use key_mapping::{ScancodeMapState, ScancodeMapStatus};
 pub use key_types::{supported_keys, KeyCode, KeyMapping, SupportedKey};
 pub use runtime::AppContext;
 pub use widget::{MemoryScheme, UsageScheme, WidgetConfig, WidgetMetricConfig, WidgetMetricKind};
+
+pub mod local_workflow;

@@ -11,6 +11,8 @@
 pub mod d2d_layered;
 pub mod key_hud;
 pub mod native_pin;
+pub mod pin_request;
+mod pin_store;
 pub mod shell;
 pub mod taskbar_widget;
 pub mod tray_card_menu;
@@ -96,6 +98,6 @@ impl NativeShell {
         self.tray.shutdown();
         self.taskbar_widget.shutdown();
         self.key_hud.shutdown();
-        native_pin::close_all_pins();
+        native_pin::shutdown_pins();
     }
 }
