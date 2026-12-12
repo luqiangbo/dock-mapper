@@ -39,7 +39,7 @@
 
 **强制约束**：
 - **唯一胶水点**：全仓库只有 `crates/canvas-bridge` 允许同时出现 `gpui` 和 `figcraft-render`。
-- **禁止引入 FigCraft L6 模块**：绝不依赖 `figcraft-ui-egui`、`figcraft-collab*`、`figcraft-plugin*`；只引入 L0–L5 无头内核并锁定根 `Cargo.toml` 中同一个 Git `rev`。
+- **禁止引入 FigCraft L6 前端与网络模块**：禁止直接或传递依赖 `figcraft-ui-egui`、`figcraft-collab-net`，以及任何 `egui` / `eframe` / `winit`；只引入 L0–L5 无头内核并锁定根 `Cargo.toml` 中同一个 Git `rev`。明确允许 `figcraft-engine` 传递引入 L2 无头核心 `figcraft-collab`（无网络同步模型）和 `figcraft-plugin`。
 - **统一 GPUI 版本**：所有 crate 必须通过 `gpui_kit::gpui` 导入 GPUI 类型，禁止在子 crate 中单独声明另一份 `gpui` 版本。
 
 ---

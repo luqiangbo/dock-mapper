@@ -1,0 +1,14 @@
+[package]
+name = "ocr-translate"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+paddleocr_rs_onnx.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+image.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+storage = { path = "../storage" }

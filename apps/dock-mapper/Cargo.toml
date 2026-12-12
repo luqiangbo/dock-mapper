@@ -1,0 +1,16 @@
+[package]
+name = "dock-mapper"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+platform-win32 = { path = "../../crates/platform-win32" }
+storage = { path = "../../crates/storage" }
+ocr-translate = { path = "../../crates/ocr-translate" }
+recorder = { path = "../../crates/recorder" }
+core-session = { path = "../../crates/core-session" }
+canvas-bridge = { path = "../../crates/canvas-bridge" }
+app-ui = { path = "../../crates/app-ui" }
+gpui-kit.workspace = true
+tracing-subscriber.workspace = true
