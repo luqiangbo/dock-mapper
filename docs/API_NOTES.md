@@ -459,3 +459,37 @@ paint_image 比计划骨架增加 image_bounds 参数，返回 anyhow::Result<()
 - Latest-Wins 指尚未开始的任务单槽覆盖。已完成帧可以早于最新请求，按其真实 View 重投影；结果槽只保留最新已完成帧，UI 拒绝倒序/重复/未来代际。POC 连续输入实测表明，若强制完成代际等于最新请求，会在输入快于 CPU 渲染时饥饿。不能在每次 submit 时清掉已完成结果。
 
 本阶段验证与 POC 验收边界见 [M2_REPORT.md](M2_REPORT.md)。
+
+## M3 录屏相关 API 核对（2026-12-13）
+
+核对锁定版本：`windows 0.62.2` 与 `webp-animation 0.10.0`，以及 M1 暴露的 `platform_win32::capture::dxgi_capture::CaptureManager`。
+
+### `platform-win32` 零拷贝接口
+- `CaptureManager::device(&mut self, rect: MonitorRect) -> Result<ID3D11Device, String>`：返回与该显示器匹配的同适配器 `ID3D11Device` 克隆。
+- `CaptureManager::with_desktop_texture<R>(&mut self, rect: MonitorRect, timeout_ms: u32, consume: impl FnOnce(&ID3D11Device, &ID3D11DeviceContext, &ID3D11Texture2D) -> Result<R, String>) -> Result<R, String>`：在 `AcquireNextFrame` / `ReleaseFrame` 生命周期内借出桌面纹理，无 staging/Map/CPU 回读。注意 `DXGI_ERROR_WAIT_TIMEOUT` 时返回 `Err("DXGI capture failed: ...")` 且保留输出缓存，录屏循环需区分超时（画面无变化）与真实设备丢失。
+
+### `windows 0.62.2` 签名与差异
+- **COM / MF 生命周期**：
+  - `CoInitializeEx(pvreserved: Option<*const c_void>, dwcoinit: COINIT) -> HRESULT`，需调用 `.ok()?` 检查结果（独立录屏线程上使用 `COINIT_MULTITHREADED`）。
+  - `MFStartup(version: u32, dwflags: u32) -> Result<()>`、`MFShutdown() -> Result<()>`。
+- **D3D11 多线程与纹理**：
+  - `ID3D10Multithread::SetMultithreadProtected(&self, bmtprotect: bool) -> BOOL`（0.62 接收 Rust `bool`）。
+  - `ID3D11Device::CreateTexture2D(&self, pdesc, pinitialdata, pptexture2d: Option<*mut Option<ID3D11Texture2D>>) -> Result<()>`。
+  - `ID3D11VideoDevice::{CreateVideoProcessorEnumerator, CreateVideoProcessor}` 返回 `Result<Interface>`；`CreateVideoProcessorInputView` / `CreateVideoProcessorOutputView` 使用 `Option<*mut Option<...>>` 输出参数；`D3D11_VIDEO_PROCESSOR_STREAM.pInputSurface` 为 `ManuallyDrop<Option<ID3D11VideoProcessorInputView>>`，调用 `VideoProcessorBlt` 后必须手动释放引用避免 COM 泄漏。
+- **Media Foundation**：
+  - `MFCreateDXGIDeviceManager(resettoken: *mut u32, ppdevicemanager: *mut Option<IMFDXGIDeviceManager>) -> Result<()>`。
+  - `IMFDXGIDeviceManager::ResetDevice<P0: Param<IUnknown>>(&self, punkdevice: P0, resettoken: u32) -> Result<()>`。
+  - `MFCreateAttributes(ppmfattributes: *mut Option<IMFAttributes>, cinitialsize: u32) -> Result<()>`。
+  - `MFCreateSinkWriterFromURL<P0: Param<PCWSTR>, P1: Param<IMFByteStream>, P2: Param<IMFAttributes>>(pwszoutputurl, pbytestream, pattributes) -> Result<IMFSinkWriter>`。
+  - `IMFSinkWriter::{AddStream -> Result<u32>, SetInputMediaType -> Result<()>, BeginWriting -> Result<()>, WriteSample -> Result<()>, Finalize -> Result<()>}`。
+  - `MFCreateDXGISurfaceBuffer<P1: Param<IUnknown>>(riid: *const GUID, punksurface: P1, usubresourceindex: u32, fbottomupwhenlinear: bool) -> Result<IMFMediaBuffer>`（0.62 第 4 参数为 `bool`）。**真机实测修正**：第一参数 `riid` 必须传 `&ID3D11Texture2D::IID`，按计划骨架传 `&IDXGISurface::IID` 会返回 `E_INVALIDARG (0x80070057)`。
+  - `IMF2DBuffer::GetContiguousLength(&self) -> Result<u32>`。
+- **Win32 边框窗**：
+  - `SetWindowDisplayAffinity(hwnd: HWND, dwaffinity: WINDOW_DISPLAY_AFFINITY) -> Result<()>`（配合 `WDA_EXCLUDEFROMCAPTURE`）。
+
+### `webp-animation 0.10.0` 签名与注意点
+- `Encoder::new_with_options(dimensions: (u32, u32), options: EncoderOptions) -> Result<Self, Error>`。
+- `Encoder::add_frame(&mut self, data: &[u8], timestamp_ms: i32) -> Result<(), Error>` 要求 `timestamp_ms > previous_timestamp`（初始 `previous_timestamp = -1`，首帧可为 `0`，后续帧必须严格递增）。
+- `Encoder::finalize(self, timestamp_ms: i32) -> Result<WebPData, Error>` 要求至少已写入 1 帧且 `timestamp_ms >= previous_timestamp`；最后一帧持续时长为 `finalize_ts - last_frame_ts`。
+- 源码核对发现 `EncodingConfig::apply_to` 仅向 `libwebp` 写入 `lossless`、`quality` 与 `LossyEncodingConfig` 字段，未透传 `EncodingConfig.method` 字段（仍按规范设为 `method: 3`）。
+- `Decoder::new(buffer: &[u8])` 可在测试中逐帧解码校验帧数、尺寸与时间戳。

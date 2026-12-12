@@ -1,0 +1,616 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use platform_win32::capture::dxgi_capture::{CaptureManager, MonitorRect};
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::border_window::BorderOverlay;
+use crate::d3d_crop::D3dCropPipeline;
+use crate::mp4_sink::{Mp4HardwareSink, Mp4InputFormat};
+use crate::webp_sink::{CursorRgbaOverlay, WebpSink};
+use crate::{CropRect, RecordConfig, RecordError, RecordFormat, RecorderHandle};
+
+/// RAII 生命周期守卫：保证 COM / Media Foundation 初始化与反初始化严格成对，
+/// 调用方必须确保所有 Sink / COM 对象在内层作用域于 `ComMfGuard` 释放之前 drop。
+pub struct ComMfGuard {
+    mf_started: bool,
+}
+
+impl ComMfGuard {
+    pub fn init(need_mf: bool) -> Result<Self, RecordError> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            if need_mf {
+                if let Err(err) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+                    CoUninitialize();
+                    return Err(RecordError::Win32(err));
+                }
+            }
+        }
+        Ok(Self {
+            mf_started: need_mf,
+        })
+    }
+}
+
+impl Drop for ComMfGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if self.mf_started {
+                if let Err(err) = MFShutdown() {
+                    tracing::warn!(%err, "MFShutdown 返回错误");
+                }
+            }
+            CoUninitialize();
+        }
+    }
+}
+
+/// 累计活跃录制时长（扣除暂停期间时间，避免暂停恢复后产生长静止帧）。
+pub struct ActiveClock {
+    last_tick: Instant,
+    active_elapsed: Duration,
+}
+
+impl ActiveClock {
+    pub fn new() -> Self {
+        Self::with_start(Instant::now())
+    }
+
+    pub fn with_start(start: Instant) -> Self {
+        Self {
+            last_tick: start,
+            active_elapsed: Duration::ZERO,
+        }
+    }
+
+    pub fn advance(&mut self, is_paused: bool) -> Duration {
+        self.advance_at(Instant::now(), is_paused)
+    }
+
+    pub fn advance_at(&mut self, now: Instant, is_paused: bool) -> Duration {
+        if !is_paused {
+            self.active_elapsed += now.saturating_duration_since(self.last_tick);
+        }
+        self.last_tick = now;
+        self.active_elapsed
+    }
+
+    pub fn elapsed(&self) -> Duration {
+        self.active_elapsed
+    }
+}
+
+impl Default for ActiveClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub(crate) fn start_recording_on_monitor(
+    config: RecordConfig,
+    monitor: MonitorRect,
+) -> Result<RecorderHandle, RecordError> {
+    if config.fps == 0 || config.fps > 120 {
+        return Err(RecordError::InvalidConfig(format!(
+            "fps 必须在 1..=120 范围内，当前为 {}",
+            config.fps
+        )));
+    }
+    let rect = config.rect.validate_within(monitor.width, monitor.height)?;
+
+    let paused = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+    let paused_bg = Arc::clone(&paused);
+    let stop_bg = Arc::clone(&stop);
+
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+    let join = thread::Builder::new()
+        .name("dock-mapper-recorder".into())
+        .spawn(move || {
+            run_recording_thread(config, monitor, rect, paused_bg, stop_bg, ready_tx)
+        })
+        .map_err(RecordError::Io)?;
+
+    match ready_rx.recv() {
+        Ok(Ok(())) => Ok(RecorderHandle::new(paused, stop, join)),
+        Ok(Err(err_msg)) => {
+            // 等待后台线程彻底退出并返回真实 RecordError
+            match join.join() {
+                Ok(Err(err)) => Err(err),
+                Ok(Ok(_)) => Err(RecordError::Capture(err_msg)),
+                Err(_) => Err(RecordError::Capture(format!("录屏线程启动 panic: {err_msg}"))),
+            }
+        }
+        Err(_) => match join.join() {
+            Ok(Err(err)) => Err(err),
+            Ok(Ok(_)) => Err(RecordError::Capture("录屏线程提前退出".into())),
+            Err(_) => Err(RecordError::Capture("录屏线程启动 panic".into())),
+        },
+    }
+}
+
+fn run_recording_thread(
+    config: RecordConfig,
+    monitor: MonitorRect,
+    rect: CropRect,
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
+) -> Result<PathBuf, RecordError> {
+    let need_mf = matches!(config.format, RecordFormat::Mp4H264 { .. });
+    // _com_mf 必须在最外层作用域，确保内部 sink / D3D 对象在 MFShutdown() 前全部释放。
+    let _com_mf = match ComMfGuard::init(need_mf) {
+        Ok(guard) => guard,
+        Err(err) => {
+            // 主线程若已超时放弃接收，允许发送失败。
+            let _ = ready_tx.send(Err(err.to_string()));
+            return Err(err);
+        }
+    };
+
+    let result = run_recording_inner(config, monitor, rect, paused, stop, ready_tx);
+    // 显式保持 _com_mf 存活直到内层所有资源全部 drop。
+    drop(_com_mf);
+    result
+}
+
+enum ActiveSink {
+    Webp(WebpSink),
+    Mp4 {
+        sink: Mp4HardwareSink,
+        use_nv12: bool,
+    },
+}
+
+fn run_recording_inner(
+    config: RecordConfig,
+    monitor: MonitorRect,
+    rect: CropRect,
+    paused: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
+) -> Result<PathBuf, RecordError> {
+    let mut capture = CaptureManager::default();
+    let device = match capture.device(monitor).map_err(RecordError::Capture) {
+        Ok(dev) => dev,
+        Err(err) => {
+            // 通知启动方失败；主线程若已退出则忽略通道关闭。
+            let _ = ready_tx.send(Err(err.to_string()));
+            return Err(err);
+        }
+    };
+
+    let is_webp = matches!(config.format, RecordFormat::AnimatedWebp { .. });
+    let mut pipeline = match D3dCropPipeline::new(
+        &device,
+        rect,
+        is_webp,
+        !is_webp && config.include_cursor,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            // 通知启动方失败；主线程若已退出则忽略通道关闭。
+            let _ = ready_tx.send(Err(err.to_string()));
+            return Err(err);
+        }
+    };
+
+    let mut sink = match config.format {
+        RecordFormat::AnimatedWebp { quality } => {
+            match WebpSink::new(rect.width, rect.height, quality) {
+                Ok(s) => ActiveSink::Webp(s),
+                Err(err) => {
+                    // 通知启动方失败；主线程若已退出则忽略通道关闭。
+                    let _ = ready_tx.send(Err(err.to_string()));
+                    return Err(err);
+                }
+            }
+        }
+        RecordFormat::Mp4H264 { bitrate_bps } => {
+            match Mp4HardwareSink::new(
+                &device,
+                rect.width,
+                rect.height,
+                config.fps,
+                bitrate_bps,
+                &config.output_path,
+            ) {
+                Ok(s) => {
+                    let use_nv12 = s.input_format() == Mp4InputFormat::Nv12;
+                    if use_nv12 {
+                        if let Err(err) = pipeline.enable_nv12_converter(&device, config.fps) {
+                            // 通知启动方失败；主线程若已退出则忽略通道关闭。
+                            let _ = ready_tx.send(Err(err.to_string()));
+                            return Err(err);
+                        }
+                    }
+                    ActiveSink::Mp4 { sink: s, use_nv12 }
+                }
+                Err(err) => {
+                    // 通知启动方失败；主线程若已退出则忽略通道关闭。
+                    let _ = ready_tx.send(Err(err.to_string()));
+                    return Err(err);
+                }
+            }
+        }
+    };
+
+    let border = match BorderOverlay::create(
+        monitor.x + rect.x as i32,
+        monitor.y + rect.y as i32,
+        rect.width,
+        rect.height,
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            // 通知启动方失败；主线程若已退出则忽略通道关闭。
+            let _ = ready_tx.send(Err(err.to_string()));
+            return Err(err);
+        }
+    };
+
+    // 启动就绪，通知调用方返回 RecorderHandle。
+    let _ = ready_tx.send(Ok(()));
+
+    let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(config.fps.max(1)));
+    let frame_duration_hns = (10_000_000_i64) / i64::from(config.fps.max(1));
+    let timeout_ms = (frame_interval.as_millis() as u32).clamp(1, 33);
+
+    let mut clock = ActiveClock::new();
+    let mut next_frame_due = Instant::now();
+    let mut consecutive_capture_errors = 0u32;
+    let crop_screen_x = monitor.x + rect.x as i32;
+    let crop_screen_y = monitor.y + rect.y as i32;
+
+    loop {
+        border.pump_messages();
+
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        let is_paused = paused.load(Ordering::Acquire);
+        let active_elapsed = clock.advance(is_paused);
+
+        if is_paused {
+            thread::sleep(Duration::from_millis(15));
+            next_frame_due = Instant::now();
+            continue;
+        }
+
+        let now = Instant::now();
+        if now < next_frame_due {
+            let wait = (next_frame_due - now).min(Duration::from_millis(10));
+            thread::sleep(wait);
+            continue;
+        }
+        next_frame_due = now + frame_interval;
+
+        let active_ms = (active_elapsed.as_millis()).min(i32::MAX as u128) as i32;
+        let active_hns = (active_elapsed.as_nanos() / 100).min(i64::MAX as u128) as i64;
+
+        let capture_result = capture.with_desktop_texture(monitor, timeout_ms, |_dev, ctx, tex| {
+            match &mut sink {
+                ActiveSink::Webp(webp) => {
+                    let cursor_overlay = if config.include_cursor {
+                        capture_cursor_rgba(crop_screen_x, crop_screen_y, rect.width, rect.height)
+                    } else {
+                        None
+                    };
+                    pipeline
+                        .crop_and_read_bgra(ctx, tex, |slice, row_pitch| {
+                            let _pushed = webp.push_bgra_pitched(
+                                slice,
+                                row_pitch,
+                                active_ms,
+                                cursor_overlay.as_ref(),
+                            )?;
+                            Ok(())
+                        })
+                        .map_err(|e| e.to_string())
+                }
+                ActiveSink::Mp4 {
+                    sink: mp4,
+                    use_nv12,
+                } => {
+                    let draw_cursor = if config.include_cursor {
+                        Some(move |hdc: HDC| {
+                            draw_cursor_on_hdc(hdc, crop_screen_x, crop_screen_y, rect.width, rect.height);
+                        })
+                    } else {
+                        None
+                    };
+                    let tex_out = pipeline
+                        .crop_for_mp4(ctx, tex, *use_nv12, draw_cursor)
+                        .map_err(|e| e.to_string())?;
+                    mp4.push_d3d_texture(tex_out, active_hns, Some(frame_duration_hns))
+                        .map_err(|e| e.to_string())
+                }
+            }
+        });
+
+        match capture_result {
+            Ok(()) => {
+                consecutive_capture_errors = 0;
+            }
+            Err(err_msg) if is_dxgi_timeout(&err_msg) => {
+                consecutive_capture_errors = 0;
+                // 画面无变化：WebP 自动跳过重复帧；MP4 复用上一帧 GPU 环形纹理保持连续时长。
+                if let ActiveSink::Mp4 {
+                    sink: mp4,
+                    use_nv12,
+                } = &mut sink
+                {
+                    if let Some(last_tex) = pipeline.last_mp4_texture(*use_nv12) {
+                        mp4.push_d3d_texture(last_tex, active_hns, Some(frame_duration_hns))?;
+                    }
+                }
+            }
+            Err(err_msg) => {
+                consecutive_capture_errors += 1;
+                tracing::warn!(
+                    attempt = consecutive_capture_errors,
+                    error = %err_msg,
+                    "DXGI 录屏抓帧失败"
+                );
+                if consecutive_capture_errors >= 10 {
+                    return Err(RecordError::Capture(err_msg));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    // 停止前推进一次活跃时钟，确保尾部时长精确反映暂停扣除后的活跃时间。
+    let final_elapsed = clock.advance(paused.load(Ordering::Acquire));
+    let final_ms = (final_elapsed.as_millis()).min(i32::MAX as u128) as i32;
+
+    match sink {
+        ActiveSink::Webp(webp) => {
+            webp.finalize_to_file(final_ms, &config.output_path)?;
+        }
+        ActiveSink::Mp4 { sink: mp4, .. } => {
+            if mp4.written_samples() == 0 {
+                return Err(RecordError::Capture("未采集到任何可编码 MP4 帧".into()));
+            }
+            mp4.finalize()?;
+        }
+    }
+
+    drop(border);
+    drop(pipeline);
+    drop(capture);
+
+    Ok(config.output_path)
+}
+
+fn is_dxgi_timeout(err_msg: &str) -> bool {
+    let upper = err_msg.to_ascii_uppercase();
+    upper.contains("887A0027") || upper.contains("WAIT_TIMEOUT")
+}
+
+/// 在 MP4 GPU 纹理的 GDI DC 上直接绘制当前系统光标（无 CPU 桌面回读）。
+fn draw_cursor_on_hdc(hdc: HDC, crop_x: i32, crop_y: i32, crop_w: u32, crop_h: u32) {
+    unsafe {
+        let mut cursor = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut cursor).is_err() || cursor.flags != CURSOR_SHOWING {
+            return;
+        }
+        let Ok(icon) = CopyIcon(HICON(cursor.hCursor.0)) else {
+            return;
+        };
+        let mut icon_info = ICONINFO::default();
+        if GetIconInfo(icon, &mut icon_info).is_ok() {
+            let draw_x = cursor.ptScreenPos.x - crop_x - icon_info.xHotspot as i32;
+            let draw_y = cursor.ptScreenPos.y - crop_y - icon_info.yHotspot as i32;
+            if draw_x > -64
+                && draw_y > -64
+                && draw_x < crop_w as i32 + 64
+                && draw_y < crop_h as i32 + 64
+            {
+                if let Err(err) = DrawIconEx(hdc, draw_x, draw_y, icon, 0, 0, 0, None, DI_NORMAL) {
+                    tracing::debug!(%err, "DrawIconEx 绘制光标失败");
+                }
+            }
+            if !icon_info.hbmColor.0.is_null() {
+                let _deleted = DeleteObject(HGDIOBJ(icon_info.hbmColor.0));
+            }
+            if !icon_info.hbmMask.0.is_null() {
+                let _deleted = DeleteObject(HGDIOBJ(icon_info.hbmMask.0));
+            }
+        }
+        if let Err(err) = DestroyIcon(icon) {
+            tracing::debug!(%err, "DestroyIcon 失败");
+        }
+    }
+}
+
+/// 采集当前系统光标的 RGBA 位图供 WebP 路径直接叠加（无 PNG 编解码往返）。
+fn capture_cursor_rgba(
+    crop_x: i32,
+    crop_y: i32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Option<CursorRgbaOverlay> {
+    unsafe {
+        let mut cursor = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        GetCursorInfo(&mut cursor).ok()?;
+        if cursor.flags != CURSOR_SHOWING {
+            return None;
+        }
+
+        let icon = CopyIcon(HICON(cursor.hCursor.0)).ok()?;
+        let result = (|| -> Option<CursorRgbaOverlay> {
+            let mut info = ICONINFO::default();
+            GetIconInfo(icon, &mut info).ok()?;
+
+            let rel_x = cursor.ptScreenPos.x - crop_x - info.xHotspot as i32;
+            let rel_y = cursor.ptScreenPos.y - crop_y - info.yHotspot as i32;
+
+            let handle = if !info.hbmColor.0.is_null() {
+                info.hbmColor
+            } else {
+                info.hbmMask
+            };
+            let mut bmp = BITMAP::default();
+            let got = GetObjectW(
+                HGDIOBJ(handle.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bmp as *mut BITMAP).cast()),
+            );
+            let width = bmp.bmWidth.max(1) as u32;
+            let height = (if info.hbmColor.0.is_null() {
+                bmp.bmHeight / 2
+            } else {
+                bmp.bmHeight
+            })
+            .max(1) as u32;
+
+            if !info.hbmColor.0.is_null() {
+                let _deleted = DeleteObject(HGDIOBJ(info.hbmColor.0));
+            }
+            if !info.hbmMask.0.is_null() {
+                let _deleted = DeleteObject(HGDIOBJ(info.hbmMask.0));
+            }
+
+            if got == 0 || width > 256 || height > 256 {
+                return None;
+            }
+            // 光标完全在选区外时直接跳过绘制
+            if rel_x + width as i32 <= 0
+                || rel_y + height as i32 <= 0
+                || rel_x >= crop_w as i32
+                || rel_y >= crop_h as i32
+            {
+                return None;
+            }
+
+            let black = render_icon_bgra(icon, width, height, 0)?;
+            let white = render_icon_bgra(icon, width, height, 255)?;
+            let mut rgba = vec![0u8; black.len()];
+            for ((out, b), w) in rgba
+                .chunks_exact_mut(4)
+                .zip(black.chunks_exact(4))
+                .zip(white.chunks_exact(4))
+            {
+                let alpha = 255_u16.saturating_sub((w[0] as u16).saturating_sub(b[0] as u16));
+                if alpha > 0 {
+                    out[0] = ((b[2] as u16 * 255) / alpha).min(255) as u8;
+                    out[1] = ((b[1] as u16 * 255) / alpha).min(255) as u8;
+                    out[2] = ((b[0] as u16 * 255) / alpha).min(255) as u8;
+                }
+                out[3] = alpha as u8;
+            }
+
+            Some(CursorRgbaOverlay {
+                x: rel_x,
+                y: rel_y,
+                width,
+                height,
+                rgba,
+            })
+        })();
+
+        if let Err(err) = DestroyIcon(icon) {
+            tracing::debug!(%err, "DestroyIcon 失败");
+        }
+        result
+    }
+}
+
+unsafe fn render_icon_bgra(icon: HICON, width: u32, height: u32, bg: u8) -> Option<Vec<u8>> {
+    unsafe {
+        let screen = GetDC(None);
+        let mem_dc = CreateCompatibleDC(Some(screen));
+        if mem_dc.0.is_null() {
+            let _released = ReleaseDC(None, screen);
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = std::ptr::null_mut();
+        let Ok(bitmap) =
+            CreateDIBSection(Some(mem_dc), &info, DIB_RGB_COLORS, &mut pixels, None, 0)
+        else {
+            let _deleted = DeleteDC(mem_dc);
+            let _released = ReleaseDC(None, screen);
+            return None;
+        };
+        let old = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+        let byte_len = (width as usize) * (height as usize) * 4;
+        std::ptr::write_bytes(pixels, bg, byte_len);
+        let drawn = DrawIconEx(
+            mem_dc,
+            0,
+            0,
+            icon,
+            width as i32,
+            height as i32,
+            0,
+            None,
+            DI_NORMAL,
+        );
+        let bytes = std::slice::from_raw_parts(pixels.cast::<u8>(), byte_len).to_vec();
+        let _prev = SelectObject(mem_dc, old);
+        let _del_bmp = DeleteObject(HGDIOBJ(bitmap.0));
+        let _del_dc = DeleteDC(mem_dc);
+        let _rel_dc = ReleaseDC(None, screen);
+        drawn.ok().map(|()| bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_clock_deducts_paused_intervals() {
+        let t0 = Instant::now();
+        let mut clock = ActiveClock::with_start(t0);
+
+        // 1.5s 活跃录制
+        let d1 = clock.advance_at(t0 + Duration::from_millis(1500), false);
+        assert_eq!(d1, Duration::from_millis(1500));
+
+        // 2.0s 暂停（必须扣除）
+        let d2 = clock.advance_at(t0 + Duration::from_millis(3500), true);
+        assert_eq!(d2, Duration::from_millis(1500));
+
+        // 恢复后再录制 1.5s -> 总计 3.0s（而非 5.0s）
+        let d3 = clock.advance_at(t0 + Duration::from_millis(5000), false);
+        assert_eq!(d3, Duration::from_millis(3000));
+    }
+
+    #[test]
+    fn dxgi_timeout_detector_matches_hresult() {
+        assert!(is_dxgi_timeout(
+            "DXGI capture failed: The timeout value has elapsed (0x887A0027)"
+        ));
+        assert!(is_dxgi_timeout("DXGI_ERROR_WAIT_TIMEOUT"));
+        assert!(!is_dxgi_timeout("DXGI_ERROR_ACCESS_LOST (0x887A0026)"));
+    }
+}
