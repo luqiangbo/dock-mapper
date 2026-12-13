@@ -1,3 +1,5 @@
+use crate::icons::{ActionIcon, icon};
+use crate::layout::Breakpoint;
 use crate::pages::clipboard::ClipboardPage;
 use crate::pages::dashboard::DashboardPage;
 use crate::pages::history::HistoryPage;
@@ -7,8 +9,16 @@ use crate::pages::translation::TranslationSettingsPage;
 use crate::services::AppServices;
 use crate::studio_shell::StudioShell;
 use core_session::CoreSession;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::sidebar::{
+    Sidebar, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem,
+    SidebarToggleButton,
+};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
+use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, IntoElement, ParentElement, Render, Styled, Window, div, px,
 };
@@ -42,6 +52,7 @@ impl MainNav {
 pub struct MainShell {
     services: AppServices,
     active_nav: MainNav,
+    sidebar_collapsed_override: Option<bool>,
     studio: Entity<StudioShell>,
     dashboard: Option<Entity<DashboardPage>>,
     history: Option<Entity<HistoryPage>>,
@@ -57,6 +68,7 @@ impl MainShell {
         Self {
             services,
             active_nav: MainNav::Studio,
+            sidebar_collapsed_override: None,
             studio,
             dashboard: None,
             history: None,
@@ -189,74 +201,155 @@ impl Render for MainShell {
 
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-
-        let mut nav_col = v_flex().gap_1();
+        let collapsed = self
+            .sidebar_collapsed_override
+            .unwrap_or_else(|| Breakpoint::from_window(window).is_compact());
+        let current = self.services.settings.load_settings();
+        let mut menu = SidebarMenu::new();
         for (idx, &(nav, label)) in MainNav::ALL.iter().enumerate() {
-            nav_col = nav_col.child(
-                Button::new(("main-nav", idx))
+            let action = match nav {
+                MainNav::Studio => ActionIcon::Studio,
+                MainNav::Dashboard => ActionIcon::Dashboard,
+                MainNav::History => ActionIcon::History,
+                MainNav::Clipboard => ActionIcon::Clipboard,
+                MainNav::KeyMapping => ActionIcon::KeyMapping,
+                MainNav::Translation => ActionIcon::Translation,
+                MainNav::Settings => ActionIcon::Settings,
+            };
+            menu = menu.child(
+                SidebarMenuItem::new(label)
+                    .id(("main-nav", idx))
+                    .icon(icon(action))
+                    .active(self.active_nav == nav)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.select_nav(nav, window, cx)),
+                    ),
+            );
+        }
+        let mut actions = v_flex().w_full().gap_1();
+        for (idx, (label, action, binding)) in [
+            (
+                "极速截图",
+                ActionIcon::Capture,
+                current.screenshot_shortcut.as_str(),
+            ),
+            (
+                "快速 OCR",
+                ActionIcon::Ocr,
+                current.quick_ocr_shortcut.as_str(),
+            ),
+            (
+                "区域录屏",
+                ActionIcon::Record,
+                current.record_region_shortcut.as_str(),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let hint = if binding.trim().is_empty() {
+                label.to_string()
+            } else {
+                format!("{label} · {binding}")
+            };
+            actions = actions.child(
+                Button::new(("main-quick", idx))
                     .with_size(Size::Small)
                     .ghost()
                     .w_full()
-                    .toggled(self.active_nav == nav)
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_nav(nav, window, cx);
+                    .icon(icon(action))
+                    .accessibility_label(label)
+                    .tooltip(hint)
+                    .when(!collapsed, |b| b.label(label))
+                    .on_click(cx.listener(move |this, _, _, _| match idx {
+                        0 => this.services.router.trigger_screenshot(),
+                        1 => this.services.router.trigger_quick_ocr(),
+                        _ => this.services.router.trigger_record_region(),
                     })),
             );
         }
-
-        let sidebar = v_flex()
-            .w(px(156.0))
-            .flex_shrink_0()
+        let theme_icon = match current.theme_mode.as_str() {
+            "light" => ActionIcon::Sun,
+            "dark" => ActionIcon::Moon,
+            _ => ActionIcon::System,
+        };
+        let theme_label = match current.theme_mode.as_str() {
+            "light" => "浅色",
+            "dark" => "深色",
+            _ => "跟随系统",
+        };
+        let sidebar = Sidebar::new("main-sidebar")
+            .w(px(208.0))
             .h_full()
-            .border_r_1()
-            .border_color(border)
-            .p_2()
-            .gap_2()
-            .child(
-                v_flex()
-                    .px_2()
-                    .py_1()
-                    .child(div().text_sm().font_semibold().child("DockMapper"))
-                    .child(div().text_xs().text_color(muted).child("Pure-Rust")),
+            .flex_shrink_0()
+            .collapsible(true)
+            .collapsed(collapsed)
+            .header(
+                SidebarHeader::new().child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_2()
+                        .when(!collapsed, |el| {
+                            el.child(div().flex_1().text_sm().font_semibold().child("DockMapper"))
+                        })
+                        .child(
+                            SidebarToggleButton::new()
+                                .collapsed(collapsed)
+                                .accessibility_label("切换导航栏折叠状态")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sidebar_collapsed_override = Some(!collapsed);
+                                    cx.notify();
+                                })),
+                        ),
+                ),
             )
-            .child(div().h(px(1.0)).w_full().bg(border))
-            .child(nav_col)
-            .child(div().flex_1())
-            .child(div().h(px(1.0)).w_full().bg(border))
-            .child(
-                v_flex()
-                    .gap_1()
+            .child(SidebarGroup::new("功能导航").child(menu))
+            .footer(
+                SidebarFooter::new()
+                    .child(Separator::horizontal())
+                    .child(actions)
+                    .child(Separator::horizontal())
                     .child(
-                        Button::new("quick-capture-btn")
+                        Button::new("main-theme")
+                            .ghost()
                             .with_size(Size::Small)
-                            .primary()
                             .w_full()
-                            .label("极速截图")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.services.router.trigger_screenshot();
-                            })),
-                    )
-                    .child(
-                        Button::new("quick-ocr-btn")
-                            .with_size(Size::Small)
-                            .secondary()
-                            .w_full()
-                            .label("快速 OCR")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.services.router.trigger_quick_ocr();
-                            })),
-                    )
-                    .child(
-                        Button::new("quick-record-btn")
-                            .with_size(Size::Small)
-                            .secondary()
-                            .w_full()
-                            .label("区域录屏")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.services.router.trigger_record_region();
+                            .icon(icon(theme_icon))
+                            .accessibility_label("切换外观主题")
+                            .tooltip(format!(
+                                "当前{theme_label} · 点击循环切换浅色 / 深色 / 跟随系统"
+                            ))
+                            .when(!collapsed, |b| b.label(theme_label))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let current = this.services.settings.load_settings();
+                                let next = match current.theme_mode.as_str() {
+                                    "light" => "dark",
+                                    "dark" => "system",
+                                    _ => "light",
+                                };
+                                match this
+                                    .services
+                                    .settings
+                                    .save_appearance(Some(next.into()), None)
+                                {
+                                    Ok(saved) => {
+                                        this.services.router.apply_theme_and_font(
+                                            saved.theme_mode.clone(),
+                                            saved.ui_font.clone(),
+                                        );
+                                        if let Some(page) = &this.settings {
+                                            page.update(cx, |p, cx| {
+                                                p.sync_saved_appearance(saved, window, cx)
+                                            });
+                                        }
+                                    }
+                                    Err(err) => window.push_notification(
+                                        Notification::error(format!("保存主题失败：{err}")),
+                                        cx,
+                                    ),
+                                }
+                                cx.notify();
                             })),
                     ),
             );

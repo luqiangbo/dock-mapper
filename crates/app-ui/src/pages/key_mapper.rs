@@ -1,3 +1,6 @@
+use crate::components::page_header::page_header;
+use crate::icons::{ActionIcon, icon};
+use crate::layout::Breakpoint;
 use crate::services::{AppServices, ScancodeMapStatusInfo};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
@@ -8,9 +11,16 @@ use gpui_kit::component::table::{Table, TableBody, TableCell, TableHead, TableHe
 use gpui_kit::component::{
     ActiveTheme as _, IndexPath, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
+use gpui_kit::component::{
+    Disableable as _,
+    empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
+    group_box::{GroupBox, GroupBoxVariants as _},
+    kbd::Kbd,
+    tag::Tag,
+};
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
+    SharedString, Styled, Window, div, prelude::FluentBuilder as _,
 };
 use platform_win32::input::key_types::{KeyCode, KeyMapping, supported_keys};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -74,6 +84,8 @@ pub struct KeyMapperPage {
     scancode_status: Option<ScancodeMapStatusInfo>,
     scancode_error: Option<String>,
     elevated_busy: bool,
+    saving: bool,
+    rule_error: Option<String>,
 }
 
 impl KeyMapperPage {
@@ -113,36 +125,78 @@ impl KeyMapperPage {
             scancode_status,
             scancode_error,
             elevated_busy: false,
+            saving: false,
+            rule_error: None,
         }
     }
 
-    fn persist_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let success = match self
-            .services
-            .key_mapper
-            .save_and_apply(self.rules.clone(), self.global_enabled)
-        {
-            Ok(()) => {
-                window.push_notification(Notification::success("按键映射规则已保存并生效"), cx);
-                true
-            }
-            Err(err) => {
-                (self.rules, self.global_enabled) = self.services.key_mapper.load_rules();
-                window
-                    .push_notification(Notification::error(format!("应用按键映射失败：{err}")), cx);
-                false
-            }
-        };
+    fn persist_and_apply(
+        &mut self,
+        clear_editor: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.saving || self.elevated_busy {
+            return;
+        }
+        self.saving = true;
+        let bridge = self.services.key_mapper.clone();
+        let rules = self.rules.clone();
+        let enabled = self.global_enabled;
         cx.notify();
-        success
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, rollback) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = bridge.save_and_apply(rules, enabled);
+                    let rollback = result.is_err().then(|| bridge.load_rules());
+                    (result, rollback)
+                })
+                .await;
+            if let Err(err) = this.update_in(cx, |view, window, cx| {
+                view.saving = false;
+                match result {
+                    Ok(()) => {
+                        if clear_editor {
+                            view.editing_rule_id = None;
+                        }
+                        window.push_notification(
+                            Notification::success("按键映射规则已保存并生效"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        if let Some((rules, enabled)) = rollback {
+                            view.rules = rules;
+                            view.global_enabled = enabled;
+                        }
+                        window.push_notification(
+                            Notification::error(format!("应用按键映射失败：{err}")),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            }) {
+                tracing::debug!("映射保存回写时视图已释放：{err}");
+            }
+        })
+        .detach();
     }
 
     fn toggle_global(&mut self, checked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.elevated_busy {
+            return;
+        }
         self.global_enabled = checked;
-        self.persist_and_apply(window, cx);
+        self.persist_and_apply(false, window, cx);
     }
 
     fn add_or_update_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.elevated_busy {
+            return;
+        }
+        self.rule_error = None;
         let Some(src) = self.source_select.read(cx).selected_value().copied() else {
             window.push_notification(Notification::warning("请先选择源按键"), cx);
             return;
@@ -165,6 +219,8 @@ impl KeyMapperPage {
             .iter()
             .any(|r| r.source_key == src && self.editing_rule_id.as_deref() != Some(r.id.as_str()));
         if duplicate {
+            self.rule_error = Some("源按键冲突：请编辑或删除已有规则".into());
+            cx.notify();
             window.push_notification(
                 Notification::warning("该源按键已存在映射规则，请先编辑或删除原规则"),
                 cx,
@@ -189,15 +245,17 @@ impl KeyMapperPage {
                 enabled: true,
             });
         }
-        if self.persist_and_apply(window, cx) {
-            self.editing_rule_id = None;
-        }
+        self.persist_and_apply(true, window, cx);
     }
 
     fn start_edit_rule(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.elevated_busy {
+            return;
+        }
         let Some(rule) = self.rules.get(idx).cloned() else {
             return;
         };
+        self.rule_error = None;
         self.editing_rule_id = Some(rule.id);
         self.source_select.update(cx, |s, cx| {
             s.set_selected_value(&rule.source_key, window, cx);
@@ -215,20 +273,23 @@ impl KeyMapperPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.saving || self.elevated_busy {
+            return;
+        }
         if let Some(rule) = self.rules.get_mut(idx) {
             rule.enabled = checked;
-            self.persist_and_apply(window, cx);
+            self.persist_and_apply(false, window, cx);
         }
     }
 
     fn delete_rule(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.elevated_busy {
+            return;
+        }
         if idx < self.rules.len() {
             let removed = self.rules.remove(idx);
-            if self.persist_and_apply(window, cx)
-                && self.editing_rule_id.as_deref() == Some(removed.id.as_str())
-            {
-                self.editing_rule_id = None;
-            }
+            let clear_editor = self.editing_rule_id.as_deref() == Some(removed.id.as_str());
+            self.persist_and_apply(clear_editor, window, cx);
         }
     }
 
@@ -247,7 +308,7 @@ impl KeyMapperPage {
     }
 
     fn confirm_apply_scancode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.elevated_busy {
+        if self.elevated_busy || self.saving {
             return;
         }
         let enabled_rules: Vec<KeyMapping> =
@@ -325,7 +386,7 @@ impl KeyMapperPage {
     }
 
     fn confirm_restore_scancode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.elevated_busy {
+        if self.elevated_busy || self.saving {
             return;
         }
         let entity = cx.entity().clone();
@@ -383,47 +444,43 @@ impl KeyMapperPage {
 }
 
 impl Render for KeyMapperPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = Breakpoint::from_window(window).is_compact();
         let muted = cx.theme().muted_foreground;
-        let card_bg = cx.theme().secondary;
 
-        let header = h_flex()
-            .items_center()
-            .justify_between()
-            .gap_3()
-            .child(
-                v_flex()
-                    .gap_0p5()
-                    .child(div().text_lg().font_semibold().child("按键映射与 Scancode Map"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("运行时低级键盘钩子即时生效；需要开机/锁屏级永久映射时可使用底部注册表 Scancode Map。"),
-                    ),
-            )
-            .child(
+        let state = if self.saving {
+            Tag::info().child("正在保存")
+        } else if self.global_enabled {
+            Tag::success().child("运行中")
+        } else {
+            Tag::secondary().child("已暂停")
+        };
+        let header = page_header(
+            "按键映射与 Scancode Map",
+            Some("运行时映射即时生效；系统注册表映射在重新登录或重启后生效。".into()),
+            Some(state.into_any_element()),
+            None,
+            Some(
                 Switch::new("key-map-global-switch")
-                    .with_size(Size::Medium)
+                    .with_size(Size::Small)
                     .checked(self.global_enabled)
-                    .label(if self.global_enabled {
-                        "运行时映射已开启"
-                    } else {
-                        "运行时映射已暂停"
-                    })
+                    .disabled(self.elevated_busy || self.saving)
+                    .label("启用运行时映射")
                     .on_change(cx.listener(|this, checked, window, cx| {
-                        this.toggle_global(*checked, window, cx);
-                    })),
-            );
+                        this.toggle_global(*checked, window, cx)
+                    }))
+                    .into_any_element(),
+            ),
+            cx,
+        );
 
-        let editor_bar = v_flex()
-            .p_4()
-            .gap_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(border)
-            .bg(card_bg)
+        let editor_bar = GroupBox::new()
+            .id("km-editor_bar")
+            .fill()
+            .min_w_0()
+            .when_some(self.rule_error.clone(), |e, error| {
+                e.child(Tag::warning().child(error))
+            })
             .child(
                 div()
                     .text_sm()
@@ -436,16 +493,18 @@ impl Render for KeyMapperPage {
             )
             .child(
                 h_flex()
-                    .items_center()
+                    .min_w_0()
                     .gap_3()
-                    .flex_wrap()
+                    .when(compact, |e| e.flex_col().items_stretch())
                     .child(
                         v_flex()
-                            .w(px(240.0))
+                            .flex_1()
+                            .min_w_0()
                             .gap_1()
                             .child(div().text_xs().text_color(muted).child("源按键（按下）"))
                             .child(
                                 Select::new(&self.source_select)
+                                    .disabled(self.elevated_busy || self.saving)
                                     .with_size(Size::Small)
                                     .placeholder("选择源按键"),
                             ),
@@ -453,11 +512,13 @@ impl Render for KeyMapperPage {
                     .child(div().pt_4().text_sm().text_color(muted).child("→"))
                     .child(
                         v_flex()
-                            .w(px(240.0))
+                            .flex_1()
+                            .min_w_0()
                             .gap_1()
                             .child(div().text_xs().text_color(muted).child("目标按键（输出）"))
                             .child(
                                 Select::new(&self.target_select)
+                                    .disabled(self.elevated_busy || self.saving)
                                     .with_size(Size::Small)
                                     .placeholder("选择目标按键"),
                             ),
@@ -468,6 +529,10 @@ impl Render for KeyMapperPage {
                             .gap_2()
                             .child(
                                 Button::new("km-add-btn")
+                                    .loading(self.saving)
+                                    .icon(icon(ActionIcon::Save))
+                                    .tooltip("保存并应用当前规则")
+                                    .disabled(self.elevated_busy || self.saving)
                                     .with_size(Size::Small)
                                     .primary()
                                     .label(if self.editing_rule_id.is_some() {
@@ -482,6 +547,9 @@ impl Render for KeyMapperPage {
                             .when(self.editing_rule_id.is_some(), |el| {
                                 el.child(
                                     Button::new("km-cancel-edit")
+                                        .icon(icon(ActionIcon::Close))
+                                        .tooltip("取消编辑")
+                                        .disabled(self.elevated_busy || self.saving)
                                         .with_size(Size::Small)
                                         .ghost()
                                         .label("取消编辑")
@@ -494,13 +562,10 @@ impl Render for KeyMapperPage {
                     ),
             );
 
-        let rules_table = v_flex()
-            .p_4()
-            .gap_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(border)
-            .bg(card_bg)
+        let rules_table = GroupBox::new()
+            .id("km-rules_table")
+            .fill()
+            .min_w_0()
             .child(
                 h_flex()
                     .justify_between()
@@ -514,11 +579,15 @@ impl Render for KeyMapperPage {
                     ),
             )
             .child(if self.rules.is_empty() {
-                div()
-                    .py_6()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("尚未配置任何按键映射规则，可在上方选择源按键与目标按键后点击「添加规则」。")
+                Empty::new()
+                    .header(
+                        EmptyHeader::new()
+                            .title(EmptyTitle::new().child("暂无映射规则"))
+                            .description(
+                                EmptyDescription::new()
+                                    .child("在上方选择源按键与目标按键，然后添加规则。"),
+                            ),
+                    )
                     .into_any_element()
             } else {
                 let mut tbody = TableBody::new();
@@ -528,11 +597,16 @@ impl Render for KeyMapperPage {
                     let enabled = rule.enabled;
                     tbody = tbody.child(
                         TableRow::new()
-                            .child(TableCell::new().child(src_text))
-                            .child(TableCell::new().child(dst_text))
+                            .child(TableCell::new().child(Kbd::label(src_text.clone())))
+                            .child(TableCell::new().child(Kbd::label(dst_text.clone())))
                             .child(
                                 TableCell::new().child(
                                     Switch::new(("km-row-sw", idx))
+                                        .accessibility_label(format!(
+                                            "启用 {} 到 {} 的映射",
+                                            src_text, dst_text
+                                        ))
+                                        .disabled(self.elevated_busy || self.saving)
                                         .with_size(Size::Small)
                                         .checked(enabled)
                                         .on_change(cx.listener(move |this, val, window, cx| {
@@ -546,22 +620,32 @@ impl Render for KeyMapperPage {
                                         .gap_1()
                                         .child(
                                             Button::new(("km-row-edit", idx))
+                                                .icon(icon(ActionIcon::Edit))
+                                                .tooltip("编辑此规则")
+                                                .disabled(self.elevated_busy || self.saving)
                                                 .with_size(Size::XSmall)
                                                 .ghost()
                                                 .label("编辑")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.start_edit_rule(idx, window, cx);
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.start_edit_rule(idx, window, cx);
+                                                    },
+                                                )),
                                         )
                                         .child(
                                             Button::new(("km-row-del", idx))
+                                                .icon(icon(ActionIcon::Clear))
+                                                .tooltip("删除并应用规则")
+                                                .disabled(self.elevated_busy || self.saving)
                                                 .with_size(Size::XSmall)
                                                 .ghost()
                                                 .danger()
                                                 .label("删除")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.delete_rule(idx, window, cx);
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.delete_rule(idx, window, cx);
+                                                    },
+                                                )),
                                         ),
                                 ),
                             ),
@@ -615,13 +699,10 @@ impl Render for KeyMapperPage {
             "未知状态".into()
         };
 
-        let scancode_card = v_flex()
-            .p_4()
-            .gap_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(border)
-            .bg(card_bg)
+        let scancode_card = GroupBox::new()
+            .id("km-scancode_card")
+            .fill()
+            .min_w_0()
             .child(
                 div()
                     .text_sm()
@@ -629,12 +710,27 @@ impl Render for KeyMapperPage {
                     .child("系统注册表 Scancode Map（驱动级映射）"),
             )
             .child(div().text_xs().text_color(muted).child(status_summary))
+            .when_some(self.scancode_status.as_ref(), |e, st| {
+                e.child(if st.pending_restart {
+                    Tag::warning().child("待重启生效")
+                } else if st.active_in_registry {
+                    Tag::success().child("系统映射已配置")
+                } else {
+                    Tag::secondary().child("未配置系统映射")
+                })
+            })
+            .when_some(self.scancode_error.clone(), |e, err| {
+                e.child(Tag::danger().child(err))
+            })
             .child(
                 h_flex()
                     .gap_2()
                     .flex_wrap()
                     .child(
                         Button::new("sc-refresh")
+                            .icon(icon(ActionIcon::Refresh))
+                            .tooltip("重新读取注册表状态")
+                            .disabled(self.elevated_busy || self.saving)
                             .with_size(Size::Small)
                             .secondary()
                             .label("刷新注册表状态")
@@ -644,9 +740,13 @@ impl Render for KeyMapperPage {
                     )
                     .child(
                         Button::new("sc-apply")
+                            .loading(self.elevated_busy)
+                            .icon(icon(ActionIcon::Save))
+                            .tooltip("确认后请求管理员授权并写入注册表")
+                            .disabled(self.elevated_busy || self.saving)
                             .with_size(Size::Small)
                             .primary()
-                            .label(if self.elevated_busy {
+                            .label(if self.elevated_busy || self.saving {
                                 "等待管理员授权..."
                             } else {
                                 "管理员提权应用到注册表"
@@ -657,6 +757,10 @@ impl Render for KeyMapperPage {
                     )
                     .child(
                         Button::new("sc-restore")
+                            .loading(self.elevated_busy)
+                            .icon(icon(ActionIcon::Reset))
+                            .tooltip("确认后请求管理员授权并还原注册表")
+                            .disabled(self.elevated_busy || self.saving)
                             .with_size(Size::Small)
                             .danger()
                             .label("管理员提权清除/还原")
@@ -666,15 +770,22 @@ impl Render for KeyMapperPage {
                     ),
             );
 
-        v_flex()
+        let body = v_flex()
             .id("key-mapper-scroll")
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
             .overflow_y_scrollbar()
             .p_5()
             .gap_4()
-            .child(header)
             .child(editor_bar)
             .child(rules_table)
-            .child(scancode_card)
+            .child(scancode_card);
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .child(header)
+            .child(body)
     }
 }

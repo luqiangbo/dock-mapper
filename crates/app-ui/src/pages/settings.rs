@@ -1,3 +1,6 @@
+use crate::components::page_header::page_header;
+use crate::icons::{ActionIcon, icon};
+use crate::layout::Breakpoint;
 use crate::services::{AppServices, GeneralSettingsSnapshot, RecordOutputFormat};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -6,13 +9,22 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, Size, StyledExt as _, VirtualListScrollHandle, WindowExt as _,
-    h_flex, v_flex, v_virtual_list,
+    ActiveTheme as _, Sizable as _, Size, VirtualListScrollHandle, WindowExt as _, h_flex, v_flex,
+    v_virtual_list,
+};
+use gpui_kit::component::{
+    Disableable as _,
+    empty::{Empty, EmptyHeader, EmptyTitle},
+    group_box::{GroupBox, GroupBoxVariants as _},
+    separator::Separator,
+    tab::{Tab, TabBar},
+    tag::Tag,
 };
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
     PathPromptOptions, Render, Styled, Subscription, Task, Window, div, px, size,
 };
+use gpui_kit::gpui::{ClipboardItem, StatefulInteractiveElement as _, prelude::FluentBuilder as _};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
@@ -66,6 +78,10 @@ pub fn filter_log_lines(lines: &[LogLine], level: LogLevelFilter, query: &str) -
         .collect()
 }
 
+fn selected_log_after_filter(selected: Option<&LogLine>, lines: &[LogLine]) -> Option<LogLine> {
+    selected.and_then(|selected| lines.iter().find(|line| line.id == selected.id).cloned())
+}
+
 const PRESET_FONTS: &[&str] = &["Microsoft YaHei UI", "Segoe UI", "Consolas", "Sarasa UI SC"];
 
 /// 常规设置与运行日志页：全局快捷键、开机自启、最小化到托盘、截图保存目录、
@@ -74,6 +90,8 @@ pub struct SettingsAndLogsPage {
     services: AppServices,
     active_tab: SettingsTab,
     draft: GeneralSettingsSnapshot,
+    saved_snapshot: GeneralSettingsSnapshot,
+    selected_log: Option<LogLine>,
 
     // General inputs
     shot_hotkey: Entity<InputState>,
@@ -181,6 +199,21 @@ impl SettingsAndLogsPage {
             }
         }));
 
+        for input in [
+            &shot_hotkey,
+            &ocr_hotkey,
+            &paste_hotkey,
+            &rec_hotkey,
+            &save_dir_input,
+            &prefix_input,
+            &font_input,
+        ] {
+            subs.push(cx.subscribe(input, |_, _, ev, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }));
+        }
         let live = services.live.clone();
         let init_log_rev = live.log_rev();
         let log_watch = cx.spawn_in(window, async move |this, cx| {
@@ -189,7 +222,10 @@ impl SettingsAndLogsPage {
                     .timer(Duration::from_millis(800))
                     .await;
                 let rev = live.log_rev();
-                let alive = this.update(cx, |view, cx| {
+                let alive = this.update_in(cx, |view, window, cx| {
+                    if !window.is_visible() {
+                        return;
+                    }
                     if view.active
                         && view.active_tab == SettingsTab::Logs
                         && rev != view.last_log_rev
@@ -207,6 +243,8 @@ impl SettingsAndLogsPage {
         let mut page = Self {
             services,
             active_tab: SettingsTab::General,
+            saved_snapshot: draft.clone(),
+            selected_log: None,
             draft,
             shot_hotkey,
             ocr_hotkey,
@@ -244,18 +282,39 @@ impl SettingsAndLogsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let change_font = font.is_some();
         match self.services.settings.save_appearance(theme, font) {
             Ok(saved) => {
-                self.draft.theme_mode = saved.theme_mode.clone();
-                self.draft.ui_font = saved.ui_font.clone();
-                self.font_input
-                    .update(cx, |i, cx| i.set_value(saved.ui_font.clone(), window, cx));
+                self.sync_saved_appearance(saved.clone(), window, cx);
+                if change_font {
+                    self.font_input
+                        .update(cx, |i, cx| i.set_value(saved.ui_font.clone(), window, cx));
+                }
                 self.services
                     .router
                     .apply_theme_and_font(saved.theme_mode, saved.ui_font);
             }
             Err(err) => window
                 .push_notification(Notification::error(format!("保存外观偏好失败：{err}")), cx),
+        }
+        cx.notify();
+    }
+
+    // A sidebar theme change must never commit or discard custom-font/form drafts.
+    pub fn sync_saved_appearance(
+        &mut self,
+        saved: GeneralSettingsSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let font_was_clean = self.font_input.read(cx).value().trim() == self.saved_snapshot.ui_font;
+        self.draft.theme_mode = saved.theme_mode.clone();
+        self.draft.ui_font = saved.ui_font.clone();
+        self.saved_snapshot.theme_mode = saved.theme_mode;
+        self.saved_snapshot.ui_font = saved.ui_font.clone();
+        if font_was_clean {
+            self.font_input
+                .update(cx, |i, cx| i.set_value(saved.ui_font, window, cx));
         }
         cx.notify();
     }
@@ -312,6 +371,7 @@ impl SettingsAndLogsPage {
             .update(cx, |s, cx| s.set_value(snap.record_fps as f32, window, cx));
         self.quality_slider
             .update(cx, |s, cx| s.set_value(snap.record_quality, window, cx));
+        self.saved_snapshot = snap.clone();
         self.draft = snap;
         cx.notify();
     }
@@ -408,6 +468,7 @@ impl SettingsAndLogsPage {
                 self.apply_log_filter(cx);
             }
             Err(err) => {
+                self.selected_log = None;
                 self.log_error = Some(format!("读取日志失败：{err}；可点击刷新重试"));
                 cx.notify();
             }
@@ -417,6 +478,8 @@ impl SettingsAndLogsPage {
     fn apply_log_filter(&mut self, cx: &mut Context<Self>) {
         let q = self.log_search.read(cx).value().to_string();
         self.filtered_logs = filter_log_lines(&self.log_lines, self.log_level_filter, &q);
+        self.selected_log =
+            selected_log_after_filter(self.selected_log.as_ref(), &self.filtered_logs);
         cx.notify();
     }
 
@@ -472,474 +535,486 @@ impl SettingsAndLogsPage {
         .detach();
     }
 
-    fn render_general_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
+    fn render_general_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let compact = Breakpoint::from_window(window).is_compact();
         let muted = cx.theme().muted_foreground;
-        let card_bg = cx.theme().secondary;
-
-        let hotkeys_card = v_flex()
-            .p_4()
-            .gap_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(border)
-            .bg(card_bg)
-            .child(div().text_sm().font_semibold().child("全局快捷键"))
+        let dirty = self.collect_draft(cx) != self.saved_snapshot;
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(div().text_xs().text_color(muted).child(label))
+                .child(Input::new(input).with_size(Size::Small))
+        };
+        let hotkeys = GroupBox::new()
+            .id("settings-hotkeys")
+            .fill()
+            .title("全局快捷键")
+            .child(
+                h_flex()
+                    .gap_3()
+                    .when(compact, |e| e.flex_col().items_stretch())
+                    .child(field("极速截图", &self.shot_hotkey))
+                    .child(field("快速 OCR", &self.ocr_hotkey)),
+            )
+            .child(
+                h_flex()
+                    .gap_3()
+                    .when(compact, |e| e.flex_col().items_stretch())
+                    .child(field("快捷粘贴（Quick Paste）", &self.paste_hotkey))
+                    .child(field("区域录屏", &self.rec_hotkey)),
+            );
+        let mut behavior = v_flex().gap_3();
+        for (idx, (title, description, checked)) in [
+            (
+                "开机自动启动",
+                "登录 Windows 后启动 DockMapper",
+                self.draft.autostart,
+            ),
+            (
+                "关闭到托盘",
+                "关闭主窗口时保留后台服务",
+                self.draft.minimize_to_tray,
+            ),
+            (
+                "剪贴板历史",
+                "监听并保存剪贴板内容供快速粘贴",
+                self.draft.clipboard_enabled,
+            ),
+            (
+                "记录剪贴板图片",
+                "在历史监听开启时保存图片记录",
+                self.draft.clipboard_record_images,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if idx > 0 {
+                behavior = behavior.child(Separator::horizontal());
+            }
+            behavior = behavior.child(
+                h_flex()
+                    .gap_3()
+                    .items_center()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_1()
+                            .child(div().text_sm().child(title))
+                            .child(div().text_xs().text_color(muted).child(description)),
+                    )
+                    .child(
+                        Switch::new(("settings-behavior", idx))
+                            .accessibility_label(title)
+                            .tooltip(description)
+                            .with_size(Size::Small)
+                            .checked(checked)
+                            .on_change(cx.listener(move |this, value, _, cx| {
+                                match idx {
+                                    0 => this.draft.autostart = *value,
+                                    1 => this.draft.minimize_to_tray = *value,
+                                    2 => this.draft.clipboard_enabled = *value,
+                                    _ => this.draft.clipboard_record_images = *value,
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        let behavior = GroupBox::new()
+            .id("settings-behavior-group")
+            .fill()
+            .title("常驻与剪贴板行为")
+            .child(behavior);
+        let webp = self.draft.record_format == RecordOutputFormat::AnimatedWebp;
+        let storage = GroupBox::new()
+            .id("settings-storage")
+            .fill()
+            .title("存储目录与录屏参数")
+            .child(
+                h_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .items_end()
+                    .child(field("截图 / 录屏保存目录", &self.save_dir_input))
+                    .child(
+                        Button::new("set-pick-dir")
+                            .with_size(Size::Small)
+                            .icon(icon(ActionIcon::Folder))
+                            .tooltip("选择保存目录")
+                            .accessibility_label("选择保存目录")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pick_save_directory(window, cx)
+                            })),
+                    ),
+            )
+            .child(field("文件名前缀", &self.prefix_input))
             .child(
                 h_flex()
                     .gap_3()
                     .flex_wrap()
-                    .child(
-                        v_flex()
-                            .w(px(210.0))
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("极速截图"))
-                            .child(Input::new(&self.shot_hotkey).with_size(Size::Small)),
-                    )
-                    .child(
-                        v_flex()
-                            .w(px(210.0))
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("快速 OCR"))
-                            .child(Input::new(&self.ocr_hotkey).with_size(Size::Small)),
-                    )
-                    .child(
-                        v_flex()
-                            .w(px(210.0))
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("快捷粘贴（Quick Paste）"),
-                            )
-                            .child(Input::new(&self.paste_hotkey).with_size(Size::Small)),
-                    )
-                    .child(
-                        v_flex()
-                            .w(px(210.0))
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("区域录屏"))
-                            .child(Input::new(&self.rec_hotkey).with_size(Size::Small)),
-                    ),
-            );
-
-        let behavior_card = v_flex()
-            .p_4()
-            .gap_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(border)
-            .bg(card_bg)
-            .child(div().text_sm().font_semibold().child("常驻与剪贴板行为"))
-            .child(
-                h_flex()
-                    .gap_6()
-                    .flex_wrap()
-                    .child(
-                        Switch::new("set-autostart")
-                            .with_size(Size::Small)
-                            .checked(self.draft.autostart)
-                            .label("开机自动启动")
-                            .on_change(cx.listener(|this, v, _, cx| {
-                                this.draft.autostart = *v;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Switch::new("set-tray")
-                            .with_size(Size::Small)
-                            .checked(self.draft.minimize_to_tray)
-                            .label("关闭主窗口最小化到托盘")
-                            .on_change(cx.listener(|this, v, _, cx| {
-                                this.draft.minimize_to_tray = *v;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Switch::new("set-clip-en")
-                            .with_size(Size::Small)
-                            .checked(self.draft.clipboard_enabled)
-                            .label("启用剪贴板历史监听")
-                            .on_change(cx.listener(|this, v, _, cx| {
-                                this.draft.clipboard_enabled = *v;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Switch::new("set-clip-img")
-                            .with_size(Size::Small)
-                            .checked(self.draft.clipboard_record_images)
-                            .label("剪贴板记录图片")
-                            .on_change(cx.listener(|this, v, _, cx| {
-                                this.draft.clipboard_record_images = *v;
-                                cx.notify();
-                            })),
-                    ),
-            );
-
-        let storage_rec_card = v_flex()
-            .p_4()
-            .gap_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(border)
-            .bg(card_bg)
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .child("存储目录与区域录屏默认参数"),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_end()
-                    .flex_wrap()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(300.0))
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("截图/录屏默认保存目录"),
-                            )
-                            .child(Input::new(&self.save_dir_input).with_size(Size::Small)),
-                    )
-                    .child(
-                        Button::new("set-pick-dir")
-                            .with_size(Size::Small)
-                            .secondary()
-                            .label("选择目录...")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pick_save_directory(window, cx);
-                            })),
-                    )
-                    .child(
-                        v_flex()
-                            .w(px(180.0))
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("文件名前缀"))
-                            .child(Input::new(&self.prefix_input).with_size(Size::Small)),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_4()
                     .items_center()
-                    .flex_wrap()
                     .child(
-                        h_flex()
-                            .gap_1()
-                            .items_center()
-                            .child(div().text_xs().text_color(muted).child("录屏格式："))
-                            .child(
-                                Button::new("set-rec-mp4")
-                                    .with_size(Size::XSmall)
-                                    .ghost()
-                                    .toggled(
-                                        self.draft.record_format == RecordOutputFormat::Mp4H264,
-                                    )
-                                    .label("MP4 H.264")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.draft.record_format = RecordOutputFormat::Mp4H264;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("set-rec-webp")
-                                    .with_size(Size::XSmall)
-                                    .ghost()
-                                    .toggled(
-                                        self.draft.record_format
-                                            == RecordOutputFormat::AnimatedWebp,
-                                    )
-                                    .label("WebP 动图")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.draft.record_format = RecordOutputFormat::AnimatedWebp;
-                                        cx.notify();
-                                    })),
-                            ),
+                        TabBar::new("set-rec-format")
+                            .segmented()
+                            .with_size(Size::Small)
+                            .children(["MP4 H.264", "WebP 动图"])
+                            .selected_index(usize::from(webp))
+                            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                                this.draft.record_format = if *index == 0 {
+                                    RecordOutputFormat::Mp4H264
+                                } else {
+                                    RecordOutputFormat::AnimatedWebp
+                                };
+                                cx.notify();
+                            })),
                     )
                     .child(
                         Switch::new("set-rec-cursor")
                             .with_size(Size::Small)
                             .checked(self.draft.record_include_cursor)
                             .label("录制鼠标指针")
-                            .on_change(cx.listener(|this, v, _, cx| {
-                                this.draft.record_include_cursor = *v;
+                            .on_change(cx.listener(|this, value, _, cx| {
+                                this.draft.record_include_cursor = *value;
                                 cx.notify();
                             })),
                     ),
             )
             .child(
                 h_flex()
-                    .gap_6()
-                    .flex_wrap()
+                    .gap_4()
+                    .when(compact, |e| e.flex_col().items_stretch())
                     .child(
                         v_flex()
-                            .w(px(260.0))
-                            .gap_1()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .child(format!("录屏帧率：{} FPS", self.draft.record_fps))
+                            .child(
+                                Slider::new(&self.fps_slider).accessibility_label("默认录屏帧率"),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_2()
+                            .when(!webp, |e| e.opacity(0.5))
+                            .child(format!(
+                                "WebP 动图编码质量：{:.0}",
+                                self.draft.record_quality
+                            ))
+                            .child(
+                                Slider::new(&self.quality_slider)
+                                    .accessibility_label("WebP 动图编码质量")
+                                    .disabled(!webp),
+                            )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(muted)
-                                    .child(format!("默认录屏帧率：{} FPS", self.draft.record_fps)),
-                            )
-                            .child(Slider::new(&self.fps_slider)),
-                    )
-                    .child(
-                        v_flex()
-                            .w(px(260.0))
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child(format!(
-                                "WebP 动图编码质量：{:.0}",
-                                self.draft.record_quality
-                            )))
-                            .child(Slider::new(&self.quality_slider)),
+                                    .child("仅 WebP 动图模式生效"),
+                            ),
                     ),
             );
-
-        let appearance_card = v_flex()
-            .p_4()
-            .gap_3()
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(border)
-            .bg(card_bg)
-            .child(div().text_sm().font_semibold().child("外观主题与 UI 字体"))
+        let theme_index = match self.draft.theme_mode.as_str() {
+            "light" => 0,
+            "dark" => 1,
+            _ => 2,
+        };
+        let appearance = GroupBox::new()
+            .id("settings-appearance")
+            .fill()
+            .title("外观与字体")
             .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .flex_wrap()
-                    .child(div().text_xs().text_color(muted).child("外观主题："))
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("主题与预设字体：点击即保存生效"),
+            )
+            .child(
+                TabBar::new("settings-theme")
+                    .segmented()
+                    .with_size(Size::Small)
+                    .selected_index(theme_index)
                     .children(
-                        [("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")]
-                            .iter()
-                            .enumerate()
-                            .map(|(i, &(val, label))| {
-                                Button::new(("set-theme", i))
-                                    .with_size(Size::XSmall)
-                                    .ghost()
-                                    .toggled(self.draft.theme_mode == val)
-                                    .label(label)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.persist_appearance(
-                                            Some(val.to_string()),
-                                            None,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                            }),
-                    ),
+                        [
+                            (ActionIcon::Sun, "浅色"),
+                            (ActionIcon::Moon, "深色"),
+                            (ActionIcon::System, "跟随系统"),
+                        ]
+                        .into_iter()
+                        .map(|(i, label)| Tab::new().icon(icon(i)).label(label)),
+                    )
+                    .on_click(cx.listener(|this, index: &usize, window, cx| {
+                        this.persist_appearance(
+                            Some(["light", "dark", "system"][*index].into()),
+                            None,
+                            window,
+                            cx,
+                        );
+                    })),
             )
             .child(
                 h_flex()
                     .gap_2()
-                    .items_center()
                     .flex_wrap()
-                    .child(div().text_xs().text_color(muted).child("UI 字体："))
-                    .child(
-                        div()
-                            .w(px(220.0))
-                            .child(Input::new(&self.font_input).with_size(Size::Small)),
-                    )
                     .children(PRESET_FONTS.iter().enumerate().map(|(i, &font)| {
                         Button::new(("set-font-preset", i))
                             .with_size(Size::XSmall)
                             .ghost()
+                            .toggled(self.saved_snapshot.ui_font == font)
                             .label(font)
+                            .tooltip("点击即保存此预设字体")
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.persist_appearance(None, Some(font.to_string()), window, cx);
+                                this.persist_appearance(None, Some(font.into()), window, cx)
                             }))
                     })),
+            )
+            .child(field(
+                "自定义字体（随底部「保存设置」保存）",
+                &self.font_input,
+            ))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("请填写已安装的字体名称；无法确认字体存在时，系统可能使用回退字体。"),
             );
-
         let footer = h_flex()
+            .flex_shrink_0()
+            .px_4()
+            .py_3()
             .gap_2()
+            .flex_wrap()
+            .items_center()
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .when(dirty, |e| e.child(Tag::warning().child("有未保存更改")))
+            .child(
+                Button::new("set-discard")
+                    .with_size(Size::Small)
+                    .ghost()
+                    .disabled(!dirty)
+                    .icon(icon(ActionIcon::Reset))
+                    .label("放弃更改")
+                    .tooltip("恢复已保存的表单值")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let saved = this.services.settings.load_settings();
+                        this.sync_inputs_from_draft(saved, window, cx);
+                    })),
+            )
             .child(
                 Button::new("set-save-all")
                     .with_size(Size::Small)
                     .primary()
+                    .disabled(!dirty)
+                    .icon(icon(ActionIcon::Save))
                     .label("保存设置")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.save_settings(window, cx);
-                    })),
+                    .tooltip("保存当前表单设置")
+                    .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
             )
             .child(
                 Button::new("set-reset-all")
                     .with_size(Size::Small)
+                    .ghost()
                     .danger()
-                    .label("重置为默认设置")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.confirm_reset_defaults(window, cx);
-                    })),
+                    .icon(icon(ActionIcon::Reset))
+                    .label("恢复默认")
+                    .tooltip("确认后恢复默认设置")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.confirm_reset_defaults(window, cx)),
+                    ),
             );
-
         v_flex()
-            .id("settings-general-scroll")
             .flex_1()
-            .overflow_y_scrollbar()
-            .p_5()
-            .gap_4()
-            .child(hotkeys_card)
-            .child(behavior_card)
-            .child(storage_rec_card)
-            .child(appearance_card)
+            .min_h_0()
+            .min_w_0()
+            .child(
+                div()
+                    .id("settings-general-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p_4()
+                    .child(
+                        v_flex()
+                            .w_full()
+                            .max_w(px(960.0))
+                            .mx_auto()
+                            .gap_4()
+                            .child(hotkeys)
+                            .child(behavior)
+                            .child(storage)
+                            .child(appearance),
+                    ),
+            )
             .child(footer)
     }
 
-    fn render_logs_tab(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-
+    fn render_logs_tab(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let compact = Breakpoint::from_window(window).is_compact();
         let toolbar = h_flex()
             .px_4()
             .py_2()
             .gap_2()
             .items_center()
             .flex_wrap()
-            .border_b_1()
-            .border_color(border)
+            .flex_shrink_0()
             .child(
                 div()
-                    .w(px(240.0))
+                    .flex_1()
+                    .min_w(px(150.0))
                     .child(Input::new(&self.log_search).with_size(Size::Small)),
             )
-            .children(
-                LogLevelFilter::ALL
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &(lvl, label))| {
-                        Button::new(("log-lvl", i))
-                            .with_size(Size::XSmall)
-                            .ghost()
-                            .toggled(self.log_level_filter == lvl)
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.log_level_filter = lvl;
-                                this.apply_log_filter(cx);
-                            }))
-                    }),
-            )
-            .child(div().flex_1())
             .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(format!("{} 条", self.filtered_logs.len())),
+                TabBar::new("log-level")
+                    .segmented()
+                    .with_size(Size::Small)
+                    .selected_index(
+                        LogLevelFilter::ALL
+                            .iter()
+                            .position(|(v, _)| *v == self.log_level_filter)
+                            .unwrap_or(0),
+                    )
+                    .children(LogLevelFilter::ALL.iter().map(|(_, label)| *label))
+                    .on_click(cx.listener(|this, index: &usize, _, cx| {
+                        this.log_level_filter = LogLevelFilter::ALL[*index].0;
+                        this.apply_log_filter(cx);
+                    })),
             )
+            .child(Tag::secondary().child(format!("{} 条", self.filtered_logs.len())))
             .child(
                 Button::new("log-refresh")
                     .with_size(Size::Small)
-                    .secondary()
+                    .ghost()
+                    .icon(icon(ActionIcon::Refresh))
                     .label("刷新")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reload_logs(cx);
-                    })),
+                    .tooltip("重新读取运行日志")
+                    .on_click(cx.listener(|this, _, _, cx| this.reload_logs(cx))),
             )
             .child(
                 Button::new("log-export")
                     .with_size(Size::Small)
-                    .outline()
-                    .label("导出日志")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.export_logs(window, cx);
-                    })),
+                    .ghost()
+                    .icon(icon(ActionIcon::Export))
+                    .label("导出")
+                    .tooltip("导出完整运行日志")
+                    .on_click(cx.listener(|this, _, window, cx| this.export_logs(window, cx))),
             )
             .child(
                 Button::new("log-clear")
                     .with_size(Size::Small)
+                    .ghost()
                     .danger()
+                    .icon(icon(ActionIcon::Clear))
                     .label("清空")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.confirm_clear_logs(window, cx);
-                    })),
+                    .tooltip("确认后清空运行日志")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.confirm_clear_logs(window, cx)),
+                    ),
             );
-
-        let list_body = if let Some(err) = &self.log_error {
+        let list = if let Some(err) = &self.log_error {
             div()
-                .p_3()
+                .p_4()
                 .text_color(cx.theme().danger)
-                .child(err.clone())
+                .child(format!("{err} · 请点击刷新重试"))
                 .into_any_element()
         } else if self.filtered_logs.is_empty() {
-            v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(muted)
-                        .child("暂无匹配的运行日志记录"),
-                )
+            Empty::new()
+                .header(EmptyHeader::new().title(EmptyTitle::new().child(
+                    if self.log_lines.is_empty() {
+                        "暂无运行日志"
+                    } else {
+                        "当前筛选条件无匹配"
+                    },
+                )))
+                .when(!self.log_lines.is_empty(), |e| {
+                    e.child(Button::new("log-reset-filter").label("重置筛选").on_click(
+                        cx.listener(|this, _, window, cx| {
+                            this.log_level_filter = LogLevelFilter::All;
+                            this.log_search
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                            this.apply_log_filter(cx);
+                        }),
+                    ))
+                })
                 .into_any_element()
         } else {
-            let item_sizes = Rc::new(vec![size(px(100.0), px(34.0)); self.filtered_logs.len()]);
+            let sizes = Rc::new(vec![size(px(100.0), px(34.0)); self.filtered_logs.len()]);
             div()
                 .flex_1()
-                .h_full()
+                .min_h_0()
                 .overflow_hidden()
-                .p_3()
+                .px_3()
                 .child(
                     v_virtual_list(
                         cx.entity(),
                         "runtime-logs-vlist",
-                        item_sizes,
-                        |view, range, _window, cx| {
-                            let muted = cx.theme().muted_foreground;
-                            let info_c = cx.theme().info;
-                            let warn_c = cx.theme().warning;
-                            let err_c = cx.theme().danger;
-                            let border = cx.theme().border;
+                        sizes,
+                        move |view, range, _, cx| {
                             range
                                 .map(|idx| {
                                     let row = &view.filtered_logs[idx];
-                                    let color = match row.level {
-                                        LogLevel::Info => info_c,
-                                        LogLevel::Warn => warn_c,
-                                        LogLevel::Error => err_c,
+                                    let tag = match row.level {
+                                        LogLevel::Info => Tag::info(),
+                                        LogLevel::Warn => Tag::warning(),
+                                        LogLevel::Error => Tag::danger(),
                                     };
                                     h_flex()
+                                        .id(("log-row", idx))
                                         .h(px(30.0))
                                         .w_full()
-                                        .px_2()
+                                        .min_w_0()
                                         .gap_2()
                                         .items_center()
-                                        .border_b_1()
-                                        .border_color(border.opacity(0.4))
+                                        .px_2()
                                         .text_xs()
-                                        .child(
-                                            div()
-                                                .w(px(50.0))
-                                                .flex_shrink_0()
-                                                .font_semibold()
-                                                .text_color(color)
-                                                .child(row.level.label()),
+                                        .when(
+                                            view.selected_log
+                                                .as_ref()
+                                                .is_some_and(|l| l.id == row.id),
+                                            |e| e.bg(cx.theme().accent),
                                         )
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.selected_log =
+                                                this.filtered_logs.get(idx).cloned();
+                                            cx.notify();
+                                        }))
+                                        .child(tag.with_size(Size::XSmall).child(row.level.label()))
+                                        .when(!compact, |e| {
+                                            e.child(
+                                                div()
+                                                    .w(px(150.0))
+                                                    .flex_shrink_0()
+                                                    .font_family("Consolas")
+                                                    .truncate()
+                                                    .child(row.timestamp.clone()),
+                                            )
+                                        })
                                         .child(
                                             div()
-                                                .w(px(155.0))
+                                                .w(px(if compact { 70.0 } else { 100.0 }))
                                                 .flex_shrink_0()
-                                                .text_color(muted)
-                                                .truncate()
-                                                .child(row.timestamp.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(110.0))
-                                                .flex_shrink_0()
-                                                .text_color(muted)
+                                                .font_family("Consolas")
                                                 .truncate()
                                                 .child(row.source.clone()),
                                         )
-                                        .child(div().flex_1().truncate().child(row.message.clone()))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(row.message.clone()),
+                                        )
                                 })
                                 .collect()
                         },
@@ -948,59 +1023,105 @@ impl SettingsAndLogsPage {
                 )
                 .into_any_element()
         };
-
         v_flex()
             .flex_1()
+            .min_h_0()
+            .min_w_0()
             .overflow_hidden()
             .child(toolbar)
-            .child(list_body)
+            .child(Separator::horizontal())
+            .child(list)
+            .when_some(self.selected_log.clone(), |e, row| {
+                e.child(
+                    v_flex()
+                        .flex_shrink_0()
+                        .max_h(px(160.0))
+                        .id("log-detail-scroll")
+                        .overflow_y_scrollbar()
+                        .p_3()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .flex_wrap()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .font_family("Consolas")
+                                        .text_xs()
+                                        .child(format!(
+                                            "{} · {} · {}",
+                                            row.timestamp,
+                                            row.level.label(),
+                                            row.source
+                                        )),
+                                )
+                                .child(
+                                    Button::new("log-copy")
+                                        .with_size(Size::XSmall)
+                                        .icon(icon(ActionIcon::Copy))
+                                        .label("复制")
+                                        .tooltip("复制完整日志消息")
+                                        .on_click(cx.listener(move |_, _, window, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                row.message.clone(),
+                                            ));
+                                            window.push_notification(
+                                                Notification::success("已复制日志消息"),
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                        .children(self.selected_log.as_ref().map(|selected| {
+                            div()
+                                .text_sm()
+                                .whitespace_normal()
+                                .child(selected.message.clone())
+                        })),
+                )
+            })
     }
 }
 
 impl Render for SettingsAndLogsPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
-
-        let sub_nav = h_flex()
-            .px_4()
-            .py_2()
-            .gap_2()
-            .items_center()
-            .border_b_1()
-            .border_color(border)
-            .child(div().text_sm().font_semibold().mr_2().child("设置与日志"))
-            .child(
-                Button::new("set-tab-general")
-                    .with_size(Size::Small)
-                    .ghost()
-                    .toggled(self.active_tab == SettingsTab::General)
-                    .label("常规设置")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_tab = SettingsTab::General;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("set-tab-logs")
-                    .with_size(Size::Small)
-                    .ghost()
-                    .toggled(self.active_tab == SettingsTab::Logs)
-                    .label("运行日志")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_tab = SettingsTab::Logs;
-                        this.reload_logs(cx);
-                    })),
-            );
-
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tabs = TabBar::new("settings-tabs")
+            .with_size(Size::Small)
+            .selected_index(usize::from(self.active_tab == SettingsTab::Logs))
+            .children(["常规设置", "运行日志"])
+            .on_click(cx.listener(|this, index: &usize, _, cx| {
+                this.active_tab = if *index == 0 {
+                    SettingsTab::General
+                } else {
+                    SettingsTab::Logs
+                };
+                if this.active_tab == SettingsTab::Logs {
+                    this.reload_logs(cx);
+                }
+                cx.notify();
+            }));
+        let header = page_header(
+            "设置与日志",
+            None,
+            None,
+            Some(tabs.into_any_element()),
+            None,
+            cx,
+        );
         let body = match self.active_tab {
-            SettingsTab::General => self.render_general_tab(cx).into_any_element(),
-            SettingsTab::Logs => self.render_logs_tab(cx).into_any_element(),
+            SettingsTab::General => self.render_general_tab(window, cx).into_any_element(),
+            SettingsTab::Logs => self.render_logs_tab(window, cx).into_any_element(),
         };
-
         v_flex()
             .size_full()
+            .min_w_0()
             .overflow_hidden()
-            .child(sub_nav)
+            .child(header)
             .child(body)
     }
 }
@@ -1017,6 +1138,23 @@ mod tests {
             source: source.into(),
             message: msg.into(),
         }
+    }
+
+    #[test]
+    fn log_selection_survives_new_rows_but_not_filter_removal() {
+        let mut selected = mk_log(LogLevel::Warn, "hotkey", "完整消息");
+        selected.id = "selected".into();
+        let mut new = mk_log(LogLevel::Info, "app", "新日志");
+        new.id = "new".into();
+        let lines = vec![new.clone(), selected.clone()];
+        assert_eq!(
+            selected_log_after_filter(Some(&selected), &lines)
+                .unwrap()
+                .id,
+            "selected"
+        );
+        assert!(selected_log_after_filter(Some(&selected), &[new]).is_none());
+        assert!(selected_log_after_filter(None, &lines).is_none());
     }
 
     #[test]

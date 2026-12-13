@@ -7,6 +7,10 @@ pub enum Breakpoint {
     Expanded,
 }
 impl Breakpoint {
+    pub fn is_compact(self) -> bool {
+        self == Self::Compact
+    }
+
     pub fn from_width(width: f32) -> Self {
         if width < 840.0 {
             Self::Compact

@@ -1,5 +1,5 @@
 //! Only icons verified against gpui-kit-assets 0.13.0/default-icons.txt.
-use gpui_kit::component::IconName;
+use gpui_kit::assets::IconName;
 #[derive(Debug, Clone, Copy)]
 pub enum ActionIcon {
     Studio,
@@ -15,6 +15,24 @@ pub enum ActionIcon {
     Pause,
     Resume,
     Close,
+    Sun,
+    Moon,
+    System,
+    Refresh,
+    Export,
+    Clear,
+    Folder,
+    Save,
+    Reset,
+    Eye,
+    EyeOff,
+    Add,
+    Edit,
+    Cpu,
+    Memory,
+    Network,
+    Record,
+    Ocr,
 }
 pub fn icon(action: ActionIcon) -> IconName {
     match action {
@@ -29,13 +47,30 @@ pub fn icon(action: ActionIcon) -> IconName {
         ActionIcon::Pause => IconName::Pause,
         ActionIcon::Resume => IconName::Play,
         ActionIcon::Close => IconName::Close,
+        ActionIcon::Sun => IconName::Sun,
+        ActionIcon::Moon => IconName::Moon,
+        ActionIcon::System => IconName::WindowMaximize,
+        ActionIcon::Refresh => IconName::RefreshCw,
+        ActionIcon::Export => IconName::ExternalLink,
+        ActionIcon::Clear => IconName::Delete,
+        ActionIcon::Folder => IconName::Folder,
+        ActionIcon::Save => IconName::Check,
+        ActionIcon::Reset => IconName::Undo,
+        ActionIcon::Eye => IconName::Eye,
+        ActionIcon::EyeOff => IconName::EyeOff,
+        ActionIcon::Add => IconName::Plus,
+        ActionIcon::Edit => IconName::Inspector,
+        ActionIcon::Cpu => IconName::Cpu,
+        ActionIcon::Memory => IconName::MemoryStick,
+        ActionIcon::Network => IconName::Network,
+        ActionIcon::Record => IconName::Play,
+        ActionIcon::Ocr => IconName::Search,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui_kit::component::IconNamed as _;
     #[test]
     fn business_icons_are_embedded_in_default_assets() {
         use ActionIcon::*;
@@ -53,6 +88,24 @@ mod tests {
             Pause,
             Resume,
             Close,
+            Sun,
+            Moon,
+            System,
+            Refresh,
+            Export,
+            Clear,
+            Folder,
+            Save,
+            Reset,
+            Eye,
+            EyeOff,
+            Add,
+            Edit,
+            Cpu,
+            Memory,
+            Network,
+            Record,
+            Ocr,
         ] {
             let path = icon(action).path();
             assert!(
