@@ -5,7 +5,7 @@ use crate::pages::clipboard::ClipboardPage;
 use crate::pages::dashboard::DashboardPage;
 use crate::pages::history::HistoryPage;
 use crate::pages::key_mapper::KeyMapperPage;
-use crate::pages::settings::SettingsAndLogsPage;
+use crate::pages::settings::{SettingsAndLogsPage, SettingsPageEvent};
 use crate::pages::translation::TranslationSettingsPage;
 use crate::services::AppServices;
 use crate::studio_shell::StudioShell;
@@ -25,7 +25,7 @@ use gpui_kit::component::{
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-    ParentElement, Render, Styled, Window, div, img, px,
+    ParentElement, Render, Styled, Window, div, px,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -98,6 +98,7 @@ pub struct MainShell {
     key_mapper: Option<Entity<KeyMapperPage>>,
     translation: Option<Entity<TranslationSettingsPage>>,
     settings: Option<Entity<SettingsAndLogsPage>>,
+    _settings_sub: Option<gpui_kit::gpui::Subscription>,
 }
 
 impl MainShell {
@@ -117,6 +118,7 @@ impl MainShell {
             key_mapper: None,
             translation: None,
             settings: None,
+            _settings_sub: None,
         }
     }
 
@@ -209,11 +211,37 @@ impl MainShell {
             }
             MainNav::Settings => {
                 if self.settings.is_none() {
-                    self.settings =
-                        Some(cx.new(|cx| SettingsAndLogsPage::new(services, window, cx)));
+                    let page = cx.new(|cx| SettingsAndLogsPage::new(services, window, cx));
+                    let sub = cx.subscribe_in(
+                        &page,
+                        window,
+                        |this, _, ev: &SettingsPageEvent, window, cx| {
+                            if matches!(ev, SettingsPageEvent::GlobalReset) {
+                                this.reload_open_pages_after_reset(window, cx);
+                            }
+                        },
+                    );
+                    self.settings = Some(page);
+                    self._settings_sub = Some(sub);
                 }
             }
         }
+    }
+
+    fn reload_open_pages_after_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = &self.capture_settings {
+            page.update(cx, |p, cx| p.reload_from_store(window, cx));
+        }
+        if let Some(page) = &self.clipboard {
+            page.update(cx, |p, cx| p.reload_settings_from_store(window, cx));
+        }
+        if let Some(page) = &self.translation {
+            page.update(cx, |p, cx| p.reload_from_store(window, cx));
+        }
+        if let Some(page) = &self.key_mapper {
+            page.update(cx, |p, cx| p.reload_from_store(window, cx));
+        }
+        cx.notify();
     }
 
     pub fn open_new_studio_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -307,13 +335,6 @@ impl Render for MainShell {
                     .items_center()
                     .gap_2()
                     .min_w_0()
-                    .child(
-                        img("app-icon.png")
-                            .w(px(16.0))
-                            .h(px(16.0))
-                            .rounded(px(3.0))
-                            .flex_shrink_0(),
-                    )
                     .child(
                         div()
                             .text_sm()
@@ -556,7 +577,7 @@ impl Render for MainShell {
                 .bg(cx.theme().background)
                 .child(
                     TabBar::new("capture-collapsed-subtabs")
-                        .segmented()
+                        .underline()
                         .with_size(Size::Small)
                         .selected_index(self.active_nav.capture_group_index().unwrap_or(0))
                         .children(

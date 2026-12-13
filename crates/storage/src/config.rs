@@ -22,7 +22,7 @@ impl Default for RecorderConfig {
             format: "mp4".into(),
             quality: 80.0,
             include_cursor: true,
-            shortcut: "Ctrl+Alt+R".into(),
+            shortcut: String::new(),
         }
     }
 }
@@ -87,10 +87,10 @@ impl<T: Default> Default for AppConfig<T> {
             key_mappings: Vec::new(),
             key_mapping_enabled: false,
             ui_font: "Microsoft YaHei UI".into(),
-            theme: "light".into(),
+            theme: "system".into(),
             theme_name: "Default".into(),
-            light_theme_name: "Default Light".into(),
-            dark_theme_name: "Default Dark".into(),
+            light_theme_name: "GitHub Light".into(),
+            dark_theme_name: "GitHub Dark".into(),
             autostart: false,
             color_palette: Default::default(),
             minimize_to_tray: true,
@@ -179,11 +179,31 @@ mod tests {
         assert!(!loaded.minimize_to_tray);
         assert_eq!(loaded.theme, "dark");
         assert_eq!(loaded.theme_name, "Default");
-        assert_eq!(loaded.light_theme_name, "Default Light");
-        assert_eq!(loaded.dark_theme_name, "Default Dark");
+        assert_eq!(loaded.light_theme_name, "GitHub Light");
+        assert_eq!(loaded.dark_theme_name, "GitHub Dark");
 
         if let Err(err) = std::fs::remove_dir_all(dir) {
             tracing::warn!(?err, "cleanup temp bom config dir failed");
         }
+    }
+
+    #[test]
+    fn default_config_resets_all_modules_to_batch11_defaults() {
+        let cfg = AppConfig::<serde_json::Value>::default();
+        assert_eq!(cfg.screenshot_config.shortcut, "Control+1");
+        assert_eq!(cfg.screenshot_config.pin_shortcut, "Control+2");
+        assert!(cfg.screenshot_config.quick_ocr_shortcut.is_empty());
+        assert!(cfg.recorder.shortcut.is_empty());
+        assert_eq!(cfg.clipboard.shortcut, "Control+Shift+V");
+        assert!(cfg.clipboard.enabled);
+        assert!(cfg.clipboard.record_images);
+        assert_eq!(cfg.theme, "system");
+        assert_eq!(cfg.light_theme_name, "GitHub Light");
+        assert_eq!(cfg.dark_theme_name, "GitHub Dark");
+        assert_eq!(cfg.ui_font, "Microsoft YaHei UI");
+        assert!(cfg.minimize_to_tray);
+        assert!(!cfg.autostart);
+        assert!(cfg.key_mappings.is_empty());
+        assert!(!cfg.key_mapping_enabled);
     }
 }

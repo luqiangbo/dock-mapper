@@ -63,8 +63,14 @@ impl Mp4HardwareSink {
                 Err(hw_err) => {
                     tracing::warn!(
                         %hw_err,
+                        width,
+                        height,
+                        fps,
                         "Media Foundation 硬件 H.264 编码器不可用，回退至系统内置 Media Foundation H.264 编码器"
                     );
+                    if output_path.exists() {
+                        let _ = std::fs::remove_file(output_path);
+                    }
                     build_sink_writer(
                         &url,
                         &dxgi_mgr,
@@ -73,7 +79,12 @@ impl Mp4HardwareSink {
                         fps.max(1),
                         bitrate_bps.max(250_000),
                         false,
-                    )?
+                    )
+                    .map_err(|sw_err| {
+                        RecordError::Capture(format!(
+                            "硬件与软件 H.264 编码器均初始化失败（硬件：{hw_err}；软件：{sw_err}）"
+                        ))
+                    })?
                 }
             };
 

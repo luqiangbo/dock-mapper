@@ -4,9 +4,8 @@ use tokio::sync::broadcast;
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     HotkeyScreenshot,
-    HotkeyQuickOcr,
+    HotkeyQuickPin,
     HotkeyQuickPaste,
-    HotkeyRecordRegion,
     ClipboardCaptured {
         item_id: String,
     },

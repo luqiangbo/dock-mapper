@@ -28,8 +28,7 @@ use gpui_kit::gpui::{
 use std::path::PathBuf;
 
 const DEFAULT_SHOT_HOTKEY: &str = "Ctrl+1";
-const DEFAULT_OCR_HOTKEY: &str = "Ctrl+Alt+O";
-const DEFAULT_REC_HOTKEY: &str = "Ctrl+Alt+R";
+const DEFAULT_PIN_HOTKEY: &str = "Ctrl+2";
 
 #[derive(Clone, Debug)]
 struct FormatOption {
@@ -96,8 +95,7 @@ pub struct CaptureSettingsPage {
     draft: GeneralSettingsSnapshot,
     saved_snapshot: GeneralSettingsSnapshot,
     shot_hotkey: Entity<HotkeyPicker>,
-    ocr_hotkey: Entity<HotkeyPicker>,
-    rec_hotkey: Entity<HotkeyPicker>,
+    pin_hotkey: Entity<HotkeyPicker>,
     save_dir_input: Entity<InputState>,
     prefix_input: Entity<InputState>,
     format_select: Entity<SelectState<Vec<FormatOption>>>,
@@ -115,16 +113,8 @@ impl CaptureSettingsPage {
         let shot_hotkey = cx.new(|cx| {
             HotkeyPicker::new(&draft.screenshot_shortcut, DEFAULT_SHOT_HOTKEY, window, cx)
         });
-        let ocr_hotkey = cx.new(|cx| {
-            HotkeyPicker::new(&draft.quick_ocr_shortcut, DEFAULT_OCR_HOTKEY, window, cx)
-        });
-        let rec_hotkey = cx.new(|cx| {
-            HotkeyPicker::new(
-                &draft.record_region_shortcut,
-                DEFAULT_REC_HOTKEY,
-                window,
-                cx,
-            )
+        let pin_hotkey = cx.new(|cx| {
+            HotkeyPicker::new(&draft.quick_pin_shortcut, DEFAULT_PIN_HOTKEY, window, cx)
         });
         let save_dir_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -173,7 +163,7 @@ impl CaptureSettingsPage {
         });
 
         let mut subs = Vec::new();
-        for picker in [&shot_hotkey, &ocr_hotkey, &rec_hotkey] {
+        for picker in [&shot_hotkey, &pin_hotkey] {
             subs.push(cx.subscribe(picker, |_, _, _: &HotkeyPickerEvent, cx| {
                 cx.notify();
             }));
@@ -251,8 +241,7 @@ impl CaptureSettingsPage {
             saved_snapshot: draft.clone(),
             draft,
             shot_hotkey,
-            ocr_hotkey,
-            rec_hotkey,
+            pin_hotkey,
             save_dir_input,
             prefix_input,
             format_select,
@@ -276,8 +265,7 @@ impl CaptureSettingsPage {
     ) -> GeneralSettingsSnapshot {
         let mut next = base.clone();
         next.screenshot_shortcut = self.shot_hotkey.read(cx).value();
-        next.quick_ocr_shortcut = self.ocr_hotkey.read(cx).value();
-        next.record_region_shortcut = self.rec_hotkey.read(cx).value();
+        next.quick_pin_shortcut = self.pin_hotkey.read(cx).value();
         let dir_text = self.save_dir_input.read(cx).value().trim().to_string();
         if !dir_text.is_empty() {
             next.save_directory = PathBuf::from(dir_text);
@@ -304,10 +292,8 @@ impl CaptureSettingsPage {
         let mut baseline = self.saved_snapshot.clone();
         baseline.screenshot_shortcut =
             canonicalize_hotkey(&baseline.screenshot_shortcut, DEFAULT_SHOT_HOTKEY);
-        baseline.quick_ocr_shortcut =
-            canonicalize_hotkey(&baseline.quick_ocr_shortcut, DEFAULT_OCR_HOTKEY);
-        baseline.record_region_shortcut =
-            canonicalize_hotkey(&baseline.record_region_shortcut, DEFAULT_REC_HOTKEY);
+        baseline.quick_pin_shortcut =
+            canonicalize_hotkey(&baseline.quick_pin_shortcut, DEFAULT_PIN_HOTKEY);
         baseline.record_quality = baseline.record_quality.clamp(40.0, 100.0).round();
         let current = self.collect_capture_fields(&baseline, cx);
         current != baseline
@@ -321,11 +307,8 @@ impl CaptureSettingsPage {
     ) {
         self.shot_hotkey
             .update(cx, |p, cx| p.set_value(&snap.screenshot_shortcut, window, cx));
-        self.ocr_hotkey
-            .update(cx, |p, cx| p.set_value(&snap.quick_ocr_shortcut, window, cx));
-        self.rec_hotkey.update(cx, |p, cx| {
-            p.set_value(&snap.record_region_shortcut, window, cx)
-        });
+        self.pin_hotkey
+            .update(cx, |p, cx| p.set_value(&snap.quick_pin_shortcut, window, cx));
         self.save_dir_input.update(cx, |i, cx| {
             i.set_value(
                 snap.save_directory.to_string_lossy().to_string(),
@@ -446,29 +429,19 @@ impl Render for CaptureSettingsPage {
                             .with_size(Size::Small)
                             .secondary()
                             .icon(icon(ActionIcon::Capture))
-                            .label("极速截图")
+                            .label("快速截图")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.services.router.trigger_screenshot();
                             })),
                     )
                     .child(
-                        Button::new("cap-start-ocr")
+                        Button::new("cap-start-pin")
                             .with_size(Size::Small)
                             .secondary()
-                            .icon(icon(ActionIcon::Ocr))
-                            .label("快速 OCR")
+                            .icon(icon(ActionIcon::Pin))
+                            .label("快速贴图")
                             .on_click(cx.listener(|this, _, _, _| {
-                                this.services.router.trigger_quick_ocr();
-                            })),
-                    )
-                    .child(
-                        Button::new("cap-start-rec")
-                            .with_size(Size::Small)
-                            .secondary()
-                            .icon(icon(ActionIcon::Record))
-                            .label("区域录屏")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.services.router.trigger_record_region();
+                                this.services.router.trigger_quick_pin();
                             })),
                     )
                     .child(Separator::vertical().h(px(18.0)))
@@ -513,11 +486,9 @@ impl Render for CaptureSettingsPage {
                         .title("热键冲突"),
                 )
             })
-            .child(hotkey_row("极速截图", self.shot_hotkey.clone()))
+            .child(hotkey_row("快速截图", self.shot_hotkey.clone()))
             .child(Separator::horizontal())
-            .child(hotkey_row("快速 OCR", self.ocr_hotkey.clone()))
-            .child(Separator::horizontal())
-            .child(hotkey_row("区域录屏", self.rec_hotkey.clone()));
+            .child(hotkey_row("快速贴图（按历史新旧依次贴出）", self.pin_hotkey.clone()));
 
         let storage = GroupBox::new()
             .id("cap-settings-storage")

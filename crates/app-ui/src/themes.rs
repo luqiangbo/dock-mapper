@@ -6,8 +6,8 @@ use gpui_kit::component::theme::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::gpui::{App, SharedString};
 use std::rc::Rc;
 
-pub const DEFAULT_LIGHT_THEME: &str = "Default Light";
-pub const DEFAULT_DARK_THEME: &str = "Default Dark";
+pub const DEFAULT_LIGHT_THEME: &str = "GitHub Light";
+pub const DEFAULT_DARK_THEME: &str = "GitHub Dark";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemeCatalogEntry {
@@ -16,14 +16,14 @@ pub struct ThemeCatalogEntry {
     pub mode: ThemeMode,
 }
 
-/// 亮色主题目录（第 1 项固定为 `Default Light`）。
+/// 亮色主题目录（第 1 项固定为 `GitHub Light`）。
 pub const LIGHT_THEME_CATALOG: &[ThemeCatalogEntry] = &[
-    ThemeCatalogEntry { name: "Default Light", label: "Default Light（默认亮色）", mode: ThemeMode::Light },
+    ThemeCatalogEntry { name: "GitHub Light", label: "GitHub Light（默认亮色）", mode: ThemeMode::Light },
+    ThemeCatalogEntry { name: "Default Light", label: "Default Light", mode: ThemeMode::Light },
     ThemeCatalogEntry { name: "Adventure Light", label: "Adventure Light", mode: ThemeMode::Light },
     ThemeCatalogEntry { name: "Ayu Light", label: "Ayu Light", mode: ThemeMode::Light },
     ThemeCatalogEntry { name: "Catppuccin Latte", label: "Catppuccin Latte", mode: ThemeMode::Light },
     ThemeCatalogEntry { name: "Everforest Light", label: "Everforest Light", mode: ThemeMode::Light },
-    ThemeCatalogEntry { name: "GitHub Light", label: "GitHub Light", mode: ThemeMode::Light },
     ThemeCatalogEntry { name: "Gruvbox Light", label: "Gruvbox Light", mode: ThemeMode::Light },
     ThemeCatalogEntry { name: "Harper Light", label: "Harper Light", mode: ThemeMode::Light },
     ThemeCatalogEntry { name: "macOS Classic Light", label: "macOS Classic Light", mode: ThemeMode::Light },
@@ -36,9 +36,10 @@ pub const LIGHT_THEME_CATALOG: &[ThemeCatalogEntry] = &[
     ThemeCatalogEntry { name: "Tokyo Night Light", label: "Tokyo Night Light", mode: ThemeMode::Light },
 ];
 
-/// 暗色主题目录（第 1 项固定为 `Default Dark`）。
+/// 暗色主题目录（第 1 项固定为 `GitHub Dark`）。
 pub const DARK_THEME_CATALOG: &[ThemeCatalogEntry] = &[
-    ThemeCatalogEntry { name: "Default Dark", label: "Default Dark（默认暗色）", mode: ThemeMode::Dark },
+    ThemeCatalogEntry { name: "GitHub Dark", label: "GitHub Dark（默认暗色）", mode: ThemeMode::Dark },
+    ThemeCatalogEntry { name: "Default Dark", label: "Default Dark", mode: ThemeMode::Dark },
     ThemeCatalogEntry { name: "Adventure Dark", label: "Adventure Dark", mode: ThemeMode::Dark },
     ThemeCatalogEntry { name: "Ayu Dark", label: "Ayu Dark", mode: ThemeMode::Dark },
     ThemeCatalogEntry { name: "Catppuccin Frappe", label: "Catppuccin Frappé", mode: ThemeMode::Dark },
@@ -46,7 +47,6 @@ pub const DARK_THEME_CATALOG: &[ThemeCatalogEntry] = &[
     ThemeCatalogEntry { name: "Catppuccin Mocha", label: "Catppuccin Mocha", mode: ThemeMode::Dark },
     ThemeCatalogEntry { name: "Dracula", label: "Dracula", mode: ThemeMode::Dark },
     ThemeCatalogEntry { name: "Everforest Dark", label: "Everforest Dark", mode: ThemeMode::Dark },
-    ThemeCatalogEntry { name: "GitHub Dark", label: "GitHub Dark", mode: ThemeMode::Dark },
     ThemeCatalogEntry { name: "Gruvbox Dark", label: "Gruvbox Dark", mode: ThemeMode::Dark },
     ThemeCatalogEntry { name: "Harper Dark", label: "Harper Dark", mode: ThemeMode::Dark },
     ThemeCatalogEntry { name: "macOS Classic Dark", label: "macOS Classic Dark", mode: ThemeMode::Dark },
@@ -1057,10 +1057,15 @@ mod tests {
         let parsed_names: HashSet<String> =
             parsed.themes.iter().map(|t| t.name.to_string()).collect();
 
+        assert_eq!(LIGHT_THEME_CATALOG[0].name, "GitHub Light");
+        assert_eq!(DARK_THEME_CATALOG[0].name, "GitHub Dark");
         assert_eq!(LIGHT_THEME_CATALOG[0].name, DEFAULT_LIGHT_THEME);
         assert_eq!(DARK_THEME_CATALOG[0].name, DEFAULT_DARK_THEME);
 
-        for entry in LIGHT_THEME_CATALOG.iter().skip(1) {
+        for entry in LIGHT_THEME_CATALOG
+            .iter()
+            .filter(|e| e.name != "Default Light")
+        {
             assert!(
                 parsed_names.contains(entry.name),
                 "missing light theme in JSON: {}",
@@ -1073,7 +1078,10 @@ mod tests {
                 .unwrap();
             assert!(!cfg.mode.is_dark(), "light theme must have light mode: {}", entry.name);
         }
-        for entry in DARK_THEME_CATALOG.iter().skip(1) {
+        for entry in DARK_THEME_CATALOG
+            .iter()
+            .filter(|e| e.name != "Default Dark")
+        {
             assert!(
                 parsed_names.contains(entry.name),
                 "missing dark theme in JSON: {}",

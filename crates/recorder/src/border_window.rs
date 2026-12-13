@@ -160,8 +160,14 @@ fn ensure_window_class() -> Result<(), RecordError> {
             ..Default::default()
         };
         let atom = RegisterClassExW(&wc);
-        if atom == 0 {
-            return Err("RegisterClassExW 注册录屏边框窗口类失败".into());
+        if atom == 0
+            && windows::core::Error::from_thread().code()
+                != windows::core::HRESULT::from_win32(1410)
+        {
+            return Err(format!(
+                "RegisterClassExW 注册录屏边框窗口类失败: {}",
+                windows::core::Error::from_thread()
+            ));
         }
         Ok(())
     });

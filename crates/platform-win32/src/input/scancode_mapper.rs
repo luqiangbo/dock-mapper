@@ -432,7 +432,7 @@ mod tests {
         let pairs = decode_pairs(&bytes);
         assert_eq!(pairs.len(), 2);
         let summary = decode_summary(&bytes);
-        assert_eq!(summary, vec!["CapsLock → Esc", "RAlt → RCtrl"]);
+        assert_eq!(summary, vec!["CapsLock → Esc", "右Alt → 右Ctrl"]);
         // Order-insensitive and ignores disabled local rules.
         assert!(registry_matches_local(
             Some(&bytes),

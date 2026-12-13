@@ -1,6 +1,8 @@
 use crate::hud_theme;
 use crate::icons::{ActionIcon, icon};
-use crate::services::{AppServices, OcrRecognizedBlock, RecordLaunchRequest, timestamped_filename};
+use crate::services::{
+    AppServices, OcrRecognizedBlock, RecordLaunchRequest, make_valid_pin_id, timestamped_filename,
+};
 use canvas_bridge::protocol::{
     CanvasMode, CanvasPointerEvent, CanvasViewEvent, DraftPreview, FrameSource, OcrOverlayBlock,
     RectF, SessionPort, ViewportState,
@@ -24,7 +26,7 @@ use gpui_kit::component::{
 use gpui_kit::gpui::{
     Anchor, AppContext as _, Context, CursorStyle, Div, Entity, FocusHandle, Focusable as _, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    Styled, Subscription, Window, div, prelude::FluentBuilder as _, px, rgb, rgba,
+    Styled, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb, rgba,
     transparent_black,
 };
 use platform_win32::capture::capture::ActiveScreen;
@@ -43,8 +45,6 @@ static PIN_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureIntent {
     Normal,
-    QuickOcr,
-    RecordRegion,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,7 +95,6 @@ enum CaptureAsyncOp {
     Copy,
     Save,
     Pin,
-    Ocr,
     Translate,
     Qr,
 }
@@ -207,9 +206,10 @@ const HUD_PAD_X: f32 = 16.0;
 const HUD_SINGLE_ROW_H: f32 = 38.0;
 const HUD_TWO_ROW_H: f32 = 72.0;
 const HUD_SECONDARY_ROW_H: f32 = 36.0;
-const CAPTURE_TOOLBAR_BUTTONS: usize = 19;
+const CAPTURE_TOOLBAR_BUTTONS: usize = 18;
 const CAPTURE_TOOLBAR_SEPARATORS: usize = 3;
 const HANDLE_HIT_RADIUS: f32 = 10.0;
+pub(crate) const AUTO_OCR_DEBOUNCE_MS: u64 = 140;
 
 const STROKE_WIDTH_PRESETS: &[(f32, &str)] = &[(2.0, "细"), (4.0, "中"), (7.0, "粗")];
 const RECT_RADIUS_PRESETS: &[(f32, &str)] = &[(0.0, "0"), (4.0, "4"), (8.0, "8"), (16.0, "16")];
@@ -547,7 +547,6 @@ pub struct CaptureShell {
     screen: ActiveScreen,
     scale_factor: f32,
     detect_meta: ElementDetectMeta,
-    intent: CaptureIntent,
 
     active_tool: CaptureTool,
     annotation_color: String,
@@ -578,13 +577,15 @@ pub struct CaptureShell {
 
     qr_results: Vec<String>,
     status_message: Option<String>,
+    status_is_error: bool,
     uia_probe_seq: u64,
     uia_busy: bool,
     uia_pending: Option<(f64, f64)>,
     request_generation: RequestGeneration,
+    auto_ocr_generation: RequestGeneration,
+    auto_ocr_task: Option<Task<()>>,
     export_busy: bool,
     active_async_op: Option<CaptureAsyncOp>,
-    retryable_op: Option<CaptureAsyncOp>,
 
     focus_handle: FocusHandle,
     _subs: Vec<Subscription>,
@@ -696,8 +697,6 @@ impl CaptureShell {
 
         let initial_hint = match intent {
             CaptureIntent::Normal => "拖动框选或单击窗口 · Esc 退出",
-            CaptureIntent::QuickOcr => "框选区域后自动执行离线 OCR · Esc 退出",
-            CaptureIntent::RecordRegion => "框选区域后进入区域录屏 · Esc 退出",
         };
 
         Self {
@@ -707,7 +706,6 @@ impl CaptureShell {
             screen,
             scale_factor: scale_factor.max(0.5),
             detect_meta,
-            intent,
             active_tool: CaptureTool::Crop,
             annotation_color: DEFAULT_ANNOTATION_COLOR.to_string(),
             stroke_width: 4.0,
@@ -733,13 +731,15 @@ impl CaptureShell {
             hovered_ocr: None,
             qr_results: Vec::new(),
             status_message: Some(initial_hint.into()),
+            status_is_error: false,
             uia_probe_seq: 0,
             uia_busy: false,
             uia_pending: None,
             request_generation: RequestGeneration::default(),
+            auto_ocr_generation: RequestGeneration::default(),
+            auto_ocr_task: None,
             export_busy: false,
             active_async_op: None,
-            retryable_op: None,
             focus_handle,
             _subs: subs,
         }
@@ -1317,10 +1317,6 @@ impl CaptureShell {
         if self.export_busy {
             return;
         }
-        if self.ocr_enabled && self.crop_confirmed {
-            self.handle_ocr_pointer(event, cx);
-            return;
-        }
         if uses_lightweight_draft_preview(self.active_tool) || self.active_tool == CaptureTool::Text
         {
             self.handle_annotation_draft_pointer(self.active_tool, event, _viewport, window, cx);
@@ -1333,6 +1329,44 @@ impl CaptureShell {
                     self.active_tool = CaptureTool::Text;
                     self.begin_reedit_text_node(existing, _viewport, window, cx);
                     return;
+                }
+            }
+        }
+
+        // 选区就绪且自动 OCR 识别出文字块后，优先放行 8 向调整手柄，其余命中文本块时支持直接悬停高亮与单击复制。
+        if self.ocr_enabled && self.crop_confirmed && self.crop_interaction.is_none() {
+            let on_resize_handle = match &event {
+                CanvasPointerEvent::Hover { screen_pos, .. }
+                | CanvasPointerEvent::Down { screen_pos, .. } => self
+                    .crop_rect
+                    .and_then(|c| hit_test_crop_drag(c, *screen_pos))
+                    .is_some_and(|k| !matches!(k, CropDragKind::Move)),
+                _ => false,
+            };
+            if !on_resize_handle {
+                match &event {
+                    CanvasPointerEvent::Hover { world_pos, .. } => {
+                        let next = self.hit_ocr_block(*world_pos);
+                        if next != self.hovered_ocr {
+                            self.hovered_ocr = next;
+                            self.sync_ocr_overlay(cx);
+                        }
+                    }
+                    CanvasPointerEvent::Down {
+                        world_pos,
+                        button: 0,
+                        ..
+                    } => {
+                        if let Some(idx) = self.hit_ocr_block(*world_pos) {
+                            if !self.selected_ocr.remove(&idx) {
+                                self.selected_ocr.insert(idx);
+                            }
+                            self.sync_ocr_overlay(cx);
+                            self.copy_selected_ocr_text(cx);
+                            return;
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -1430,6 +1464,7 @@ impl CaptureShell {
                     self.crop_rect = Some(next);
                     self.crop_confirmed = true;
                     self.sync_crop_overlay(cx);
+                    self.schedule_auto_ocr(cx);
                     return;
                 }
                 if next.w >= 8.0 && next.h >= 8.0 {
@@ -1449,18 +1484,13 @@ impl CaptureShell {
         }
     }
 
-    fn confirm_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn confirm_crop(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_uia_probe();
         self.crop_confirmed = true;
+        self.status_is_error = false;
         self.sync_crop_overlay(cx);
-        if self.intent == CaptureIntent::RecordRegion {
-            self.switch_to_region_record(window, cx);
-            return;
-        }
         self.status_message = Some("选区已就绪".into());
-        if self.intent == CaptureIntent::QuickOcr {
-            self.run_ocr(cx);
-        }
+        self.schedule_auto_ocr(cx);
         cx.notify();
     }
 
@@ -1549,6 +1579,8 @@ impl CaptureShell {
 
     fn invalidate_results(&mut self) {
         self.request_generation.advance();
+        self.auto_ocr_generation.advance();
+        self.auto_ocr_task = None;
         self.uia_probe_seq = self.uia_probe_seq.wrapping_add(1);
         self.ocr_busy = false;
         self.ocr_enabled = false;
@@ -1556,10 +1588,10 @@ impl CaptureShell {
         self.selected_ocr.clear();
         self.hovered_ocr = None;
         self.qr_results.clear();
-        self.retryable_op = None;
+        self.status_is_error = false;
         if matches!(
             self.active_async_op,
-            Some(CaptureAsyncOp::Ocr | CaptureAsyncOp::Translate | CaptureAsyncOp::Qr)
+            Some(CaptureAsyncOp::Translate | CaptureAsyncOp::Qr)
         ) {
             self.active_async_op = None;
         }
@@ -1618,44 +1650,18 @@ impl CaptureShell {
         cx.notify();
     }
 
-    fn handle_ocr_pointer(&mut self, event: CanvasPointerEvent, cx: &mut Context<Self>) {
-        let hit_at = |world: [f32; 2]| -> Option<usize> {
-            let scale = self.scale_factor;
-            let origin = self.ocr_origin_world;
-            self.ocr_blocks.iter().enumerate().find_map(|(i, b)| {
-                let [x, y, w, h] =
-                    ocr_physical_px_to_world_rect(b.x, b.y, b.width, b.height, scale, origin);
-                if world[0] >= x && world[1] >= y && world[0] <= x + w && world[1] <= y + h {
-                    Some(i)
-                } else {
-                    None
-                }
-            })
-        };
-
-        match event {
-            CanvasPointerEvent::Hover { world_pos, .. } => {
-                let next = hit_at(world_pos);
-                if next != self.hovered_ocr {
-                    self.hovered_ocr = next;
-                    self.sync_ocr_overlay(cx);
-                }
+    fn hit_ocr_block(&self, world: [f32; 2]) -> Option<usize> {
+        let scale = self.scale_factor;
+        let origin = self.ocr_origin_world;
+        self.ocr_blocks.iter().enumerate().find_map(|(i, b)| {
+            let [x, y, w, h] =
+                ocr_physical_px_to_world_rect(b.x, b.y, b.width, b.height, scale, origin);
+            if world[0] >= x && world[1] >= y && world[0] <= x + w && world[1] <= y + h {
+                Some(i)
+            } else {
+                None
             }
-            CanvasPointerEvent::Down {
-                world_pos,
-                button: 0,
-                ..
-            } => {
-                if let Some(idx) = hit_at(world_pos) {
-                    if !self.selected_ocr.remove(&idx) {
-                        self.selected_ocr.insert(idx);
-                    }
-                    self.sync_ocr_overlay(cx);
-                    self.copy_selected_ocr_text(cx);
-                }
-            }
-            _ => {}
-        }
+        })
     }
 
     fn copy_selected_ocr_text(&mut self, cx: &mut Context<Self>) {
@@ -1691,11 +1697,12 @@ impl CaptureShell {
         if self.pending_text.is_some() {
             self.commit_pending_text(window, cx);
         }
-        self.invalidate_results();
         self.cancel_uia_probe();
         self.clear_draft_preview(cx);
         self.active_tool = tool;
-        self.ocr_enabled = false;
+        self.status_is_error = false;
+        // 切换标注工具时保留已自动识别的 OCR 文本块供原位译图复用，仅在非选区模式下隐藏高亮框以免遮挡绘制。
+        self.ocr_enabled = tool == CaptureTool::Crop && !self.ocr_blocks.is_empty();
         self.sync_ocr_overlay(cx);
         self.sync_crop_overlay(cx);
 
@@ -1752,24 +1759,41 @@ impl CaptureShell {
         cx.notify();
     }
 
-    fn run_ocr(&mut self, cx: &mut Context<Self>) {
-        if self.ocr_busy || self.export_busy {
+    /// 选区确定或调整停手约 140ms 后自动后台运行离线 PP-OCRv6，绑定选区代际 ID，绝不阻塞画布绘制。
+    fn schedule_auto_ocr(&mut self, cx: &mut Context<Self>) {
+        if !self.crop_confirmed || self.export_busy {
             return;
         }
-        self.request_generation.advance();
-        let generation = self.request_generation.0;
+        self.auto_ocr_generation.advance();
+        let generation = self.auto_ocr_generation.0;
         let crop = self.effective_crop_logical();
         let session = self.session.clone();
         let ocr = self.services.ocr.clone();
+        let services = self.services.clone();
         let scale = self.scale_factor as f64;
-        self.ocr_busy = true;
-        self.active_async_op = Some(CaptureAsyncOp::Ocr);
-        self.retryable_op = None;
         self.ocr_origin_world = [crop.x, crop.y];
-        self.status_message = Some("正在识别文字…".into());
-        cx.notify();
 
-        cx.spawn(async move |this, cx| {
+        self.auto_ocr_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(AUTO_OCR_DEBOUNCE_MS))
+                .await;
+
+            let still_valid = this
+                .update(cx, |view, _| {
+                    should_run_auto_ocr(
+                        view.auto_ocr_generation.0,
+                        generation,
+                        view.crop_confirmed,
+                        view.crop_interaction.is_some(),
+                        view.export_busy,
+                    )
+                })
+                .unwrap_or(false);
+            if !still_valid {
+                return;
+            }
+
+            let started = std::time::Instant::now();
             let result = cx
                 .background_executor()
                 .spawn(async move {
@@ -1777,42 +1801,54 @@ impl CaptureShell {
                     ocr.recognize_png(png)
                 })
                 .await;
+            let elapsed_ms = started.elapsed().as_millis();
+
             if let Err(err) = this.update(cx, |view, cx| {
-                if !view.request_generation.accepts(generation) {
+                if !should_run_auto_ocr(
+                    view.auto_ocr_generation.0,
+                    generation,
+                    view.crop_confirmed,
+                    view.crop_interaction.is_some(),
+                    view.export_busy,
+                ) {
                     return;
-                }
-                view.ocr_busy = false;
-                if view.active_async_op == Some(CaptureAsyncOp::Ocr) {
-                    view.active_async_op = None;
                 }
                 match result {
                     Ok(out) => {
                         let count = out.blocks.len();
+                        services.record_log(
+                            storage::runtime_logs::LogLevel::Info,
+                            storage::runtime_logs::LogSource::Ocr,
+                            format!(
+                                "截图选区自动离线 OCR 完成：识别 {count} 个文本块，耗时 {elapsed_ms}ms（选区 {:.0}×{:.0}）",
+                                crop.w * scale as f32,
+                                crop.h * scale as f32
+                            ),
+                        );
                         view.ocr_blocks = out.blocks;
                         view.selected_ocr.clear();
                         view.hovered_ocr = None;
-                        view.ocr_enabled = true;
-                        view.retryable_op = None;
-                        view.canvas
-                            .update(cx, |c, _| c.set_forward_pointer_to_session(false));
+                        view.ocr_enabled =
+                            count > 0 && view.active_tool == CaptureTool::Crop;
                         view.sync_ocr_overlay(cx);
-                        view.status_message = Some(if count == 0 {
-                            "未识别到文字".into()
-                        } else {
-                            format!("识别到 {count} 处文本，点击复制")
-                        });
+                        if count > 0 && view.active_tool == CaptureTool::Crop && !view.status_is_error {
+                            view.status_message =
+                                Some(format!("已识别 {count} 处文字，点击即可复制"));
+                        }
                     }
                     Err(e) => {
-                        view.retryable_op = Some(CaptureAsyncOp::Ocr);
-                        view.status_message = Some(format!("OCR 失败：{e}"));
+                        services.record_log(
+                            storage::runtime_logs::LogLevel::Warn,
+                            storage::runtime_logs::LogSource::Ocr,
+                            format!("截图选区自动离线 OCR 失败（耗时 {elapsed_ms}ms）：{e}"),
+                        );
                     }
                 }
                 cx.notify();
             }) {
-                tracing::debug!("OCR 回调时截图窗口已关闭：{err}");
+                tracing::debug!("自动 OCR 回调时截图窗口已关闭：{err}");
             }
-        })
-        .detach();
+        }));
     }
 
     fn run_inline_translate(&mut self, cx: &mut Context<Self>) {
@@ -1830,8 +1866,9 @@ impl CaptureShell {
         let ocr = self.services.ocr.clone();
         self.ocr_busy = true;
         self.active_async_op = Some(CaptureAsyncOp::Translate);
-        self.retryable_op = None;
+        self.status_is_error = false;
         self.status_message = Some("正在翻译…".into());
+        let services_log = self.services.clone();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1887,12 +1924,22 @@ impl CaptureShell {
                             .session
                             .run_command("capture.translate", &payload.to_string())
                         {
-                            view.retryable_op = Some(CaptureAsyncOp::Translate);
+                            services_log.record_log(
+                                storage::runtime_logs::LogLevel::Error,
+                                storage::runtime_logs::LogSource::Ocr,
+                                format!("截图原位译图写入图层失败：{err}"),
+                            );
+                            view.status_is_error = true;
                             view.status_message = Some(format!("原位翻译失败：{err}"));
                             cx.notify();
                             return;
                         }
-                        view.retryable_op = None;
+                        services_log.record_log(
+                            storage::runtime_logs::LogLevel::Info,
+                            storage::runtime_logs::LogSource::Ocr,
+                            format!("截图原位译图完成：已生成 {count} 个译文图层"),
+                        );
+                        view.status_is_error = false;
                         view.ocr_enabled = false;
                         view.sync_ocr_overlay(cx);
                         view.canvas.update(cx, |c, cx| {
@@ -1902,7 +1949,12 @@ impl CaptureShell {
                         view.status_message = Some(format!("已生成 {count} 个译文图层"));
                     }
                     Err(e) => {
-                        view.retryable_op = Some(CaptureAsyncOp::Translate);
+                        services_log.record_log(
+                            storage::runtime_logs::LogLevel::Error,
+                            storage::runtime_logs::LogSource::Ocr,
+                            format!("截图原位译图失败：{e}"),
+                        );
+                        view.status_is_error = true;
                         view.status_message = Some(format!("原位翻译失败：{e}"));
                     }
                 }
@@ -1926,8 +1978,9 @@ impl CaptureShell {
         let ocr = self.services.ocr.clone();
         let scale = self.scale_factor as f64;
         self.active_async_op = Some(CaptureAsyncOp::Qr);
-        self.retryable_op = None;
+        self.status_is_error = false;
         self.status_message = Some("正在扫描二维码…".into());
+        let services_log = self.services.clone();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -1948,7 +2001,7 @@ impl CaptureShell {
                 match result {
                     Ok(items) if items.is_empty() => {
                         view.qr_results.clear();
-                        view.retryable_op = None;
+                        view.status_is_error = false;
                         view.status_message = Some("未检测到二维码".into());
                     }
                     Ok(items) => {
@@ -1958,11 +2011,16 @@ impl CaptureShell {
                                 match platform_win32::capture::clipboard::write_text(first.clone())
                                 {
                                     Ok(()) => {
-                                        view.retryable_op = None;
+                                        view.status_is_error = false;
                                         format!("解码 {} 个二维码并已复制", view.qr_results.len())
                                     }
                                     Err(err) => {
-                                        view.retryable_op = Some(CaptureAsyncOp::Qr);
+                                        services_log.record_log(
+                                            storage::runtime_logs::LogLevel::Error,
+                                            storage::runtime_logs::LogSource::Screenshot,
+                                            format!("二维码解码后复制失败：{err}"),
+                                        );
+                                        view.status_is_error = true;
                                         format!("解码成功但复制失败：{err}")
                                     }
                                 }
@@ -1971,7 +2029,12 @@ impl CaptureShell {
                         });
                     }
                     Err(e) => {
-                        view.retryable_op = Some(CaptureAsyncOp::Qr);
+                        services_log.record_log(
+                            storage::runtime_logs::LogLevel::Error,
+                            storage::runtime_logs::LogSource::Screenshot,
+                            format!("二维码解码失败：{e}"),
+                        );
+                        view.status_is_error = true;
                         view.status_message = Some(format!("二维码解码失败：{e}"));
                     }
                 }
@@ -2007,7 +2070,7 @@ impl CaptureShell {
         };
         self.export_busy = true;
         self.active_async_op = Some(op);
-        self.retryable_op = None;
+        self.status_is_error = false;
         self.status_message = Some(match op {
             CaptureAsyncOp::Copy => "正在复制…".into(),
             CaptureAsyncOp::Save => "正在保存 PNG…".into(),
@@ -2017,6 +2080,7 @@ impl CaptureShell {
         let scale = self.scale_factor;
         let session = self.session.clone();
         let services = self.services.clone();
+        let services_log = self.services.clone();
         let origin = (self.screen.physical_origin_x, self.screen.physical_origin_y);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
@@ -2031,6 +2095,11 @@ impl CaptureShell {
                                 img.height(),
                                 img.as_raw(),
                             )?;
+                            services.record_log(
+                                storage::runtime_logs::LogLevel::Info,
+                                storage::runtime_logs::LogSource::Screenshot,
+                                format!("截图已复制到剪贴板（{}×{}）", img.width(), img.height()),
+                            );
                         }
                         1 => {
                             let png = session.export_crop_png_bytes(crop, scale as f64)?;
@@ -2039,7 +2108,17 @@ impl CaptureShell {
                                 .save_directory
                                 .join(timestamped_filename(&cfg.filename_prefix, "png"));
                             storage::paths::write_atomic(&target, &png)?;
+                            services.record_log(
+                                storage::runtime_logs::LogLevel::Info,
+                                storage::runtime_logs::LogSource::Screenshot,
+                                format!("截图已保存至 {}（{} 字节）", target.display(), png.len()),
+                            );
                             if let Err(err) = services.storage.history.create(&png) {
+                                services.record_log(
+                                    storage::runtime_logs::LogLevel::Warn,
+                                    storage::runtime_logs::LogSource::Screenshot,
+                                    format!("截图历史写入失败：{err}"),
+                                );
                                 return Ok(Some(format!(
                                     "已保存至 {}，历史写入失败：{err}",
                                     target.display()
@@ -2050,8 +2129,7 @@ impl CaptureShell {
                         _ => {
                             let png = session.export_crop_png_bytes(crop, scale as f64)?;
                             let seq = PIN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-                            let id =
-                                format!("pin-{}-{seq}", timestamped_filename("capture", "png"));
+                            let id = make_valid_pin_id("capture", seq);
                             let geometry = PinWindowGeometry {
                                 x: origin.0 + (crop.x * scale).round() as i32,
                                 y: origin.1 + (crop.y * scale).round() as i32,
@@ -2061,11 +2139,19 @@ impl CaptureShell {
                                 sequence: seq,
                             };
                             services.pins.create(
-                                id,
+                                id.clone(),
                                 Arc::from(png),
                                 geometry,
                                 PinOptions::default(),
                             )?;
+                            services.record_log(
+                                storage::runtime_logs::LogLevel::Info,
+                                storage::runtime_logs::LogSource::Screenshot,
+                                format!(
+                                    "截图置顶贴图创建成功：id={id}，位置=({}, {})，尺寸={}×{}",
+                                    geometry.x, geometry.y, geometry.width, geometry.height
+                                ),
+                            );
                         }
                     }
                     Ok::<Option<String>, String>(None)
@@ -2079,13 +2165,28 @@ impl CaptureShell {
                 match result {
                     Ok(None) => window.remove_window(),
                     Ok(Some(warning)) => {
-                        view.retryable_op = None;
+                        view.status_is_error = false;
                         view.status_message = Some(warning.clone());
                         window.push_notification(Notification::warning(warning), cx);
                     }
                     Err(err) => {
-                        let msg = format!("操作失败：{err}");
-                        view.retryable_op = Some(op);
+                        let source = if op == CaptureAsyncOp::Pin {
+                            storage::runtime_logs::LogSource::Screenshot
+                        } else {
+                            storage::runtime_logs::LogSource::Screenshot
+                        };
+                        let op_name = match op {
+                            CaptureAsyncOp::Copy => "复制截图",
+                            CaptureAsyncOp::Save => "保存截图",
+                            _ => "创建贴图",
+                        };
+                        services_log.record_log(
+                            storage::runtime_logs::LogLevel::Error,
+                            source,
+                            format!("截图内{op_name}失败：{err}"),
+                        );
+                        let msg = format!("{op_name}失败：{err}");
+                        view.status_is_error = true;
                         view.status_message = Some(msg.clone());
                         window.push_notification(Notification::error(msg), cx);
                     }
@@ -2096,20 +2197,6 @@ impl CaptureShell {
             }
         })
         .detach();
-    }
-
-    fn retry_last_failed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(op) = self.retryable_op else {
-            return;
-        };
-        match op {
-            CaptureAsyncOp::Copy => self.copy_capture(window, cx),
-            CaptureAsyncOp::Save => self.save_capture_png(window, cx),
-            CaptureAsyncOp::Pin => self.pin_capture(window, cx),
-            CaptureAsyncOp::Ocr => self.run_ocr(cx),
-            CaptureAsyncOp::Translate => self.run_inline_translate(cx),
-            CaptureAsyncOp::Qr => self.decode_qr(cx),
-        }
     }
 
     fn open_in_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2200,10 +2287,32 @@ impl CaptureShell {
             include_cursor: cfg.record_include_cursor,
         };
         if let Err(err) = req.crop.validate_within(max_w, max_h) {
+            self.services.record_log(
+                storage::runtime_logs::LogLevel::Error,
+                storage::runtime_logs::LogSource::Screenshot,
+                format!("截图转区域录屏校验失败：{err}"),
+            );
+            self.status_is_error = true;
             self.status_message = Some(format!("录屏区域无效：{err}"));
             cx.notify();
             return;
         }
+        self.services.record_log(
+            storage::runtime_logs::LogLevel::Info,
+            storage::runtime_logs::LogSource::Screenshot,
+            format!(
+                "从截图进入区域录屏：选区=({}, {}, {}×{})，显示器=({}, {}, {}×{})，格式={}",
+                req.crop.x,
+                req.crop.y,
+                req.crop.width,
+                req.crop.height,
+                req.monitor.x,
+                req.monitor.y,
+                req.monitor.width,
+                req.monitor.height,
+                req.format.label()
+            ),
+        );
         self.services.router.start_region_recording(req);
         window.remove_window();
     }
@@ -2528,7 +2637,6 @@ impl Render for CaptureShell {
         let is_busy = self.export_busy;
 
         let hud_ghost = hud_theme::ghost_button_variant(cx);
-        let hud_btn = hud_theme::button_variant(cx);
         let hud_active = hud_theme::active_button_variant(cx);
         let hud_surface = hud_theme::surface();
         let hud_elevated = hud_theme::elevated();
@@ -2599,6 +2707,7 @@ impl Render for CaptureShell {
                             this.crop_rect = Some(next);
                             this.crop_confirmed = true;
                             this.sync_crop_overlay(cx);
+                            this.schedule_auto_ocr(cx);
                         }
                     }
                 }),
@@ -2629,7 +2738,7 @@ impl Render for CaptureShell {
 
         // 紧凑状态胶囊：选区确定后严格基于右边界锚定贴齐选区框右上角，避免随文案长短向左漂移
         if let Some(status) = &self.status_message {
-            let has_retry = self.retryable_op.is_some();
+            let is_error = self.status_is_error;
             let any_async_busy = self.active_async_op.is_some();
             let pill_h = 26.0_f32;
             let badge_rect = size_badge.as_ref().map(|(l, t, w, h, _)| (*l, *t, *w, *h));
@@ -2644,13 +2753,13 @@ impl Render for CaptureShell {
                 .rounded(px(6.0))
                 .bg(hud_surface)
                 .border_1()
-                .border_color(if has_retry {
+                .border_color(if is_error {
                     hud_theme::danger()
                 } else {
                     hud_subtle
                 })
                 .text_xs()
-                .text_color(if has_retry {
+                .text_color(if is_error {
                     hud_theme::danger()
                 } else {
                     hud_text
@@ -2685,21 +2794,7 @@ impl Render for CaptureShell {
                         .truncate()
                         .when(right_aligned, |d| d.text_right())
                         .child(status.clone()),
-                )
-                .when(has_retry && !any_async_busy, |this| {
-                    this.child(
-                        Button::new("cap-status-retry")
-                            .with_size(Size::XSmall)
-                            .custom(hud_btn)
-                            .compact()
-                            .icon(icon(ActionIcon::Retry))
-                            .label("重试")
-                            .tooltip("重试上次失败的操作")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.retry_last_failed(window, cx);
-                            })),
-                    )
-                });
+                );
             root = root.child(status_pill);
         }
 
@@ -2962,24 +3057,7 @@ impl Render for CaptureShell {
                     .on_click(cx.listener(|this, _, _, cx| this.run_undo_redo(true, cx))),
             )
             .child(make_sep())
-            // OCR / 译图 / 二维码
-            .child(
-                make_tool_btn(
-                    "cap-ocr",
-                    ActionIcon::Ocr,
-                    "离线 OCR 识别",
-                    self.ocr_enabled,
-                    self.active_async_op == Some(CaptureAsyncOp::Ocr),
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.ocr_enabled {
-                        this.ocr_enabled = false;
-                        this.sync_ocr_overlay(cx);
-                    } else {
-                        this.run_ocr(cx);
-                    }
-                })),
-            )
+            // 译图 / 二维码（离线 OCR 选区后自动后台运行，无需手动按钮）
             .child(
                 make_tool_btn(
                     "cap-translate",
@@ -3121,6 +3199,16 @@ fn should_probe_uia(tool: CaptureTool, crop_confirmed: bool, dragging_crop: bool
     tool == CaptureTool::Crop && !crop_confirmed && !dragging_crop
 }
 
+pub(crate) fn should_run_auto_ocr(
+    current_gen: u64,
+    task_gen: u64,
+    crop_confirmed: bool,
+    dragging_crop: bool,
+    export_busy: bool,
+) -> bool {
+    current_gen == task_gen && crop_confirmed && !dragging_crop && !export_busy
+}
+
 fn build_draft_preview(
     tool: CaptureTool,
     start: [f32; 2],
@@ -3186,8 +3274,18 @@ mod tests {
     }
 
     #[test]
+    fn auto_ocr_generation_rejects_stale_or_dragging_results() {
+        assert!((120..=150).contains(&AUTO_OCR_DEBOUNCE_MS));
+        assert!(should_run_auto_ocr(3, 3, true, false, false));
+        assert!(!should_run_auto_ocr(4, 3, true, false, false));
+        assert!(!should_run_auto_ocr(3, 3, false, false, false));
+        assert!(!should_run_auto_ocr(3, 3, true, true, false));
+        assert!(!should_run_auto_ocr(3, 3, true, false, true));
+    }
+
+    #[test]
     fn toolbar_centers_on_crop_and_flips_near_edges() {
-        assert_eq!(CAPTURE_TOOLBAR_BUTTONS, 19, "已移除截图美化按钮");
+        assert_eq!(CAPTURE_TOOLBAR_BUTTONS, 18, "已移除截图美化与手动 OCR 按钮");
         let mid = RectF {
             x: 500.0,
             y: 200.0,

@@ -17,7 +17,6 @@ use platform_win32::clipboard::listener::{ClipboardSink, current_clipboard_seque
 use platform_win32::clipboard::quick_paste::QuickPaste;
 use platform_win32::events::{AppEvent, ClipboardContent, EventBus};
 use platform_win32::input::admin::{self, AdminAction};
-use platform_win32::input::key_mapping::KeyMappingService;
 use platform_win32::input::key_types::KeyMapping;
 use platform_win32::input::scancode_mapper;
 use platform_win32::pin::{PinGroup, PinRepository, PinSnapshot};
@@ -168,27 +167,20 @@ pub fn build_and_start_hotkeys(
 
     push_binding(
         1,
-        "极速截图",
+        "快速截图",
         &cfg.screenshot_config.shortcut,
         Some("Control+1"),
         AppEvent::HotkeyScreenshot,
     );
     push_binding(
         2,
-        "快速 OCR",
-        &cfg.screenshot_config.quick_ocr_shortcut,
-        Some("Ctrl+Alt+O"),
-        AppEvent::HotkeyQuickOcr,
+        "快速贴图",
+        &cfg.screenshot_config.pin_shortcut,
+        Some("Control+2"),
+        AppEvent::HotkeyQuickPin,
     );
     push_binding(
         3,
-        "区域录屏",
-        &cfg.recorder.shortcut,
-        Some("Ctrl+Alt+R"),
-        AppEvent::HotkeyRecordRegion,
-    );
-    push_binding(
-        4,
         "快捷粘贴",
         &cfg.clipboard.shortcut,
         Some("Control+Shift+V"),
@@ -484,8 +476,6 @@ impl TranslationBridge for LocalTranslationBridge {
 /// 按键映射与 Windows 注册表 Scancode Map 桥接实现。
 pub struct LocalKeyMapperBridge {
     translation: Arc<TranslationService>,
-    service: Arc<KeyMappingService>,
-    events: EventBus,
     storage: Arc<LocalStorage>,
     live: Arc<LiveStateHub>,
     pending_restart: AtomicBool,
@@ -495,15 +485,11 @@ pub struct LocalKeyMapperBridge {
 impl LocalKeyMapperBridge {
     pub fn new(
         translation: Arc<TranslationService>,
-        service: Arc<KeyMappingService>,
-        events: EventBus,
         storage: Arc<LocalStorage>,
         live: Arc<LiveStateHub>,
     ) -> Self {
         Self {
             translation,
-            service,
-            events,
             storage,
             live,
             pending_restart: AtomicBool::new(false),
@@ -559,7 +545,7 @@ impl KeyMapperBridge for LocalKeyMapperBridge {
         }
     }
 
-    fn save_and_apply(&self, mappings: Vec<KeyMapping>, enabled: bool) -> Result<(), String> {
+    fn save_and_apply(&self, mappings: Vec<KeyMapping>, _enabled: bool) -> Result<(), String> {
         let serialized = platform_win32::input::key_types::serialize_mappings_values(&mappings)?;
 
         let _guard = self.translation.lock_mutation()?;
@@ -569,23 +555,9 @@ impl KeyMapperBridge for LocalKeyMapperBridge {
             .lock()
             .map_err(|_| "配置状态锁损坏".to_string())?;
         let mut next = config_guard.clone();
-        let previous = next.clone();
         next.key_mappings = serialized;
-        next.key_mapping_enabled = enabled;
-        // Persist before runtime activation; roll disk back if activation fails.
+        next.key_mapping_enabled = false;
         ocr_translate::config::save(&self.translation.config_path, &next)?;
-        if let Err(err) = self.service.configure(&self.events, &mappings, enabled) {
-            let old_rules =
-                platform_win32::input::key_types::parse_mappings_values(&previous.key_mappings);
-            let runtime_rollback =
-                self.service
-                    .configure(&self.events, &old_rules, previous.key_mapping_enabled);
-            let disk_rollback =
-                ocr_translate::config::save(&self.translation.config_path, &previous);
-            return Err(format!(
-                "{err}；运行态恢复：{runtime_rollback:?}；配置恢复：{disk_rollback:?}"
-            ));
-        }
         *config_guard = next;
         drop(config_guard);
 
@@ -594,11 +566,7 @@ impl KeyMapperBridge for LocalKeyMapperBridge {
             &self.live,
             LogLevel::Info,
             LogSource::KeyMapping,
-            &format!(
-                "按键映射已更新（全局：{}，共 {} 条规则）",
-                if enabled { "开启" } else { "关闭" },
-                mappings.len()
-            ),
+            &format!("按键映射本地规则已保存（共 {} 条，纯注册表模式）", mappings.len()),
         );
         Ok(())
     }
@@ -727,14 +695,17 @@ impl LocalSettingsBridge {
             RecordOutputFormat::Mp4H264
         };
         GeneralSettingsSnapshot {
-            screenshot_shortcut: cfg.screenshot_config.shortcut.clone(),
-            quick_ocr_shortcut: if cfg.screenshot_config.quick_ocr_shortcut.trim().is_empty() {
-                "Ctrl+Alt+O".into()
+            screenshot_shortcut: if cfg.screenshot_config.shortcut.trim().is_empty() {
+                "Control+1".into()
             } else {
-                cfg.screenshot_config.quick_ocr_shortcut.clone()
+                cfg.screenshot_config.shortcut.clone()
+            },
+            quick_pin_shortcut: if cfg.screenshot_config.pin_shortcut.trim().is_empty() {
+                "Control+2".into()
+            } else {
+                cfg.screenshot_config.pin_shortcut.clone()
             },
             quick_paste_shortcut: cfg.clipboard.shortcut.clone(),
-            record_region_shortcut: cfg.recorder.shortcut.clone(),
             save_directory,
             filename_prefix: cfg.screenshot_config.filename_prefix.clone(),
             record_format,
@@ -744,7 +715,7 @@ impl LocalSettingsBridge {
             minimize_to_tray: cfg.minimize_to_tray,
             autostart: autostart_enabled(AUTOSTART_APP_NAME),
             theme_mode: if cfg.theme.trim().is_empty() {
-                "light".into()
+                "system".into()
             } else {
                 cfg.theme.clone()
             },
@@ -812,7 +783,8 @@ impl SettingsBridge for LocalSettingsBridge {
             .clone();
 
         next.screenshot_config.shortcut = next_ui.screenshot_shortcut.trim().to_string();
-        next.screenshot_config.quick_ocr_shortcut = next_ui.quick_ocr_shortcut.trim().to_string();
+        next.screenshot_config.pin_shortcut = next_ui.quick_pin_shortcut.trim().to_string();
+        next.screenshot_config.quick_ocr_shortcut.clear();
         next.screenshot_config.save_directory = Some(next_ui.save_directory.clone());
         next.screenshot_config.filename_prefix = if next_ui.filename_prefix.trim().is_empty() {
             "DockMapper".into()
@@ -826,7 +798,7 @@ impl SettingsBridge for LocalSettingsBridge {
         next.recorder.fps = next_ui.record_fps.clamp(15, 60);
         next.recorder.quality = next_ui.record_quality.clamp(40.0, 100.0);
         next.recorder.include_cursor = next_ui.record_include_cursor;
-        next.recorder.shortcut = next_ui.record_region_shortcut.trim().to_string();
+        next.recorder.shortcut.clear();
 
         next.clipboard.enabled = next_ui.clipboard_enabled;
         next.clipboard.record_images = next_ui.clipboard_record_images;
@@ -933,14 +905,53 @@ impl SettingsBridge for LocalSettingsBridge {
     }
 
     fn reset_defaults(&self) -> Result<(GeneralSettingsSnapshot, Vec<String>), String> {
+        let _guard = self.translation.lock_mutation()?;
         let mut defaults = ocr_translate::config::AppConfig::default();
         defaults.screenshot_config.save_directory = Some(self.storage.root.join("captures"));
-        let snap = self.snapshot_from_config(&defaults);
-        let (saved, warnings) = self.save_settings(GeneralSettingsSnapshot {
-            autostart: false,
-            ..snap
-        })?;
-        Ok((saved, warnings))
+        defaults.clipboard.normalize();
+
+        if autostart_enabled(AUTOSTART_APP_NAME) != defaults.autostart {
+            set_autostart(AUTOSTART_APP_NAME, defaults.autostart)?;
+        }
+
+        ocr_translate::config::save(&self.translation.config_path, &defaults)?;
+        *self
+            .translation
+            .config
+            .lock()
+            .map_err(|_| "配置锁损坏".to_string())? = defaults.clone();
+
+        self.minimize_to_tray
+            .store(defaults.minimize_to_tray, Ordering::Release);
+        if let Ok(mut guard) = self.storage_clip_cfg.lock() {
+            *guard = defaults.clipboard.clone();
+        }
+        if let Ok(mut guard) = self.platform_clip_cfg.lock() {
+            guard.enabled = defaults.clipboard.enabled;
+            guard.record_images = defaults.clipboard.record_images;
+            guard.max_items = defaults.clipboard.max_items;
+            guard.max_age_days = defaults.clipboard.max_age_days;
+            guard.shortcut = defaults.clipboard.shortcut.clone();
+        }
+
+        let warnings = if let Ok(mut slot) = self.hotkey_slot.lock() {
+            let _old = slot.take();
+            let (svc, warns) = build_and_start_hotkeys(&defaults, self.events.clone());
+            *slot = svc;
+            warns
+        } else {
+            vec!["热键服务锁损坏，未能热重载快捷键".into()]
+        };
+
+        record_log(
+            &self.storage,
+            &self.live,
+            LogLevel::Info,
+            LogSource::Settings,
+            "已执行全局一键重置：热键、截图/录屏、剪贴板、翻译预设、本地键位规则与外观主题（GitHub Light / GitHub Dark）已全部恢复默认",
+        );
+
+        Ok((self.snapshot_from_config(&defaults), warnings))
     }
 
     fn copy_clipboard_item(&self, item_id: &str) -> Result<(), String> {

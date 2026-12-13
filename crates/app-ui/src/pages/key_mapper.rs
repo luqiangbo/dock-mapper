@@ -17,12 +17,11 @@ use gpui_kit::component::{
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     group_box::{GroupBox, GroupBoxVariants as _},
     kbd::Kbd,
-    separator::Separator,
     tag::Tag,
 };
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
+    SharedString, Styled, Window, div, prelude::FluentBuilder as _,
 };
 use platform_win32::input::key_types::{KeyCode, KeyMapping, supported_keys};
 use platform_win32::input::scancode_mapper;
@@ -75,17 +74,48 @@ pub(crate) fn target_key_items() -> Vec<KeySelectItem> {
         .collect()
 }
 
-/// 按键映射配置页：运行时映射规则增删改启停、全局开关、可搜索键位选择，
-/// 以及 Windows 注册表 Scancode Map 状态查询与管理员提权应用/还原入口。
+pub(crate) const DEFAULT_NEW_RULE_SOURCE: KeyCode = KeyCode::Alt;
+pub(crate) const DEFAULT_NEW_RULE_TARGET: KeyCode = KeyCode::ControlLeft;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RegistryMappingRow {
+    pub(crate) source_label: String,
+    pub(crate) target_label: String,
+}
+
+pub(crate) fn decode_registry_mapping_rows(raw: Option<&[u8]>) -> Vec<RegistryMappingRow> {
+    let Some(bytes) = raw else {
+        return Vec::new();
+    };
+    scancode_mapper::decode_pairs(bytes)
+        .into_iter()
+        .map(|(src, dst)| {
+            let source_label = scancode_mapper::key_code_from_scan_code(src)
+                .map(key_display_label)
+                .unwrap_or_else(|| format!("0x{:04X}", src.0));
+            let target_label = scancode_mapper::key_code_from_scan_code(dst)
+                .map(key_display_label)
+                .unwrap_or_else(|| format!("0x{:04X}", dst.0));
+            RegistryMappingRow {
+                source_label,
+                target_label,
+            }
+        })
+        .collect()
+}
+
+/// 按键映射配置页（纯 Windows 注册表 `Scancode Map` 模式）：
+/// 规则统一写入系统注册表并在重启电脑后生效，顶部/注册表区以只读禁用 `Select` 展示当前系统注册表条目。
 pub struct KeyMapperPage {
     services: AppServices,
     rules: Vec<KeyMapping>,
-    global_enabled: bool,
     editing_rule_id: Option<String>,
     source_select: Entity<SelectState<SearchableVec<KeySelectItem>>>,
     target_select: Entity<SelectState<SearchableVec<KeySelectItem>>>,
+    registry_rows: Vec<(Entity<SelectState<Vec<SharedString>>>, Entity<SelectState<Vec<SharedString>>>)>,
     scancode_status: Option<ScancodeMapStatusInfo>,
     scancode_error: Option<String>,
+    just_written_reboot_hint: bool,
     elevated_busy: bool,
     saving: bool,
     rule_error: Option<String>,
@@ -93,24 +123,26 @@ pub struct KeyMapperPage {
 
 impl KeyMapperPage {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let (rules, global_enabled) = services.key_mapper.load_rules();
+        let (rules, _legacy_enabled) = services.key_mapper.load_rules();
         let src_items = source_key_items();
         let dst_items = target_key_items();
 
-        let caps_idx = src_items
+        let default_src_idx = src_items
             .iter()
-            .position(|k| k.code == KeyCode::CapsLock)
+            .position(|k| k.code == DEFAULT_NEW_RULE_SOURCE)
             .map(IndexPath::new);
-        let esc_idx = dst_items
+        let default_dst_idx = dst_items
             .iter()
-            .position(|k| k.code == KeyCode::Escape)
+            .position(|k| k.code == DEFAULT_NEW_RULE_TARGET)
             .map(IndexPath::new);
 
         let source_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(src_items), caps_idx, window, cx).searchable(true)
+            SelectState::new(SearchableVec::new(src_items), default_src_idx, window, cx)
+                .searchable(true)
         });
         let target_select = cx.new(|cx| {
-            SelectState::new(SearchableVec::new(dst_items), esc_idx, window, cx).searchable(true)
+            SelectState::new(SearchableVec::new(dst_items), default_dst_idx, window, cx)
+                .searchable(true)
         });
 
         // 优先直接读取启动时后台线程缓存的系统注册表状态；若仍在检查则后台异步补读。
@@ -121,15 +153,24 @@ impl KeyMapperPage {
                 None => (None, None, true),
             };
 
+        let registry_rows = Self::build_registry_selects(
+            scancode_status
+                .as_ref()
+                .and_then(|st| st.registry_raw.as_deref()),
+            window,
+            cx,
+        );
+
         let page = Self {
             services,
             rules,
-            global_enabled,
             editing_rule_id: None,
             source_select,
             target_select,
+            registry_rows,
             scancode_status,
             scancode_error,
+            just_written_reboot_hint: false,
             elevated_busy: false,
             saving: false,
             rule_error: None,
@@ -141,13 +182,15 @@ impl KeyMapperPage {
                     .background_executor()
                     .spawn(async move { bridge.scancode_status() })
                     .await;
-                if let Err(err) = this.update_in(cx, |view, _, cx| {
+                if let Err(err) = this.update_in(cx, |view, window, cx| {
                     match res {
                         Ok(st) => {
+                            view.sync_registry_rows(st.registry_raw.as_deref(), window, cx);
                             view.scancode_status = Some(st);
                             view.scancode_error = None;
                         }
                         Err(err) => {
+                            view.registry_rows.clear();
                             view.scancode_status = None;
                             view.scancode_error = Some(err);
                         }
@@ -162,7 +205,59 @@ impl KeyMapperPage {
         page
     }
 
-    fn persist_and_apply(
+    pub fn reload_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (rules, _) = self.services.key_mapper.load_rules();
+        self.rules = rules;
+        self.editing_rule_id = None;
+        self.rule_error = None;
+        self.source_select.update(cx, |s, cx| {
+            s.set_selected_value(&DEFAULT_NEW_RULE_SOURCE, window, cx);
+        });
+        self.target_select.update(cx, |s, cx| {
+            s.set_selected_value(&DEFAULT_NEW_RULE_TARGET, window, cx);
+        });
+        self.refresh_scancode_status(window, cx);
+    }
+
+    fn build_registry_selects(
+        raw: Option<&[u8]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<(Entity<SelectState<Vec<SharedString>>>, Entity<SelectState<Vec<SharedString>>>)> {
+        decode_registry_mapping_rows(raw)
+            .into_iter()
+            .map(|row| {
+                let src = cx.new(|cx| {
+                    SelectState::new(
+                        vec![SharedString::from(row.source_label)],
+                        Some(IndexPath::new(0)),
+                        window,
+                        cx,
+                    )
+                });
+                let dst = cx.new(|cx| {
+                    SelectState::new(
+                        vec![SharedString::from(row.target_label)],
+                        Some(IndexPath::new(0)),
+                        window,
+                        cx,
+                    )
+                });
+                (src, dst)
+            })
+            .collect()
+    }
+
+    fn sync_registry_rows(
+        &mut self,
+        raw: Option<&[u8]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.registry_rows = Self::build_registry_selects(raw, window, cx);
+    }
+
+    fn persist_rules(
         &mut self,
         clear_editor: bool,
         window: &mut Window,
@@ -174,13 +269,12 @@ impl KeyMapperPage {
         self.saving = true;
         let bridge = self.services.key_mapper.clone();
         let rules = self.rules.clone();
-        let enabled = self.global_enabled;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let (result, rollback) = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = bridge.save_and_apply(rules, enabled);
+                    let result = bridge.save_and_apply(rules, false);
                     let rollback = result.is_err().then(|| bridge.load_rules());
                     (result, rollback)
                 })
@@ -191,19 +285,24 @@ impl KeyMapperPage {
                     Ok(()) => {
                         if clear_editor {
                             view.editing_rule_id = None;
+                            view.source_select.update(cx, |s, cx| {
+                                s.set_selected_value(&DEFAULT_NEW_RULE_SOURCE, window, cx);
+                            });
+                            view.target_select.update(cx, |s, cx| {
+                                s.set_selected_value(&DEFAULT_NEW_RULE_TARGET, window, cx);
+                            });
                         }
                         window.push_notification(
-                            Notification::success("按键映射规则已保存并生效"),
+                            Notification::success("本地规则已保存，点击「应用到系统」写入注册表（重启电脑生效）"),
                             cx,
                         );
                     }
                     Err(err) => {
-                        if let Some((rules, enabled)) = rollback {
+                        if let Some((rules, _)) = rollback {
                             view.rules = rules;
-                            view.global_enabled = enabled;
                         }
                         window.push_notification(
-                            Notification::error(format!("应用按键映射失败：{err}")),
+                            Notification::error(format!("保存按键映射规则失败：{err}")),
                             cx,
                         );
                     }
@@ -214,14 +313,6 @@ impl KeyMapperPage {
             }
         })
         .detach();
-    }
-
-    fn toggle_global(&mut self, checked: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || self.elevated_busy {
-            return;
-        }
-        self.global_enabled = checked;
-        self.persist_and_apply(false, window, cx);
     }
 
     fn add_or_update_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -277,7 +368,7 @@ impl KeyMapperPage {
                 enabled: true,
             });
         }
-        self.persist_and_apply(true, window, cx);
+        self.persist_rules(true, window, cx);
     }
 
     fn start_edit_rule(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -310,7 +401,7 @@ impl KeyMapperPage {
         }
         if let Some(rule) = self.rules.get_mut(idx) {
             rule.enabled = checked;
-            self.persist_and_apply(false, window, cx);
+            self.persist_rules(false, window, cx);
         }
     }
 
@@ -321,17 +412,19 @@ impl KeyMapperPage {
         if idx < self.rules.len() {
             let removed = self.rules.remove(idx);
             let clear_editor = self.editing_rule_id.as_deref() == Some(removed.id.as_str());
-            self.persist_and_apply(clear_editor, window, cx);
+            self.persist_rules(clear_editor, window, cx);
         }
     }
 
-    fn refresh_scancode_status(&mut self, cx: &mut Context<Self>) {
+    fn refresh_scancode_status(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.services.key_mapper.scancode_status() {
             Ok(st) => {
+                self.sync_registry_rows(st.registry_raw.as_deref(), window, cx);
                 self.scancode_status = Some(st);
                 self.scancode_error = None;
             }
             Err(err) => {
+                self.registry_rows.clear();
                 self.scancode_status = None;
                 self.scancode_error = Some(err);
             }
@@ -392,12 +485,12 @@ impl KeyMapperPage {
                 view.elevated_busy = false;
                 match res {
                     Ok(st) => {
+                        view.sync_registry_rows(st.registry_raw.as_deref(), window, cx);
                         view.scancode_status = Some(st);
                         view.scancode_error = None;
+                        view.just_written_reboot_hint = true;
                         window.push_notification(
-                            Notification::success(
-                                "Scancode Map 已写入注册表，重新登录或重启系统后生效",
-                            ),
+                            Notification::success("已写入系统键位映射表，重启电脑后生效"),
                             cx,
                         );
                     }
@@ -451,10 +544,12 @@ impl KeyMapperPage {
                 view.elevated_busy = false;
                 match res {
                     Ok(st) => {
+                        view.sync_registry_rows(st.registry_raw.as_deref(), window, cx);
                         view.scancode_status = Some(st);
                         view.scancode_error = None;
+                        view.just_written_reboot_hint = true;
                         window.push_notification(
-                            Notification::success("已清除注册表 Scancode Map，重启后恢复默认键位"),
+                            Notification::success("已还原系统默认键位映射表，重启电脑后生效"),
                             cx,
                         );
                     }
@@ -481,45 +576,17 @@ impl Render for KeyMapperPage {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
 
-        let state = if self.saving {
-            Tag::info().child("正在保存")
-        } else if self.global_enabled {
-            Tag::success().child("运行中")
+        let state = if self.elevated_busy {
+            Tag::info().child("正在写入系统注册表")
+        } else if self.saving {
+            Tag::info().child("正在保存规则")
         } else {
-            Tag::secondary().child("已暂停")
+            Tag::secondary().child("系统注册表模式 · 重启生效")
         };
         let header_actions = h_flex()
             .gap_2()
             .flex_wrap()
             .items_center()
-            .child(
-                Switch::new("key-map-global-switch")
-                    .with_size(Size::Small)
-                    .checked(self.global_enabled)
-                    .disabled(self.elevated_busy || self.saving)
-                    .label("运行时映射")
-                    .on_change(cx.listener(|this, checked, window, cx| {
-                        this.toggle_global(*checked, window, cx)
-                    })),
-            )
-            .child(
-                Button::new("km-header-save")
-                    .loading(self.saving)
-                    .icon(icon(ActionIcon::Save))
-                    .tooltip("保存当前编辑规则并生效")
-                    .disabled(self.elevated_busy || self.saving)
-                    .with_size(Size::Small)
-                    .primary()
-                    .label(if self.editing_rule_id.is_some() {
-                        "保存修改"
-                    } else {
-                        "保存规则"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.add_or_update_rule(window, cx);
-                    })),
-            )
-            .child(Separator::vertical().h(px(18.0)))
             .child(
                 Button::new("sc-refresh")
                     .icon(icon(ActionIcon::Refresh))
@@ -527,20 +594,20 @@ impl Render for KeyMapperPage {
                     .disabled(self.elevated_busy || self.saving)
                     .with_size(Size::Small)
                     .secondary()
-                    .label("刷新")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.refresh_scancode_status(cx);
+                    .label("刷新状态")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.refresh_scancode_status(window, cx);
                     })),
             )
             .child(
                 Button::new("sc-apply")
                     .loading(self.elevated_busy)
                     .icon(icon(ActionIcon::Check))
-                    .tooltip("请求管理员授权并写入系统注册表（重启生效）")
+                    .tooltip("请求管理员授权并写入 Windows Scancode Map 注册表（重启电脑生效）")
                     .disabled(self.elevated_busy || self.saving)
                     .with_size(Size::Small)
-                    .outline()
-                    .label("应用到系统")
+                    .primary()
+                    .label("写入系统注册表")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.confirm_apply_scancode(window, cx);
                     })),
@@ -553,7 +620,7 @@ impl Render for KeyMapperPage {
                     .disabled(self.elevated_busy || self.saving)
                     .with_size(Size::Small)
                     .danger()
-                    .label("还原")
+                    .label("还原系统默认")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.confirm_restore_scancode(window, cx);
                     })),
@@ -665,7 +732,7 @@ impl Render for KeyMapperPage {
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(div().text_sm().font_semibold().child("运行时映射规则列表"))
+                    .child(div().text_sm().font_semibold().child("待写入系统的映射规则"))
                     .child(
                         div()
                             .text_xs()
@@ -854,6 +921,40 @@ impl Render for KeyMapperPage {
             }
         });
 
+        let registry_rows_view = if self.registry_rows.is_empty() {
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child("当前 Windows 注册表未配置 Scancode Map 映射条目。")
+                .into_any_element()
+        } else {
+            let mut list = v_flex().w_full().min_w_0().gap_2();
+            for (idx, (src_sel, dst_sel)) in self.registry_rows.iter().enumerate() {
+                list = list.child(
+                    h_flex()
+                        .id(("km-reg-row", idx))
+                        .w_full()
+                        .min_w_0()
+                        .gap_3()
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Select::new(src_sel).disabled(true).with_size(Size::Small)),
+                        )
+                        .child(div().text_sm().text_color(muted).child("→"))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Select::new(dst_sel).disabled(true).with_size(Size::Small)),
+                        ),
+                );
+            }
+            list.into_any_element()
+        };
+
         let scancode_card = GroupBox::new()
             .id("km-scancode_card")
             .fill()
@@ -863,21 +964,28 @@ impl Render for KeyMapperPage {
                     .justify_between()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().font_semibold().child("系统键位映射（注册表）"))
+                    .child(div().text_sm().font_semibold().child("当前系统注册表映射（只读）"))
                     .children(registry_sync_tag),
             )
-            .child(div().text_sm().text_color(fg).child(status_summary))
+            .child(div().text_xs().text_color(muted).child(status_summary))
+            .child(registry_rows_view)
             .children(registry_diff_alert)
-            .when_some(self.scancode_status.as_ref(), |e, st| {
-                if st.pending_restart {
+            .when(
+                self.just_written_reboot_hint
+                    || self
+                        .scancode_status
+                        .as_ref()
+                        .is_some_and(|st| st.pending_restart),
+                |e| {
                     e.child(
-                        Alert::warning("km-scancode-restart", "重新登录或重启后生效。")
-                            .title("待重启生效"),
+                        Alert::warning(
+                            "km-scancode-restart",
+                            "已写入系统键位映射表，重启电脑后生效。",
+                        )
+                        .title("重启电脑生效"),
                     )
-                } else {
-                    e
-                }
-            })
+                },
+            )
             .when_some(self.scancode_error.clone(), |e, err| {
                 e.child(Alert::error("km-scancode-err", err).title("操作失败"))
             });
@@ -928,10 +1036,23 @@ mod tests {
         let lctrl = items
             .iter()
             .find(|i| i.code == KeyCode::ControlLeft)
-            .expect("LCtrl must exist");
-        assert_eq!(lctrl.title().as_ref(), "LCtrl");
+            .expect("左Ctrl must exist");
+        assert_eq!(lctrl.title().as_ref(), "左Ctrl");
         assert!(lctrl.matches("ctrl"));
         assert!(lctrl.matches("control"));
+        assert!(lctrl.matches("左"));
+
+        let lalt = items
+            .iter()
+            .find(|i| i.code == KeyCode::Alt)
+            .expect("左Alt must exist");
+        assert_eq!(lalt.title().as_ref(), "左Alt");
+        assert!(lalt.matches("alt"));
+        assert!(lalt.matches("lalt"));
+        assert!(lalt.matches("左alt"));
+
+        assert_eq!(DEFAULT_NEW_RULE_SOURCE, KeyCode::Alt);
+        assert_eq!(DEFAULT_NEW_RULE_TARGET, KeyCode::ControlLeft);
 
         let caps = items
             .iter()
@@ -939,5 +1060,25 @@ mod tests {
             .expect("CapsLock must exist");
         assert_eq!(caps.title().as_ref(), "CapsLock");
         assert!(caps.matches("caps"));
+    }
+
+    #[test]
+    fn registry_readonly_rows_decode_scancode_map_with_chinese_modifier_labels() {
+        let rules = vec![KeyMapping {
+            id: "r1".into(),
+            source_key: KeyCode::Alt,
+            target_key: KeyCode::ControlLeft,
+            enabled: true,
+        }];
+        let bytes = scancode_mapper::encode(&rules).expect("encode scancode map");
+        let rows = decode_registry_mapping_rows(Some(&bytes));
+        assert_eq!(
+            rows,
+            vec![RegistryMappingRow {
+                source_label: "左Alt".into(),
+                target_label: "左Ctrl".into(),
+            }]
+        );
+        assert!(decode_registry_mapping_rows(None).is_empty());
     }
 }

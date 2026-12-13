@@ -180,10 +180,10 @@ fn run_recording_inner(
     stop: Arc<AtomicBool>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> Result<PathBuf, RecordError> {
-    // 释放同进程内截图预热缓存持有的该显示器 IDXGIOutputDuplication，
+    // 释放同进程内截图预热缓存持有的全部 IDXGIOutputDuplication，
     // 避免 Windows DXGI Desktop Duplication 因单进程双重复用同一输出返回 E_INVALIDARG (0x80070057)。
     if let Ok(mut shared) = shared_capture_manager().lock() {
-        shared.release_output(monitor);
+        shared.clear();
     }
 
     let mut capture = CaptureManager::default();
@@ -365,14 +365,75 @@ fn run_recording_inner(
             }
             Err(err_msg) if is_dxgi_timeout(&err_msg) => {
                 consecutive_capture_errors = 0;
-                // 画面无变化：WebP 自动跳过重复帧；MP4 复用上一帧 GPU 环形纹理保持连续时长。
-                if let ActiveSink::Mp4 {
-                    sink: mp4,
-                    use_nv12,
-                } = &mut sink
-                {
-                    if let Some(last_tex) = pipeline.last_mp4_texture(*use_nv12) {
-                        mp4.push_d3d_texture(last_tex, active_hns, Some(frame_duration_hns))?;
+                // 画面静止超时：若尚未写入任何首帧，先用仅选区尺寸的 GDI 局部抓取注入首帧，
+                // 避免静止桌面录屏在停止时因 0 帧失败；已有首帧时 WebP 跳过重复帧、MP4 零拷贝复用上一帧纹理。
+                match &mut sink {
+                    ActiveSink::Mp4 {
+                        sink: mp4,
+                        use_nv12,
+                    } => {
+                        if let Some(last_tex) = pipeline.last_mp4_texture(*use_nv12) {
+                            mp4.push_d3d_texture(last_tex, active_hns, Some(frame_duration_hns))?;
+                        } else if let Some(seed) = capture_crop_region_bgra(
+                            crop_screen_x,
+                            crop_screen_y,
+                            rect.width,
+                            rect.height,
+                        ) {
+                            if let Ok(ctx) = unsafe { device.GetImmediateContext() } {
+                                let draw_cursor = if config.include_cursor {
+                                    Some(move |hdc: HDC| {
+                                        draw_cursor_on_hdc(
+                                            hdc,
+                                            crop_screen_x,
+                                            crop_screen_y,
+                                            rect.width,
+                                            rect.height,
+                                        );
+                                    })
+                                } else {
+                                    None
+                                };
+                                let tex_out = pipeline.upload_seed_bgra_for_mp4(
+                                    &ctx,
+                                    &seed,
+                                    *use_nv12,
+                                    draw_cursor,
+                                )?;
+                                mp4.push_d3d_texture(
+                                    tex_out,
+                                    active_hns,
+                                    Some(frame_duration_hns),
+                                )?;
+                            }
+                        }
+                    }
+                    ActiveSink::Webp(webp) => {
+                        if webp.encoded_frames() == 0 {
+                            if let Some(seed) = capture_crop_region_bgra(
+                                crop_screen_x,
+                                crop_screen_y,
+                                rect.width,
+                                rect.height,
+                            ) {
+                                let cursor_overlay = if config.include_cursor {
+                                    capture_cursor_rgba(
+                                        crop_screen_x,
+                                        crop_screen_y,
+                                        rect.width,
+                                        rect.height,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let _pushed = webp.push_bgra_pitched(
+                                    &seed,
+                                    (rect.width as usize) * 4,
+                                    active_ms,
+                                    cursor_overlay.as_ref(),
+                                )?;
+                            }
+                        }
                     }
                 }
             }
@@ -417,6 +478,82 @@ fn run_recording_inner(
 fn is_dxgi_timeout(err_msg: &str) -> bool {
     let upper = err_msg.to_ascii_uppercase();
     upper.contains("887A0027") || upper.contains("WAIT_TIMEOUT")
+}
+
+/// 静止桌面首帧兜底：仅抓取选区自身矩形（不整屏回读），返回紧密排布 BGRA 字节。
+fn capture_crop_region_bgra(
+    crop_x: i32,
+    crop_y: i32,
+    crop_w: u32,
+    crop_h: u32,
+) -> Option<Vec<u8>> {
+    if crop_w == 0 || crop_h == 0 {
+        return None;
+    }
+    unsafe {
+        let desktop = GetDC(None);
+        if desktop.0.is_null() {
+            return None;
+        }
+        let mem_dc = CreateCompatibleDC(Some(desktop));
+        if mem_dc.0.is_null() {
+            let _rel = ReleaseDC(None, desktop);
+            return None;
+        }
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: crop_w as i32,
+                biHeight: -(crop_h as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = std::ptr::null_mut();
+        let Ok(bitmap) =
+            CreateDIBSection(Some(mem_dc), &info, DIB_RGB_COLORS, &mut pixels, None, 0)
+        else {
+            let _del = DeleteDC(mem_dc);
+            let _rel = ReleaseDC(None, desktop);
+            return None;
+        };
+        if bitmap.0.is_null() || pixels.is_null() {
+            let _del = DeleteDC(mem_dc);
+            let _rel = ReleaseDC(None, desktop);
+            return None;
+        }
+        let old = SelectObject(mem_dc, HGDIOBJ(bitmap.0));
+        let blt_ok = BitBlt(
+            mem_dc,
+            0,
+            0,
+            crop_w as i32,
+            crop_h as i32,
+            Some(desktop),
+            crop_x,
+            crop_y,
+            SRCCOPY | CAPTUREBLT,
+        )
+        .is_ok();
+        let out = if blt_ok {
+            let len = (crop_w as usize) * (crop_h as usize) * 4;
+            let mut buf = std::slice::from_raw_parts(pixels.cast::<u8>(), len).to_vec();
+            for px in buf.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            Some(buf)
+        } else {
+            None
+        };
+        let _prev = SelectObject(mem_dc, old);
+        let _del_bmp = DeleteObject(HGDIOBJ(bitmap.0));
+        let _del_dc = DeleteDC(mem_dc);
+        let _rel_dc = ReleaseDC(None, desktop);
+        out
+    }
 }
 
 /// 在 MP4 GPU 纹理的 GDI DC 上直接绘制当前系统光标（无 CPU 桌面回读）。

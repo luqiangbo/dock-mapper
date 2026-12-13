@@ -1,7 +1,7 @@
 use crate::hud_theme;
 use crate::icons::{ActionIcon, icon};
 use crate::services::{
-    HostRouter, RecordLaunchRequest, RecordOutputFormat, UserNoticeLevel,
+    AppServices, RecordLaunchRequest, RecordOutputFormat, UserNoticeLevel,
     adaptive_mp4_bitrate_bps, timestamped_filename,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -17,7 +17,6 @@ use recorder::{
     CropRect, MonitorRect, RecordConfig, RecordFormat, RecorderHandle, start_recording_on_monitor,
 };
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const RECORD_CAPSULE_LOGICAL_WIDTH: f32 = 540.0;
@@ -121,7 +120,7 @@ enum CapsulePhase {
 /// - 启动与编码全后台化，失败提供重试，完成提供打开文件位置与复制路径。
 pub struct RecordCapsuleView {
     req: RecordLaunchRequest,
-    router: Arc<dyn HostRouter>,
+    services: AppServices,
     format: RecordOutputFormat,
     phase: CapsulePhase,
     focus_handle: FocusHandle,
@@ -132,7 +131,7 @@ impl RecordCapsuleView {
     pub fn new(
         req: RecordLaunchRequest,
         preview_border: Option<BorderOverlay>,
-        router: Arc<dyn HostRouter>,
+        services: AppServices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -146,7 +145,7 @@ impl RecordCapsuleView {
         window.focus(&focus_handle, cx);
         Self {
             req: aligned_req,
-            router,
+            services,
             format,
             phase: CapsulePhase::Armed {
                 _preview_border: preview_border,
@@ -208,30 +207,59 @@ impl RecordCapsuleView {
         let fps = self.req.fps.max(10);
         let include_cursor = self.req.include_cursor;
         let monitor = self.req.monitor;
-        let router = self.router.clone();
+        let services = self.services.clone();
+        let fmt_label = self.format.label();
+
+        services.record_log(
+            storage::runtime_logs::LogLevel::Info,
+            storage::runtime_logs::LogSource::Screenshot,
+            format!(
+                "启动区域录屏：格式={fmt_label}，帧率={fps}fps，选区=({}, {}, {}×{})，显示器=({}, {}, {}×{})，目录={}",
+                crop.x,
+                crop.y,
+                crop.width,
+                crop.height,
+                monitor.x,
+                monitor.y,
+                monitor.width,
+                monitor.height,
+                output_dir.display()
+            ),
+        );
 
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     std::fs::create_dir_all(&output_dir)
-                        .map_err(|err| format!("创建目录失败：{err}"))?;
+                        .map_err(|err| format!("创建目录失败（{}）：{err}", output_dir.display()))?;
                     let output_path: PathBuf = output_dir.join(filename);
                     let config = RecordConfig {
                         rect: crop,
                         fps,
                         format,
-                        output_path,
+                        output_path: output_path.clone(),
                         include_cursor,
                     };
-                    start_recording_on_monitor(config, monitor)
-                        .map_err(|err| format!("启动录屏失败：{err}"))
+                    start_recording_on_monitor(config, monitor).map_err(|err| {
+                        format!(
+                            "启动录屏失败（{fmt_label}, {}×{} @ {fps}fps, 输出={}）：{err}",
+                            crop.width,
+                            crop.height,
+                            output_path.display()
+                        )
+                    })
                 })
                 .await;
 
             if let Err(err) = this.update(cx, |view, cx| {
                 match result {
                     Ok(handle) => {
+                        services.record_log(
+                            storage::runtime_logs::LogLevel::Info,
+                            storage::runtime_logs::LogSource::Screenshot,
+                            format!("区域录屏已开始录制（{fmt_label}, {}×{}）", crop.width, crop.height),
+                        );
                         view.phase = CapsulePhase::Recording {
                             handle,
                             active_elapsed: Duration::ZERO,
@@ -242,7 +270,12 @@ impl RecordCapsuleView {
                     }
                     Err(err_msg) => {
                         tracing::error!("{err_msg}");
-                        router.notify_user(UserNoticeLevel::Error, err_msg.clone());
+                        services.record_log(
+                            storage::runtime_logs::LogLevel::Error,
+                            storage::runtime_logs::LogSource::Screenshot,
+                            &err_msg,
+                        );
+                        services.router.notify_user(UserNoticeLevel::Error, err_msg.clone());
                         view.phase = CapsulePhase::Done {
                             summary: err_msg.clone(),
                             detail: err_msg,
@@ -334,7 +367,7 @@ impl RecordCapsuleView {
             return;
         };
         cx.notify();
-        let router = self.router.clone();
+        let services = self.services.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -349,7 +382,14 @@ impl RecordCapsuleView {
                             .unwrap_or("录屏文件")
                             .to_string();
                         let full = path.display().to_string();
-                        router.notify_user(UserNoticeLevel::Info, format!("录屏已保存：{full}"));
+                        services.record_log(
+                            storage::runtime_logs::LogLevel::Info,
+                            storage::runtime_logs::LogSource::Screenshot,
+                            format!("区域录屏已保存：{full}"),
+                        );
+                        services
+                            .router
+                            .notify_user(UserNoticeLevel::Info, format!("录屏已保存：{full}"));
                         CapsulePhase::Done {
                             summary: format!("已保存：{name}"),
                             detail: format!("已保存到：{full}"),
@@ -359,7 +399,14 @@ impl RecordCapsuleView {
                     }
                     Err(e) => {
                         let msg = format!("保存失败：{e}");
-                        router.notify_user(UserNoticeLevel::Error, msg.clone());
+                        services.record_log(
+                            storage::runtime_logs::LogLevel::Error,
+                            storage::runtime_logs::LogSource::Screenshot,
+                            format!("区域录屏停止/封装失败：{e}"),
+                        );
+                        services
+                            .router
+                            .notify_user(UserNoticeLevel::Error, msg.clone());
                         CapsulePhase::Done {
                             summary: msg.clone(),
                             detail: msg,
@@ -377,7 +424,7 @@ impl RecordCapsuleView {
     }
 
     fn open_saved_location(&self, path: PathBuf) {
-        let router = self.router.clone();
+        let router = self.services.router.clone();
         std::thread::spawn(move || {
             let arg = format!("/select,{}", path.display());
             if let Err(err) = std::process::Command::new("explorer.exe").arg(arg).spawn() {
@@ -393,9 +440,10 @@ impl RecordCapsuleView {
         let text = path.display().to_string();
         match platform_win32::capture::clipboard::write_text(text) {
             Ok(()) => self
+                .services
                 .router
                 .notify_user(UserNoticeLevel::Info, "已复制录屏文件路径到剪贴板".into()),
-            Err(err) => self.router.notify_user(
+            Err(err) => self.services.router.notify_user(
                 UserNoticeLevel::Error,
                 format!("复制路径失败：{err}"),
             ),

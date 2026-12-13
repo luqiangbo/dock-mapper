@@ -13,14 +13,13 @@ use std::time::Instant;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayMenuAction {
     Screenshot,
-    QuickOcr,
+    QuickPin,
     QuickPaste,
-    RecordRegion,
     OpenStudio,
     Quit,
 }
 
-pub const TRAY_MENU_ITEM_COUNT: usize = 6;
+pub const TRAY_MENU_ITEM_COUNT: usize = 5;
 pub const TRAY_MENU_SEPARATOR_COUNT: usize = 2;
 pub const TRAY_MENU_BASE_WIDTH: f32 = 216.0;
 pub const TRAY_MENU_ROW_HEIGHT: f32 = 26.0;
@@ -141,17 +140,17 @@ impl TrayMenuPopup {
                 id: "tray-shot",
                 action: TrayMenuAction::Screenshot,
                 icon: ActionIcon::Capture,
-                label: "极速截图",
+                label: "快速截图",
                 shortcut: non_empty_shortcut(&cfg.screenshot_shortcut),
                 danger: false,
                 separator_after: false,
             },
             TrayMenuItemSpec {
-                id: "tray-ocr",
-                action: TrayMenuAction::QuickOcr,
-                icon: ActionIcon::Ocr,
-                label: "快速 OCR",
-                shortcut: non_empty_shortcut(&cfg.quick_ocr_shortcut),
+                id: "tray-pin",
+                action: TrayMenuAction::QuickPin,
+                icon: ActionIcon::Pin,
+                label: "快速贴图",
+                shortcut: non_empty_shortcut(&cfg.quick_pin_shortcut),
                 danger: false,
                 separator_after: false,
             },
@@ -162,22 +161,13 @@ impl TrayMenuPopup {
                 label: "快捷粘贴",
                 shortcut: non_empty_shortcut(&cfg.quick_paste_shortcut),
                 danger: false,
-                separator_after: false,
-            },
-            TrayMenuItemSpec {
-                id: "tray-rec",
-                action: TrayMenuAction::RecordRegion,
-                icon: ActionIcon::Record,
-                label: "区域录屏",
-                shortcut: non_empty_shortcut(&cfg.record_region_shortcut),
-                danger: false,
                 separator_after: true,
             },
             TrayMenuItemSpec {
                 id: "tray-studio",
                 action: TrayMenuAction::OpenStudio,
                 icon: ActionIcon::Studio,
-                label: "打开工作台",
+                label: "打开主窗口",
                 shortcut: None,
                 danger: false,
                 separator_after: true,
@@ -208,9 +198,8 @@ impl TrayMenuPopup {
         window.remove_window();
         match action {
             TrayMenuAction::Screenshot => self.services.router.trigger_screenshot(),
-            TrayMenuAction::QuickOcr => self.services.router.trigger_quick_ocr(),
+            TrayMenuAction::QuickPin => self.services.router.trigger_quick_pin(),
             TrayMenuAction::QuickPaste => self.services.router.trigger_quick_paste_from_tray(),
-            TrayMenuAction::RecordRegion => self.services.router.trigger_record_region(),
             TrayMenuAction::OpenStudio => self.services.router.open_studio(),
             TrayMenuAction::Quit => self.services.router.request_quit(),
         }

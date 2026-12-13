@@ -256,7 +256,7 @@ impl Render for StudioExportDialog {
                     .child(div().text_xs().font_medium().text_color(fg).child("导出格式"))
                     .child(
                         TabBar::new("studio-export-format")
-                            .segmented()
+                            .pill()
                             .with_size(Size::Small)
                             .selected_index(fmt_idx)
                             .children(
@@ -295,7 +295,7 @@ impl Render for StudioExportDialog {
                     )
                     .child(
                         TabBar::new("studio-export-scale")
-                            .segmented()
+                            .pill()
                             .with_size(Size::Small)
                             .selected_index(scale_idx)
                             .children(scales.iter().map(|s| {
@@ -342,7 +342,7 @@ impl Render for StudioExportDialog {
                     .child(div().text_xs().font_medium().text_color(fg).child("导出范围"))
                     .child(
                         TabBar::new("studio-export-scope")
-                            .segmented()
+                            .pill()
                             .with_size(Size::Small)
                             .selected_index(usize::from(self.config.scope == ExportScope::Selection))
                             .child(Tab::new().label("当前画布整页").disabled(self.exporting))
@@ -551,6 +551,7 @@ struct StudioTab {
     session: Arc<CoreSession>,
     canvas: Entity<FigCanvasView>,
     overview: DocumentOverview,
+    page_bg_user_customized: bool,
     collapsed_layers: HashSet<u64>,
     _canvas_sub: Subscription,
 }
@@ -895,7 +896,13 @@ impl StudioShell {
                 chars,
             )
         } else {
-            let color_hex = default_studio_text_hex_for_bg(&tab.overview.page_background_hex);
+            let color_hex = if tab.page_bg_user_customized {
+                default_studio_text_hex_for_bg(&tab.overview.page_background_hex)
+            } else if cx.theme().is_dark() {
+                "#F8FAFC".to_string()
+            } else {
+                "#111827".to_string()
+            };
             (
                 StudioInlineTextEdit {
                     tab_id,
@@ -1599,10 +1606,20 @@ impl StudioShell {
                 shell.busy_op = None;
                 match result {
                     Ok(session) => {
+                        shell.services.record_log(
+                            storage::runtime_logs::LogLevel::Info,
+                            storage::runtime_logs::LogSource::Application,
+                            "工作台已打开文件",
+                        );
                         shell.push_session_tab(session, window, cx);
                         shell.status_message = Some("文件已打开".into());
                     }
                     Err(err) => {
+                        shell.services.record_log(
+                            storage::runtime_logs::LogLevel::Error,
+                            storage::runtime_logs::LogSource::Application,
+                            format!("工作台打开文件失败：{err}"),
+                        );
                         shell.status_message = Some(format!("打开失败：{err}"));
                         window.push_notification(Notification::error(err), cx);
                     }
@@ -1623,11 +1640,26 @@ impl StudioShell {
     ) {
         let tab_id = self.next_tab_id;
         self.next_tab_id += 1;
+        let overview = session.document_overview().unwrap_or_else(|e| {
+            self.status_message = Some(e);
+            empty_overview()
+        });
+        let page_bg_user_customized = overview.file_path.is_some();
         let session_port: Arc<dyn SessionPort> = session.clone();
-        let fallback_backdrop = studio_theme_backdrop_rgb(cx.theme().is_dark());
+        let fallback_backdrop = derive_studio_canvas_backdrop_rgb(
+            cx.theme().is_dark(),
+            hsla_to_rgb_u32(cx.theme().sidebar),
+            hsla_to_rgb_u32(cx.theme().muted),
+            hsla_to_rgb_u32(cx.theme().background),
+        );
+        let initial_bg = if page_bg_user_customized {
+            RenderBackground::PageDefault
+        } else {
+            RenderBackground::SolidRgba8(rgb_u32_to_rgba8(fallback_backdrop))
+        };
         let canvas = cx.new(|cx| {
             FigCanvasView::new(CanvasMode::Studio, session_port, None, window, cx)
-                .with_background(RenderBackground::PageDefault)
+                .with_background(initial_bg)
                 .with_fallback_backdrop_rgb(fallback_backdrop)
         });
         let canvas_sub = cx.subscribe_in(&canvas, window, move |this, _, ev, window, cx| {
@@ -1664,15 +1696,12 @@ impl StudioShell {
                 CanvasViewEvent::Pointer { .. } => {}
             }
         });
-        let overview = session.document_overview().unwrap_or_else(|e| {
-            self.status_message = Some(e);
-            empty_overview()
-        });
         self.tabs.push(StudioTab {
             id: tab_id,
             session,
             canvas,
             overview,
+            page_bg_user_customized,
             collapsed_layers: HashSet::new(),
             _canvas_sub: canvas_sub,
         });
@@ -1808,14 +1837,23 @@ impl StudioShell {
         if self.busy_op.is_some() {
             return;
         }
-        let Some(tab) = self.tabs.get(self.active_tab) else {
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
             return;
         };
         match tab.session.run_command(cmd_id, params_json) {
             Ok(()) => {
+                if cmd_id == "page.setBackground" {
+                    tab.page_bg_user_customized = true;
+                }
                 self.status_message = None;
                 let canvas = tab.canvas.clone();
-                canvas.update(cx, |c, cx| c.notify_document_changed(cx));
+                let customized = tab.page_bg_user_customized;
+                canvas.update(cx, |c, cx| {
+                    if customized {
+                        c.set_background(RenderBackground::PageDefault, cx);
+                    }
+                    c.notify_document_changed(cx);
+                });
                 self.refresh_active_overview(window, cx);
             }
             Err(err) => {
@@ -3048,6 +3086,9 @@ impl StudioShell {
             .size_full()
             .min_w_0()
             .overflow_hidden()
+            .bg(cx.theme().sidebar)
+            .border_r_1()
+            .border_color(cx.theme().sidebar_border)
             .p_2()
             .gap_2()
             .child(
@@ -3105,6 +3146,9 @@ impl StudioShell {
             .id("studio-inspector-scroll")
             .size_full()
             .min_w_0()
+            .bg(cx.theme().sidebar)
+            .border_l_1()
+            .border_color(cx.theme().sidebar_border)
             .overflow_y_scroll()
             .p_3()
             .gap_2p5()
@@ -4583,9 +4627,25 @@ impl Render for StudioShell {
             .map(|t| t.overview.clone())
             .unwrap_or_else(empty_overview);
         let active_canvas = self.active_tab().map(|t| t.canvas.clone());
-        let fallback_backdrop = studio_theme_backdrop_rgb(cx.theme().is_dark());
+        let active_customized_bg = self
+            .active_tab()
+            .is_some_and(|t| t.page_bg_user_customized);
+        let fallback_backdrop = derive_studio_canvas_backdrop_rgb(
+            cx.theme().is_dark(),
+            hsla_to_rgb_u32(cx.theme().sidebar),
+            hsla_to_rgb_u32(cx.theme().muted),
+            hsla_to_rgb_u32(cx.theme().background),
+        );
         if let Some(canvas) = &active_canvas {
-            canvas.update(cx, |c, cx| c.set_fallback_backdrop_rgb(fallback_backdrop, cx));
+            canvas.update(cx, |c, cx| {
+                c.set_fallback_backdrop_rgb(fallback_backdrop, cx);
+                if !active_customized_bg {
+                    c.set_background(
+                        RenderBackground::SolidRgba8(rgb_u32_to_rgba8(fallback_backdrop)),
+                        cx,
+                    );
+                }
+            });
         }
         let zoom_pct = active_canvas
             .as_ref()
@@ -4669,8 +4729,9 @@ impl Render for StudioShell {
             .px_2()
             .gap_1p5()
             .items_center()
+            .bg(cx.theme().sidebar)
             .border_b_1()
-            .border_color(border)
+            .border_color(cx.theme().sidebar_border)
             .child(
                 Button::new("studio-toggle-left")
                     .with_size(Size::XSmall)
@@ -5286,8 +5347,70 @@ fn set_input_if_unfocused(
     }
 }
 
-fn studio_theme_backdrop_rgb(is_dark: bool) -> u32 {
-    if is_dark { 0x1E222B } else { 0xF3F4F6 }
+fn hsla_to_rgb_u32(color: Hsla) -> u32 {
+    let rgba = color.to_rgb();
+    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 16) | (g << 8) | b
+}
+
+fn rgb_u32_to_rgba8(rgb: u32) -> [u8; 4] {
+    [
+        ((rgb >> 16) & 0xFF) as u8,
+        ((rgb >> 8) & 0xFF) as u8,
+        (rgb & 0xFF) as u8,
+        255,
+    ]
+}
+
+pub(crate) fn rgb_luma(rgb: u32) -> f32 {
+    let r = ((rgb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb & 0xFF) as f32 / 255.0;
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+fn shift_rgb_brightness(rgb: u32, delta: i32) -> u32 {
+    let r = ((((rgb >> 16) & 0xFF) as i32) + delta).clamp(0, 255) as u32;
+    let g = ((((rgb >> 8) & 0xFF) as i32) + delta).clamp(0, 255) as u32;
+    let b = (((rgb & 0xFF) as i32) + delta).clamp(0, 255) as u32;
+    (r << 16) | (g << 8) | b
+}
+
+/// 根据当前激活主题派生工作台画布工作区底色：
+/// - 浅色主题基于 `muted` / `background` 派生柔和浅灰工作区底，与左右侧栏保持明确层次；
+/// - 暗色主题确保明显高于纯黑（亮度 >= 0.14）并与侧栏拉开明度差，杜绝黑成一片。
+pub(crate) fn derive_studio_canvas_backdrop_rgb(
+    is_dark: bool,
+    sidebar_rgb: u32,
+    muted_rgb: u32,
+    bg_rgb: u32,
+) -> u32 {
+    let sidebar_luma = rgb_luma(sidebar_rgb);
+    if is_dark {
+        let mut candidate = if rgb_luma(muted_rgb) > rgb_luma(bg_rgb) {
+            muted_rgb
+        } else {
+            bg_rgb
+        };
+        // 确保绝非死黑，且比侧栏抬高一层明度以清晰区分画布工作区与左右侧栏
+        let min_target_luma = (sidebar_luma + 0.055).max(0.145);
+        if rgb_luma(candidate) < min_target_luma {
+            let boost = (((min_target_luma - rgb_luma(candidate)) * 255.0).ceil() as i32).max(12);
+            candidate = shift_rgb_brightness(candidate, boost);
+        }
+        candidate
+    } else {
+        let mut candidate = muted_rgb;
+        if (rgb_luma(candidate) - sidebar_luma).abs() < 0.03 {
+            candidate = shift_rgb_brightness(sidebar_rgb, -14);
+        }
+        if rgb_luma(candidate) < 0.78 {
+            candidate = 0xEFF2F6;
+        }
+        candidate
+    }
 }
 
 fn inspector_section_title(title: &'static str, fg: Hsla) -> impl IntoElement {
@@ -5518,5 +5641,22 @@ mod tests {
         assert_eq!(parse_line_height_prop("150%"), Some(json!("150%")));
         assert_eq!(parse_line_height_prop("28"), Some(json!(28.0)));
         assert_eq!(parse_line_height_prop("bad"), None);
+    }
+
+    #[test]
+    fn studio_canvas_backdrop_links_theme_and_avoids_pitch_black() {
+        // GitHub Light: sidebar #F6F8FA, muted #F0F3F6, bg #FFFFFF -> canvas stays light & distinct from sidebar
+        let light_canvas = derive_studio_canvas_backdrop_rgb(false, 0xF6F8FA, 0xF0F3F6, 0xFFFFFF);
+        assert!(rgb_luma(light_canvas) >= 0.78);
+        assert!((rgb_luma(light_canvas) - rgb_luma(0xF6F8FA)).abs() >= 0.02);
+
+        // GitHub Dark: sidebar #161B22, muted #21262D, bg #0D1117 -> canvas is lifted above pitch-black & distinct from sidebar
+        let dark_canvas = derive_studio_canvas_backdrop_rgb(true, 0x161B22, 0x21262D, 0x0D1117);
+        assert!(rgb_luma(dark_canvas) >= 0.14);
+        assert!(rgb_luma(dark_canvas) > rgb_luma(0x161B22) + 0.04);
+
+        // Extreme near-black dark theme still lifts canvas above dead black
+        let extreme_dark = derive_studio_canvas_backdrop_rgb(true, 0x050505, 0x0A0A0A, 0x000000);
+        assert!(rgb_luma(extreme_dark) >= 0.14);
     }
 }

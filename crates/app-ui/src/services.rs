@@ -217,9 +217,8 @@ pub trait KeyMapperBridge: Send + Sync {
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneralSettingsSnapshot {
     pub screenshot_shortcut: String,
-    pub quick_ocr_shortcut: String,
+    pub quick_pin_shortcut: String,
     pub quick_paste_shortcut: String,
-    pub record_region_shortcut: String,
     pub save_directory: PathBuf,
     pub filename_prefix: String,
     pub record_format: RecordOutputFormat,
@@ -440,12 +439,11 @@ pub trait HostRouter: Send + Sync {
     fn open_image_in_studio(&self, title: String, path: PathBuf);
     fn start_region_recording(&self, req: RecordLaunchRequest);
     fn trigger_screenshot(&self);
-    fn trigger_quick_ocr(&self);
+    fn trigger_quick_pin(&self);
     fn trigger_quick_paste(&self);
     fn trigger_quick_paste_from_tray(&self) {
         self.trigger_quick_paste();
     }
-    fn trigger_record_region(&self);
     fn apply_theme_and_font(
         &self,
         theme_mode: String,
@@ -483,6 +481,96 @@ impl AppServices {
 
     pub fn current_filename_prefix(&self) -> String {
         self.settings.load_settings().filename_prefix
+    }
+
+    /// 写入结构化运行日志并触发日志页增量刷新。
+    pub fn record_log(
+        &self,
+        level: storage::runtime_logs::LogLevel,
+        source: storage::runtime_logs::LogSource,
+        message: impl AsRef<str>,
+    ) {
+        if let Err(err) = self.storage.logs.append(level, source, message.as_ref()) {
+            tracing::debug!("写入运行日志失败：{err}");
+        } else {
+            self.live.bump_logs();
+        }
+    }
+}
+
+/// 生成严格符合 `PinContext::create` 字符白名单（仅 ASCII 字母/数字/`-`/`_`）的唯一贴图 ID，
+/// 杜绝因携带 `.png` 等后缀字符被校验拒绝。
+pub fn make_valid_pin_id(prefix: &str, seq: u64) -> String {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let sanitized: String = prefix
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let head = if sanitized.is_empty() {
+        "pin"
+    } else {
+        sanitized.as_str()
+    };
+    format!("pin-{head}-{millis}-{seq}")
+}
+
+/// `Ctrl+2` 历史按新旧顺序贴图游标：
+/// - 每次按下沿「最新 → 最旧」推进 1 项；
+/// - 检测到历史顶部记录变化（例如新截图入库或最新项被删）时自动重置回索引 0；
+/// - 贴到历史末尾后自动回绕至最新项并通过 `wrapped = true` 通知调用方。
+#[derive(Debug, Default, Clone)]
+pub struct HistoryPinCursor {
+    last_top_id: Option<String>,
+    next_index: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryPinPick {
+    pub id: String,
+    pub index: usize,
+    pub total: usize,
+    pub wrapped: bool,
+}
+
+impl HistoryPinCursor {
+    pub fn pick_next(&mut self, history_ids_newest_first: &[String]) -> Option<HistoryPinPick> {
+        let total = history_ids_newest_first.len();
+        if total == 0 {
+            self.last_top_id = None;
+            self.next_index = 0;
+            return None;
+        }
+        let top_id = &history_ids_newest_first[0];
+        if self.last_top_id.as_deref() != Some(top_id.as_str()) {
+            self.last_top_id = Some(top_id.clone());
+            self.next_index = 0;
+        }
+        let wrapped = self.next_index >= total;
+        if wrapped {
+            self.next_index = 0;
+        }
+        let index = self.next_index;
+        self.next_index = index + 1;
+        Some(HistoryPinPick {
+            id: history_ids_newest_first[index].clone(),
+            index,
+            total,
+            wrapped,
+        })
+    }
+
+    pub fn reset(&mut self) {
+        self.last_top_id = None;
+        self.next_index = 0;
     }
 }
 
@@ -583,5 +671,40 @@ mod tests {
 
         let serialized = serialize_glossary_rows(&rows);
         assert_eq!(parse_glossary_rows(&serialized), rows);
+    }
+
+    #[test]
+    fn history_pin_cursor_advances_wraps_resets_on_new_top_and_handles_empty() {
+        let mut cursor = HistoryPinCursor::default();
+        assert_eq!(cursor.pick_next(&[]), None);
+
+        let ids = vec!["h3".to_string(), "h2".to_string(), "h1".to_string()];
+        let p1 = cursor.pick_next(&ids).unwrap();
+        assert_eq!((p1.id.as_str(), p1.index, p1.wrapped), ("h3", 0, false));
+        let p2 = cursor.pick_next(&ids).unwrap();
+        assert_eq!((p2.id.as_str(), p2.index, p2.wrapped), ("h2", 1, false));
+        let p3 = cursor.pick_next(&ids).unwrap();
+        assert_eq!((p3.id.as_str(), p3.index, p3.wrapped), ("h1", 2, false));
+        // 回绕到最新项
+        let p4 = cursor.pick_next(&ids).unwrap();
+        assert_eq!((p4.id.as_str(), p4.index, p4.wrapped), ("h3", 0, true));
+
+        // 有新截图入库（顶部 ID 变化）时自动重置回最新项
+        let updated = vec![
+            "h4".to_string(),
+            "h3".to_string(),
+            "h2".to_string(),
+            "h1".to_string(),
+        ];
+        let p5 = cursor.pick_next(&updated).unwrap();
+        assert_eq!((p5.id.as_str(), p5.index, p5.wrapped), ("h4", 0, false));
+
+        // 验证 make_valid_pin_id 仅输出白名单字符（不含 '.'）
+        let id = make_valid_pin_id("capture.png", 7);
+        assert!(
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "pin id must satisfy PinContext::create charset: {id}"
+        );
     }
 }

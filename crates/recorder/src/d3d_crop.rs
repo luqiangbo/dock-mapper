@@ -353,6 +353,61 @@ impl D3dCropPipeline {
         }
     }
 
+    /// 静止桌面首帧兜底：把仅选区尺寸的 BGRA 帧上传到下一块 GPU 环形纹理并按需转为 NV12。
+    pub fn upload_seed_bgra_for_mp4<F>(
+        &mut self,
+        ctx: &ID3D11DeviceContext,
+        bgra: &[u8],
+        use_nv12: bool,
+        draw_gdi_overlay: Option<F>,
+    ) -> Result<&ID3D11Texture2D, RecordError>
+    where
+        F: FnOnce(HDC),
+    {
+        let row_pitch = self.rect.width.saturating_mul(4);
+        let expected = (row_pitch as usize).saturating_mul(self.rect.height as usize);
+        if bgra.len() < expected {
+            return Err(RecordError::Capture(format!(
+                "首帧 BGRA 尺寸不足: len={}, expected={expected}",
+                bgra.len()
+            )));
+        }
+        let slot = self.ring_idx;
+        self.ring_idx = (self.ring_idx + 1) % RING_LEN;
+        self.last_slot = Some(slot);
+        unsafe {
+            ctx.UpdateSubresource(
+                &self.gpu_ring[slot],
+                0,
+                None,
+                bgra.as_ptr().cast(),
+                row_pitch,
+                0,
+            );
+        }
+        if let Some(draw_fn) = draw_gdi_overlay {
+            if let Ok(surface1) = self.gpu_ring[slot].cast::<IDXGISurface1>() {
+                unsafe {
+                    if let Ok(hdc) = surface1.GetDC(false) {
+                        draw_fn(hdc);
+                        if let Err(err) = surface1.ReleaseDC(None) {
+                            tracing::warn!(%err, "ReleaseDC 失败");
+                        }
+                    }
+                }
+            }
+        }
+        if use_nv12 {
+            let nv12 = self
+                .nv12
+                .as_mut()
+                .ok_or_else(|| RecordError::Capture("NV12 转换器未初始化".into()))?;
+            nv12.convert_slot(slot)
+        } else {
+            Ok(&self.gpu_ring[slot])
+        }
+    }
+
     /// 画面静止超时时复用上一帧已裁剪的 GPU 纹理（零拷贝）。
     pub fn last_mp4_texture(&self, use_nv12: bool) -> Option<&ID3D11Texture2D> {
         let slot = self.last_slot?;

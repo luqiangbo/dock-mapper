@@ -654,8 +654,12 @@ impl HistoryPage {
                         scale: 1.0,
                         sequence: 1,
                     };
+                    let pin_id = crate::services::make_valid_pin_id(
+                        &format!("hist-{id}"),
+                        current_epoch_ms() as u64,
+                    );
                     services.pins.create(
-                        format!("pin-hist-{id}-{}", current_epoch_ms()),
+                        pin_id,
                         Arc::from(bytes),
                         geom,
                         PinOptions::default(),
@@ -1351,7 +1355,7 @@ impl Render for HistoryPage {
             )
             .child(
                 TabBar::new("hist-fav-tabs")
-                    .segmented()
+                    .pill()
                     .with_size(Size::XSmall)
                     .selected_index(usize::from(self.favorites_only))
                     .on_click(cx.listener(|this, idx: &usize, _, cx| {
@@ -1363,7 +1367,7 @@ impl Render for HistoryPage {
             )
             .child(
                 TabBar::new("hist-time-tabs")
-                    .segmented()
+                    .pill()
                     .with_size(Size::XSmall)
                     .selected_index(self.time_filter.index())
                     .on_click(cx.listener(|this, idx: &usize, _, cx| {

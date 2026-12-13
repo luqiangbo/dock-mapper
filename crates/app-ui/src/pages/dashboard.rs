@@ -2,7 +2,6 @@ use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
 use crate::services::{AppServices, TelemetryEntry, format_rate};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::{AreaChart, LineChart};
 use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
 use gpui_kit::component::progress::{Progress, ProgressCircle};
@@ -12,13 +11,10 @@ use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, StyledExt as _, 
 use gpui_kit::component::{
     Icon,
     group_box::{GroupBox, GroupBoxVariants as _},
-    tab::TabBar,
-    tag::Tag,
-    tooltip::Tooltip,
 };
 use gpui_kit::gpui::{
-    Context, InteractiveElement as _, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement as _, Styled, Task, Window, div, px,
+    Context, InteractiveElement as _, IntoElement, ParentElement, Render, Styled, Task, Window,
+    div, px,
 };
 use std::rc::Rc;
 use std::time::Duration;
@@ -59,18 +55,12 @@ pub struct DashboardPage {
     capacity: usize,
     last_rev: u64,
     active: bool,
-    interval_secs: u8,
     _poll_task: Task<()>,
 }
 
 impl DashboardPage {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (rev, samples, capacity) = services.live.telemetry_snapshot();
-        let interval_secs = services
-            .settings
-            .load_settings()
-            .telemetry_interval_secs
-            .clamp(1, 5);
         let live = services.live.clone();
 
         let poll_task = cx.spawn_in(window, async move |this, cx| {
@@ -111,20 +101,12 @@ impl DashboardPage {
             capacity,
             last_rev: rev,
             active: true,
-            interval_secs,
             _poll_task: poll_task,
         }
     }
 
     pub fn set_active(&mut self, active: bool) {
         self.active = active;
-    }
-
-    fn set_interval(&mut self, secs: u8, cx: &mut Context<Self>) {
-        let clamped = secs.clamp(1, 5);
-        self.interval_secs = clamped;
-        self.services.settings.set_telemetry_interval(clamped);
-        cx.notify();
     }
 
     fn threshold_color(percent: f32, base: gpui_kit::gpui::Hsla, cx: &Context<Self>) -> gpui_kit::gpui::Hsla {
@@ -254,72 +236,7 @@ impl Render for DashboardPage {
         let rx_bps = latest.map_or(0, |p| p.net_rx_bytes_per_sec);
         let tx_bps = latest.map_or(0, |p| p.net_tx_bytes_per_sec);
 
-        let quick_actions = h_flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .flex_wrap()
-            .child(
-                v_flex()
-                    .gap_0p5()
-                    .child(div().text_lg().font_semibold().child("系统监控"))
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "{} / {} 点 · {}s",
-                        self.samples.len(),
-                        self.capacity,
-                        self.interval_secs
-                    ))),
-            );
-
         let breakpoint = Breakpoint::from_window(window);
-        let interval_bar = h_flex()
-            .gap_2()
-            .items_center()
-            .flex_wrap()
-            .child(
-                TabBar::new("dash-interval")
-                    .segmented()
-                    .with_size(Size::Small)
-                    .children(["1 秒", "2 秒", "5 秒"])
-                    .selected_index(
-                        [1, 2, 5]
-                            .iter()
-                            .position(|s| *s == self.interval_secs)
-                            .unwrap_or(0),
-                    )
-                    .on_click(
-                        cx.listener(|this, idx, _, cx| this.set_interval([1, 2, 5][*idx], cx)),
-                    ),
-            )
-            .child(
-                Button::new("dash-refresh")
-                    .ghost()
-                    .with_size(Size::Small)
-                    .icon(icon(ActionIcon::Refresh))
-                    .label("刷新")
-                    .tooltip("立即读取最新遥测样本；窗口不可见时暂停读取")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let (rev, samples, cap) = this.services.live.telemetry_snapshot();
-                        this.chart_samples = samples
-                            .iter()
-                            .map(|entry| Rc::new(ChartSample::from(entry)))
-                            .collect();
-                        this.samples = samples;
-                        this.last_rev = rev;
-                        this.capacity = cap;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .id("dash-live-status")
-                    .tooltip(|window, cx| {
-                        Tooltip::new("仅在监控页激活且窗口可见时刷新；GPU 无计数器时显示 N/A")
-                            .build(window, cx)
-                    })
-                    .child(Tag::info().child("实时采样")),
-            );
-
         let loading = self.samples.is_empty();
         let kpi_row = div()
             .grid()
@@ -386,14 +303,14 @@ impl Render for DashboardPage {
         let hw_overview = GroupBox::new()
             .id("dash-hw-overview")
             .fill()
-            .title("系统与采样概览")
+            .title("系统概览")
             .child(
                 DescriptionList::horizontal()
                     .with_size(Size::Small)
                     .columns(match breakpoint {
                         Breakpoint::Compact => 1,
                         Breakpoint::Medium => 2,
-                        Breakpoint::Expanded => 3,
+                        Breakpoint::Expanded => 4,
                     })
                     .label_width(px(88.0))
                     .child(
@@ -407,7 +324,7 @@ impl Render for DashboardPage {
                             mem_total_mb as f64 / 1024.0
                         )
                     } else {
-                        "采集中…".into()
+                        "加载中…".into()
                     }))
                     .child(DescriptionItem::new("GPU 计数器").value(if gpu_val.is_some() {
                         "已就绪（D3D / PDH）"
@@ -417,15 +334,7 @@ impl Render for DashboardPage {
                         "未检测到"
                     }))
                     .child(
-                        DescriptionItem::new("采样周期")
-                            .value(format!("每 {} 秒", self.interval_secs)),
-                    )
-                    .child(
-                        DescriptionItem::new("环形缓冲")
-                            .value(format!("{} / {} 采样点", self.samples.len(), self.capacity)),
-                    )
-                    .child(
-                        DescriptionItem::new("实时网络")
+                        DescriptionItem::new("网络吞吐")
                             .value(format!("↓ {} · ↑ {}", format_rate(rx_bps), format_rate(tx_bps))),
                     ),
             );
@@ -656,8 +565,6 @@ impl Render for DashboardPage {
             .overflow_y_scrollbar()
             .p_5()
             .gap_4()
-            .child(quick_actions)
-            .child(interval_bar)
             .child(kpi_row)
             .child(hw_overview)
             .child(
@@ -689,7 +596,7 @@ impl Render for DashboardPage {
             .overflow_hidden()
             .child(page_header(
                 "系统监控",
-                Some("实时 CPU、内存与网络遥测".into()),
+                Some("CPU、GPU、内存与网络硬件监控".into()),
                 None,
                 None,
                 None,

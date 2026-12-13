@@ -7,7 +7,8 @@ use app_ui::record_capsule::{
     compute_record_capsule_rect,
 };
 use app_ui::services::{
-    AppServices, HostRouter, RecordLaunchRequest, UserNoticeLevel, timestamped_filename,
+    AppServices, HistoryPinCursor, HostRouter, RecordLaunchRequest, UserNoticeLevel,
+    make_valid_pin_id, timestamped_filename,
 };
 use app_ui::tray_menu_popup::TrayMenuPopup;
 use core_session::CoreSession;
@@ -53,6 +54,7 @@ pub enum RouterCommand {
         path: PathBuf,
     },
     TriggerCapture(CaptureIntent),
+    TriggerQuickPin,
     StartRegionRecording(RecordLaunchRequest),
     OpenQuickPaste {
         use_tray_origin: bool,
@@ -117,8 +119,8 @@ impl HostRouter for ChannelHostRouter {
         self.send(RouterCommand::TriggerCapture(CaptureIntent::Normal));
     }
 
-    fn trigger_quick_ocr(&self) {
-        self.send(RouterCommand::TriggerCapture(CaptureIntent::QuickOcr));
+    fn trigger_quick_pin(&self) {
+        self.send(RouterCommand::TriggerQuickPin);
     }
 
     fn trigger_quick_paste(&self) {
@@ -131,10 +133,6 @@ impl HostRouter for ChannelHostRouter {
         self.send(RouterCommand::OpenQuickPaste {
             use_tray_origin: true,
         });
-    }
-
-    fn trigger_record_region(&self) {
-        self.send(RouterCommand::TriggerCapture(CaptureIntent::RecordRegion));
     }
 
     fn apply_theme_and_font(
@@ -188,6 +186,8 @@ pub struct WindowRouter {
     tray_menu_hwnd: Option<isize>,
     tray_origin_target: Option<Arc<QuickPaste>>,
     capture_generation: AtomicU64,
+    history_pin_cursor: HistoryPinCursor,
+    quick_pin_seq: AtomicU64,
 }
 
 impl WindowRouter {
@@ -204,6 +204,8 @@ impl WindowRouter {
             tray_menu_hwnd: None,
             tray_origin_target: None,
             capture_generation: AtomicU64::new(1),
+            history_pin_cursor: HistoryPinCursor::default(),
+            quick_pin_seq: AtomicU64::new(1),
         }
     }
 
@@ -266,10 +268,10 @@ impl WindowRouter {
                     .await;
                 }
                 RouterCommand::TriggerCapture(intent) => {
-                    if intent == CaptureIntent::RecordRegion && self.focus_active_recording(cx) {
-                        continue;
-                    }
                     self.open_capture_overlay(intent, cx).await;
+                }
+                RouterCommand::TriggerQuickPin => {
+                    self.trigger_quick_pin_from_history(cx).await;
                 }
                 RouterCommand::StartRegionRecording(req) => {
                     self.open_record_capsule(req, cx).await;
@@ -552,6 +554,18 @@ impl WindowRouter {
             Ok(r) => r,
             Err(err) => {
                 tracing::error!("极速截图抓屏失败：{err}");
+                record_log(
+                    &self.services.storage,
+                    &self.services.live,
+                    LogLevel::Error,
+                    LogSource::Screenshot,
+                    &format!("极速截图抓屏失败（耗时 {capture_ms:.1}ms）：{err}"),
+                );
+                self.deliver_user_notice(
+                    UserNoticeLevel::Error,
+                    format!("截图抓屏失败：{err}"),
+                    cx,
+                );
                 return;
             }
         };
@@ -630,6 +644,18 @@ impl WindowRouter {
                     }
                 }
                 self.capture_window = Some(handle);
+                record_log(
+                    &self.services.storage,
+                    &self.services.live,
+                    LogLevel::Info,
+                    LogSource::Screenshot,
+                    &format!(
+                        "极速截图首帧已就绪：后端={backend}，分辨率={}×{}，DPI={scale:.2}，抓屏={capture_ms:.1}ms，总耗时={:.1}ms",
+                        screen.physical_width,
+                        screen.physical_height,
+                        t_trigger.elapsed().as_secs_f64() * 1000.0
+                    ),
+                );
                 tracing::debug!(
                     target: "dock_mapper::capture_perf",
                     backend,
@@ -644,6 +670,141 @@ impl WindowRouter {
                 tracing::error!("等待截图遮罩窗打开失败：{err}");
             }
         }
+    }
+
+    async fn trigger_quick_pin_from_history(&mut self, cx: &mut AsyncApp) {
+        let storage = self.services.storage.clone();
+        let list_res = cx
+            .background_executor()
+            .spawn(async move { storage.history.list() })
+            .await;
+        let entries = match list_res {
+            Ok(list) => list,
+            Err(err) => {
+                record_log(
+                    &self.services.storage,
+                    &self.services.live,
+                    LogLevel::Error,
+                    LogSource::Screenshot,
+                    &format!("Ctrl+2 快速贴图读取截图历史失败：{err}"),
+                );
+                self.deliver_user_notice(
+                    UserNoticeLevel::Error,
+                    format!("读取截图历史失败：{err}"),
+                    cx,
+                );
+                return;
+            }
+        };
+        if entries.is_empty() {
+            self.history_pin_cursor.reset();
+            record_log(
+                &self.services.storage,
+                &self.services.live,
+                LogLevel::Info,
+                LogSource::Screenshot,
+                "Ctrl+2 快速贴图：当前没有截图历史可供贴图",
+            );
+            self.deliver_user_notice(
+                UserNoticeLevel::Info,
+                "暂无截图历史可贴图，请先使用 Ctrl+1 截图保存".into(),
+                cx,
+            );
+            return;
+        }
+
+        let ids: Vec<String> = entries.iter().map(|e| e.id.clone()).collect();
+        let mut attempts = 0usize;
+        while attempts < ids.len() {
+            attempts += 1;
+            let Some(pick) = self.history_pin_cursor.pick_next(&ids) else {
+                break;
+            };
+            let hist_id = pick.id.clone();
+            let seq = self.quick_pin_seq.fetch_add(1, Ordering::Relaxed);
+            let pin_id = make_valid_pin_id("quick", seq);
+            let services = self.services.clone();
+            let (cur_x, cur_y) = cursor_screen_pos();
+            let area = monitor_work_area_at(cur_x, cur_y);
+            let pin_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = services.storage.history.image(&hist_id)?;
+                    let image = image::load_from_memory(&bytes)
+                        .map_err(|e| format!("解码历史截图失败：{e}"))?;
+                    let w = image.width().clamp(32, (area.width().max(64) as u32).min(960));
+                    let h = image
+                        .height()
+                        .clamp(32, (area.height().max(64) as u32).min(720));
+                    let cascade = ((pick.index % 8) as i32) * 24;
+                    let x = (area.left + 80 + cascade)
+                        .clamp(area.left, (area.right - w as i32).max(area.left));
+                    let y = (area.top + 80 + cascade)
+                        .clamp(area.top, (area.bottom - h as i32).max(area.top));
+                    let geom = platform_win32::pin::pin_geometry::PinWindowGeometry {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        scale: 1.0,
+                        sequence: seq,
+                    };
+                    services.pins.create(
+                        pin_id.clone(),
+                        Arc::from(bytes),
+                        geom,
+                        platform_win32::pin::pin_runtime::PinOptions::default(),
+                    )?;
+                    Ok::<(String, u32, u32), String>((pin_id, w, h))
+                })
+                .await;
+
+            match pin_res {
+                Ok((pin_id, w, h)) => {
+                    record_log(
+                        &self.services.storage,
+                        &self.services.live,
+                        LogLevel::Info,
+                        LogSource::Screenshot,
+                        &format!(
+                            "Ctrl+2 快速贴图成功：history_id={}，pin_id={pin_id}，游标={}/{}（回绕={}），尺寸={w}×{h}",
+                            pick.id,
+                            pick.index + 1,
+                            pick.total,
+                            pick.wrapped
+                        ),
+                    );
+                    if pick.wrapped {
+                        self.deliver_user_notice(
+                            UserNoticeLevel::Info,
+                            format!("已循环回到最新截图（1/{}）", pick.total),
+                            cx,
+                        );
+                    }
+                    return;
+                }
+                Err(err) => {
+                    record_log(
+                        &self.services.storage,
+                        &self.services.live,
+                        LogLevel::Warn,
+                        LogSource::Screenshot,
+                        &format!(
+                            "Ctrl+2 快速贴图跳过不可用历史项 {}（{}/{}）：{err}",
+                            pick.id,
+                            pick.index + 1,
+                            pick.total
+                        ),
+                    );
+                }
+            }
+        }
+
+        self.deliver_user_notice(
+            UserNoticeLevel::Error,
+            "历史截图文件缺失或创建贴图失败，请查看运行日志".into(),
+            cx,
+        );
     }
 
     fn focus_active_recording(&self, cx: &mut AsyncApp) -> bool {
@@ -753,7 +914,7 @@ impl WindowRouter {
             RECORD_CAPSULE_LOGICAL_HEIGHT,
             area,
         );
-        let router = self.services.router.clone();
+        let services = self.services.clone();
         // 在 cx.update 持有 App 可变借用之前于主线程创建 Win32 预览红框，
         // 彻底避免 CreateWindowExW / ShowWindow / 消息泵重入 GPUI 窗口触发 RefCell already borrowed。
         let aligned_req = RecordLaunchRequest {
@@ -790,7 +951,7 @@ impl WindowRouter {
                     }
                 }
                 let entity = cx.new(|cx| {
-                    RecordCapsuleView::new(aligned_req, preview_border, router, window, cx)
+                    RecordCapsuleView::new(aligned_req, preview_border, services, window, cx)
                 });
                 let weak = entity.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
@@ -988,17 +1149,8 @@ pub fn spawn_event_bridge(
                         RouterCommand::TriggerCapture(CaptureIntent::Normal),
                     );
                 }
-                Ok(AppEvent::HotkeyQuickOcr) => {
-                    send_router(
-                        &cmd_tx,
-                        RouterCommand::TriggerCapture(CaptureIntent::QuickOcr),
-                    );
-                }
-                Ok(AppEvent::HotkeyRecordRegion) => {
-                    send_router(
-                        &cmd_tx,
-                        RouterCommand::TriggerCapture(CaptureIntent::RecordRegion),
-                    );
+                Ok(AppEvent::HotkeyQuickPin) => {
+                    send_router(&cmd_tx, RouterCommand::TriggerQuickPin);
                 }
                 Ok(AppEvent::HotkeyQuickPaste) => {
                     send_router(

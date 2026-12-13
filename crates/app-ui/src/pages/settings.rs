@@ -27,10 +27,17 @@ use gpui_kit::component::{
     tag::Tag,
 };
 use gpui_kit::gpui::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
-    prelude::FluentBuilder as _, px, size,
+    AppContext as _, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Subscription,
+    Task, Window, div, prelude::FluentBuilder as _, px, size,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsPageEvent {
+    GlobalReset,
+}
+
+impl EventEmitter<SettingsPageEvent> for SettingsAndLogsPage {}
 use std::rc::Rc;
 use std::time::Duration;
 use storage::runtime_logs::{LogLevel, LogLine};
@@ -499,8 +506,8 @@ impl SettingsAndLogsPage {
             let entity = entity.clone();
             alert
                 .confirm()
-                .title("恢复默认设置")
-                .description("将把快捷键、截图目录、录屏参数、亮/暗色主题与字体恢复为默认值（保留截图与剪贴板历史）。确认继续吗？")
+                .title("一键重置全应用默认设置")
+                .description("将把全局快捷键（Ctrl+1 / Ctrl+2 / Ctrl+Shift+V）、截图与录屏参数、剪贴板设置、翻译引擎与语言预设、按键映射本地规则、外观模式（跟随系统）及默认主题（GitHub Light / GitHub Dark）与字体一次性恢复默认（保留截图与剪贴板历史）。确认继续吗？")
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| match this.services.settings.reset_defaults() {
@@ -515,11 +522,12 @@ impl SettingsAndLogsPage {
                                 saved.ui_font.clone(),
                             );
                             this.sync_inputs_from_draft(saved, window, cx);
-                            window.push_notification(Notification::success("已恢复默认设置"), cx);
+                            cx.emit(SettingsPageEvent::GlobalReset);
+                            window.push_notification(Notification::success("已重置全部模块为默认设置"), cx);
                         }
                         Err(err) => {
                             window.push_notification(
-                                Notification::error(format!("恢复默认失败：{err}")),
+                                Notification::error(format!("一键重置失败：{err}")),
                                 cx,
                             );
                         }
@@ -753,7 +761,7 @@ impl SettingsAndLogsPage {
                     .child(
                         div().max_w(px(360.0)).child(
                             TabBar::new("settings-theme")
-                                .segmented()
+                                .pill()
                                 .with_size(Size::Small)
                                 .selected_index(theme_index)
                                 .children(
@@ -867,7 +875,7 @@ impl SettingsAndLogsPage {
             )
             .child(
                 TabBar::new("log-level")
-                    .segmented()
+                    .pill()
                     .with_size(Size::Small)
                     .selected_index(
                         LogLevelFilter::ALL
@@ -1077,6 +1085,7 @@ impl SettingsAndLogsPage {
 impl Render for SettingsAndLogsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = TabBar::new("settings-tabs")
+            .underline()
             .with_size(Size::Small)
             .selected_index(usize::from(self.active_tab == SettingsTab::Logs))
             .children(["常规设置", "运行日志"])
@@ -1128,8 +1137,8 @@ impl Render for SettingsAndLogsPage {
                         .ghost()
                         .danger()
                         .icon(icon(ActionIcon::Reset))
-                        .label("恢复默认")
-                        .tooltip("确认后恢复默认设置")
+                        .label("一键重置")
+                        .tooltip("确认后将全应用各模块设置恢复默认值（保留历史数据）")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.confirm_reset_defaults(window, cx)
                         })),

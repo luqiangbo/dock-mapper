@@ -6,7 +6,6 @@ use ocr_translate::{OcrService, TranslationService};
 use platform_win32::clipboard::config::ClipboardConfig as PlatformClipboardConfig;
 use platform_win32::clipboard::listener::ClipboardListener;
 use platform_win32::events::EventBus;
-use platform_win32::input::key_mapping::KeyMappingService;
 use platform_win32::pin::PinContext;
 use platform_win32::telemetry::sys_monitor::{SysMonitorControl, start_sys_monitor};
 use platform_win32::tray::TrayService;
@@ -139,22 +138,23 @@ fn main() {
         }
     };
 
-    // 运行时按键映射服务
-    let key_mapping_service = Arc::new(KeyMappingService::default());
-    let saved_rules =
-        platform_win32::input::key_types::parse_mappings_values(&app_config.key_mappings);
-    if app_config.key_mapping_enabled && !saved_rules.is_empty() {
-        if let Err(err) = key_mapping_service.configure(&events, &saved_rules, true) {
-            tracing::warn!("启动时应用按键映射规则失败：{err}");
-            record_log(
-                &local_storage,
-                &live,
-                LogLevel::Warn,
-                LogSource::KeyMapping,
-                &format!("启动应用按键映射失败：{err}"),
-            );
-        }
-    }
+    // 按键映射已切换为纯 Windows 注册表 Scancode Map 模式，不再启动运行时低级键盘钩子。
+    record_log(
+        &local_storage,
+        &live,
+        LogLevel::Info,
+        LogSource::Application,
+        &format!(
+            "应用配置已加载：外观={}（亮={} / 暗={}），字体={}，截图热键={}，快速贴图={}，快捷粘贴={}",
+            app_config.theme,
+            app_ui::themes::resolve_light_theme_name(&app_config.light_theme_name),
+            app_ui::themes::resolve_dark_theme_name(&app_config.dark_theme_name),
+            app_config.ui_font,
+            app_config.screenshot_config.shortcut,
+            app_config.screenshot_config.pin_shortcut,
+            app_config.clipboard.shortcut
+        ),
+    );
 
     // 剪贴板监听服务（注入 ClipboardSink 落盘到 storage）
     let storage_clip_cfg = Arc::new(Mutex::new(app_config.clipboard.clone()));
@@ -188,15 +188,25 @@ fn main() {
 
     // 全局热键服务（支持在设置页热重载，单个热键冲突不阻塞其他热键）
     let (hotkey_svc, hotkey_warnings) = build_and_start_hotkeys(&app_config, events.clone());
-    for warn in hotkey_warnings {
-        tracing::warn!("{warn}");
+    if hotkey_warnings.is_empty() {
         record_log(
             &local_storage,
             &live,
-            LogLevel::Warn,
+            LogLevel::Info,
             LogSource::Application,
-            &warn,
+            "全局热键注册完成（快速截图 / 快速贴图 / 快捷粘贴）",
         );
+    } else {
+        for warn in hotkey_warnings {
+            tracing::warn!("{warn}");
+            record_log(
+                &local_storage,
+                &live,
+                LogLevel::Warn,
+                LogSource::Application,
+                &warn,
+            );
+        }
     }
     let hotkey_slot = Arc::new(Mutex::new(hotkey_svc));
 
@@ -232,8 +242,6 @@ fn main() {
     ));
     let key_mapper_bridge = Arc::new(LocalKeyMapperBridge::new(
         translation_service.clone(),
-        key_mapping_service.clone(),
-        events.clone(),
         local_storage.clone(),
         live.clone(),
     ));
@@ -323,7 +331,6 @@ fn main() {
             tracing::warn!("后台遥测线程退出异常");
         }
     }
-    key_mapping_service.stop();
     if let Some(listener) = clipboard_listener {
         listener.stop();
     }

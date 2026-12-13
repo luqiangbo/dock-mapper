@@ -462,6 +462,12 @@ impl TranslationSettingsPage {
         }
     }
 
+    pub fn reload_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(snap) = self.services.translation.get_settings() {
+            self.sync_from_snapshot(snap, window, cx);
+        }
+    }
+
     fn sync_from_snapshot(
         &mut self,
         snap: TranslationSettingsSnapshot,
@@ -718,7 +724,7 @@ impl Render for TranslationSettingsPage {
         let muted = cx.theme().muted_foreground;
 
         let provider_bar = TabBar::new("tr-providers")
-            .segmented()
+            .pill()
             .with_size(Size::Small)
             .selected_index(
                 TranslationProviderKind::ALL
