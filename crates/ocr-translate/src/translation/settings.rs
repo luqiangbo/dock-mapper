@@ -1,6 +1,167 @@
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::BTreeMap;
 
 pub const CURRENT_FORMAT_VERSION: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenAiPreset {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub tag: &'static str,
+    pub summary: &'static str,
+    pub base_url: &'static str,
+    pub model: &'static str,
+    pub console_url: &'static str,
+    pub console_label: &'static str,
+}
+
+pub const BAIDU_CONSOLE_URL: &str = "https://fanyi-api.baidu.com/manage/developer";
+pub const BAIDU_CONSOLE_LABEL: &str = "打开百度翻译开放平台";
+pub const DEEPL_CONSOLE_URL: &str = "https://www.deepl.com/pro-api";
+pub const DEEPL_CONSOLE_LABEL: &str = "打开 DeepL API 官网";
+
+pub const OPENAI_PRESETS: &[OpenAiPreset] = &[
+    OpenAiPreset {
+        id: "deepseek",
+        label: "DeepSeek",
+        tag: "性价比推荐",
+        summary: "deepseek-chat · 英文文档与技术术语最准，国内直连稳定",
+        base_url: "https://api.deepseek.com/v1",
+        model: "deepseek-chat",
+        console_url: "https://platform.deepseek.com/api_keys",
+        console_label: "打开 DeepSeek 控制台",
+    },
+    OpenAiPreset {
+        id: "qwen",
+        label: "通义千问",
+        tag: "极速推荐",
+        summary: "qwen-turbo · 阿里云百炼国内直连，响应极快",
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model: "qwen-turbo",
+        console_url: "https://bailian.console.aliyun.com/?apiKey=1",
+        console_label: "打开阿里云百炼控制台",
+    },
+    OpenAiPreset {
+        id: "zhipu",
+        label: "智谱 BigModel",
+        tag: "国内免费",
+        summary: "glm-4-flash · 国内直连免代理，官方免费调用",
+        base_url: "https://open.bigmodel.cn/api/paas/v4",
+        model: "glm-4-flash",
+        console_url: "https://open.bigmodel.cn/usercenter/apikeys",
+        console_label: "打开智谱 API 控制台",
+    },
+    OpenAiPreset {
+        id: "siliconflow",
+        label: "硅基流动",
+        tag: "免费可用",
+        summary: "Qwen2.5-7B · 国内多模型聚合，支持免费小模型",
+        base_url: "https://api.siliconflow.cn/v1",
+        model: "Qwen/Qwen2.5-7B-Instruct",
+        console_url: "https://cloud.siliconflow.cn/account/ak",
+        console_label: "打开硅基流动控制台",
+    },
+    OpenAiPreset {
+        id: "gemini",
+        label: "Google Gemini",
+        tag: "海外推荐",
+        summary: "gemini-2.5-flash-lite · Google AI Studio OpenAI 兼容端点",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        model: "gemini-2.5-flash-lite",
+        console_url: "https://aistudio.google.com/apikey",
+        console_label: "打开 Google AI Studio",
+    },
+    OpenAiPreset {
+        id: "openrouter",
+        label: "OpenRouter",
+        tag: "免费通道",
+        summary: "openrouter/free · 自动路由免费模型，零成本体验",
+        base_url: "https://openrouter.ai/api/v1",
+        model: "openrouter/free",
+        console_url: "https://openrouter.ai/keys",
+        console_label: "打开 OpenRouter Keys",
+    },
+    OpenAiPreset {
+        id: "openai",
+        label: "OpenAI",
+        tag: "官方",
+        summary: "gpt-4o-mini · OpenAI 官方接口",
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        console_url: "https://platform.openai.com/api-keys",
+        console_label: "打开 OpenAI 控制台",
+    },
+    OpenAiPreset {
+        id: "custom",
+        label: "自定义兼容",
+        tag: "自定义",
+        summary: "任意兼容 /chat/completions 的 HTTPS 大模型端点",
+        base_url: "",
+        model: "",
+        console_url: "https://platform.deepseek.com/api_keys",
+        console_label: "获取参考 API Key",
+    },
+];
+
+pub fn find_openai_preset(id: &str) -> Option<&'static OpenAiPreset> {
+    OPENAI_PRESETS.iter().find(|p| p.id == id)
+}
+
+pub fn infer_openai_preset_id(base_url: &str) -> &'static str {
+    let lower = base_url.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("deepseek") {
+        "deepseek"
+    } else if lower.contains("dashscope") {
+        "qwen"
+    } else if lower.contains("open.bigmodel.cn") {
+        "zhipu"
+    } else if lower.contains("siliconflow.cn") {
+        "siliconflow"
+    } else if lower.contains("generativelanguage.googleapis.com") {
+        "gemini"
+    } else if lower.contains("openrouter") {
+        "openrouter"
+    } else if lower.contains("api.openai.com") {
+        "openai"
+    } else {
+        "custom"
+    }
+}
+
+/// 返回指定翻译提供商与大模型预设（或 Base URL）对应的官方控制台按钮文案与 URL。
+pub fn developer_console_url(
+    provider: Provider,
+    preset_id_or_base_url: &str,
+) -> (&'static str, &'static str) {
+    match provider {
+        Provider::Baidu => (BAIDU_CONSOLE_LABEL, BAIDU_CONSOLE_URL),
+        Provider::Deepl => (DEEPL_CONSOLE_LABEL, DEEPL_CONSOLE_URL),
+        Provider::Openai => {
+            let preset = find_openai_preset(preset_id_or_base_url)
+                .or_else(|| find_openai_preset(infer_openai_preset_id(preset_id_or_base_url)))
+                .unwrap_or(&OPENAI_PRESETS[0]);
+            (preset.console_label, preset.console_url)
+        }
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct OpenAiProfile {
+    pub base_url: String,
+    pub model: String,
+    pub api_key: Option<String>,
+    pub verified: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenAiProfileView {
+    pub base_url: String,
+    pub model: String,
+    pub key_configured: bool,
+    pub verified: bool,
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -73,6 +234,8 @@ pub struct TranslationConfig {
     pub baidu_app_id: String,
     pub openai_base_url: String,
     pub openai_model: String,
+    pub active_openai_preset: String,
+    pub openai_profiles: BTreeMap<String, OpenAiProfile>,
     pub custom_glossary: String,
     pub baidu_verified: bool,
     pub deepl_verified: bool,
@@ -114,6 +277,8 @@ impl Default for TranslationConfig {
             baidu_app_id: String::new(),
             openai_base_url: String::new(),
             openai_model: String::new(),
+            active_openai_preset: "deepseek".into(),
+            openai_profiles: BTreeMap::new(),
             custom_glossary: String::new(),
             baidu_verified: false,
             deepl_verified: false,
@@ -151,6 +316,24 @@ impl TranslationConfig {
             self.openai_verified = false;
             warning_reasons.push("包含不再支持的大模型接口地址");
         }
+        if self.active_openai_preset.trim().is_empty()
+            || find_openai_preset(&self.active_openai_preset).is_none()
+        {
+            self.active_openai_preset = infer_openai_preset_id(&self.openai_base_url).into();
+        }
+        // 兼容旧配置：将顶级 openai_* 同步到对应预设档案中，确保切换预设不丢已有配置。
+        if !self.openai_base_url.trim().is_empty()
+            || !self.openai_model.trim().is_empty()
+            || self.openai_key.is_some()
+        {
+            let pid = self.active_openai_preset.clone();
+            self.openai_profiles.entry(pid).or_insert_with(|| OpenAiProfile {
+                base_url: self.openai_base_url.clone(),
+                model: self.openai_model.clone(),
+                api_key: self.openai_key.clone(),
+                verified: self.openai_verified,
+            });
+        }
         if warning_reasons.is_empty() {
             self.format_version = CURRENT_FORMAT_VERSION;
             self.format_warning = None;
@@ -178,6 +361,8 @@ pub struct SettingsView {
     pub baidu_app_id: String,
     pub openai_base_url: String,
     pub openai_model: String,
+    pub active_openai_preset: String,
+    pub openai_profiles: BTreeMap<String, OpenAiProfileView>,
     pub custom_glossary: String,
     pub baidu_verified: bool,
     pub deepl_verified: bool,
@@ -190,6 +375,43 @@ pub struct SettingsView {
 
 impl From<&TranslationConfig> for SettingsView {
     fn from(config: &TranslationConfig) -> Self {
+        let active_preset = if find_openai_preset(&config.active_openai_preset).is_some() {
+            config.active_openai_preset.clone()
+        } else {
+            infer_openai_preset_id(&config.openai_base_url).into()
+        };
+        let mut profiles = BTreeMap::new();
+        for preset in OPENAI_PRESETS {
+            if let Some(saved) = config.openai_profiles.get(preset.id) {
+                profiles.insert(
+                    preset.id.to_string(),
+                    OpenAiProfileView {
+                        base_url: if saved.base_url.trim().is_empty() {
+                            preset.base_url.to_string()
+                        } else {
+                            saved.base_url.clone()
+                        },
+                        model: if saved.model.trim().is_empty() {
+                            preset.model.to_string()
+                        } else {
+                            saved.model.clone()
+                        },
+                        key_configured: saved.api_key.is_some(),
+                        verified: saved.verified,
+                    },
+                );
+            } else {
+                profiles.insert(
+                    preset.id.to_string(),
+                    OpenAiProfileView {
+                        base_url: preset.base_url.to_string(),
+                        model: preset.model.to_string(),
+                        key_configured: false,
+                        verified: false,
+                    },
+                );
+            }
+        }
         Self {
             provider: config.provider,
             source: config.source,
@@ -198,6 +420,8 @@ impl From<&TranslationConfig> for SettingsView {
             baidu_app_id: config.baidu_app_id.clone(),
             openai_base_url: config.openai_base_url.clone(),
             openai_model: config.openai_model.clone(),
+            active_openai_preset: active_preset,
+            openai_profiles: profiles,
             custom_glossary: config.custom_glossary.clone(),
             baidu_verified: config.baidu_verified,
             deepl_verified: config.deepl_verified,
@@ -226,6 +450,8 @@ pub struct SettingsDraft {
     pub openai_base_url: String,
     #[serde(default)]
     pub openai_model: String,
+    #[serde(default)]
+    pub openai_preset_id: Option<String>,
     #[serde(default)]
     pub custom_glossary: String,
     pub baidu_key: Option<String>,
@@ -284,13 +510,30 @@ pub fn apply(
     next.source = draft.source;
     next.target = draft.target;
     next.deepl_free = draft.deepl_free;
+    let preset_id = draft
+        .openai_preset_id
+        .as_deref()
+        .filter(|id| find_openai_preset(id).is_some())
+        .unwrap_or_else(|| infer_openai_preset_id(openai_base_url))
+        .to_string();
+    let prev_profile = current.openai_profiles.get(&preset_id);
+    let prev_key_for_preset = prev_profile
+        .map(|p| &p.api_key)
+        .unwrap_or(if current.active_openai_preset == preset_id {
+            &current.openai_key
+        } else {
+            &None
+        });
+    let resolved_openai_key = update_key(prev_key_for_preset, &draft.openai_key)?;
+
     next.baidu_app_id = app_id.into();
     next.openai_base_url = openai_base_url.into();
     next.openai_model = openai_model.into();
+    next.active_openai_preset = preset_id.clone();
     next.custom_glossary = custom_glossary;
     next.baidu_key = update_key(&next.baidu_key, &draft.baidu_key)?;
     next.deepl_key = update_key(&next.deepl_key, &draft.deepl_key)?;
-    next.openai_key = update_key(&next.openai_key, &draft.openai_key)?;
+    next.openai_key = resolved_openai_key.clone();
     next.baidu_verified = (current.baidu_verified
         && current.baidu_app_id == next.baidu_app_id
         && current.baidu_key == next.baidu_key)
@@ -299,11 +542,27 @@ pub fn apply(
         && current.deepl_free == next.deepl_free
         && current.deepl_key == next.deepl_key)
         || tested(&next, Provider::Deepl);
-    next.openai_verified = (current.openai_verified
-        && current.openai_base_url == next.openai_base_url
-        && current.openai_model == next.openai_model
-        && current.openai_key == next.openai_key)
+    let prev_preset_verified = prev_profile.is_some_and(|p| {
+        p.verified
+            && p.base_url == next.openai_base_url
+            && p.model == next.openai_model
+            && p.api_key == next.openai_key
+    });
+    next.openai_verified = prev_preset_verified
+        || (current.openai_verified
+            && current.openai_base_url == next.openai_base_url
+            && current.openai_model == next.openai_model
+            && current.openai_key == next.openai_key)
         || tested(&next, Provider::Openai);
+    next.openai_profiles.insert(
+        preset_id,
+        OpenAiProfile {
+            base_url: next.openai_base_url.clone(),
+            model: next.openai_model.clone(),
+            api_key: resolved_openai_key,
+            verified: next.openai_verified,
+        },
+    );
     Ok(next)
 }
 

@@ -152,7 +152,7 @@ impl FigCanvasView {
             scale_factor: window.scale_factor(),
         };
         let focus_handle = cx.focus_handle();
-        if mode == CanvasMode::QuickCapture {
+        if mode == CanvasMode::Studio {
             window.focus(&focus_handle, cx);
         }
 
@@ -503,7 +503,9 @@ impl FigCanvasView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle, cx);
+        if self.mode == CanvasMode::Studio {
+            window.focus(&self.focus_handle, cx);
+        }
         let (screen_pos, world_pos) = self.to_local_and_world(event.position);
         if screen_pos[1] < 0.0 {
             return;

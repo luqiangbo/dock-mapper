@@ -7,8 +7,8 @@ use app_ui::record_capsule::{
     compute_record_capsule_rect,
 };
 use app_ui::services::{
-    AppServices, HistoryPinCursor, HostRouter, RecordLaunchRequest, UserNoticeLevel,
-    make_valid_pin_id, timestamped_filename,
+    AppServices, HistoryPinCursor, HostRouter, RecordLaunchRequest, SmartQuickPinChoice,
+    SmartQuickPinTracker, UserNoticeLevel, make_valid_pin_id, timestamped_filename,
 };
 use app_ui::tray_menu_popup::TrayMenuPopup;
 use core_session::CoreSession;
@@ -32,8 +32,9 @@ use platform_win32::clipboard::quick_paste::QuickPaste;
 use platform_win32::events::{AppEvent, EventBus, PinEvent};
 use platform_win32::pin::native_pin;
 use platform_win32::window_style::{
-    apply_capture_overlay, bring_to_front, clamp_popup_rect, cursor_screen_pos, hide_window,
-    is_window_active_on_desktop, monitor_work_area_at, position_tool_window, set_window_icon,
+    apply_capture_overlay, bring_to_front, clamp_popup_rect, cursor_screen_pos, flush_dwm_frame,
+    hide_window, is_window_active_on_desktop, is_window_visible_on_screen, monitor_work_area_at,
+    position_tool_window, set_window_icon,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
@@ -54,6 +55,7 @@ pub enum RouterCommand {
         path: PathBuf,
     },
     TriggerCapture(CaptureIntent),
+    CaptureWindowClosed,
     TriggerQuickPin,
     StartRegionRecording(RecordLaunchRequest),
     OpenQuickPaste {
@@ -176,9 +178,11 @@ pub fn apply_theme_and_font_to_app(
 /// 统一管理全应用 4 类窗口的创建、复用、前置唤醒、托盘隐藏与 Win32 样式补设。
 pub struct WindowRouter {
     services: AppServices,
+    cmd_tx: async_channel::Sender<RouterCommand>,
     minimize_to_tray: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
     main_window: Option<(AnyWindowHandle, Entity<MainShell>)>,
+    main_hidden_for_capture: bool,
     capture_window: Option<AnyWindowHandle>,
     capsule_window: Option<(AnyWindowHandle, Entity<RecordCapsuleView>)>,
     quick_paste_window: Option<AnyWindowHandle>,
@@ -187,16 +191,23 @@ pub struct WindowRouter {
     tray_origin_target: Option<Arc<QuickPaste>>,
     capture_generation: AtomicU64,
     history_pin_cursor: HistoryPinCursor,
+    smart_pin_tracker: SmartQuickPinTracker,
     quick_pin_seq: AtomicU64,
 }
 
 impl WindowRouter {
-    pub fn new(services: AppServices, minimize_to_tray: Arc<AtomicBool>) -> Self {
+    pub fn new(
+        services: AppServices,
+        cmd_tx: async_channel::Sender<RouterCommand>,
+        minimize_to_tray: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             services,
+            cmd_tx,
             minimize_to_tray,
             quitting: Arc::new(AtomicBool::new(false)),
             main_window: None,
+            main_hidden_for_capture: false,
             capture_window: None,
             capsule_window: None,
             quick_paste_window: None,
@@ -205,6 +216,7 @@ impl WindowRouter {
             tray_origin_target: None,
             capture_generation: AtomicU64::new(1),
             history_pin_cursor: HistoryPinCursor::default(),
+            smart_pin_tracker: SmartQuickPinTracker::default(),
             quick_pin_seq: AtomicU64::new(1),
         }
     }
@@ -250,6 +262,7 @@ impl WindowRouter {
                     .await;
                 }
                 RouterCommand::OpenSessionInStudio { title, session } => {
+                    self.main_hidden_for_capture = false;
                     self.open_or_focus_studio(
                         cx,
                         Some(Box::new(move |shell, window, cx| {
@@ -270,10 +283,18 @@ impl WindowRouter {
                 RouterCommand::TriggerCapture(intent) => {
                     self.open_capture_overlay(intent, cx).await;
                 }
+                RouterCommand::CaptureWindowClosed => {
+                    self.capture_window = None;
+                    if self.main_hidden_for_capture {
+                        self.main_hidden_for_capture = false;
+                        self.restore_main_window_if_alive(cx);
+                    }
+                }
                 RouterCommand::TriggerQuickPin => {
                     self.trigger_quick_pin_from_history(cx).await;
                 }
                 RouterCommand::StartRegionRecording(req) => {
+                    self.main_hidden_for_capture = false;
                     self.open_record_capsule(req, cx).await;
                 }
                 RouterCommand::OpenQuickPaste { use_tray_origin } => {
@@ -528,6 +549,22 @@ impl WindowRouter {
         }
     }
 
+    fn restore_main_window_if_alive(&mut self, cx: &mut AsyncApp) {
+        if let Some((handle, _)) = self.main_window.clone() {
+            let hwnd = cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| extract_hwnd(window))
+                    .ok()
+                    .flatten()
+            });
+            if let Some(hwnd) = hwnd {
+                if let Err(err) = bring_to_front(hwnd) {
+                    tracing::debug!("截图结束后恢复主窗口忽略：{err}");
+                }
+            }
+        }
+    }
+
     async fn open_capture_overlay(&mut self, intent: CaptureIntent, cx: &mut AsyncApp) {
         let t_trigger = std::time::Instant::now();
         if let Some(prev) = self.capture_window.take() {
@@ -536,6 +573,46 @@ impl WindowRouter {
                     tracing::debug!("关闭旧截图窗口忽略：{e}");
                 }
             });
+        }
+
+        // 抓屏前先关闭托盘右键菜单浮窗并隐藏当前可见的主窗口，避免本应用界面出现在截图底图中。
+        let mut hid_any_app_window = false;
+        if let Some(tray_win) = self.tray_menu_window.take() {
+            self.tray_menu_hwnd = None;
+            hid_any_app_window = true;
+            cx.update(|cx| {
+                if let Err(e) = tray_win.update(cx, |_, window, _| window.remove_window()) {
+                    tracing::debug!("截图前关闭托盘菜单忽略：{e}");
+                }
+            });
+        }
+        if let Some((handle, _)) = self.main_window.clone() {
+            let main_hwnd = cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| extract_hwnd(window))
+                    .ok()
+                    .flatten()
+            });
+            if let Some(hwnd) = main_hwnd {
+                if is_window_visible_on_screen(hwnd) {
+                    if let Err(err) = hide_window(hwnd) {
+                        tracing::warn!("截图前隐藏主窗口失败：{err}");
+                    } else {
+                        self.main_hidden_for_capture = true;
+                        hid_any_app_window = true;
+                    }
+                }
+            }
+        }
+        if hid_any_app_window {
+            // 等待 DWM 完成桌面合成刷新，确保主窗与托盘弹窗完全退出画面后再抓屏。
+            cx.background_executor()
+                .spawn(async move {
+                    flush_dwm_frame();
+                    std::thread::sleep(std::time::Duration::from_millis(45));
+                    flush_dwm_frame();
+                })
+                .await;
         }
 
         let generation = self.capture_generation.fetch_add(1, Ordering::Relaxed);
@@ -553,6 +630,10 @@ impl WindowRouter {
         let raw = match captured {
             Ok(r) => r,
             Err(err) => {
+                if self.main_hidden_for_capture {
+                    self.main_hidden_for_capture = false;
+                    self.restore_main_window_if_alive(cx);
+                }
                 tracing::error!("极速截图抓屏失败：{err}");
                 record_log(
                     &self.services.storage,
@@ -586,6 +667,7 @@ impl WindowRouter {
 
         let t_open = std::time::Instant::now();
         let services = self.services.clone();
+        let close_tx = self.cmd_tx.clone();
         let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
         let opened_hwnd_slot = opened_hwnd.clone();
         let open_task = cx.update(|cx| {
@@ -613,6 +695,11 @@ impl WindowRouter {
                     }
                 }
                 cx.new(|cx| {
+                    let close_tx = close_tx.clone();
+                    cx.on_release(move |_: &mut CaptureShell, _| {
+                        let _ = close_tx.try_send(RouterCommand::CaptureWindowClosed);
+                    })
+                    .detach();
                     CaptureShell::new(
                         services,
                         session,
@@ -673,6 +760,110 @@ impl WindowRouter {
     }
 
     async fn trigger_quick_pin_from_history(&mut self, cx: &mut AsyncApp) {
+        // 1. 剪贴板优先策略：先检查当前系统剪贴板（图片或非空纯文本），若与上次 Ctrl+2 已贴哈希不同则优先贴出。
+        let is_dark = cx.update(|cx| cx.theme().mode.is_dark());
+        let (cur_x, cur_y) = cursor_screen_pos();
+        let area = monitor_work_area_at(cur_x, cur_y);
+        let clip_probe = cx
+            .background_executor()
+            .spawn(async move {
+                platform_win32::capture::clipboard::read_current_clipboard().map(|payload| {
+                    let hash =
+                        platform_win32::capture::clipboard::compute_clipboard_payload_hash(&payload);
+                    (payload, hash)
+                })
+            })
+            .await;
+
+        if let Some((payload, hash)) = clip_probe {
+            if let SmartQuickPinChoice::PinClipboard(_) = self.smart_pin_tracker.decide(Some(hash)) {
+                let seq = self.quick_pin_seq.fetch_add(1, Ordering::Relaxed);
+                let pin_id = make_valid_pin_id("clip", seq);
+                let services = self.services.clone();
+                let kind_label = match &payload {
+                    platform_win32::capture::clipboard::SystemClipboardPayload::Image { .. } => {
+                        "剪贴板图片"
+                    }
+                    platform_win32::capture::clipboard::SystemClipboardPayload::Text(_) => {
+                        "剪贴板文本卡片"
+                    }
+                };
+                let pin_res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let (png_bytes, w, h) = match payload {
+                            platform_win32::capture::clipboard::SystemClipboardPayload::Image {
+                                width,
+                                height,
+                                rgba,
+                            } => {
+                                let img = image::RgbaImage::from_raw(width, height, rgba)
+                                    .ok_or_else(|| "剪贴板图片像素长度无效".to_string())?;
+                                let mut buf = std::io::Cursor::new(Vec::new());
+                                img.write_to(&mut buf, image::ImageFormat::Png)
+                                    .map_err(|e| format!("编码剪贴板图片失败：{e}"))?;
+                                let w = width.clamp(32, (area.width().max(64) as u32).min(960));
+                                let h = height.clamp(32, (area.height().max(64) as u32).min(720));
+                                (buf.into_inner(), w, h)
+                            }
+                            platform_win32::capture::clipboard::SystemClipboardPayload::Text(
+                                text,
+                            ) => platform_win32::pin::text_card::render_text_card_png(
+                                &text,
+                                is_dark,
+                                area.scale_factor,
+                            )?,
+                        };
+                        let x = (cur_x - (w as i32) / 2)
+                            .clamp(area.left, (area.right - w as i32).max(area.left));
+                        let y = (cur_y - (h as i32) / 2)
+                            .clamp(area.top, (area.bottom - h as i32).max(area.top));
+                        let geom = platform_win32::pin::pin_geometry::PinWindowGeometry {
+                            x,
+                            y,
+                            width: w,
+                            height: h,
+                            scale: 1.0,
+                            sequence: seq,
+                        };
+                        services.pins.create(
+                            pin_id.clone(),
+                            Arc::from(png_bytes),
+                            geom,
+                            platform_win32::pin::pin_runtime::PinOptions::default(),
+                        )?;
+                        Ok::<(String, u32, u32), String>((pin_id, w, h))
+                    })
+                    .await;
+
+                match pin_res {
+                    Ok((pin_id, w, h)) => {
+                        self.smart_pin_tracker.mark_clipboard_pinned(hash);
+                        record_log(
+                            &self.services.storage,
+                            &self.services.live,
+                            LogLevel::Info,
+                            LogSource::Screenshot,
+                            &format!(
+                                "Ctrl+2 智能贴图成功（{kind_label}）：pin_id={pin_id}，hash={hash:#x}，尺寸={w}×{h}"
+                            ),
+                        );
+                        return;
+                    }
+                    Err(err) => {
+                        record_log(
+                            &self.services.storage,
+                            &self.services.live,
+                            LogLevel::Warn,
+                            LogSource::Screenshot,
+                            &format!("Ctrl+2 贴出{kind_label}失败，将回退截图历史：{err}"),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. 剪贴板为空或同一剪贴板内容刚贴出过：无缝回退至 HistoryPinCursor 按最新到最旧依次贴出。
         let storage = self.services.storage.clone();
         let list_res = cx
             .background_executor()
@@ -1144,12 +1335,26 @@ pub fn spawn_event_bridge(
         loop {
             match rx.recv().await {
                 Ok(AppEvent::HotkeyScreenshot) => {
+                    record_log(
+                        &services.storage,
+                        &services.live,
+                        LogLevel::Info,
+                        LogSource::Screenshot,
+                        "收到全局截图热键事件，准备呼出极速截图窗口",
+                    );
                     send_router(
                         &cmd_tx,
                         RouterCommand::TriggerCapture(CaptureIntent::Normal),
                     );
                 }
                 Ok(AppEvent::HotkeyQuickPin) => {
+                    record_log(
+                        &services.storage,
+                        &services.live,
+                        LogLevel::Info,
+                        LogSource::Screenshot,
+                        "收到全局快速贴图热键事件（Ctrl+2）",
+                    );
                     send_router(&cmd_tx, RouterCommand::TriggerQuickPin);
                 }
                 Ok(AppEvent::HotkeyQuickPaste) => {

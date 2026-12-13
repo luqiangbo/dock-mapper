@@ -5,7 +5,7 @@ use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
 use crate::pages::history::{distribute_masonry_columns, masonry_columns_for_width};
-use crate::services::{AppServices, GeneralSettingsSnapshot, format_bytes};
+use crate::services::{AppServices, GeneralSettingsSnapshot, format_bytes, make_valid_pin_id};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
@@ -32,8 +32,12 @@ use gpui_kit::gpui::{
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use storage::clipboard::store::{self, ClipboardItem};
+
+static CLIPBOARD_PIN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const CLIPBOARD_PAGE_LIMIT: usize = 300;
 const DEFAULT_QUICK_PASTE_HOTKEY: &str = "Ctrl+Shift+V";
@@ -824,6 +828,80 @@ impl ClipboardPage {
         }
     }
 
+    fn pin_item(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        let services = self.services.clone();
+        let is_dark = cx.theme().mode.is_dark();
+        let (cur_x, cur_y) = platform_win32::window_style::cursor_screen_pos();
+        let area = platform_win32::window_style::monitor_work_area_at(cur_x, cur_y);
+        let seq = CLIPBOARD_PIN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pin_id = make_valid_pin_id("cliphist", seq);
+        let is_image = item.kind == "image" || item.has_image;
+        let item_id = item.id.clone();
+        let text_content = item.content.clone();
+
+        cx.spawn_in(window, async move |_, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let (png, w, h) = if is_image {
+                        let media_dir = services.storage.root.join("clipboard");
+                        let bytes = store::read_image_bytes(
+                            &services.storage.database,
+                            &media_dir,
+                            &item_id,
+                            false,
+                        )?;
+                        let img = image::load_from_memory(&bytes)
+                            .map_err(|e| format!("解码剪贴板图片失败：{e}"))?;
+                        let w = img.width().clamp(32, (area.width().max(64) as u32).min(960));
+                        let h = img
+                            .height()
+                            .clamp(32, (area.height().max(64) as u32).min(720));
+                        (bytes, w, h)
+                    } else {
+                        platform_win32::pin::text_card::render_text_card_png(
+                            &text_content,
+                            is_dark,
+                            area.scale_factor,
+                        )?
+                    };
+                    let x = (area.left + 96)
+                        .clamp(area.left, (area.right - w as i32).max(area.left));
+                    let y = (area.top + 96)
+                        .clamp(area.top, (area.bottom - h as i32).max(area.top));
+                    let geom = platform_win32::pin::pin_geometry::PinWindowGeometry {
+                        x,
+                        y,
+                        width: w,
+                        height: h,
+                        scale: 1.0,
+                        sequence: seq,
+                    };
+                    services.pins.create(
+                        pin_id.clone(),
+                        Arc::from(png),
+                        geom,
+                        platform_win32::pin::pin_runtime::PinOptions::default(),
+                    )?;
+                    services.record_log(
+                        storage::runtime_logs::LogLevel::Info,
+                        storage::runtime_logs::LogSource::Screenshot,
+                        format!("剪贴板历史置顶贴图成功：item_id={item_id}，pin_id={pin_id}，尺寸={w}×{h}"),
+                    );
+                    Ok::<(), String>(())
+                })
+                .await;
+            let _ = cx.update(|window, cx| match res {
+                Ok(()) => window.push_notification(Notification::success("已创建置顶贴图"), cx),
+                Err(err) => window.push_notification(
+                    Notification::error(format!("置顶贴图失败：{err}")),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
     fn copy_item(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         match self.services.settings.copy_clipboard_item(&id) {
             Ok(()) => window.push_notification(Notification::success("已复制到剪贴板"), cx),
@@ -1198,6 +1276,9 @@ impl Render for ClipboardPage {
                                     let thumb_path = self.image_paths.get(&item.id).cloned();
                                     let item_for_dlg = item.clone();
                                     let item_for_ctx_dlg = item.clone();
+                                    let item_for_pin_btn = item.clone();
+                                    let item_for_ctx_pin = item.clone();
+                                    let is_image = matches!(kind, ClipboardCardKind::Image);
                                     let id_sel = item.id.clone();
                                     let id_copy_img = item.id.clone();
                                     let id_fav = item.id.clone();
@@ -1332,11 +1413,9 @@ impl Render for ClipboardPage {
                                                 .child(
                                                     h_flex()
                                                         .gap_0p5()
+                                                        .items_center()
                                                         .flex_shrink_0()
-                                                        .child(if matches!(
-                                                            kind,
-                                                            ClipboardCardKind::Image
-                                                        ) {
+                                                        .child(if is_image {
                                                             Button::new(("clip-card-copy-img", idx))
                                                                 .with_size(Size::XSmall)
                                                                 .ghost()
@@ -1372,6 +1451,23 @@ impl Render for ClipboardPage {
                                                                 )
                                                                 .into_any_element()
                                                         })
+                                                        .child(
+                                                            Button::new(("clip-card-pin", idx))
+                                                                .with_size(Size::XSmall)
+                                                                .ghost()
+                                                                .icon(icon(ActionIcon::Pin))
+                                                                .tooltip("置顶贴图")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.pin_item(
+                                                                            item_for_pin_btn.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        )
                                                         .child(
                                                             Button::new(("clip-card-fav", idx))
                                                                 .with_size(Size::XSmall)
@@ -1425,9 +1521,11 @@ impl Render for ClipboardPage {
                                         .context_menu(move |menu, _, _| {
                                             let p_view = page_for_ctx.clone();
                                             let p_copy = page_for_ctx.clone();
+                                            let p_pin = page_for_ctx.clone();
                                             let p_fav = page_for_ctx.clone();
                                             let p_del = page_for_ctx.clone();
                                             let dlg_item = item_for_ctx_dlg.clone();
+                                            let pin_item_ctx = item_for_ctx_pin.clone();
                                             let id_c = ctx_id.clone();
                                             let id_f = ctx_id.clone();
                                             let id_d = ctx_id.clone();
@@ -1451,6 +1549,19 @@ impl Render for ClipboardPage {
                                                         p_copy.update(cx, |this, cx| {
                                                             this.copy_item(
                                                                 id_c.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("置顶贴图")
+                                                    .icon(icon(ActionIcon::Pin))
+                                                    .on_click(move |_, window, cx| {
+                                                        p_pin.update(cx, |this, cx| {
+                                                            this.pin_item(
+                                                                pin_item_ctx.clone(),
                                                                 window,
                                                                 cx,
                                                             )

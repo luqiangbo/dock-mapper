@@ -138,6 +138,14 @@ pub fn serialize_glossary_rows(rows: &[GlossaryRow]) -> String {
         .join("\n")
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenAiProfileSnapshot {
+    pub base_url: String,
+    pub model: String,
+    pub key_configured: bool,
+    pub verified: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct TranslationSettingsSnapshot {
     pub provider: TranslationProviderKind,
@@ -147,6 +155,8 @@ pub struct TranslationSettingsSnapshot {
     pub baidu_app_id: String,
     pub openai_base_url: String,
     pub openai_model: String,
+    pub active_openai_preset: String,
+    pub openai_profiles: std::collections::BTreeMap<String, OpenAiProfileSnapshot>,
     pub custom_glossary: String,
     pub baidu_verified: bool,
     pub deepl_verified: bool,
@@ -166,6 +176,7 @@ pub struct TranslationSettingsUpdate {
     pub baidu_app_id: String,
     pub openai_base_url: String,
     pub openai_model: String,
+    pub openai_preset_id: Option<String>,
     pub custom_glossary: String,
     /// `None` 保持现有密钥；`Some("")` 清除；`Some(val)` 更新。
     pub baidu_key: Option<String>,
@@ -574,6 +585,33 @@ impl HistoryPinCursor {
     }
 }
 
+/// `Ctrl+2` 智能贴图优先级决策结果：新剪贴板内容优先，同一哈希去重后无缝回退截图历史游标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmartQuickPinChoice {
+    PinClipboard(u64),
+    FallbackHistory,
+}
+
+#[derive(Debug, Default)]
+pub struct SmartQuickPinTracker {
+    last_pinned_clipboard_hash: Option<u64>,
+}
+
+impl SmartQuickPinTracker {
+    pub fn decide(&self, current_clipboard_hash: Option<u64>) -> SmartQuickPinChoice {
+        match current_clipboard_hash {
+            Some(hash) if self.last_pinned_clipboard_hash != Some(hash) => {
+                SmartQuickPinChoice::PinClipboard(hash)
+            }
+            _ => SmartQuickPinChoice::FallbackHistory,
+        }
+    }
+
+    pub fn mark_clipboard_pinned(&mut self, hash: u64) {
+        self.last_pinned_clipboard_hash = Some(hash);
+    }
+}
+
 /// 按录屏区域面积与帧率自适应默认 MP4 H.264 码率（单位 bps，2 Mbps – 18 Mbps）。
 pub fn adaptive_mp4_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
     let pixels_per_sec = u64::from(width.max(2))
@@ -706,5 +744,45 @@ mod tests {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
             "pin id must satisfy PinContext::create charset: {id}"
         );
+    }
+
+    #[test]
+    fn smart_quick_pin_prioritizes_new_clipboard_hash_and_falls_back_to_history() {
+        let mut tracker = SmartQuickPinTracker::default();
+        let mut cursor = HistoryPinCursor::default();
+        let history = vec!["shot-new".to_string(), "shot-old".to_string()];
+
+        // 1. 新剪贴板图片哈希 -> 优先贴剪贴板
+        assert_eq!(
+            tracker.decide(Some(0xAAA1)),
+            SmartQuickPinChoice::PinClipboard(0xAAA1)
+        );
+        tracker.mark_clipboard_pinned(0xAAA1);
+
+        // 2. 再次按 Ctrl+2 且剪贴板未变 -> 回退历史游标（最新项）
+        assert_eq!(
+            tracker.decide(Some(0xAAA1)),
+            SmartQuickPinChoice::FallbackHistory
+        );
+        let p1 = cursor.pick_next(&history).unwrap();
+        assert_eq!(p1.id, "shot-new");
+
+        // 3. 复制了新纯文本（哈希变化）-> 优先贴剪贴板文本卡片
+        assert_eq!(
+            tracker.decide(Some(0xBBB2)),
+            SmartQuickPinChoice::PinClipboard(0xBBB2)
+        );
+        tracker.mark_clipboard_pinned(0xBBB2);
+
+        // 4. 再次按 Ctrl+2 -> 回退历史游标（下一项旧图）
+        assert_eq!(
+            tracker.decide(Some(0xBBB2)),
+            SmartQuickPinChoice::FallbackHistory
+        );
+        let p2 = cursor.pick_next(&history).unwrap();
+        assert_eq!(p2.id, "shot-old");
+
+        // 5. 空剪贴板 -> 直接回退历史游标
+        assert_eq!(tracker.decide(None), SmartQuickPinChoice::FallbackHistory);
     }
 }

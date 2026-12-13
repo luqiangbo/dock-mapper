@@ -61,8 +61,32 @@ pub fn paint_overlay(
         paint_box_outline(window, b, rgba(SNAP_GUIDE_RED).into(), 1.0);
     }
 
-    // 4. 当前选中节点包围盒 + 8 向手柄
-    if let Some(sel) = snapshot.selection_bounds {
+    // 4. 当前选中节点包围盒 + 8 向手柄（或箭头/线段双端点圆形控制柄）
+    if let Some((start_w, end_w)) = snapshot.endpoint_handles {
+        let sx0 = world_x_to_screen(canvas_bounds, viewport, start_w[0]);
+        let sy0 = world_y_to_screen(canvas_bounds, viewport, start_w[1]);
+        let sx1 = world_x_to_screen(canvas_bounds, viewport, end_w[0]);
+        let sy1 = world_y_to_screen(canvas_bounds, viewport, end_w[1]);
+        let mut pb = PathBuilder::stroke(px(1.0));
+        pb.move_to(point(px(sx0), px(sy0)));
+        pb.line_to(point(px(sx1), px(sy1)));
+        if let Ok(path) = pb.build() {
+            window.paint_path(path, rgba(0x1677_FF88));
+        }
+        for (cx, cy) in [(sx0, sy0), (sx1, sy1)] {
+            let d = 10.0_f32;
+            let half = d * 0.5;
+            let handle_bounds = Bounds::new(point(px(cx - half), px(cy - half)), size(px(d), px(d)));
+            window.paint_quad(quad(
+                handle_bounds,
+                Corners::all(px(half)),
+                rgba(0xFFFF_FFFF),
+                Edges::all(px(1.8)),
+                rgba(ACCENT_BLUE),
+                BorderStyle::Solid,
+            ));
+        }
+    } else if let Some(sel) = snapshot.selection_bounds {
         let b = world_rect_to_bounds(canvas_bounds, viewport, sel);
         paint_box_outline(window, b, rgba(ACCENT_BLUE).into(), 1.5);
         if snapshot.show_resize_handles {
@@ -119,6 +143,22 @@ pub fn paint_overlay(
     // 6. 交互期轻量几何预览（纯 GPU 路径/矩形，拖动期间 0 CPU 光栅化）
     if let Some(preview) = &snapshot.draft_preview {
         paint_draft_preview(window, canvas_bounds, viewport, preview);
+    }
+
+    // 7. 滑动橡皮擦圆形预览光标
+    if let Some((center_w, radius)) = snapshot.eraser_cursor {
+        let cx = world_x_to_screen(canvas_bounds, viewport, center_w[0]);
+        let cy = world_y_to_screen(canvas_bounds, viewport, center_w[1]);
+        let r = (radius * viewport.zoom).clamp(4.0, 96.0);
+        let outer = Bounds::new(point(px(cx - r), px(cy - r)), size(px(r * 2.0), px(r * 2.0)));
+        window.paint_quad(quad(
+            outer,
+            Corners::all(px(r)),
+            rgba(0xFFFF_FF24),
+            Edges::all(px(1.5)),
+            rgba(0xEF44_44EE),
+            BorderStyle::Solid,
+        ));
     }
 }
 

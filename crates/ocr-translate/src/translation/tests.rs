@@ -12,6 +12,7 @@ fn draft(config: &TranslationConfig) -> SettingsDraft {
         baidu_app_id: config.baidu_app_id.clone(),
         openai_base_url: config.openai_base_url.clone(),
         openai_model: config.openai_model.clone(),
+        openai_preset_id: Some(config.active_openai_preset.clone()),
         custom_glossary: config.custom_glossary.clone(),
         baidu_key: None,
         deepl_key: None,

@@ -12,7 +12,23 @@ use serde_json::{Value, json};
 pub const DEFAULT_ANNOTATION_COLOR: &str = "#EF4444";
 pub const DEFAULT_LINE_STROKE_WIDTH: f64 = 4.0;
 pub const ARROW_PLUGIN_KEY: &str = "dockmapper.arrow.v1";
+pub const LINE_PLUGIN_KEY: &str = "dockmapper.line.v1";
 const MOSAIC_LAYER_PREFIX: &str = "CaptureMosaic";
+
+/// 参数化直线的本地端点元数据，写入 `node.plugin_data`，支持选中后双端点编辑且保持线宽恒定。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ParametricLineMeta {
+    pub start_local: [f32; 2],
+    pub end_local: [f32; 2],
+    pub stroke_width: f32,
+    pub ref_width: f64,
+    pub ref_height: f64,
+}
+
+pub fn is_parametric_line(node: &figcraft_doc::Node) -> Option<ParametricLineMeta> {
+    let raw = node.plugin_data.get(LINE_PLUGIN_KEY)?;
+    serde_json::from_str(raw).ok()
+}
 
 /// 参数化流线型燕尾箭头的本地几何元数据，写入 `node.plugin_data`，
 /// 使工作台在修改箭头粗细时能按中轴线原地重生成箭头多边形且头部随粗细等比缩放。
@@ -432,27 +448,402 @@ pub fn add_line_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
     let path = format!("M {:.2} {:.2} L {:.2} {:.2}", start[0], start[1], end[0], end[1]);
     let page = s.page().map_err(|e| e.to_string())?;
 
-    s.execute(
-        "vector.create",
-        &json!({
-            "name": "LineAnnotation",
-            "parent": page,
-            "path": path,
-            "closed": false,
-            "x": 0.0,
-            "y": 0.0,
-            "props": {
-                "fills": [],
-                "stroke": color,
-                "strokeWeight": stroke_width,
-                "strokeCap": "round",
-                "strokeJoin": "round"
-            },
-            "select": false
-        }),
-    )
-    .map(|_| ())
+    s.grouped("Create line", |s| {
+        let made = s.execute(
+            "vector.create",
+            &json!({
+                "name": "LineAnnotation",
+                "parent": page,
+                "path": path,
+                "closed": false,
+                "x": 0.0,
+                "y": 0.0,
+                "props": {
+                    "fills": [],
+                    "stroke": color,
+                    "strokeWeight": stroke_width,
+                    "strokeCap": "round",
+                    "strokeJoin": "round"
+                },
+                "select": false
+            }),
+        )?;
+        let id: NodeId = serde_json::from_value(made["id"].clone())
+            .map_err(|e| EngineError::Other(e.to_string()))?;
+        let doc = s.doc_mut()?;
+        let node = doc.get_mut(id)?;
+        let [_, _, _, _, tx, ty] = node.transform.as_coeffs();
+        let meta = ParametricLineMeta {
+            start_local: [start[0] - tx as f32, start[1] - ty as f32],
+            end_local: [end[0] - tx as f32, end[1] - ty as f32],
+            stroke_width: stroke_width as f32,
+            ref_width: node.width.max(1e-3),
+            ref_height: node.height.max(1e-3),
+        };
+        if let Ok(encoded) = serde_json::to_string(&meta) {
+            node.plugin_data.insert(LINE_PLUGIN_KEY.into(), encoded);
+        }
+        Ok(())
+    })
     .map_err(|e| e.to_string())
+}
+
+/// 读取参数化箭头或直线在文档世界坐标系下的 `(start, end, stroke_width, is_arrow)`。
+pub fn parametric_endpoints_world(
+    doc: &Document,
+    id: NodeId,
+) -> Option<([f32; 2], [f32; 2], f32, bool)> {
+    let node = doc.node(id)?;
+    let world_xf = doc.world_transform(id);
+    if let Some(meta) = is_parametric_arrow(node) {
+        let sx = if meta.ref_width > 1e-3 {
+            node.width / meta.ref_width
+        } else {
+            1.0
+        };
+        let sy = if meta.ref_height > 1e-3 {
+            node.height / meta.ref_height
+        } else {
+            1.0
+        };
+        let p0 = world_xf * Point::new(meta.start_local[0] as f64 * sx, meta.start_local[1] as f64 * sy);
+        let p1 = world_xf * Point::new(meta.end_local[0] as f64 * sx, meta.end_local[1] as f64 * sy);
+        return Some(([p0.x as f32, p0.y as f32], [p1.x as f32, p1.y as f32], meta.stroke_width, true));
+    }
+    if let Some(meta) = is_parametric_line(node) {
+        let sx = if meta.ref_width > 1e-3 {
+            node.width / meta.ref_width
+        } else {
+            1.0
+        };
+        let sy = if meta.ref_height > 1e-3 {
+            node.height / meta.ref_height
+        } else {
+            1.0
+        };
+        let p0 = world_xf * Point::new(meta.start_local[0] as f64 * sx, meta.start_local[1] as f64 * sy);
+        let p1 = world_xf * Point::new(meta.end_local[0] as f64 * sx, meta.end_local[1] as f64 * sy);
+        return Some(([p0.x as f32, p0.y as f32], [p1.x as f32, p1.y as f32], meta.stroke_width, false));
+    }
+    if matches!(node.kind, NodeKind::Line) {
+        let p0 = world_xf * Point::new(0.0, 0.0);
+        let p1 = world_xf * Point::new(node.width, 0.0);
+        return Some((
+            [p0.x as f32, p0.y as f32],
+            [p1.x as f32, p1.y as f32],
+            node.stroke.weight.clamp(1.0, 32.0) as f32,
+            false,
+        ));
+    }
+    None
+}
+
+/// 按新世界坐标起止端点原地重建参数化箭头或直线，严格保持原始 `stroke_width` 不变，绝不拉宽拉扁。
+pub fn apply_parametric_endpoints_world(
+    doc: &mut Document,
+    id: NodeId,
+    start_world: [f32; 2],
+    end_world: [f32; 2],
+) -> bool {
+    let len = (end_world[0] - start_world[0]).hypot(end_world[1] - start_world[1]);
+    if !len.is_finite() || len < 2.0 {
+        return false;
+    }
+    let Some(node) = doc.node(id) else {
+        return false;
+    };
+    let arrow_sw = is_parametric_arrow(node).map(|m| m.stroke_width);
+    let line_sw = is_parametric_line(node).map(|m| m.stroke_width);
+    let is_plain_line = matches!(node.kind, NodeKind::Line);
+
+    if let Some(sw) = arrow_sw {
+        let Some((network, [min_x, min_y], [w, h], next_meta)) =
+            build_arrow_geometry_local(start_world, end_world, sw)
+        else {
+            return false;
+        };
+        if let Some(node_mut) = doc.node_mut(id) {
+            node_mut.kind = NodeKind::Vector {
+                network: network.into(),
+            };
+            node_mut.width = w;
+            node_mut.height = h;
+            node_mut.transform = Affine::translate((min_x, min_y));
+            node_mut.stroke.weight = sw as f64;
+            if let Ok(encoded) = serde_json::to_string(&next_meta) {
+                node_mut.plugin_data.insert(ARROW_PLUGIN_KEY.into(), encoded);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    if let Some(sw) = line_sw {
+        let min_x = (start_world[0].min(end_world[0])) as f64;
+        let min_y = (start_world[1].min(end_world[1])) as f64;
+        let max_x = (start_world[0].max(end_world[0])) as f64;
+        let max_y = (start_world[1].max(end_world[1])) as f64;
+        let w = (max_x - min_x).max(1e-3);
+        let h = (max_y - min_y).max(1e-3);
+        let s_loc = [start_world[0] - min_x as f32, start_world[1] - min_y as f32];
+        let e_loc = [end_world[0] - min_x as f32, end_world[1] - min_y as f32];
+        let network = VectorNetwork::from_points(
+            &[
+                Point::new(s_loc[0] as f64, s_loc[1] as f64),
+                Point::new(e_loc[0] as f64, e_loc[1] as f64),
+            ],
+            false,
+        );
+        let next_meta = ParametricLineMeta {
+            start_local: s_loc,
+            end_local: e_loc,
+            stroke_width: sw,
+            ref_width: w,
+            ref_height: h,
+        };
+        if let Some(node_mut) = doc.node_mut(id) {
+            node_mut.kind = NodeKind::Vector {
+                network: network.into(),
+            };
+            node_mut.width = w;
+            node_mut.height = h;
+            node_mut.transform = Affine::translate((min_x, min_y));
+            node_mut.stroke.weight = sw as f64;
+            if let Ok(encoded) = serde_json::to_string(&next_meta) {
+                node_mut.plugin_data.insert(LINE_PLUGIN_KEY.into(), encoded);
+            }
+            return true;
+        }
+        return false;
+    }
+
+    if is_plain_line {
+        let angle = ((end_world[1] - start_world[1]) as f64)
+            .atan2((end_world[0] - start_world[0]) as f64);
+        if let Some(node_mut) = doc.node_mut(id) {
+            let sw = node_mut.stroke.weight;
+            node_mut.width = len as f64;
+            node_mut.height = 0.0;
+            node_mut.transform =
+                Affine::translate((start_world[0] as f64, start_world[1] as f64))
+                    * Affine::rotate(angle);
+            node_mut.stroke.weight = sw;
+            return true;
+        }
+    }
+    false
+}
+
+/// 防止矩形/椭圆拉伸时因非等比缩放导致边框变粗或圆角异常变化：
+/// 若变换矩阵携带缩放分量则吸收到 `width`/`height`，并严格还原原始 `stroke_weight` 与 `corner_radius`。
+pub fn preserve_shape_stroke_and_radius(
+    node: &mut figcraft_doc::Node,
+    orig_stroke_weight: f64,
+    orig_corner_radii: Option<[f64; 4]>,
+) {
+    let [a, b, c, d, tx, ty] = node.transform.as_coeffs();
+    let sx = a.hypot(b);
+    let sy = c.hypot(d);
+    if (sx - 1.0).abs() > 1e-3 || (sy - 1.0).abs() > 1e-3 {
+        if sx > 1e-4 && sy > 1e-4 {
+            let new_w = (node.width * sx).abs().max(2.0);
+            let new_h = (node.height * sy).abs().max(2.0);
+            let cos_a = a / sx;
+            let sin_a = b / sx;
+            node.width = new_w;
+            node.height = new_h;
+            node.transform = Affine::new([cos_a, sin_a, -sin_a, cos_a, tx, ty]);
+        }
+    }
+    if node.width < 2.0 {
+        node.width = node.width.abs().max(2.0);
+    }
+    if node.height < 2.0 {
+        node.height = node.height.abs().max(2.0);
+    }
+    node.stroke.weight = orig_stroke_weight;
+    if let Some(radii) = orig_corner_radii {
+        node.corners.radii = radii;
+    }
+}
+
+/// 防止文字节点在反向越界拖动/缩放时出现负宽度、负高度或镜像翻转矩阵。
+pub fn sanitize_text_node_transform(node: &mut figcraft_doc::Node) -> bool {
+    if !matches!(node.kind, NodeKind::Text(_)) {
+        return false;
+    }
+    let [a, b, c, d, tx, ty] = node.transform.as_coeffs();
+    let det = a * d - b * c;
+    let mirrored = det < 0.0 || (b.abs() < 1e-4 && c.abs() < 1e-4 && (a < 0.0 || d < 0.0));
+    let neg_size = node.width < 12.0 || node.height < 12.0;
+    if !mirrored && !neg_size {
+        return false;
+    }
+
+    // 计算当前四个角点的世界坐标包围盒，归一化为正向无镜像的平移矩形
+    let w = node.width;
+    let h = node.height;
+    let corners = [
+        node.transform * Point::new(0.0, 0.0),
+        node.transform * Point::new(w, 0.0),
+        node.transform * Point::new(0.0, h),
+        node.transform * Point::new(w, h),
+    ];
+    let min_x = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
+    let min_y = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let max_x = corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
+    let max_y = corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+
+    node.width = (max_x - min_x).abs().max(16.0);
+    node.height = (max_y - min_y).abs().max(16.0);
+    node.transform = Affine::translate((
+        if min_x.is_finite() { min_x } else { tx },
+        if min_y.is_finite() { min_y } else { ty },
+    ));
+    true
+}
+
+/// 点到线段的欧氏距离。
+pub fn point_to_segment_distance(pt: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    if len_sq < 1e-6 {
+        return (pt[0] - a[0]).hypot(pt[1] - a[1]);
+    }
+    let t = (((pt[0] - a[0]) * abx + (pt[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a[0] + abx * t;
+    let proj_y = a[1] + aby * t;
+    (pt[0] - proj_x).hypot(pt[1] - proj_y)
+}
+
+fn segment_intersects_rect_expanded(a: [f32; 2], b: [f32; 2], r: figcraft_doc::geom::Rect, pad: f32) -> bool {
+    let min_x = r.x0 as f32 - pad;
+    let min_y = r.y0 as f32 - pad;
+    let max_x = r.x1 as f32 + pad;
+    let max_y = r.y1 as f32 + pad;
+    // 快速包围盒拒绝
+    if a[0].max(b[0]) < min_x || a[0].min(b[0]) > max_x || a[1].max(b[1]) < min_y || a[1].min(b[1]) > max_y {
+        return false;
+    }
+    // 沿线段按步长采样，保证高速滑动也不漏检
+    let len = (b[0] - a[0]).hypot(b[1] - a[1]);
+    let steps = ((len / (pad.max(4.0) * 0.5)).ceil() as usize).clamp(1, 64);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let px = a[0] + (b[0] - a[0]) * t;
+        let py = a[1] + (b[1] - a[1]) * t;
+        if px >= min_x && px <= max_x && py >= min_y && py <= max_y {
+            return true;
+        }
+    }
+    false
+}
+
+/// 滑动橡皮擦轨迹碰撞检测：仅命中可擦除的标注图层（含自由画笔、直线、箭头、矩形、椭圆、文字、马赛克），
+/// **严格跳过底层截屏原图 Frame**，绝不破坏底图。
+pub fn find_annotations_hit_by_eraser(
+    doc: &Document,
+    page: NodeId,
+    path: &[[f32; 2]],
+    radius: f32,
+) -> Vec<NodeId> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let Some(page_node) = doc.node(page) else {
+        return Vec::new();
+    };
+    let r = radius.clamp(2.0, 96.0);
+    let segments: Vec<([f32; 2], [f32; 2])> = if path.len() == 1 {
+        vec![(path[0], path[0])]
+    } else {
+        path.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+
+    let mut hit = Vec::new();
+    for &child_id in &page_node.children {
+        let Some(node) = doc.node(child_id) else {
+            continue;
+        };
+        // 严禁擦除底层截屏原图 Frame
+        if matches!(node.kind, NodeKind::Frame) && node.name == "Screenshot" {
+            continue;
+        }
+        if matches!(node.kind, NodeKind::Frame) && !is_capture_mosaic_node(node) {
+            continue;
+        }
+
+        let matched = if let Some((s_w, e_w, sw, _)) = parametric_endpoints_world(doc, child_id) {
+            let threshold = r + sw * 0.5 + 3.0;
+            segments.iter().any(|&(pa, pb)| {
+                let len = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+                let steps = ((len / 6.0).ceil() as usize).clamp(1, 32);
+                (0..=steps).any(|i| {
+                    let t = i as f32 / steps as f32;
+                    let sample = [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t];
+                    point_to_segment_distance(sample, s_w, e_w) <= threshold
+                })
+            })
+        } else if let NodeKind::Vector { network } = &node.kind {
+            let xf = doc.world_transform(child_id);
+            let sw = node.stroke.weight.max(2.0) as f32;
+            let threshold = r + sw * 0.5 + 3.0;
+            let world_pts: Vec<[f32; 2]> = network
+                .vertices
+                .iter()
+                .map(|v| {
+                    let wp = xf * Point::new(v.x, v.y);
+                    [wp.x as f32, wp.y as f32]
+                })
+                .collect();
+            if world_pts.len() >= 2 {
+                segments.iter().any(|&(pa, pb)| {
+                    let len = (pb[0] - pa[0]).hypot(pb[1] - pa[1]);
+                    let steps = ((len / 6.0).ceil() as usize).clamp(1, 32);
+                    (0..=steps).any(|i| {
+                        let t = i as f32 / steps as f32;
+                        let sample = [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t];
+                        world_pts
+                            .windows(2)
+                            .any(|seg| point_to_segment_distance(sample, seg[0], seg[1]) <= threshold)
+                    })
+                })
+            } else {
+                doc.world_bounds(child_id)
+                    .is_some_and(|b| segments.iter().any(|&(pa, pb)| segment_intersects_rect_expanded(pa, pb, b, r)))
+            }
+        } else {
+            doc.world_bounds(child_id)
+                .is_some_and(|b| segments.iter().any(|&(pa, pb)| segment_intersects_rect_expanded(pa, pb, b, r)))
+        };
+
+        if matched {
+            hit.push(child_id);
+        }
+    }
+    hit
+}
+
+/// 将一次橡皮擦滑动命中的全部标注节点合并为单步 Undo 记录删除。
+pub fn delete_nodes_single_undo(s: &mut Session, ids: &[NodeId]) -> Result<usize, String> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let existing: Vec<NodeId> = {
+        let doc = s.doc().map_err(|e| e.to_string())?;
+        ids.iter()
+            .copied()
+            .filter(|id| doc.node(*id).is_some())
+            .collect()
+    };
+    if existing.is_empty() {
+        return Ok(0);
+    }
+    let count = existing.len();
+    s.execute("edit.delete", &json!({ "ids": existing }))
+        .map_err(|e| e.to_string())?;
+    Ok(count)
 }
 
 /// 在当前页顶层添加实心流线型燕尾矢量箭头标注（线身与箭头一体化无接缝，且附带参数化元数据支持工作台调粗细）。
@@ -1269,5 +1660,110 @@ mod tests {
         assert!(path.starts_with("M "));
         assert!(path.contains(" Q "));
         assert!(path.contains(" L "));
+    }
+
+    #[test]
+    fn sliding_eraser_deletes_hit_annotations_in_single_undo_and_never_deletes_screenshot_frame() {
+        let core = crate::CoreSession::new();
+        let bg = image::RgbaImage::from_pixel(200, 200, image::Rgba([240, 240, 240, 255]));
+        let frame_id = core.inject_screenshot(&bg, 1.0, [0.0, 0.0]).unwrap();
+        core.run_command(
+            "capture.addRect",
+            &json!({"x": 20.0, "y": 20.0, "width": 40.0, "height": 40.0, "color": "#EF4444", "strokeWidth": 3.0}).to_string(),
+        )
+        .unwrap();
+        core.run_command(
+            "capture.addLine",
+            &json!({"start": [20.0, 100.0], "end": [120.0, 100.0], "color": "#3B82F6", "strokeWidth": 4.0}).to_string(),
+        )
+        .unwrap();
+
+        let hits = core
+            .preview_erase_annotations(&[[30.0, 30.0], [50.0, 100.0]], 12.0)
+            .unwrap();
+        assert_eq!(hits.len(), 2, "must hit both annotations");
+        assert!(!hits.contains(&frame_id.0), "must NEVER hit base screenshot frame");
+
+        let deleted = core.commit_erase_annotations(&hits).unwrap();
+        assert_eq!(deleted, 2);
+        let (_, doc_after, page) = core.current_render_input().unwrap();
+        assert_eq!(doc_after.node(page).unwrap().children, vec![frame_id]);
+
+        // 单步 Undo 恢复两处被擦除的标注
+        core.run_command("edit.undo", "{}").unwrap();
+        let (_, doc_undone, page2) = core.current_render_input().unwrap();
+        assert_eq!(doc_undone.node(page2).unwrap().children.len(), 3);
+    }
+
+    #[test]
+    fn parametric_arrow_and_line_endpoint_edit_preserves_stroke_width() {
+        let mut s = Session::new();
+        let arrow_id =
+            create_streamlined_arrow_node(&mut s, [10.0, 10.0], [110.0, 10.0], "#EF4444", 5.0, "Arrow", true)
+                .unwrap();
+        let (s0, e0, sw0, is_arrow) =
+            parametric_endpoints_world(s.doc().unwrap(), arrow_id).unwrap();
+        assert!(is_arrow);
+        assert!((sw0 - 5.0).abs() < 0.01);
+        assert!((s0[0] - 10.0).abs() < 0.5 && (e0[0] - 110.0).abs() < 0.5);
+
+        assert!(apply_parametric_endpoints_world(
+            s.doc_mut().unwrap(),
+            arrow_id,
+            [10.0, 10.0],
+            [260.0, 160.0]
+        ));
+        let (_, e1, sw1, _) = parametric_endpoints_world(s.doc().unwrap(), arrow_id).unwrap();
+        assert!((sw1 - 5.0).abs() < 0.01, "arrow stroke width must remain constant");
+        assert!((e1[0] - 260.0).abs() < 0.5 && (e1[1] - 160.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn text_sanitize_prevents_negative_size_and_mirror_flip() {
+        let mut s = Session::new();
+        add_text_annotation(
+            &mut s,
+            &json!({"x": 40.0, "y": 50.0, "text": "Hello", "fontSize": 20.0, "color": "#EF4444"}),
+        )
+        .unwrap();
+        let page = s.page().unwrap();
+        let text_id = *s.doc().unwrap().node(page).unwrap().children.last().unwrap();
+        {
+            let node = s.doc_mut().unwrap().node_mut(text_id).unwrap();
+            // 模拟反向越界拉伸产生负缩放镜像矩阵
+            node.transform = Affine::new([-1.0, 0.0, 0.0, -1.0, 120.0, 90.0]);
+            node.width = 80.0;
+            node.height = 30.0;
+            assert!(sanitize_text_node_transform(node));
+            let [a, b, c, d, _, _] = node.transform.as_coeffs();
+            assert!(a * d - b * c > 0.0, "text transform determinant must be positive");
+            assert!(a > 0.0 && d > 0.0, "text must not be mirrored");
+            assert!(node.width >= 16.0 && node.height >= 16.0);
+        }
+    }
+
+    #[test]
+    fn shape_resize_preserves_stroke_weight_and_corner_radius() {
+        let mut s = Session::new();
+        add_shape_annotation(
+            &mut s,
+            &json!({"x": 10.0, "y": 10.0, "width": 100.0, "height": 60.0, "color": "#EF4444", "strokeWidth": 4.0, "cornerRadius": 8.0}),
+            false,
+        )
+        .unwrap();
+        let page = s.page().unwrap();
+        let rect_id = *s.doc().unwrap().node(page).unwrap().children.last().unwrap();
+        let node = s.doc_mut().unwrap().node_mut(rect_id).unwrap();
+        let orig_radii = node.corners.radii;
+        // 模拟引擎非等比缩放把边框粗细和缩放矩阵拉变形
+        node.transform = Affine::new([2.5, 0.0, 0.0, 0.5, 10.0, 10.0]);
+        node.stroke.weight = 10.0;
+        node.corners.radii = [20.0; 4];
+
+        preserve_shape_stroke_and_radius(node, 4.0, Some(orig_radii));
+        assert!((node.stroke.weight - 4.0).abs() < 1e-4);
+        assert_eq!(node.corners.radii, orig_radii);
+        assert!((node.width - 250.0).abs() < 1e-3);
+        assert!((node.height - 30.0).abs() < 1e-3);
     }
 }

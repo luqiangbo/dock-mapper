@@ -1,6 +1,7 @@
 use std::os::windows::ffi::OsStrExt;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
@@ -13,17 +14,18 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_F1,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconFromResourceEx, DestroyIcon, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
     GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
-    GetWindowRect, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-    IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_LOADFROMFILE, LR_SHARED,
-    LoadImageW, LookupIconIdFromDirectoryEx, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_SETICON,
-    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    GetWindowRect, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDC_SIZEALL,
+    IMAGE_ICON, IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_LOADFROMFILE,
+    LR_SHARED, LoadCursorW, LoadImageW, LookupIconIdFromDirectoryEx, SM_CXICON, SM_CXSMICON,
+    SM_CYICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetCursor,
+    SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_SETICON, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -168,6 +170,61 @@ pub fn hide_window(hwnd_raw: isize) -> Result<(), String> {
         let _prev = ShowWindow(hwnd, SW_HIDE);
     }
     Ok(())
+}
+
+/// 检查窗口当前是否处于可见且未最小化状态。
+pub fn is_window_visible_on_screen(hwnd_raw: isize) -> bool {
+    let Ok(hwnd) = hwnd_from_raw(hwnd_raw) else {
+        return false;
+    };
+    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
+}
+
+/// 等待 DWM 完成下一帧桌面合成刷新（隐藏本应用窗口后抓屏前调用，防止残留主窗/托盘弹窗）。
+pub fn flush_dwm_frame() {
+    unsafe {
+        let _ = DwmFlush();
+    }
+}
+
+/// 使用系统默认浏览器打开 `http://` 或 `https://` 外部链接（Win32 `ShellExecuteW`）。
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("仅允许打开 http:// 或 https:// 网址".into());
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err("网址包含非法控制字符".into());
+    }
+    let wide = wide_z(trimmed);
+    let ret = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if (ret.0 as usize) <= 32 {
+        return Err(format!("打开系统浏览器失败（错误码 {}）", ret.0 as usize));
+    }
+    Ok(())
+}
+
+/// 将鼠标光标精确移动到指定物理屏幕坐标（用于截图方向键 1px 微调）。
+pub fn set_cursor_screen_pos(x: i32, y: i32) -> Result<(), String> {
+    unsafe { SetCursorPos(x, y) }.map_err(|e| format!("移动光标失败：{e}"))
+}
+
+/// 将当前 Win32 鼠标光标切换为四向移动箭头（`IDC_SIZEALL`），用于补足 `gpui-pre` 缺失的四向移动光标。
+pub fn set_cursor_size_all() {
+    unsafe {
+        if let Ok(hcursor) = LoadCursorW(None, IDC_SIZEALL) {
+            let _ = SetCursor(Some(hcursor));
+        }
+    }
 }
 
 /// 显示（必要时取消最小化）并前置唤醒指定窗口。
@@ -625,10 +682,13 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
             return None;
         }
         match part.to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => mods |= MOD_CONTROL,
-            "alt" => mods |= MOD_ALT,
-            "shift" => mods |= MOD_SHIFT,
-            "win" | "super" | "meta" => mods |= MOD_WIN,
+            "ctrl" | "control" | "lctrl" | "rctrl" | "lcontrol" | "rcontrol"
+            | "controlleft" | "controlright" | "cmdorctrl" | "commandorcontrol" => {
+                mods |= MOD_CONTROL
+            }
+            "alt" | "lalt" | "ralt" | "altleft" | "altright" | "option" => mods |= MOD_ALT,
+            "shift" | "lshift" | "rshift" | "shiftleft" | "shiftright" => mods |= MOD_SHIFT,
+            "win" | "super" | "meta" | "lwin" | "rwin" | "cmd" | "command" => mods |= MOD_WIN,
             other => {
                 if vk.is_some() {
                     return None;
@@ -649,8 +709,12 @@ pub fn parse_hotkey_spec(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
 }
 
 fn parse_virtual_key(token: &str) -> Option<u32> {
-    if token.len() == 1 {
-        let ch = token.as_bytes()[0].to_ascii_uppercase();
+    let normalized = token
+        .strip_prefix("digit")
+        .or_else(|| token.strip_prefix("key"))
+        .unwrap_or(token);
+    if normalized.len() == 1 {
+        let ch = normalized.as_bytes()[0].to_ascii_uppercase();
         if ch.is_ascii_alphanumeric() {
             return Some(ch as u32);
         }
@@ -707,6 +771,14 @@ mod tests {
     #[test]
     fn parses_common_hotkey_specs() {
         let (mods, key) = parse_hotkey_spec("Control+1").unwrap();
+        assert_eq!(mods, MOD_CONTROL);
+        assert_eq!(key, b'1' as u32);
+
+        let (mods, key) = parse_hotkey_spec("CommandOrControl+Digit1").unwrap();
+        assert_eq!(mods, MOD_CONTROL);
+        assert_eq!(key, b'1' as u32);
+
+        let (mods, key) = parse_hotkey_spec("LCtrl+1").unwrap();
         assert_eq!(mods, MOD_CONTROL);
         assert_eq!(key, b'1' as u32);
 

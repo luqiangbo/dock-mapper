@@ -3,6 +3,7 @@ mod pin_archive;
 pub mod pin_geometry;
 pub mod pin_lifecycle;
 pub mod pin_runtime;
+pub mod text_card;
 use crate::events::{AppEvent, EventBus, PinEvent};
 use pin_geometry::{PinGeometryRuntime, PinWindowGeometry};
 use pin_runtime::{PinOptions, PinRuntimeState};

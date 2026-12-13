@@ -31,9 +31,10 @@ impl HotkeyModifier {
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "ctrl" | "control" => Some(Self::Ctrl),
-            "shift" => Some(Self::Shift),
-            "alt" => Some(Self::Alt),
+            "ctrl" | "control" | "lctrl" | "rctrl" | "lcontrol" | "rcontrol"
+            | "controlleft" | "controlright" | "cmdorctrl" | "commandorcontrol" => Some(Self::Ctrl),
+            "shift" | "lshift" | "rshift" | "shiftleft" | "shiftright" => Some(Self::Shift),
+            "alt" | "lalt" | "ralt" | "altleft" | "altright" | "option" => Some(Self::Alt),
             _ => None,
         }
     }
@@ -126,18 +127,23 @@ pub fn normalize_primary_key(raw: &str) -> Option<&'static str> {
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.eq_ignore_ascii_case("prtsc") {
+    let lowered = trimmed.to_ascii_lowercase();
+    let stripped = lowered
+        .strip_prefix("digit")
+        .or_else(|| lowered.strip_prefix("key"))
+        .unwrap_or(&lowered);
+    if stripped.eq_ignore_ascii_case("prtsc") {
         return Some("PrintScreen");
     }
-    if trimmed.eq_ignore_ascii_case("pgup") {
+    if stripped.eq_ignore_ascii_case("pgup") {
         return Some("PageUp");
     }
-    if trimmed.eq_ignore_ascii_case("pgdn") {
+    if stripped.eq_ignore_ascii_case("pgdn") {
         return Some("PageDown");
     }
     PRIMARY_KEYS
         .iter()
-        .find(|&&(val, _)| val.eq_ignore_ascii_case(trimmed))
+        .find(|&&(val, _)| val.eq_ignore_ascii_case(stripped))
         .map(|&(val, _)| val)
 }
 

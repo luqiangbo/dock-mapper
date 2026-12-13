@@ -306,6 +306,7 @@ fn main() {
     let initial_dark_theme = app_config.dark_theme_name.clone();
     let initial_font = app_config.ui_font.clone();
 
+    let router_cmd_tx = cmd_tx.clone();
     gpui_kit::application()
         .with_assets(DockMapperAssets)
         .run(move |cx| {
@@ -317,7 +318,7 @@ fn main() {
                 &initial_font,
                 cx,
             );
-            let router = WindowRouter::new(services, minimize_to_tray);
+            let router = WindowRouter::new(services, router_cmd_tx, minimize_to_tray);
             cx.spawn(async move |cx| {
                 router.run_loop(cmd_rx, cx).await;
             })

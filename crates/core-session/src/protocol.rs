@@ -383,6 +383,10 @@ pub struct OverlaySnapshot {
     pub detected_window_rect: Option<RectF>,
     /// 选中节点包围盒（文档世界坐标）
     pub selection_bounds: Option<RectF>,
+    /// 选中单个箭头/线段时的双端点编辑手柄（起点/终点世界坐标，替代 8 向拉伸框）
+    pub endpoint_handles: Option<([f32; 2], [f32; 2])>,
+    /// 橡皮擦圆形预览光标（世界坐标圆心与逻辑半径）
+    pub eraser_cursor: Option<([f32; 2], f32)>,
     /// 悬停节点包围盒（文档世界坐标）
     pub hover_bounds: Option<RectF>,
     /// 引擎框选矩形（文档世界坐标）

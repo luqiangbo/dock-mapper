@@ -47,6 +47,67 @@ pub fn write_png(data: &[u8]) -> Result<(), String> {
     write_rgba(width, height, raw.as_slice())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SystemClipboardPayload {
+    Image {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    Text(String),
+}
+
+/// 读取当前系统剪贴板内容（图片优先于非空纯文本）。
+pub fn read_current_clipboard() -> Option<SystemClipboardPayload> {
+    let mut cb = Clipboard::new().ok()?;
+    if let Ok(img) = cb.get_image() {
+        let expected = img.width.saturating_mul(img.height).saturating_mul(4);
+        if img.width > 0 && img.height > 0 && img.bytes.len() == expected {
+            return Some(SystemClipboardPayload::Image {
+                width: img.width as u32,
+                height: img.height as u32,
+                rgba: img.bytes.into_owned(),
+            });
+        }
+    }
+    if let Ok(text) = cb.get_text() {
+        if !text.trim().is_empty() {
+            return Some(SystemClipboardPayload::Text(text));
+        }
+    }
+    None
+}
+
+/// 计算剪贴板内容的 FNV-1a 64-bit 去重哈希（用于 `Ctrl+2` 区分同一剪贴板内容是否刚被贴出过）。
+pub fn compute_clipboard_payload_hash(payload: &SystemClipboardPayload) -> u64 {
+    const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01B3;
+    let mut hash = OFFSET_BASIS;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(PRIME);
+        }
+    };
+    match payload {
+        SystemClipboardPayload::Image {
+            width,
+            height,
+            rgba,
+        } => {
+            feed(b"img:");
+            feed(&width.to_le_bytes());
+            feed(&height.to_le_bytes());
+            feed(rgba);
+        }
+        SystemClipboardPayload::Text(text) => {
+            feed(b"txt:");
+            feed(text.as_bytes());
+        }
+    }
+    hash
+}
+
 pub fn write_text(value: String) -> Result<(), String> {
     with_clipboard_retry(CLIPBOARD_RETRY_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || {
         Clipboard::new()

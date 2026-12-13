@@ -38,12 +38,33 @@ fn configure_studio_session_defaults(session: &mut Session) {
     session.tool.pencil_ink.weight = capture_doc::DEFAULT_LINE_STROKE_WIDTH;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndpointDragKind {
+    Start,
+    End,
+    Body,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EndpointDragState {
+    node_id: NodeId,
+    kind: EndpointDragKind,
+    down_world: [f32; 2],
+    orig_start: [f32; 2],
+    orig_end: [f32; 2],
+    cur_start: [f32; 2],
+    cur_end: [f32; 2],
+    moved: bool,
+}
+
 pub struct CoreSession {
     session: Mutex<Session>,
     overlay: Mutex<OverlaySnapshot>,
     capture_source: Mutex<Option<Arc<dyn CaptureBgraSource>>>,
     studio_arrow_drag: Mutex<Option<([f32; 2], [f32; 2])>>,
+    endpoint_drag: Mutex<Option<EndpointDragState>>,
     editing_text_node: Mutex<Option<NodeId>>,
+    hidden_preview_nodes: Mutex<Vec<NodeId>>,
     rotating_gesture: Mutex<bool>,
 }
 
@@ -62,7 +83,9 @@ impl CoreSession {
             overlay: Mutex::new(OverlaySnapshot::default()),
             capture_source: Mutex::new(None),
             studio_arrow_drag: Mutex::new(None),
+            endpoint_drag: Mutex::new(None),
             editing_text_node: Mutex::new(None),
+            hidden_preview_nodes: Mutex::new(Vec::new()),
             rotating_gesture: Mutex::new(false),
         }
     }
@@ -80,7 +103,9 @@ impl CoreSession {
             overlay: Mutex::new(OverlaySnapshot::default()),
             capture_source: Mutex::new(None),
             studio_arrow_drag: Mutex::new(None),
+            endpoint_drag: Mutex::new(None),
             editing_text_node: Mutex::new(None),
+            hidden_preview_nodes: Mutex::new(Vec::new()),
             rotating_gesture: Mutex::new(false),
         })
     }
@@ -96,6 +121,107 @@ impl CoreSession {
 
     fn capture_source(&self) -> Option<Arc<dyn CaptureBgraSource>> {
         self.capture_source.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// 读取截屏底图在物理像素 `(phys_x, phys_y)` 处的 RGB 值（零拷贝，用于截图取色放大镜）。
+    pub fn sample_capture_pixel(&self, phys_x: i32, phys_y: i32) -> Option<[u8; 3]> {
+        let src = self.capture_source()?;
+        let bgra = src.bgra_bytes()?;
+        let w = src.width() as i32;
+        let h = src.height() as i32;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let cx = phys_x.clamp(0, w - 1) as usize;
+        let cy = phys_y.clamp(0, h - 1) as usize;
+        let idx = (cy * (w as usize) + cx) * 4;
+        if idx + 3 >= bgra.len() {
+            return None;
+        }
+        Some([bgra[idx + 2], bgra[idx + 1], bgra[idx]])
+    }
+
+    /// 采样以物理像素 `(center_x, center_y)` 为中心、边长 `2*radius + 1` 的局部 RGB 像素网格。
+    pub fn sample_capture_patch(
+        &self,
+        center_x: i32,
+        center_y: i32,
+        radius: i32,
+    ) -> Option<Vec<[u8; 3]>> {
+        let src = self.capture_source()?;
+        let bgra = src.bgra_bytes()?;
+        let w = src.width() as i32;
+        let h = src.height() as i32;
+        if w <= 0 || h <= 0 || radius < 0 || radius > 16 {
+            return None;
+        }
+        let side = (radius * 2 + 1) as usize;
+        let mut out = Vec::with_capacity(side * side);
+        for dy in -radius..=radius {
+            let py = center_y + dy;
+            for dx in -radius..=radius {
+                let px = center_x + dx;
+                if px < 0 || py < 0 || px >= w || py >= h {
+                    out.push([0x18, 0x1B, 0x22]);
+                } else {
+                    let idx = ((py as usize) * (w as usize) + (px as usize)) * 4;
+                    if idx + 3 < bgra.len() {
+                        out.push([bgra[idx + 2], bgra[idx + 1], bgra[idx]]);
+                    } else {
+                        out.push([0x18, 0x1B, 0x22]);
+                    }
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// 滑动橡皮擦实时预览：沿轨迹检测命中的标注图层并临时隐藏（绝不触碰底图 Frame）。
+    pub fn preview_erase_annotations(
+        &self,
+        path: &[[f32; 2]],
+        radius: f32,
+    ) -> Result<Vec<u64>, String> {
+        let s = self.lock()?;
+        let ds = s.ds().map_err(|e| e.to_string())?;
+        let hit = capture_doc::find_annotations_hit_by_eraser(&ds.doc, ds.page, path, radius);
+        if let Ok(mut guard) = self.hidden_preview_nodes.lock() {
+            *guard = hit.clone();
+        }
+        Ok(hit.into_iter().map(|id| id.0).collect())
+    }
+
+    /// 清除橡皮擦拖动期临时隐藏的节点列表。
+    pub fn clear_erase_preview(&self) {
+        if let Ok(mut guard) = self.hidden_preview_nodes.lock() {
+            guard.clear();
+        }
+    }
+
+    /// 提交橡皮擦单次滑动命中的全部标注删除（合并为单步 Undo 记录）。
+    pub fn commit_erase_annotations(&self, node_ids: &[u64]) -> Result<usize, String> {
+        self.clear_erase_preview();
+        if node_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut s = self.lock()?;
+        let ids: Vec<NodeId> = node_ids.iter().copied().map(NodeId).collect();
+        capture_doc::delete_nodes_single_undo(&mut s, &ids)
+    }
+
+    /// 当前是否有选中的标注/图层节点。
+    pub fn has_selection(&self) -> bool {
+        self.lock()
+            .ok()
+            .is_some_and(|s| !s.selection().is_empty())
+    }
+
+    /// 清空当前选区。
+    pub fn clear_selection(&self) -> Result<(), String> {
+        let mut s = self.lock()?;
+        s.execute("selection.clear", &json!({}))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
     }
 
     /// 懒注入截屏底图到 `figcraft-doc` 最底层（仅在美化、原位译图、或转入工作台时按需触发一次）。
@@ -138,7 +264,9 @@ impl CoreSession {
             overlay: Mutex::new(OverlaySnapshot::default()),
             capture_source: Mutex::new(None),
             studio_arrow_drag: Mutex::new(None),
+            endpoint_drag: Mutex::new(None),
             editing_text_node: Mutex::new(None),
+            hidden_preview_nodes: Mutex::new(Vec::new()),
             rotating_gesture: Mutex::new(false),
         })
     }
@@ -713,6 +841,143 @@ impl SessionPort for CoreSession {
             }
         }
 
+        // 参数化箭头/直线选中态：双端点编辑（禁止 8 向拉伸把箭头/线段拉宽拉扁）+ 线身整体平移。
+        if tool_before == ToolId::Move {
+            let active_ep = self.endpoint_drag.lock().ok().and_then(|g| *g);
+            if let Some(mut drag) = active_ep {
+                match kind {
+                    PointerKind::Move => {
+                        let (next_start, next_end) = match drag.kind {
+                            EndpointDragKind::Start => {
+                                let ns = capture_doc::snap_endpoint_angle(drag.orig_end, w, shift);
+                                (ns, drag.orig_end)
+                            }
+                            EndpointDragKind::End => {
+                                let ne = capture_doc::snap_endpoint_angle(drag.orig_start, w, shift);
+                                (drag.orig_start, ne)
+                            }
+                            EndpointDragKind::Body => {
+                                let dx = w[0] - drag.down_world[0];
+                                let dy = w[1] - drag.down_world[1];
+                                (
+                                    [drag.orig_start[0] + dx, drag.orig_start[1] + dy],
+                                    [drag.orig_end[0] + dx, drag.orig_end[1] + dy],
+                                )
+                            }
+                        };
+                        drag.cur_start = next_start;
+                        drag.cur_end = next_end;
+                        drag.moved = true;
+                        if let Ok(mut g) = self.endpoint_drag.lock() {
+                            *g = Some(drag);
+                        }
+                        if let Ok(doc) = s.doc_mut() {
+                            if capture_doc::apply_parametric_endpoints_world(
+                                doc,
+                                drag.node_id,
+                                next_start,
+                                next_end,
+                            ) {
+                                return Ok(true);
+                            }
+                        }
+                        return Ok(false);
+                    }
+                    PointerKind::Up => {
+                        if let Ok(mut g) = self.endpoint_drag.lock() {
+                            *g = None;
+                        }
+                        if drag.moved {
+                            // 先还原至初始几何，再在单步 grouped 事务中写入最终端点，保证 Ctrl+Z 一步撤销。
+                            let orig_s = drag.orig_start;
+                            let orig_e = drag.orig_end;
+                            let final_s = drag.cur_start;
+                            let final_e = drag.cur_end;
+                            let node_id = drag.node_id;
+                            if let Ok(doc) = s.doc_mut() {
+                                capture_doc::apply_parametric_endpoints_world(
+                                    doc, node_id, orig_s, orig_e,
+                                );
+                            }
+                            let _ = s.grouped("Edit endpoints", |s| {
+                                let doc = s.doc_mut()?;
+                                capture_doc::apply_parametric_endpoints_world(
+                                    doc, node_id, final_s, final_e,
+                                );
+                                Ok(())
+                            });
+                            return Ok(true);
+                        }
+                        return Ok(false);
+                    }
+                    _ => {}
+                }
+            } else if matches!(kind, PointerKind::Down) {
+                let sel = s.selection();
+                if sel.len() == 1 {
+                    let node_id = sel[0];
+                    let ep_info = s
+                        .ds()
+                        .ok()
+                        .and_then(|ds| capture_doc::parametric_endpoints_world(&ds.doc, node_id));
+                    if let Some((orig_start, orig_end, sw, _)) = ep_info {
+                        let hit_r = (10.0 / vp.zoom.max(0.1)).clamp(4.0, 20.0);
+                        let d_start = (w[0] - orig_start[0]).hypot(w[1] - orig_start[1]);
+                        let d_end = (w[0] - orig_end[0]).hypot(w[1] - orig_end[1]);
+                        let d_body = capture_doc::point_to_segment_distance(w, orig_start, orig_end);
+                        let drag_kind = if d_start <= hit_r && d_start <= d_end {
+                            Some(EndpointDragKind::Start)
+                        } else if d_end <= hit_r {
+                            Some(EndpointDragKind::End)
+                        } else if d_body <= (sw * 0.6 + 6.0 / vp.zoom.max(0.1)).max(8.0) {
+                            Some(EndpointDragKind::Body)
+                        } else {
+                            None
+                        };
+                        if let Some(dk) = drag_kind {
+                            if let Ok(mut g) = self.endpoint_drag.lock() {
+                                *g = Some(EndpointDragState {
+                                    node_id,
+                                    kind: dk,
+                                    down_world: w,
+                                    orig_start,
+                                    orig_end,
+                                    cur_start: orig_start,
+                                    cur_end: orig_end,
+                                    moved: false,
+                                });
+                            }
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 记录选中矩形/椭圆的原始描边粗细与圆角，防止拉伸后边框变粗或圆角漂移。
+        let shape_invariants: Vec<(NodeId, f64, Option<[f64; 4]>)> = if tool_before == ToolId::Move {
+            s.ds()
+                .ok()
+                .map(|ds| {
+                    ds.selection
+                        .iter()
+                        .filter_map(|&id| {
+                            let n = ds.doc.node(id)?;
+                            match n.kind {
+                                NodeKind::Rectangle => {
+                                    Some((id, n.stroke.weight, Some(n.corners.radii)))
+                                }
+                                NodeKind::Ellipse { .. } => Some((id, n.stroke.weight, None)),
+                                _ => None,
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let before = s.ds().map_err(|e| e.to_string())?.revision;
         if matches!(kind, PointerKind::Down)
             && matches!(s.tool.overlay.cursor, figcraft_engine::tools::Cursor::Rotate(_))
@@ -740,6 +1005,23 @@ impl SessionPort for CoreSession {
             pressure: None,
         })
         .map_err(|e| e.to_string())?;
+
+        // 1. 矩形/椭圆拉伸保持描边粗细与圆角恒定；2. 文字节点拖动/缩放严禁生成负尺寸或镜像翻转矩阵。
+        if tool_before == ToolId::Move && matches!(kind, PointerKind::Move | PointerKind::Up) {
+            let sel_after = s.selection();
+            if let Ok(doc) = s.doc_mut() {
+                for (id, orig_sw, orig_cr) in shape_invariants {
+                    if let Some(node) = doc.node_mut(id) {
+                        capture_doc::preserve_shape_stroke_and_radius(node, orig_sw, orig_cr);
+                    }
+                }
+                for id in sel_after {
+                    if let Some(node) = doc.node_mut(id) {
+                        capture_doc::sanitize_text_node_transform(node);
+                    }
+                }
+            }
+        }
 
         // 工作台「直线」工具拖动预览与落盘：默认采用与截图一致的经典红色 #EF4444 与 4.0px 粗细
         if tool_before == ToolId::Line && matches!(kind, PointerKind::Move | PointerKind::Up) {
@@ -771,18 +1053,29 @@ impl SessionPort for CoreSession {
         let ds = s.ds().map_err(|e| e.to_string())?;
         let doc = &ds.doc;
         let sel = &ds.selection;
-        let mut bounds = None::<figcraft_doc::geom::Rect>;
-        for &id in sel {
-            if let Some(b) = doc.world_bounds(id) {
-                bounds = Some(bounds.map_or(b, |a| a.union(b)));
+        let single_endpoints = if sel.len() == 1 {
+            capture_doc::parametric_endpoints_world(doc, sel[0]).map(|(s_w, e_w, _, _)| (s_w, e_w))
+        } else {
+            None
+        };
+        if let Some(ep) = single_endpoints {
+            o.endpoint_handles = Some(ep);
+            o.selection_bounds = None;
+        } else {
+            o.endpoint_handles = None;
+            let mut bounds = None::<figcraft_doc::geom::Rect>;
+            for &id in sel {
+                if let Some(b) = doc.world_bounds(id) {
+                    bounds = Some(bounds.map_or(b, |a| a.union(b)));
+                }
             }
+            o.selection_bounds = bounds.map(|r| RectF {
+                x: r.x0 as f32,
+                y: r.y0 as f32,
+                w: r.width() as f32,
+                h: r.height() as f32,
+            });
         }
-        o.selection_bounds = bounds.map(|r| RectF {
-            x: r.x0 as f32,
-            y: r.y0 as f32,
-            w: r.width() as f32,
-            h: r.height() as f32,
-        });
         o.hover_bounds = ds
             .hover
             .filter(|id| !sel.contains(id))
@@ -1052,11 +1345,20 @@ impl SessionPort for CoreSession {
     }
 
     fn skip_render_nodes(&self) -> Result<Vec<NodeId>, String> {
-        let guard = self
-            .editing_text_node
-            .lock()
-            .map_err(|_| "文本编辑态锁损坏")?;
-        Ok(guard.into_iter().collect())
+        let mut out = Vec::new();
+        if let Ok(guard) = self.editing_text_node.lock() {
+            if let Some(id) = *guard {
+                out.push(id);
+            }
+        }
+        if let Ok(guard) = self.hidden_preview_nodes.lock() {
+            for &id in guard.iter() {
+                if !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+        Ok(out)
     }
 }
 

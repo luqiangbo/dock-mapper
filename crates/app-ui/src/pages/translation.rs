@@ -30,7 +30,152 @@ use gpui_kit::gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
     SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
+use std::collections::BTreeMap;
 use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenAiPresetSpec {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub tag: &'static str,
+    pub summary: &'static str,
+    pub base_url: &'static str,
+    pub model: &'static str,
+    pub console_url: &'static str,
+    pub console_label: &'static str,
+}
+
+pub const BAIDU_CONSOLE_URL: &str = "https://fanyi-api.baidu.com/manage/developer";
+pub const BAIDU_CONSOLE_LABEL: &str = "打开百度翻译开放平台";
+pub const DEEPL_CONSOLE_URL: &str = "https://www.deepl.com/pro-api";
+pub const DEEPL_CONSOLE_LABEL: &str = "打开 DeepL API 官网";
+
+pub const OPENAI_MODEL_PRESETS: &[OpenAiPresetSpec] = &[
+    OpenAiPresetSpec {
+        id: "deepseek",
+        label: "DeepSeek",
+        tag: "性价比推荐",
+        summary: "deepseek-chat · 英文文档与技术术语最准，国内直连稳定",
+        base_url: "https://api.deepseek.com/v1",
+        model: "deepseek-chat",
+        console_url: "https://platform.deepseek.com/api_keys",
+        console_label: "打开 DeepSeek 控制台",
+    },
+    OpenAiPresetSpec {
+        id: "qwen",
+        label: "通义千问",
+        tag: "极速推荐",
+        summary: "qwen-turbo · 阿里云百炼国内直连，响应极快",
+        base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model: "qwen-turbo",
+        console_url: "https://bailian.console.aliyun.com/?apiKey=1",
+        console_label: "打开阿里云百炼控制台",
+    },
+    OpenAiPresetSpec {
+        id: "zhipu",
+        label: "智谱 BigModel",
+        tag: "国内免费",
+        summary: "glm-4-flash · 国内直连免代理，官方免费调用",
+        base_url: "https://open.bigmodel.cn/api/paas/v4",
+        model: "glm-4-flash",
+        console_url: "https://open.bigmodel.cn/usercenter/apikeys",
+        console_label: "打开智谱 API 控制台",
+    },
+    OpenAiPresetSpec {
+        id: "siliconflow",
+        label: "硅基流动",
+        tag: "免费可用",
+        summary: "Qwen2.5-7B · 国内多模型聚合，支持免费小模型",
+        base_url: "https://api.siliconflow.cn/v1",
+        model: "Qwen/Qwen2.5-7B-Instruct",
+        console_url: "https://cloud.siliconflow.cn/account/ak",
+        console_label: "打开硅基流动控制台",
+    },
+    OpenAiPresetSpec {
+        id: "gemini",
+        label: "Google Gemini",
+        tag: "海外推荐",
+        summary: "gemini-2.5-flash-lite · Google AI Studio OpenAI 兼容端点",
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        model: "gemini-2.5-flash-lite",
+        console_url: "https://aistudio.google.com/apikey",
+        console_label: "打开 Google AI Studio",
+    },
+    OpenAiPresetSpec {
+        id: "openrouter",
+        label: "OpenRouter",
+        tag: "免费通道",
+        summary: "openrouter/free · 自动路由免费模型，零成本体验",
+        base_url: "https://openrouter.ai/api/v1",
+        model: "openrouter/free",
+        console_url: "https://openrouter.ai/keys",
+        console_label: "打开 OpenRouter Keys",
+    },
+    OpenAiPresetSpec {
+        id: "openai",
+        label: "OpenAI",
+        tag: "官方",
+        summary: "gpt-4o-mini · OpenAI 官方接口",
+        base_url: "https://api.openai.com/v1",
+        model: "gpt-4o-mini",
+        console_url: "https://platform.openai.com/api-keys",
+        console_label: "打开 OpenAI 控制台",
+    },
+    OpenAiPresetSpec {
+        id: "custom",
+        label: "自定义兼容",
+        tag: "自定义",
+        summary: "任意兼容 /chat/completions 的 HTTPS 云端大模型服务",
+        base_url: "",
+        model: "",
+        console_url: "https://platform.deepseek.com/api_keys",
+        console_label: "获取参考 API Key",
+    },
+];
+
+pub fn find_openai_model_preset(id: &str) -> Option<&'static OpenAiPresetSpec> {
+    OPENAI_MODEL_PRESETS.iter().find(|p| p.id == id)
+}
+
+pub fn infer_openai_preset_id(base_url: &str) -> &'static str {
+    let lower = base_url.trim().to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("deepseek") {
+        "deepseek"
+    } else if lower.contains("dashscope") {
+        "qwen"
+    } else if lower.contains("open.bigmodel.cn") {
+        "zhipu"
+    } else if lower.contains("siliconflow.cn") {
+        "siliconflow"
+    } else if lower.contains("generativelanguage.googleapis.com") {
+        "gemini"
+    } else if lower.contains("openrouter") {
+        "openrouter"
+    } else if lower.contains("api.openai.com") {
+        "openai"
+    } else {
+        "custom"
+    }
+}
+
+/// 返回指定提供商与大模型预设（或 Base URL）对应的官方控制台按钮文案与 URL。
+pub fn developer_console_link(
+    provider: TranslationProviderKind,
+    preset_id: &str,
+    base_url: &str,
+) -> (&'static str, &'static str) {
+    match provider {
+        TranslationProviderKind::Baidu => (BAIDU_CONSOLE_LABEL, BAIDU_CONSOLE_URL),
+        TranslationProviderKind::Deepl => (DEEPL_CONSOLE_LABEL, DEEPL_CONSOLE_URL),
+        TranslationProviderKind::Openai => {
+            let preset = find_openai_model_preset(preset_id)
+                .filter(|p| p.id != "custom")
+                .or_else(|| find_openai_model_preset(infer_openai_preset_id(base_url)))
+                .unwrap_or(&OPENAI_MODEL_PRESETS[0]);
+            (preset.console_label, preset.console_url)
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 struct LangSelectItem {
@@ -169,6 +314,8 @@ pub struct TranslationSettingsPage {
     openai_base_url: Entity<InputState>,
     openai_model: Entity<InputState>,
     openai_key: Entity<InputState>,
+    active_openai_preset: String,
+    openai_drafts: BTreeMap<String, (String, String, String)>,
     test_source_input: Entity<TextareaState>,
     test_result_output: Entity<TextareaState>,
     glossary_rows: Vec<GlossaryRow>,
@@ -194,6 +341,8 @@ impl TranslationSettingsPage {
                 baidu_app_id: String::new(),
                 openai_base_url: String::new(),
                 openai_model: String::new(),
+                active_openai_preset: "deepseek".into(),
+                openai_profiles: BTreeMap::new(),
                 custom_glossary: String::new(),
                 baidu_verified: false,
                 deepl_verified: false,
@@ -295,22 +444,43 @@ impl TranslationSettingsPage {
                     "输入 DeepL Auth Key"
                 })
         });
+        let active_openai_preset = if find_openai_model_preset(&snapshot.active_openai_preset).is_some() {
+            snapshot.active_openai_preset.clone()
+        } else {
+            infer_openai_preset_id(&snapshot.openai_base_url).to_string()
+        };
+        let initial_preset_spec = find_openai_model_preset(&active_openai_preset)
+            .unwrap_or(&OPENAI_MODEL_PRESETS[0]);
+        let initial_base_url = if !snapshot.openai_base_url.trim().is_empty() {
+            snapshot.openai_base_url.clone()
+        } else if let Some(p) = snapshot.openai_profiles.get(&active_openai_preset) {
+            p.base_url.clone()
+        } else {
+            initial_preset_spec.base_url.to_string()
+        };
+        let initial_model = if !snapshot.openai_model.trim().is_empty() {
+            snapshot.openai_model.clone()
+        } else if let Some(p) = snapshot.openai_profiles.get(&active_openai_preset) {
+            p.model.clone()
+        } else {
+            initial_preset_spec.model.to_string()
+        };
         let openai_base_url = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("例如 https://api.openai.com/v1")
-                .default_value(snapshot.openai_base_url.clone())
+                .placeholder("例如 https://api.deepseek.com/v1")
+                .default_value(initial_base_url)
         });
         let openai_model = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("例如 gpt-4o-mini / deepseek-chat")
-                .default_value(snapshot.openai_model.clone())
+                .placeholder("例如 deepseek-chat / qwen-turbo / gpt-4o-mini")
+                .default_value(initial_model)
         });
         let openai_key = cx.new(|cx| {
             InputState::new(window, cx).masked(true).placeholder(
                 if snapshot.openai_key_configured {
                     "已配置 API Key（留空保持不变）"
                 } else {
-                    "输入 OpenAI 兼容 API Key"
+                    "输入大模型 API Key"
                 },
             )
         });
@@ -361,6 +531,8 @@ impl TranslationSettingsPage {
             openai_base_url,
             openai_model,
             openai_key,
+            active_openai_preset,
+            openai_drafts: BTreeMap::new(),
             test_source_input,
             test_result_output,
             glossary_rows,
@@ -416,6 +588,7 @@ impl TranslationSettingsPage {
             || update.baidu_app_id != saved.baidu_app_id
             || update.openai_base_url != saved.openai_base_url
             || update.openai_model != saved.openai_model
+            || self.active_openai_preset != saved.active_openai_preset
             || update.custom_glossary
                 != serialize_glossary_rows(&parse_glossary_rows(&saved.custom_glossary))
             || update.baidu_key.is_some()
@@ -455,6 +628,7 @@ impl TranslationSettingsPage {
             baidu_app_id: self.baidu_app_id.read(cx).value().to_string(),
             openai_base_url: self.openai_base_url.read(cx).value().to_string(),
             openai_model: self.openai_model.read(cx).value().to_string(),
+            openai_preset_id: Some(self.active_openai_preset.clone()),
             custom_glossary: serialize_glossary_rows(&self.glossary_rows),
             baidu_key: non_empty(&self.baidu_key),
             deepl_key: non_empty(&self.deepl_key),
@@ -486,12 +660,28 @@ impl TranslationSettingsPage {
         self.baidu_app_id.update(cx, |i, cx| {
             i.set_value(snap.baidu_app_id.clone(), window, cx)
         });
-        self.openai_base_url.update(cx, |i, cx| {
-            i.set_value(snap.openai_base_url.clone(), window, cx)
-        });
-        self.openai_model.update(cx, |i, cx| {
-            i.set_value(snap.openai_model.clone(), window, cx)
-        });
+        let next_preset = if find_openai_model_preset(&snap.active_openai_preset).is_some() {
+            snap.active_openai_preset.clone()
+        } else {
+            infer_openai_preset_id(&snap.openai_base_url).to_string()
+        };
+        let preset_spec = find_openai_model_preset(&next_preset).unwrap_or(&OPENAI_MODEL_PRESETS[0]);
+        let next_base = if !snap.openai_base_url.trim().is_empty() {
+            snap.openai_base_url.clone()
+        } else {
+            preset_spec.base_url.to_string()
+        };
+        let next_model = if !snap.openai_model.trim().is_empty() {
+            snap.openai_model.clone()
+        } else {
+            preset_spec.model.to_string()
+        };
+        self.active_openai_preset = next_preset;
+        self.openai_drafts.clear();
+        self.openai_base_url
+            .update(cx, |i, cx| i.set_value(next_base, window, cx));
+        self.openai_model
+            .update(cx, |i, cx| i.set_value(next_model, window, cx));
         self.baidu_key
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         self.deepl_key
@@ -697,11 +887,72 @@ impl TranslationSettingsPage {
         }
     }
 
+    fn select_openai_preset(
+        &mut self,
+        preset_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.testing || self.active_openai_preset == preset_id {
+            return;
+        }
+        // 保存当前预设未提交草稿
+        let cur_base = self.openai_base_url.read(cx).value().to_string();
+        let cur_model = self.openai_model.read(cx).value().to_string();
+        let cur_key = self.openai_key.read(cx).value().to_string();
+        self.openai_drafts.insert(
+            self.active_openai_preset.clone(),
+            (cur_base, cur_model, cur_key),
+        );
+
+        let (next_base, next_model, next_key) =
+            if let Some(draft) = self.openai_drafts.get(preset_id).cloned() {
+                draft
+            } else if let Some(saved) = self.snapshot.openai_profiles.get(preset_id) {
+                (saved.base_url.clone(), saved.model.clone(), String::new())
+            } else if let Some(spec) = find_openai_model_preset(preset_id) {
+                (spec.base_url.to_string(), spec.model.to_string(), String::new())
+            } else {
+                (String::new(), String::new(), String::new())
+            };
+
+        self.active_openai_preset = preset_id.to_string();
+        self.openai_base_url
+            .update(cx, |i, cx| i.set_value(next_base, window, cx));
+        self.openai_model
+            .update(cx, |i, cx| i.set_value(next_model, window, cx));
+        self.openai_key
+            .update(cx, |i, cx| i.set_value(next_key, window, cx));
+        cx.notify();
+    }
+
+    fn current_openai_key_configured(&self) -> bool {
+        if let Some(p) = self.snapshot.openai_profiles.get(&self.active_openai_preset) {
+            p.key_configured
+        } else {
+            self.snapshot.openai_key_configured
+                && self.snapshot.active_openai_preset == self.active_openai_preset
+        }
+    }
+
+    fn open_console_url(&self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(err) = platform_win32::window_style::open_external_url(url) {
+            window.push_notification(
+                Notification::error(format!("无法打开浏览器链接：{err}")),
+                cx,
+            );
+        }
+    }
+
     fn provider_verified(&self, p: TranslationProviderKind) -> bool {
         match p {
             TranslationProviderKind::Baidu => self.snapshot.baidu_verified,
             TranslationProviderKind::Deepl => self.snapshot.deepl_verified,
-            TranslationProviderKind::Openai => self.snapshot.openai_verified,
+            TranslationProviderKind::Openai => self
+                .snapshot
+                .openai_profiles
+                .get(&self.active_openai_preset)
+                .map_or(self.snapshot.openai_verified, |prof| prof.verified),
         }
     }
 }
@@ -744,9 +995,36 @@ impl Render for TranslationSettingsPage {
                 }
             }));
 
+        let current_base_url = self.openai_base_url.read(cx).value().to_string();
+        let (console_label, console_url) =
+            developer_console_link(self.provider, &self.active_openai_preset, &current_base_url);
+        let console_link_btn = Button::new("tr-open-console")
+            .link()
+            .with_size(Size::XSmall)
+            .icon(icon(ActionIcon::ExternalLink))
+            .label(console_label)
+            .tooltip(format!("在系统默认浏览器中打开 {console_url}"))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_console_url(console_url, window, cx);
+            }));
+
         let provider_fields = match self.provider {
             TranslationProviderKind::Baidu => v_flex()
                 .gap_3()
+                .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("需在百度翻译开放平台开通「通用文本翻译 API」获取 App ID 与密钥。"),
+                        )
+                        .child(console_link_btn),
+                )
                 .child(
                     v_flex()
                         .gap_1p5()
@@ -803,6 +1081,20 @@ impl Render for TranslationSettingsPage {
             TranslationProviderKind::Deepl => v_flex()
                 .gap_3()
                 .child(
+                    h_flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("支持 DeepL API Free（每月 50 万字符，密钥末尾带 :fx）与 API Pro。"),
+                        )
+                        .child(console_link_btn),
+                )
+                .child(
                     v_flex()
                         .gap_1p5()
                         .child(div().text_sm().font_medium().text_color(fg).child(
@@ -856,77 +1148,138 @@ impl Render for TranslationSettingsPage {
                         })),
                 )
                 .into_any_element(),
-            TranslationProviderKind::Openai => v_flex()
-                .gap_3()
-                .child(
-                    v_flex()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(fg)
-                                .child("OpenAI 兼容接口 Base URL"),
-                        )
-                        .child(
-                            Input::new(&self.openai_base_url)
-                                .disabled(self.testing)
-                                .with_size(Size::Small),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .gap_1p5()
-                        .child(div().text_sm().font_medium().text_color(fg).child("模型名称（Model）"))
-                        .child(
-                            Input::new(&self.openai_model)
-                                .disabled(self.testing)
-                                .with_size(Size::Small),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .gap_1p5()
-                        .child(div().text_sm().font_medium().text_color(fg).child(
-                            if self.snapshot.openai_key_configured {
-                                "API Key（已配置，留空保持不变）"
-                            } else {
-                                "API Key"
-                            },
-                        ))
-                        .child(
-                            Input::new(&self.openai_key)
-                                .disabled(self.testing)
-                                .suffix(
-                                    Button::new("tr-mask-2")
-                                        .ghost()
-                                        .with_size(Size::XSmall)
-                                        .icon(icon(if self.keys_visible[2] {
-                                            ActionIcon::EyeOff
-                                        } else {
-                                            ActionIcon::Eye
-                                        }))
-                                        .accessibility_label("切换密钥可见性")
-                                        .tooltip(if self.keys_visible[2] {
-                                            "隐藏密钥"
-                                        } else {
-                                            "显示密钥"
-                                        })
-                                        .disabled(self.testing)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if this.testing {
-                                                return;
-                                            }
-                                            this.keys_visible[2] = !this.keys_visible[2];
-                                            this.openai_key
-                                                .update(cx, |i, cx| i.toggle_masked(window, cx));
-                                            cx.notify();
-                                        })),
-                                )
-                                .with_size(Size::Small),
-                        ),
-                )
-                .into_any_element(),
+            TranslationProviderKind::Openai => {
+                let active_spec = find_openai_model_preset(&self.active_openai_preset)
+                    .unwrap_or(&OPENAI_MODEL_PRESETS[0]);
+                let key_configured = self.current_openai_key_configured();
+                let mut preset_row = h_flex().gap_1p5().flex_wrap().items_center();
+                for (preset_idx, preset) in OPENAI_MODEL_PRESETS.iter().enumerate() {
+                    let selected = self.active_openai_preset == preset.id;
+                    let pid = preset.id;
+                    let has_key = self
+                        .snapshot
+                        .openai_profiles
+                        .get(pid)
+                        .is_some_and(|p| p.key_configured);
+                    let mut btn = Button::new(("tr-llm-preset", preset_idx))
+                        .with_size(Size::XSmall)
+                        .disabled(self.testing)
+                        .label(if has_key {
+                            format!("{} · 已配", preset.label)
+                        } else {
+                            preset.label.to_string()
+                        })
+                        .tooltip(format!("{} — {}", preset.tag, preset.summary))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_openai_preset(pid, window, cx);
+                        }));
+                    if selected {
+                        btn = btn.primary();
+                    } else {
+                        btn = btn.outline();
+                    }
+                    preset_row = preset_row.child(btn);
+                }
+
+                v_flex()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_medium()
+                                                    .text_color(fg)
+                                                    .child("大模型服务商预设"),
+                                            )
+                                            .child(Tag::info().small().child(active_spec.tag)),
+                                    )
+                                    .child(console_link_btn),
+                            )
+                            .child(preset_row)
+                            .child(div().text_xs().text_color(muted).child(active_spec.summary)),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .child("OpenAI 兼容接口 Base URL"),
+                            )
+                            .child(
+                                Input::new(&self.openai_base_url)
+                                    .disabled(self.testing)
+                                    .with_size(Size::Small),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(div().text_sm().font_medium().text_color(fg).child("模型名称（Model）"))
+                            .child(
+                                Input::new(&self.openai_model)
+                                    .disabled(self.testing)
+                                    .with_size(Size::Small),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .gap_1p5()
+                            .child(div().text_sm().font_medium().text_color(fg).child(
+                                if key_configured {
+                                    "API Key（当前预设已配置，留空保持不变）"
+                                } else {
+                                    "API Key"
+                                },
+                            ))
+                            .child(
+                                Input::new(&self.openai_key)
+                                    .disabled(self.testing)
+                                    .suffix(
+                                        Button::new("tr-mask-2")
+                                            .ghost()
+                                            .with_size(Size::XSmall)
+                                            .icon(icon(if self.keys_visible[2] {
+                                                ActionIcon::EyeOff
+                                            } else {
+                                                ActionIcon::Eye
+                                            }))
+                                            .accessibility_label("切换密钥可见性")
+                                            .tooltip(if self.keys_visible[2] {
+                                                "隐藏密钥"
+                                            } else {
+                                                "显示密钥"
+                                            })
+                                            .disabled(self.testing)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                if this.testing {
+                                                    return;
+                                                }
+                                                this.keys_visible[2] = !this.keys_visible[2];
+                                                this.openai_key
+                                                    .update(cx, |i, cx| i.toggle_masked(window, cx));
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .with_size(Size::Small),
+                            ),
+                    )
+                    .into_any_element()
+            }
         };
 
         let config_card = GroupBox::new()
@@ -1402,5 +1755,46 @@ mod index_tests {
         assert!(LONG_TEXT_SAMPLE_PRESETS.iter().any(|p| p.suggested_source == TranslationLangKind::Ja));
         assert!(LONG_TEXT_SAMPLE_PRESETS.iter().any(|p| p.suggested_source == TranslationLangKind::Ko));
         assert!(LONG_TEXT_SAMPLE_PRESETS.iter().all(|p| p.content.chars().count() >= 60));
+    }
+
+    #[test]
+    fn openai_presets_and_developer_console_urls_cover_all_providers() {
+        let ids: Vec<&str> = OPENAI_MODEL_PRESETS.iter().map(|p| p.id).collect();
+        for expected in ["deepseek", "qwen", "zhipu", "siliconflow", "gemini", "openrouter", "openai", "custom"] {
+            assert!(ids.contains(&expected), "missing preset: {expected}");
+        }
+        assert_eq!(
+            developer_console_link(TranslationProviderKind::Baidu, "", "").1,
+            "https://fanyi-api.baidu.com/manage/developer"
+        );
+        assert_eq!(
+            developer_console_link(TranslationProviderKind::Deepl, "", "").1,
+            "https://www.deepl.com/pro-api"
+        );
+        assert_eq!(
+            developer_console_link(TranslationProviderKind::Openai, "deepseek", "").1,
+            "https://platform.deepseek.com/api_keys"
+        );
+        assert_eq!(
+            developer_console_link(TranslationProviderKind::Openai, "qwen", "").1,
+            "https://bailian.console.aliyun.com/?apiKey=1"
+        );
+        assert_eq!(
+            developer_console_link(TranslationProviderKind::Openai, "zhipu", "").1,
+            "https://open.bigmodel.cn/usercenter/apikeys"
+        );
+        assert_eq!(
+            developer_console_link(TranslationProviderKind::Openai, "siliconflow", "").1,
+            "https://cloud.siliconflow.cn/account/ak"
+        );
+        assert_eq!(
+            developer_console_link(TranslationProviderKind::Openai, "openai", "").1,
+            "https://platform.openai.com/api-keys"
+        );
+        assert_eq!(
+            infer_openai_preset_id("https://dashscope.aliyuncs.com/compatible-mode/v1"),
+            "qwen"
+        );
+        assert_eq!(infer_openai_preset_id("https://my.proxy.example/v1"), "custom");
     }
 }

@@ -1,8 +1,9 @@
 use app_ui::services::{
     CaptureBridge, GeneralSettingsSnapshot, KeyMapperBridge, LiveStateHub, OcrOutput,
-    OcrRecognizedBlock, QrDecodedItem, RecordOutputFormat, ScancodeMapStatusInfo, SettingsBridge,
-    TranslatedBlockItem, TranslationBridge, TranslationLangKind, TranslationProviderKind,
-    TranslationSettingsSnapshot, TranslationSettingsUpdate,
+    OcrRecognizedBlock, OpenAiProfileSnapshot, QrDecodedItem, RecordOutputFormat,
+    ScancodeMapStatusInfo, SettingsBridge, TranslatedBlockItem, TranslationBridge,
+    TranslationLangKind, TranslationProviderKind, TranslationSettingsSnapshot,
+    TranslationSettingsUpdate,
 };
 use ocr_translate::TranslationService;
 use ocr_translate::ocr::{OcrService, decode_qr};
@@ -378,6 +379,21 @@ fn map_lang_from_ui(l: TranslationLangKind) -> Language {
 }
 
 fn map_settings_view(v: SettingsView) -> TranslationSettingsSnapshot {
+    let openai_profiles = v
+        .openai_profiles
+        .into_iter()
+        .map(|(k, p)| {
+            (
+                k,
+                OpenAiProfileSnapshot {
+                    base_url: p.base_url,
+                    model: p.model,
+                    key_configured: p.key_configured,
+                    verified: p.verified,
+                },
+            )
+        })
+        .collect();
     TranslationSettingsSnapshot {
         provider: map_provider_to_ui(v.provider),
         source: map_lang_to_ui(v.source),
@@ -386,6 +402,8 @@ fn map_settings_view(v: SettingsView) -> TranslationSettingsSnapshot {
         baidu_app_id: v.baidu_app_id,
         openai_base_url: v.openai_base_url,
         openai_model: v.openai_model,
+        active_openai_preset: v.active_openai_preset,
+        openai_profiles,
         custom_glossary: v.custom_glossary,
         baidu_verified: v.baidu_verified,
         deepl_verified: v.deepl_verified,
@@ -407,6 +425,7 @@ fn map_settings_draft(u: TranslationSettingsUpdate, reset: bool) -> SettingsDraf
         baidu_app_id: u.baidu_app_id,
         openai_base_url: u.openai_base_url,
         openai_model: u.openai_model,
+        openai_preset_id: u.openai_preset_id,
         custom_glossary: u.custom_glossary,
         baidu_key: u.baidu_key,
         deepl_key: u.deepl_key,
@@ -456,6 +475,7 @@ impl TranslationBridge for LocalTranslationBridge {
             baidu_app_id: String::new(),
             openai_base_url: String::new(),
             openai_model: String::new(),
+            openai_preset_id: None,
             custom_glossary: String::new(),
             baidu_key: None,
             deepl_key: None,

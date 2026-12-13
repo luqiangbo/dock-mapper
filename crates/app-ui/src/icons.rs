@@ -99,6 +99,8 @@ pub enum ActionIcon {
     FlipH,
     FlipV,
     Paste,
+    ExternalLink,
+    ToolEraser,
 }
 
 pub fn icon(action: ActionIcon) -> IconName {
@@ -199,6 +201,8 @@ pub fn icon(action: ActionIcon) -> IconName {
         ActionIcon::FlipH => IconName::FlipHorizontal2,
         ActionIcon::FlipV => IconName::FlipVertical2,
         ActionIcon::Paste => IconName::ClipboardPaste,
+        ActionIcon::ExternalLink => IconName::ExternalLink,
+        ActionIcon::ToolEraser => IconName::Eraser,
     }
 }
 
@@ -306,6 +310,8 @@ mod tests {
             FlipH,
             FlipV,
             Paste,
+            ExternalLink,
+            ToolEraser,
         ] {
             let path = icon(action).path();
             assert!(
