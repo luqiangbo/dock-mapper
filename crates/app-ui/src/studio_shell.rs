@@ -4,10 +4,12 @@ use canvas_bridge::protocol::{
 };
 use canvas_bridge::view::FigCanvasView;
 use core_session::CoreSession;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{WindowExt as _, notification::Notification};
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
     ParentElement, PathPromptOptions, Render, SharedString, StatefulInteractiveElement as _,
@@ -56,6 +58,8 @@ pub struct StudioShell {
     active_tab: usize,
     next_tab_id: u64,
     export_scale: f64,
+    busy: bool,
+    quit_after_save: bool,
     status_message: Option<String>,
     inputs: InspectorInputs,
 }
@@ -69,6 +73,8 @@ impl StudioShell {
             active_tab: 0,
             next_tab_id: 1,
             export_scale: 2.0,
+            busy: false,
+            quit_after_save: false,
             status_message: None,
             inputs,
         };
@@ -105,11 +111,13 @@ impl StudioShell {
                            field: &'static str,
                            window: &mut Window,
                            cx: &mut Context<Self>| {
-            subs.push(cx.subscribe_in(input, window, move |this, _, ev, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    this.commit_inspector_field(field, window, cx);
-                }
-            }));
+            subs.push(
+                cx.subscribe_in(input, window, move |this, _, ev, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        this.commit_inspector_field(field, window, cx);
+                    }
+                }),
+            );
         };
 
         bind_commit(&mut subs, &x, "x", window, cx);
@@ -176,7 +184,8 @@ impl StudioShell {
         cx: &mut Context<Self>,
     ) {
         if !title.trim().is_empty() {
-            if let Err(err) = session.run_command("file.rename", &json!({"name": title}).to_string())
+            if let Err(err) =
+                session.run_command("file.rename", &json!({"name": title}).to_string())
             {
                 tracing::debug!("重命名转入截图标签忽略：{err}");
             }
@@ -194,30 +203,7 @@ impl StudioShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let scale = window.scale_factor();
-        match CoreSession::open_image_file(&path, scale) {
-            Ok((session, _frame_id)) => {
-                let session = Arc::new(session);
-                if !title.trim().is_empty() {
-                    if let Err(err) =
-                        session.run_command("file.rename", &json!({"name": title}).to_string())
-                    {
-                        tracing::debug!("重命名贴图标签忽略：{err}");
-                    }
-                }
-                self.push_session_tab(session, window, cx);
-                self.status_message = Some(format!(
-                    "已打开图片：{}",
-                    path.file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("image.png")
-                ));
-            }
-            Err(err) => {
-                self.status_message = Some(format!("打开贴图失败：{err}"));
-            }
-        }
-        cx.notify();
+        self.open_path_background(path, Some(title), window, cx);
     }
 
     pub fn open_figcraft_path(
@@ -226,21 +212,59 @@ impl StudioShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match CoreSession::open_file(&path) {
-            Ok(session) => {
-                self.push_session_tab(Arc::new(session), window, cx);
-                self.status_message = Some(format!(
-                    "已打开：{}",
-                    path.file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("document.figcraft")
-                ));
-            }
-            Err(err) => {
-                self.status_message = Some(err);
-            }
+        self.open_path_background(path, None, window, cx);
+    }
+
+    fn open_path_background(
+        &mut self,
+        path: PathBuf,
+        image_title: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            window.push_notification(Notification::info("工作台正在处理文件，请稍候"), cx);
+            return;
         }
+        self.busy = true;
+        self.status_message = Some("正在打开文件…".into());
+        let scale = window.scale_factor();
         cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let session = if let Some(title) = image_title {
+                        let (session, _) = CoreSession::open_image_file(&path, scale)?;
+                        if !title.trim().is_empty() {
+                            session
+                                .run_command("file.rename", &json!({"name": title}).to_string())?;
+                        }
+                        session
+                    } else {
+                        CoreSession::open_file(&path)?
+                    };
+                    Ok::<_, String>(Arc::new(session))
+                })
+                .await;
+            if let Err(err) = this.update_in(cx, |shell, window, cx| {
+                shell.busy = false;
+                match result {
+                    Ok(session) => {
+                        shell.push_session_tab(session, window, cx);
+                        shell.status_message = Some("文件已打开".into());
+                    }
+                    Err(err) => {
+                        shell.status_message = Some(format!("打开失败：{err}"));
+                        window.push_notification(Notification::error(err), cx);
+                    }
+                }
+                cx.notify();
+            }) {
+                tracing::debug!("打开文件时工作台已关闭：{err}");
+            }
+        })
+        .detach();
     }
 
     fn push_session_tab(
@@ -261,7 +285,16 @@ impl StudioShell {
                 ev,
                 CanvasViewEvent::DocumentChanged | CanvasViewEvent::ViewportChanged { .. }
             ) {
-                this.refresh_active_overview(window, cx);
+                if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    match tab.session.document_overview() {
+                        Ok(overview) => tab.overview = overview,
+                        Err(err) => this.status_message = Some(err),
+                    }
+                }
+                if this.active_tab().is_some_and(|tab| tab.id == tab_id) {
+                    this.sync_inspector_inputs(window, cx);
+                }
+                cx.notify();
             }
         });
         let overview = session.document_overview().unwrap_or_else(|e| {
@@ -280,18 +313,116 @@ impl StudioShell {
         cx.notify();
     }
 
-    fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if idx >= self.tabs.len() {
+    pub fn save_all_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            window.push_notification(Notification::warning("请等待文件操作完成"), cx);
             return;
         }
+        for tab in &self.tabs {
+            match tab.session.document_overview() {
+                Ok(overview) if overview.dirty => {
+                    let id = tab.id;
+                    self.quit_after_save = true;
+                    self.save_tab(id, false, window, cx);
+                    return;
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    window.push_notification(Notification::error(err), cx);
+                    return;
+                }
+            }
+        }
+        self.services.router.confirm_quit();
+    }
+
+    pub fn file_operation_busy(&self) -> bool {
+        self.busy
+    }
+
+    pub fn has_pending_work(&self) -> bool {
+        self.busy
+            || self
+                .tabs
+                .iter()
+                .any(|tab| tab.session.document_overview().map_or(true, |ov| ov.dirty))
+    }
+
+    fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            window.push_notification(Notification::info("文件操作进行中，请稍候再关闭"), cx);
+            return;
+        }
+        let Some(tab) = self.tabs.get(idx) else {
+            return;
+        };
+        let id = tab.id;
+        let dirty = match tab.session.document_overview() {
+            Ok(ov) => ov.dirty,
+            Err(err) => {
+                window.push_notification(Notification::error(err), cx);
+                return;
+            }
+        };
+        if !dirty {
+            self.remove_tab(id, window, cx);
+            return;
+        }
+        let entity = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let save_entity = entity.clone();
+            let discard_entity = entity.clone();
+            alert
+                .title("文档尚未保存")
+                .description("保存修改后关闭，或放弃修改；取消将保留此文档。")
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("close-save")
+                                .primary()
+                                .label("保存并关闭")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    save_entity.update(cx, |shell, cx| {
+                                        shell.save_tab(id, true, window, cx)
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new("close-discard")
+                                .danger()
+                                .label("放弃修改")
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    discard_entity
+                                        .update(cx, |shell, cx| shell.remove_tab(id, window, cx));
+                                }),
+                        )
+                        .child(
+                            Button::new("close-cancel")
+                                .label("取消")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        ),
+                )
+        });
+    }
+
+    fn remove_tab(&mut self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let active_id = self.active_tab().map(|t| t.id);
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
         self.tabs.remove(idx);
         if self.tabs.is_empty() {
             self.open_new_blank_tab(window, cx);
             return;
         }
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
-        }
+        self.active_tab = remaining_active_index(
+            &self.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+            active_id,
+            idx,
+        );
         self.refresh_active_overview(window, cx);
     }
 
@@ -306,6 +437,9 @@ impl StudioShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.busy {
+            return;
+        }
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
@@ -348,7 +482,10 @@ impl StudioShell {
         let node_changed = self.inputs.synced_node != Some(insp.node_id);
         self.inputs.synced_node = Some(insp.node_id);
 
-        let set_val = |entity: &Entity<InputState>, text: String, window: &mut Window, cx: &mut Context<Self>| {
+        let set_val = |entity: &Entity<InputState>,
+                       text: String,
+                       window: &mut Window,
+                       cx: &mut Context<Self>| {
             if node_changed || !entity.focus_handle(cx).is_focused(window) {
                 entity.update(cx, |state, cx| {
                     if state.value().as_ref() != text.as_str() {
@@ -434,12 +571,7 @@ impl StudioShell {
         }
     }
 
-    fn commit_inspector_field(
-        &mut self,
-        field: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn commit_inspector_field(&mut self, field: &str, window: &mut Window, cx: &mut Context<Self>) {
         if field == "pageBg" {
             let val = self.inputs.page_bg.read(cx).value().to_string();
             if !val.trim().is_empty() {
@@ -452,17 +584,32 @@ impl StudioShell {
             }
             return;
         }
-        let Some(insp) = self
-            .active_tab()
-            .and_then(|t| t.overview.inspector.clone())
-        else {
+        let Some(insp) = self.active_tab().and_then(|t| t.overview.inspector.clone()) else {
             return;
         };
         let node_id = insp.node_id;
         let read_f64 = |ent: &Entity<InputState>, cx: &Context<Self>| {
-            ent.read(cx).value().trim().parse::<f64>().ok()
+            ent.read(cx)
+                .value()
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
         };
 
+        let effect_inputs: &[&Entity<InputState>] = match field {
+            "shadow" => &[&self.inputs.shadow_radius, &self.inputs.shadow_offset_y],
+            "layerBlur" => &[&self.inputs.layer_blur],
+            "backgroundBlur" => &[&self.inputs.bg_blur],
+            _ => &[],
+        };
+        if effect_inputs
+            .iter()
+            .any(|input| read_f64(input, cx).is_none())
+        {
+            window.push_notification(Notification::error("效果参数必须是有效数值"), cx);
+            return;
+        }
         let props = match field {
             "x" => read_f64(&self.inputs.x, cx).map(|v| json!({"x": v})),
             "y" => read_f64(&self.inputs.y, cx).map(|v| json!({"y": v})),
@@ -533,6 +680,11 @@ impl StudioShell {
                 window,
                 cx,
             );
+        } else {
+            window.push_notification(
+                Notification::error(format!("属性 {field} 的输入无效，请输入有效数值")),
+                cx,
+            );
         }
     }
 
@@ -571,16 +723,8 @@ impl StudioShell {
         json!(list)
     }
 
-    fn toggle_effect(
-        &mut self,
-        which: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(insp) = self
-            .active_tab()
-            .and_then(|t| t.overview.inspector.clone())
-        else {
+    fn toggle_effect(&mut self, which: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(insp) = self.active_tab().and_then(|t| t.overview.inspector.clone()) else {
             return;
         };
         let has_shadow = if which == "shadow" {
@@ -616,6 +760,12 @@ impl StudioShell {
     }
 
     fn prompt_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.status_message = Some("请选择要打开的文件…".into());
+        cx.notify();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -623,76 +773,156 @@ impl StudioShell {
             prompt: Some("打开 .figcraft / .svg / 图片".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(path) = paths.into_iter().next() {
-                    if let Err(err) = this.update_in(cx, |shell, window, cx| {
-                        shell.open_figcraft_path(path, window, cx);
-                    }) {
-                        tracing::debug!("打开文件回调时工作台已关闭：{err}");
+            let result = match rx.await {
+                Ok(Ok(paths)) => Ok(paths.and_then(|paths| paths.into_iter().next())),
+                Ok(Err(err)) => Err(err.to_string()),
+                Err(err) => Err(err.to_string()),
+            };
+            if let Err(err) = this.update_in(cx, |shell, window, cx| {
+                shell.busy = false;
+                match result {
+                    Ok(Some(path)) => shell.open_figcraft_path(path, window, cx),
+                    Ok(None) => shell.status_message = Some("已取消打开".into()),
+                    Err(err) => {
+                        shell.status_message = Some(format!("选择文件失败：{err}"));
+                        window.push_notification(Notification::error(err), cx);
                     }
                 }
+                cx.notify();
+            }) {
+                tracing::debug!("打开文件回调时工作台已关闭：{err}");
             }
         })
         .detach();
     }
 
     fn prompt_save_figcraft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+        if let Some(id) = self.active_tab().map(|t| t.id) {
+            self.save_tab(id, false, window, cx);
+        }
+    }
+
+    fn save_tab(
+        &mut self,
+        id: u64,
+        close_after: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
+            window.push_notification(Notification::info("文件操作进行中，请稍候"), cx);
+            return;
+        }
+        let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
             return;
         };
-        if let Some(existing) = tab.overview.file_path.clone() {
-            match tab.session.save_figcraft(Some(&existing)) {
-                Ok(saved) => {
-                    self.status_message = Some(format!("已保存：{}", saved.display()));
-                    self.refresh_active_overview(window, cx);
-                }
-                Err(err) => {
-                    self.status_message = Some(err);
-                    cx.notify();
-                }
-            }
-            return;
-        }
-        let suggested = format!("{}.figcraft", tab.overview.title);
-        let dir = self.services.save_dir.clone();
-        if let Err(err) = std::fs::create_dir_all(&dir) {
-            self.status_message = Some(format!("创建保存目录失败：{err}"));
-            cx.notify();
-            return;
-        }
         let session = tab.session.clone();
-        let rx = cx.prompt_for_new_path(&dir, Some(&suggested));
+        let existing = tab.overview.file_path.clone();
+        let suggested = format!("{}.figcraft", tab.overview.title);
+        let dir = self.services.current_save_dir();
+        let prompt = if existing.is_none() {
+            Some(cx.prompt_for_new_path(&dir, Some(&suggested)))
+        } else {
+            None
+        };
+        self.busy = true;
+        self.status_message = Some("正在保存文档…".into());
+        cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(path))) = rx.await {
-                let res = cx
-                    .background_executor()
-                    .spawn(async move { session.save_figcraft(Some(&path)) })
-                    .await;
-                if let Err(err) = this.update_in(cx, |shell, window, cx| {
-                    match res {
-                        Ok(saved) => {
-                            shell.status_message = Some(format!("已保存：{}", saved.display()));
-                            shell.refresh_active_overview(window, cx);
+            let target = if let Some(rx) = prompt {
+                match rx.await {
+                    Ok(Ok(path)) => Ok(path),
+                    Ok(Err(err)) => Err(err.to_string()),
+                    Err(err) => Err(err.to_string()),
+                }
+            } else {
+                Ok(existing)
+            };
+            let result = match target {
+                Ok(Some(path)) => Some(
+                    cx.background_executor()
+                        .spawn(async move { session.save_figcraft(Some(&path)) })
+                        .await,
+                ),
+                Ok(None) => None,
+                Err(err) => Some(Err(err)),
+            };
+            if let Err(err) = this.update_in(cx, |shell, window, cx| {
+                shell.busy = false;
+                let continue_exit = shell.quit_after_save;
+                shell.quit_after_save = false;
+                let saved_successfully = matches!(&result, Some(Ok(_)));
+                match result {
+                    Some(Ok(path)) => {
+                        if let Some(tab) = shell.tabs.iter_mut().find(|t| t.id == id) {
+                            match tab.session.document_overview() {
+                                Ok(ov) => tab.overview = ov,
+                                Err(err) => {
+                                    window.push_notification(Notification::error(err), cx);
+                                    return;
+                                }
+                            }
                         }
-                        Err(e) => {
-                            shell.status_message = Some(e);
-                            cx.notify();
+                        shell.status_message = Some(format!("已保存：{}", path.display()));
+                        if close_after {
+                            if shell
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == id)
+                                .is_some_and(|t| !t.overview.dirty)
+                            {
+                                shell.remove_tab(id, window, cx);
+                            } else {
+                                window.push_notification(
+                                    Notification::warning("保存期间文档又有修改，已保留标签"),
+                                    cx,
+                                );
+                            }
                         }
                     }
-                }) {
-                    tracing::debug!("保存文件回调时工作台已关闭：{err}");
+                    Some(Err(err)) => {
+                        shell.status_message = Some(format!("保存失败：{err}；可重试"));
+                        window.push_notification(Notification::error(err), cx);
+                    }
+                    None => shell.status_message = Some("已取消保存，文档仍保留".into()),
                 }
+                shell.sync_inspector_inputs(window, cx);
+                cx.notify();
+                if continue_exit && saved_successfully {
+                    if shell
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == id)
+                        .is_some_and(|tab| !tab.overview.dirty)
+                    {
+                        shell.save_all_and_quit(window, cx);
+                    } else {
+                        window.push_notification(
+                            Notification::warning("保存期间文档有新修改，已取消退出"),
+                            cx,
+                        );
+                    }
+                }
+            }) {
+                tracing::debug!("保存回调时工作台已关闭：{err}");
             }
         })
         .detach();
     }
 
     fn prompt_import_svg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(tab) = self.active_tab() else {
             return;
         };
         let session = tab.session.clone();
         let canvas = tab.canvas.clone();
+        let id = tab.id;
+        self.busy = true;
+        self.status_message = Some("正在导入…".into());
+        cx.notify();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -702,28 +932,43 @@ impl StudioShell {
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(path) = paths.into_iter().next() {
-                    let res = session.import_svg(&path);
-                    if let Err(err) = this.update_in(cx, |shell, window, cx| {
-                        match res {
-                            Ok(()) => {
-                                canvas.update(cx, |c, cx| c.notify_document_changed(cx));
-                                shell.status_message = Some(format!(
-                                    "已导入：{}",
-                                    path.file_name()
-                                        .and_then(|s| s.to_str())
-                                        .unwrap_or("asset.svg")
-                                ));
-                                shell.refresh_active_overview(window, cx);
+                    let import_path = path.clone();
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { session.import_svg(&import_path) })
+                        .await;
+                    if let Err(err) = this.update_in(cx, |shell, window, cx| match res {
+                        Ok(()) => {
+                            canvas.update(cx, |c, cx| c.notify_document_changed(cx));
+                            shell.status_message = Some(format!(
+                                "已导入：{}",
+                                path.file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("asset.svg")
+                            ));
+                            if let Some(tab) = shell.tabs.iter_mut().find(|t| t.id == id) {
+                                match tab.session.document_overview() {
+                                    Ok(ov) => tab.overview = ov,
+                                    Err(err) => shell.status_message = Some(err),
+                                }
                             }
-                            Err(e) => {
-                                shell.status_message = Some(e);
-                                cx.notify();
-                            }
+                            shell.sync_inspector_inputs(window, cx);
+                            cx.notify();
+                        }
+                        Err(e) => {
+                            shell.status_message = Some(e);
+                            cx.notify();
                         }
                     }) {
                         tracing::debug!("导入 SVG 回调时工作台已关闭：{err}");
                     }
                 }
+            }
+            if let Err(err) = this.update(cx, |shell, cx| {
+                shell.busy = false;
+                cx.notify();
+            }) {
+                tracing::debug!("导入结束时窗口已关闭：{err}");
             }
         })
         .detach();
@@ -733,7 +978,7 @@ impl StudioShell {
         let Some(tab) = self.active_tab() else {
             return;
         };
-        let dir = self.services.save_dir.clone();
+        let dir = self.services.current_save_dir();
         if let Err(err) = std::fs::create_dir_all(&dir) {
             self.status_message = Some(format!("创建导出目录失败：{err}"));
             cx.notify();
@@ -951,121 +1196,150 @@ impl StudioShell {
 
         if let Some(insp) = &overview.inspector {
             let node_id = insp.node_id;
-            panel = panel
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .child(div().text_sm().font_semibold().truncate().child(insp.name.clone()))
-                        .child(div().text_xs().text_color(muted).child(insp.kind.clone())),
-                )
-                // 位置与尺寸
-                .child(self.render_section_title("位置与尺寸"))
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(labeled_input("X", &self.inputs.x))
-                        .child(labeled_input("Y", &self.inputs.y)),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(labeled_input("W", &self.inputs.w))
-                        .child(labeled_input("H", &self.inputs.h)),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .child(labeled_input("旋转°", &self.inputs.rotation))
-                        .child(labeled_input("透明%", &self.inputs.opacity)),
-                )
-                // 圆角
-                .child(labeled_input("圆角", &self.inputs.radius))
-                // Fill
-                .child(self.render_section_title("填充 (Fill)"))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(div().flex_1().child(Input::new(&self.inputs.fill).with_size(Size::Small)))
-                        .child(
-                            Button::new("insp-fill-clear")
-                                .with_size(Size::XSmall)
-                                .ghost()
-                                .label("清除")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.run_active_command(
-                                        "node.set",
-                                        &json!({"id": node_id, "props": {"fill": "none"}})
-                                            .to_string(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
-                .child(self.render_color_swatches("fill", node_id, cx))
-                // Stroke
-                .child(self.render_section_title("描边 (Stroke)"))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(div().flex_1().child(Input::new(&self.inputs.stroke).with_size(Size::Small)))
-                        .child(div().w(px(64.0)).child(Input::new(&self.inputs.stroke_weight).with_size(Size::Small))),
-                )
-                .child(self.render_color_swatches("stroke", node_id, cx))
-                // Effects: Shadow & Blur
-                .child(self.render_section_title("效果 (阴影与模糊)"))
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(
-                            Button::new("insp-toggle-shadow")
-                                .with_size(Size::XSmall)
-                                .secondary()
-                                .toggled(insp.has_shadow)
-                                .label("投影")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_effect("shadow", window, cx);
-                                })),
-                        )
-                        .child(div().flex_1().child(Input::new(&self.inputs.shadow_radius).with_size(Size::Small)))
-                        .child(div().w(px(58.0)).child(Input::new(&self.inputs.shadow_offset_y).with_size(Size::Small))),
-                )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(
-                            Button::new("insp-toggle-lblur")
-                                .with_size(Size::XSmall)
-                                .secondary()
-                                .toggled(insp.has_layer_blur)
-                                .label("图层模糊")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_effect("layerBlur", window, cx);
-                                })),
-                        )
-                        .child(div().flex_1().child(Input::new(&self.inputs.layer_blur).with_size(Size::Small))),
-                )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(
-                            Button::new("insp-toggle-bblur")
-                                .with_size(Size::XSmall)
-                                .secondary()
-                                .toggled(insp.has_background_blur)
-                                .label("背景模糊")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_effect("backgroundBlur", window, cx);
-                                })),
-                        )
-                        .child(div().flex_1().child(Input::new(&self.inputs.bg_blur).with_size(Size::Small))),
-                );
+            panel =
+                panel
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .truncate()
+                                    .child(insp.name.clone()),
+                            )
+                            .child(div().text_xs().text_color(muted).child(insp.kind.clone())),
+                    )
+                    // 位置与尺寸
+                    .child(self.render_section_title("位置与尺寸"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(labeled_input("X", &self.inputs.x))
+                            .child(labeled_input("Y", &self.inputs.y)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(labeled_input("W", &self.inputs.w))
+                            .child(labeled_input("H", &self.inputs.h)),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(labeled_input("旋转°", &self.inputs.rotation))
+                            .child(labeled_input("透明%", &self.inputs.opacity)),
+                    )
+                    // 圆角
+                    .child(labeled_input("圆角", &self.inputs.radius))
+                    // Fill
+                    .child(self.render_section_title("填充 (Fill)"))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.inputs.fill).with_size(Size::Small)),
+                            )
+                            .child(
+                                Button::new("insp-fill-clear")
+                                    .with_size(Size::XSmall)
+                                    .ghost()
+                                    .label("清除")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.run_active_command(
+                                            "node.set",
+                                            &json!({"id": node_id, "props": {"fill": "none"}})
+                                                .to_string(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    )
+                    .child(self.render_color_swatches("fill", node_id, cx))
+                    // Stroke
+                    .child(self.render_section_title("描边 (Stroke)"))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.inputs.stroke).with_size(Size::Small)),
+                            )
+                            .child(div().w(px(64.0)).child(
+                                Input::new(&self.inputs.stroke_weight).with_size(Size::Small),
+                            )),
+                    )
+                    .child(self.render_color_swatches("stroke", node_id, cx))
+                    // Effects: Shadow & Blur
+                    .child(self.render_section_title("效果 (阴影与模糊)"))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("insp-toggle-shadow")
+                                    .with_size(Size::XSmall)
+                                    .secondary()
+                                    .toggled(insp.has_shadow)
+                                    .label("投影")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_effect("shadow", window, cx);
+                                    })),
+                            )
+                            .child(div().flex_1().child(
+                                Input::new(&self.inputs.shadow_radius).with_size(Size::Small),
+                            ))
+                            .child(div().w(px(58.0)).child(
+                                Input::new(&self.inputs.shadow_offset_y).with_size(Size::Small),
+                            )),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("insp-toggle-lblur")
+                                    .with_size(Size::XSmall)
+                                    .secondary()
+                                    .toggled(insp.has_layer_blur)
+                                    .label("图层模糊")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_effect("layerBlur", window, cx);
+                                    })),
+                            )
+                            .child(
+                                div().flex_1().child(
+                                    Input::new(&self.inputs.layer_blur).with_size(Size::Small),
+                                ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("insp-toggle-bblur")
+                                    .with_size(Size::XSmall)
+                                    .secondary()
+                                    .toggled(insp.has_background_blur)
+                                    .label("背景模糊")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_effect("backgroundBlur", window, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.inputs.bg_blur).with_size(Size::Small)),
+                            ),
+                    );
 
             if let Some(text) = &insp.text {
                 panel = panel
@@ -1080,9 +1354,27 @@ impl StudioShell {
                             .child(
                                 h_flex()
                                     .gap_1()
-                                    .child(self.align_btn("左", "left", &text.text_align, node_id, cx))
-                                    .child(self.align_btn("中", "center", &text.text_align, node_id, cx))
-                                    .child(self.align_btn("右", "right", &text.text_align, node_id, cx)),
+                                    .child(self.align_btn(
+                                        "左",
+                                        "left",
+                                        &text.text_align,
+                                        node_id,
+                                        cx,
+                                    ))
+                                    .child(self.align_btn(
+                                        "中",
+                                        "center",
+                                        &text.text_align,
+                                        node_id,
+                                        cx,
+                                    ))
+                                    .child(self.align_btn(
+                                        "右",
+                                        "right",
+                                        &text.text_align,
+                                        node_id,
+                                        cx,
+                                    )),
                             ),
                     );
             }
@@ -1090,10 +1382,11 @@ impl StudioShell {
             panel = panel
                 .child(self.render_section_title("页面画布背景"))
                 .child(
-                    h_flex()
-                        .gap_1()
-                        .items_center()
-                        .child(div().flex_1().child(Input::new(&self.inputs.page_bg).with_size(Size::Small))),
+                    h_flex().gap_1().items_center().child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.inputs.page_bg).with_size(Size::Small)),
+                    ),
                 )
                 .child(self.render_page_bg_swatches(cx))
                 .child(
@@ -1169,10 +1462,7 @@ impl StudioShell {
     }
 
     fn render_section_title(&self, title: &str) -> impl IntoElement {
-        div()
-            .text_xs()
-            .font_semibold()
-            .child(title.to_string())
+        div().text_xs().font_semibold().child(title.to_string())
     }
 
     fn render_color_swatches(
@@ -1341,6 +1631,7 @@ impl Render for StudioShell {
             )
             .child(
                 Button::new("studio-open")
+                    .disabled(self.busy)
                     .with_size(Size::XSmall)
                     .ghost()
                     .label("打开")
@@ -1350,6 +1641,7 @@ impl Render for StudioShell {
             )
             .child(
                 Button::new("studio-save")
+                    .disabled(self.busy)
                     .with_size(Size::XSmall)
                     .ghost()
                     .label("保存")
@@ -1359,6 +1651,7 @@ impl Render for StudioShell {
             )
             .child(
                 Button::new("studio-import-svg")
+                    .disabled(self.busy)
                     .with_size(Size::XSmall)
                     .ghost()
                     .label("导入 SVG")
@@ -1538,7 +1831,11 @@ fn labeled_input(label: &'static str, state: &Entity<InputState>) -> impl IntoEl
         .gap_1()
         .items_center()
         .child(div().w(px(34.0)).text_xs().child(label))
-        .child(div().flex_1().child(Input::new(state).with_size(Size::Small)))
+        .child(
+            div()
+                .flex_1()
+                .child(Input::new(state).with_size(Size::Small)),
+        )
 }
 
 fn short_kind_badge(kind: &str) -> &'static str {
@@ -1570,5 +1867,23 @@ fn empty_overview() -> DocumentOverview {
         can_redo: false,
         primary_frame_id: None,
         content_bounds: None,
+    }
+}
+
+fn remaining_active_index(ids: &[u64], active: Option<u64>, removed: usize) -> usize {
+    active
+        .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+        .unwrap_or(removed.min(ids.len().saturating_sub(1)))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn closing_earlier_tab_preserves_active_document() {
+        assert_eq!(remaining_active_index(&[2, 3], Some(2), 0), 0);
+        assert_eq!(remaining_active_index(&[1, 3], Some(1), 1), 0);
+        assert_eq!(remaining_active_index(&[1, 2], Some(3), 2), 1);
+        assert_eq!(remaining_active_index(&[1, 3], Some(2), 1), 1);
+        assert_eq!(remaining_active_index(&[], Some(1), 0), 0);
     }
 }

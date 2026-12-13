@@ -66,12 +66,7 @@ pub fn filter_log_lines(lines: &[LogLine], level: LogLevelFilter, query: &str) -
         .collect()
 }
 
-const PRESET_FONTS: &[&str] = &[
-    "Microsoft YaHei UI",
-    "Segoe UI",
-    "Consolas",
-    "Sarasa UI SC",
-];
+const PRESET_FONTS: &[&str] = &["Microsoft YaHei UI", "Segoe UI", "Consolas", "Sarasa UI SC"];
 
 /// 常规设置与运行日志页：全局快捷键、开机自启、最小化到托盘、截图保存目录、
 /// 录屏格式/帧率/质量、主题与 UI 字体、重置默认设置，以及实时运行日志查看/筛选/清空/导出。
@@ -98,6 +93,8 @@ pub struct SettingsAndLogsPage {
     log_search: Entity<InputState>,
     log_scroll: VirtualListScrollHandle,
     last_log_rev: u64,
+    active: bool,
+    log_error: Option<String>,
 
     _subs: Vec<Subscription>,
     _log_watch: Task<()>,
@@ -169,13 +166,15 @@ impl SettingsAndLogsPage {
             this.draft.record_fps = val.clamp(15, 60);
             cx.notify();
         }));
-        subs.push(cx.subscribe(&quality_slider, |this, _, ev: &SliderEvent, cx| {
-            let val = match ev {
-                SliderEvent::Change(v) | SliderEvent::Release(v) => v.end(),
-            };
-            this.draft.record_quality = val.clamp(40.0, 100.0);
-            cx.notify();
-        }));
+        subs.push(
+            cx.subscribe(&quality_slider, |this, _, ev: &SliderEvent, cx| {
+                let val = match ev {
+                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.end(),
+                };
+                this.draft.record_quality = val.clamp(40.0, 100.0);
+                cx.notify();
+            }),
+        );
         subs.push(cx.subscribe_in(&log_search, window, |this, _, ev, _, cx| {
             if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
                 this.apply_log_filter(cx);
@@ -191,7 +190,10 @@ impl SettingsAndLogsPage {
                     .await;
                 let rev = live.log_rev();
                 let alive = this.update(cx, |view, cx| {
-                    if rev != view.last_log_rev || view.active_tab == SettingsTab::Logs {
+                    if view.active
+                        && view.active_tab == SettingsTab::Logs
+                        && rev != view.last_log_rev
+                    {
                         view.last_log_rev = rev;
                         view.reload_logs(cx);
                     }
@@ -221,11 +223,41 @@ impl SettingsAndLogsPage {
             log_search,
             log_scroll: VirtualListScrollHandle::new(),
             last_log_rev: init_log_rev,
+            active: true,
+            log_error: None,
             _subs: subs,
             _log_watch: log_watch,
         };
         page.reload_logs(cx);
         page
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        self.active = active;
+    }
+
+    // Commit only appearance; other unsaved form inputs stay in the draft.
+    fn persist_appearance(
+        &mut self,
+        theme: Option<String>,
+        font: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.services.settings.save_appearance(theme, font) {
+            Ok(saved) => {
+                self.draft.theme_mode = saved.theme_mode.clone();
+                self.draft.ui_font = saved.ui_font.clone();
+                self.font_input
+                    .update(cx, |i, cx| i.set_value(saved.ui_font.clone(), window, cx));
+                self.services
+                    .router
+                    .apply_theme_and_font(saved.theme_mode, saved.ui_font);
+            }
+            Err(err) => window
+                .push_notification(Notification::error(format!("保存外观偏好失败：{err}")), cx),
+        }
+        cx.notify();
     }
 
     fn collect_draft(&self, cx: &Context<Self>) -> GeneralSettingsSnapshot {
@@ -252,19 +284,28 @@ impl SettingsAndLogsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.shot_hotkey
-            .update(cx, |i, cx| i.set_value(snap.screenshot_shortcut.clone(), window, cx));
-        self.ocr_hotkey
-            .update(cx, |i, cx| i.set_value(snap.quick_ocr_shortcut.clone(), window, cx));
-        self.paste_hotkey
-            .update(cx, |i, cx| i.set_value(snap.quick_paste_shortcut.clone(), window, cx));
-        self.rec_hotkey
-            .update(cx, |i, cx| i.set_value(snap.record_region_shortcut.clone(), window, cx));
-        self.save_dir_input.update(cx, |i, cx| {
-            i.set_value(snap.save_directory.to_string_lossy().to_string(), window, cx)
+        self.shot_hotkey.update(cx, |i, cx| {
+            i.set_value(snap.screenshot_shortcut.clone(), window, cx)
         });
-        self.prefix_input
-            .update(cx, |i, cx| i.set_value(snap.filename_prefix.clone(), window, cx));
+        self.ocr_hotkey.update(cx, |i, cx| {
+            i.set_value(snap.quick_ocr_shortcut.clone(), window, cx)
+        });
+        self.paste_hotkey.update(cx, |i, cx| {
+            i.set_value(snap.quick_paste_shortcut.clone(), window, cx)
+        });
+        self.rec_hotkey.update(cx, |i, cx| {
+            i.set_value(snap.record_region_shortcut.clone(), window, cx)
+        });
+        self.save_dir_input.update(cx, |i, cx| {
+            i.set_value(
+                snap.save_directory.to_string_lossy().to_string(),
+                window,
+                cx,
+            )
+        });
+        self.prefix_input.update(cx, |i, cx| {
+            i.set_value(snap.filename_prefix.clone(), window, cx)
+        });
         self.font_input
             .update(cx, |i, cx| i.set_value(snap.ui_font.clone(), window, cx));
         self.fps_slider
@@ -287,7 +328,10 @@ impl SettingsAndLogsPage {
                     window.push_notification(Notification::success("常规设置已保存并立即生效"), cx);
                 } else {
                     window.push_notification(
-                        Notification::warning(format!("设置已保存，部分热键冲突：{}", warnings.join("；"))),
+                        Notification::warning(format!(
+                            "设置已保存，部分热键冲突：{}",
+                            warnings.join("；")
+                        )),
                         cx,
                     );
                 }
@@ -309,7 +353,8 @@ impl SettingsAndLogsPage {
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| match this.services.settings.reset_defaults() {
-                        Ok(saved) => {
+                        Ok((saved, warnings)) => {
+                            if !warnings.is_empty() { window.push_notification(Notification::warning(warnings.join("；")), cx); }
                             this.services
                                 .router
                                 .apply_theme_and_font(saved.theme_mode.clone(), saved.ui_font.clone());
@@ -354,11 +399,18 @@ impl SettingsAndLogsPage {
     }
 
     fn reload_logs(&mut self, cx: &mut Context<Self>) {
-        if let Ok(snap) = self.services.storage.logs.snapshot() {
-            let mut lines = snap.lines;
-            lines.reverse(); // 最新日志置顶
-            self.log_lines = lines;
-            self.apply_log_filter(cx);
+        match self.services.storage.logs.snapshot() {
+            Ok(snap) => {
+                self.log_error = None;
+                let mut lines = snap.lines;
+                lines.reverse();
+                self.log_lines = lines;
+                self.apply_log_filter(cx);
+            }
+            Err(err) => {
+                self.log_error = Some(format!("读取日志失败：{err}；可点击刷新重试"));
+                cx.notify();
+            }
         }
     }
 
@@ -366,6 +418,22 @@ impl SettingsAndLogsPage {
         let q = self.log_search.read(cx).value().to_string();
         self.filtered_logs = filter_log_lines(&self.log_lines, self.log_level_filter, &q);
         cx.notify();
+    }
+
+    fn confirm_clear_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entity = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let entity = entity.clone();
+            alert
+                .confirm()
+                .title("清空运行日志")
+                .description("清空后无法恢复，是否继续？")
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    entity.update(cx, |this, cx| this.clear_logs(window, cx));
+                    true
+                })
+        });
     }
 
     fn clear_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -394,10 +462,8 @@ impl SettingsAndLogsPage {
                         Notification::success(format!("日志已导出到 {}", path.display())),
                         cx,
                     ),
-                    Err(err) => window.push_notification(
-                        Notification::error(format!("导出日志失败：{err}")),
-                        cx,
-                    ),
+                    Err(err) => window
+                        .push_notification(Notification::error(format!("导出日志失败：{err}")), cx),
                 }) {
                     tracing::debug!("日志导出回写时视图已释放：{err}");
                 }
@@ -441,7 +507,12 @@ impl SettingsAndLogsPage {
                         v_flex()
                             .w(px(210.0))
                             .gap_1()
-                            .child(div().text_xs().text_color(muted).child("快捷粘贴（Quick Paste）"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("快捷粘贴（Quick Paste）"),
+                            )
                             .child(Input::new(&self.paste_hotkey).with_size(Size::Small)),
                     )
                     .child(
@@ -514,7 +585,12 @@ impl SettingsAndLogsPage {
             .border_1()
             .border_color(border)
             .bg(card_bg)
-            .child(div().text_sm().font_semibold().child("存储目录与区域录屏默认参数"))
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child("存储目录与区域录屏默认参数"),
+            )
             .child(
                 h_flex()
                     .gap_2()
@@ -525,7 +601,12 @@ impl SettingsAndLogsPage {
                             .flex_1()
                             .min_w(px(300.0))
                             .gap_1()
-                            .child(div().text_xs().text_color(muted).child("截图/录屏默认保存目录"))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child("截图/录屏默认保存目录"),
+                            )
                             .child(Input::new(&self.save_dir_input).with_size(Size::Small)),
                     )
                     .child(
@@ -559,7 +640,9 @@ impl SettingsAndLogsPage {
                                 Button::new("set-rec-mp4")
                                     .with_size(Size::XSmall)
                                     .ghost()
-                                    .toggled(self.draft.record_format == RecordOutputFormat::Mp4H264)
+                                    .toggled(
+                                        self.draft.record_format == RecordOutputFormat::Mp4H264,
+                                    )
                                     .label("MP4 H.264")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.draft.record_format = RecordOutputFormat::Mp4H264;
@@ -576,8 +659,7 @@ impl SettingsAndLogsPage {
                                     )
                                     .label("WebP 动图")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.draft.record_format =
-                                            RecordOutputFormat::AnimatedWebp;
+                                        this.draft.record_format = RecordOutputFormat::AnimatedWebp;
                                         cx.notify();
                                     })),
                             ),
@@ -635,20 +717,26 @@ impl SettingsAndLogsPage {
                     .items_center()
                     .flex_wrap()
                     .child(div().text_xs().text_color(muted).child("外观主题："))
-                    .children([("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")].iter().enumerate().map(|(i, &(val, label))| {
-                        Button::new(("set-theme", i))
-                            .with_size(Size::XSmall)
-                            .ghost()
-                            .toggled(self.draft.theme_mode == val)
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.draft.theme_mode = val.to_string();
-                                this.services
-                                    .router
-                                    .apply_theme_and_font(val.to_string(), this.draft.ui_font.clone());
-                                cx.notify();
-                            }))
-                    })),
+                    .children(
+                        [("light", "浅色"), ("dark", "深色"), ("system", "跟随系统")]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &(val, label))| {
+                                Button::new(("set-theme", i))
+                                    .with_size(Size::XSmall)
+                                    .ghost()
+                                    .toggled(self.draft.theme_mode == val)
+                                    .label(label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.persist_appearance(
+                                            Some(val.to_string()),
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                            }),
+                    ),
             )
             .child(
                 h_flex()
@@ -667,13 +755,7 @@ impl SettingsAndLogsPage {
                             .ghost()
                             .label(font)
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.draft.ui_font = font.to_string();
-                                this.font_input
-                                    .update(cx, |inp, cx| inp.set_value(font.to_string(), window, cx));
-                                this.services
-                                    .router
-                                    .apply_theme_and_font(this.draft.theme_mode.clone(), font.to_string());
-                                cx.notify();
+                                this.persist_appearance(None, Some(font.to_string()), window, cx);
                             }))
                     })),
             );
@@ -729,17 +811,22 @@ impl SettingsAndLogsPage {
                     .w(px(240.0))
                     .child(Input::new(&self.log_search).with_size(Size::Small)),
             )
-            .children(LogLevelFilter::ALL.iter().enumerate().map(|(i, &(lvl, label))| {
-                Button::new(("log-lvl", i))
-                    .with_size(Size::XSmall)
-                    .ghost()
-                    .toggled(self.log_level_filter == lvl)
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.log_level_filter = lvl;
-                        this.apply_log_filter(cx);
-                    }))
-            }))
+            .children(
+                LogLevelFilter::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(lvl, label))| {
+                        Button::new(("log-lvl", i))
+                            .with_size(Size::XSmall)
+                            .ghost()
+                            .toggled(self.log_level_filter == lvl)
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.log_level_filter = lvl;
+                                this.apply_log_filter(cx);
+                            }))
+                    }),
+            )
             .child(div().flex_1())
             .child(
                 div()
@@ -771,16 +858,27 @@ impl SettingsAndLogsPage {
                     .danger()
                     .label("清空")
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.clear_logs(window, cx);
+                        this.confirm_clear_logs(window, cx);
                     })),
             );
 
-        let list_body = if self.filtered_logs.is_empty() {
+        let list_body = if let Some(err) = &self.log_error {
+            div()
+                .p_3()
+                .text_color(cx.theme().danger)
+                .child(err.clone())
+                .into_any_element()
+        } else if self.filtered_logs.is_empty() {
             v_flex()
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .child(div().text_xs().text_color(muted).child("暂无匹配的运行日志记录"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("暂无匹配的运行日志记录"),
+                )
                 .into_any_element()
         } else {
             let item_sizes = Rc::new(vec![size(px(100.0), px(34.0)); self.filtered_logs.len()]);
@@ -899,7 +997,11 @@ impl Render for SettingsAndLogsPage {
             SettingsTab::Logs => self.render_logs_tab(cx).into_any_element(),
         };
 
-        v_flex().size_full().overflow_hidden().child(sub_nav).child(body)
+        v_flex()
+            .size_full()
+            .overflow_hidden()
+            .child(sub_nav)
+            .child(body)
     }
 }
 

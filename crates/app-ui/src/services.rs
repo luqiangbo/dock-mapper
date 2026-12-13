@@ -237,7 +237,12 @@ pub trait SettingsBridge: Send + Sync {
         &self,
         next: GeneralSettingsSnapshot,
     ) -> Result<(GeneralSettingsSnapshot, Vec<String>), String>;
-    fn reset_defaults(&self) -> Result<GeneralSettingsSnapshot, String>;
+    fn save_appearance(
+        &self,
+        theme: Option<String>,
+        font: Option<String>,
+    ) -> Result<GeneralSettingsSnapshot, String>;
+    fn reset_defaults(&self) -> Result<(GeneralSettingsSnapshot, Vec<String>), String>;
     fn copy_clipboard_item(&self, item_id: &str) -> Result<(), String>;
     fn paste_clipboard_item_to_target(
         &self,
@@ -422,6 +427,7 @@ pub trait HostRouter: Send + Sync {
     fn trigger_record_region(&self);
     fn apply_theme_and_font(&self, theme_mode: String, ui_font: String);
     fn request_quit(&self);
+    fn confirm_quit(&self);
 }
 
 #[derive(Clone)]

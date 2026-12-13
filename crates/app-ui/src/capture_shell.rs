@@ -1,6 +1,4 @@
-use crate::services::{
-    AppServices, OcrRecognizedBlock, RecordLaunchRequest, timestamped_filename,
-};
+use crate::services::{AppServices, OcrRecognizedBlock, RecordLaunchRequest, timestamped_filename};
 use canvas_bridge::protocol::{
     CanvasMode, CanvasPointerEvent, CanvasViewEvent, FrameSource, OcrOverlayBlock, RectF,
     RenderBackground, SessionPort,
@@ -8,8 +6,11 @@ use canvas_bridge::protocol::{
 use canvas_bridge::view::FigCanvasView;
 use core_session::CoreSession;
 use core_session::capture_doc::ocr_physical_px_to_world_rect;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Sizable as _, Size, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex, notification::Notification, v_flex,
+};
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, MouseButton, ParentElement, Render, Styled, Subscription, Window, div, px, rgb,
@@ -81,6 +82,10 @@ pub struct CaptureShell {
     qr_results: Vec<String>,
     status_message: Option<String>,
     uia_probe_seq: u64,
+    uia_busy: bool,
+    uia_pending: Option<(f64, f64)>,
+    request_generation: RequestGeneration,
+    export_busy: bool,
 
     focus_handle: FocusHandle,
     _canvas_sub: Subscription,
@@ -149,6 +154,10 @@ impl CaptureShell {
             qr_results: Vec::new(),
             status_message: Some(initial_hint.into()),
             uia_probe_seq: 0,
+            uia_busy: false,
+            uia_pending: None,
+            request_generation: RequestGeneration::default(),
+            export_busy: false,
             focus_handle,
             _canvas_sub: canvas_sub,
         }
@@ -178,6 +187,9 @@ impl CaptureShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.export_busy {
+            return;
+        }
         if self.ocr_enabled && self.crop_confirmed {
             self.handle_ocr_pointer(event, cx);
             return;
@@ -194,6 +206,7 @@ impl CaptureShell {
                 button: 0,
                 ..
             } => {
+                self.invalidate_results();
                 self.drag_start = Some(screen_pos);
                 self.crop_confirmed = false;
                 self.crop_rect = Some(RectF {
@@ -206,6 +219,7 @@ impl CaptureShell {
             }
             CanvasPointerEvent::Down { button: 1, .. } => {
                 if self.crop_confirmed || self.crop_rect.is_some() {
+                    self.invalidate_results();
                     self.crop_rect = None;
                     self.crop_confirmed = false;
                     self.drag_start = None;
@@ -289,38 +303,82 @@ impl CaptureShell {
         }
 
         self.uia_probe_seq = self.uia_probe_seq.wrapping_add(1);
-        let seq = self.uia_probe_seq;
-        let meta = self.detect_meta.clone();
+        self.uia_pending = Some((x, y));
+        if self.uia_busy {
+            return;
+        }
+        self.uia_busy = true;
         cx.spawn(async move |this, cx| {
-            let found = cx
-                .background_executor()
-                .spawn(async move { query_elements_meta_blocking(&meta, x, y) })
-                .await;
-
-            if let Ok(items) = found {
-                if let Some(deepest) = items.first() {
-                    let rect = RectF {
-                        x: deepest.x as f32,
-                        y: deepest.y as f32,
-                        w: deepest.width as f32,
-                        h: deepest.height as f32,
-                    };
-                    if let Err(err) = this.update(cx, |view, cx| {
-                        if view.uia_probe_seq == seq && !view.crop_confirmed {
-                            if let Err(e) = view.session.update_overlay(|o| {
-                                o.detected_window_rect = Some(rect);
-                            }) {
-                                tracing::warn!("更新 UIA 探测框失败：{e}");
-                            }
-                            view.canvas.update(cx, |_, cx| cx.notify());
-                        }
-                    }) {
-                        tracing::debug!("UIA 回调时截图窗口已关闭：{err}");
+            loop {
+                // Single flight, latest coordinate wins; at most one probe per 60ms.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(60))
+                    .await;
+                let next = this.update(cx, |view, _| {
+                    if view.crop_confirmed || view.drag_start.is_some() {
+                        view.uia_pending = None;
                     }
+                    view.uia_pending
+                        .take()
+                        .map(|(x, y)| (view.uia_probe_seq, view.detect_meta.clone(), x, y))
+                });
+                let Ok(Some((seq, meta, x, y))) = next else {
+                    if let Err(err) = this.update(cx, |view, _| view.uia_busy = false) {
+                        tracing::debug!("探测窗口已关闭：{err}");
+                    }
+                    break;
+                };
+                let found = cx
+                    .background_executor()
+                    .spawn(async move { query_elements_meta_blocking(&meta, x, y) })
+                    .await;
+                if this
+                    .update(cx, |view, cx| {
+                        if seq != view.uia_probe_seq
+                            || view.crop_confirmed
+                            || view.drag_start.is_some()
+                        {
+                            return;
+                        }
+                        match found {
+                            Ok(items) => {
+                                if let Some(item) = items.first() {
+                                    let rect = RectF {
+                                        x: item.x as f32,
+                                        y: item.y as f32,
+                                        w: item.width as f32,
+                                        h: item.height as f32,
+                                    };
+                                    if let Err(err) = view
+                                        .session
+                                        .update_overlay(|o| o.detected_window_rect = Some(rect))
+                                    {
+                                        tracing::warn!("更新 UIA 探测框失败：{err}");
+                                    }
+                                    view.canvas.update(cx, |_, cx| cx.notify());
+                                }
+                            }
+                            Err(err) => tracing::debug!("UIA 探测失败，保留窗口候选框：{err}"),
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
                 }
             }
         })
         .detach();
+    }
+
+    fn invalidate_results(&mut self) {
+        self.request_generation.advance();
+        self.uia_probe_seq = self.uia_probe_seq.wrapping_add(1);
+        self.ocr_busy = false;
+        self.ocr_enabled = false;
+        self.ocr_blocks.clear();
+        self.selected_ocr.clear();
+        self.hovered_ocr = None;
+        self.qr_results.clear();
     }
 
     fn sync_crop_overlay(&mut self, cx: &mut Context<Self>) {
@@ -440,6 +498,10 @@ impl CaptureShell {
     }
 
     fn select_tool(&mut self, tool: CaptureTool, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
+        self.invalidate_results();
         self.active_tool = tool;
         self.ocr_enabled = false;
         self.sync_ocr_overlay(cx);
@@ -499,6 +561,9 @@ impl CaptureShell {
     }
 
     fn apply_beautify(&mut self, preset: BeautifyPreset, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
         self.enter_engine_if_needed(cx);
         let Ok(Some(frame_id)) = self.session.primary_frame_id() else {
             self.status_message = Some("未找到截图底图 Frame".into());
@@ -526,9 +591,11 @@ impl CaptureShell {
     }
 
     fn run_ocr(&mut self, cx: &mut Context<Self>) {
-        if self.ocr_busy {
+        if self.ocr_busy || self.export_busy {
             return;
         }
+        self.request_generation.advance();
+        let generation = self.request_generation.0;
         let crop = self.effective_crop_logical();
         let session = self.session.clone();
         let ocr = self.services.ocr.clone();
@@ -547,6 +614,9 @@ impl CaptureShell {
                 })
                 .await;
             if let Err(err) = this.update(cx, |view, cx| {
+                if !view.request_generation.accepts(generation) {
+                    return;
+                }
                 view.ocr_busy = false;
                 match result {
                     Ok(out) => {
@@ -577,7 +647,7 @@ impl CaptureShell {
     }
 
     fn run_inline_translate(&mut self, cx: &mut Context<Self>) {
-        if self.ocr_busy {
+        if self.ocr_busy || self.export_busy {
             return;
         }
         self.enter_engine_if_needed(cx);
@@ -586,6 +656,8 @@ impl CaptureShell {
             cx.notify();
             return;
         };
+        self.request_generation.advance();
+        let generation = self.request_generation.0;
         let crop = self.effective_crop_logical();
         let existing_blocks = self.ocr_blocks.clone();
         let existing_origin = self.ocr_origin_world;
@@ -627,24 +699,19 @@ impl CaptureShell {
                             })
                         })
                         .collect();
-                    let count = payload_blocks.len();
-                    session.run_command(
-                        "capture.translate",
-                        &json!({
-                            "frame": frame_id,
-                            "scale_factor": scale,
-                            "blocks": payload_blocks
-                        })
-                        .to_string(),
-                    )?;
-                    Ok::<usize, String>(count)
+                    Ok::<_, String>(json!({ "frame": frame_id, "scale_factor": scale, "blocks": payload_blocks }))
                 })
                 .await;
 
             if let Err(err) = this.update(cx, |view, cx| {
+                if !view.request_generation.accepts(generation) { return; }
                 view.ocr_busy = false;
                 match result {
-                    Ok(count) => {
+                    Ok(payload) => {
+                        let count = payload["blocks"].as_array().map_or(0, Vec::len);
+                        if let Err(err) = view.session.run_command("capture.translate", &payload.to_string()) {
+                            view.status_message = Some(format!("原位翻译失败：{err}")); cx.notify(); return;
+                        }
                         view.ocr_enabled = false;
                         view.sync_ocr_overlay(cx);
                         view.canvas.update(cx, |c, cx| {
@@ -667,6 +734,12 @@ impl CaptureShell {
     }
 
     fn decode_qr(&mut self, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
+        self.ocr_busy = false;
+        self.request_generation.advance();
+        let generation = self.request_generation.0;
         let crop = self.effective_crop_logical();
         let session = self.session.clone();
         let ocr = self.services.ocr.clone();
@@ -683,6 +756,9 @@ impl CaptureShell {
                 })
                 .await;
             if let Err(err) = this.update(cx, |view, cx| {
+                if !view.request_generation.accepts(generation) {
+                    return;
+                }
                 match result {
                     Ok(items) if items.is_empty() => {
                         view.qr_results.clear();
@@ -690,17 +766,21 @@ impl CaptureShell {
                     }
                     Ok(items) => {
                         view.qr_results = items.into_iter().map(|i| i.content).collect();
-                        if let Some(first) = view.qr_results.first() {
-                            if let Err(e) =
-                                platform_win32::capture::clipboard::write_text(first.clone())
-                            {
-                                tracing::warn!("复制二维码内容失败：{e}");
+                        view.status_message = Some(match view.qr_results.first() {
+                            Some(first) => {
+                                match platform_win32::capture::clipboard::write_text(first.clone())
+                                {
+                                    Ok(()) => format!(
+                                        "解码 {} 个二维码，首条已复制到剪贴板",
+                                        view.qr_results.len()
+                                    ),
+                                    Err(err) => format!(
+                                        "已解码二维码，复制失败：{err}；可再次点击二维码重试"
+                                    ),
+                                }
                             }
-                        }
-                        view.status_message = Some(format!(
-                            "解码 {} 个二维码，首条已复制到剪贴板",
-                            view.qr_results.len()
-                        ));
+                            None => "未检测到二维码".into(),
+                        });
                     }
                     Err(e) => view.status_message = Some(format!("二维码解码失败：{e}")),
                 }
@@ -713,103 +793,107 @@ impl CaptureShell {
     }
 
     fn copy_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_capture(0, window, cx);
+    }
+    fn save_capture_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_capture(1, window, cx);
+    }
+    fn pin_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_capture(2, window, cx);
+    }
+
+    fn export_capture(&mut self, action: u8, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
+        self.export_busy = true;
+        self.status_message = Some("正在处理截图…".into());
         let crop = self.effective_crop_logical();
-        let scale = self.scale_factor as f64;
-        match self.session.export_crop_rgba(crop, scale) {
-            Ok(img) => {
-                match platform_win32::capture::clipboard::write_rgba(
-                    img.width(),
-                    img.height(),
-                    img.as_raw(),
-                ) {
-                    Ok(()) => window.remove_window(),
+        let scale = self.scale_factor;
+        let session = self.session.clone();
+        let services = self.services.clone();
+        let origin = (self.screen.physical_origin_x, self.screen.physical_origin_y);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match action {
+                        0 => {
+                            let img = session.export_crop_rgba(crop, scale as f64)?;
+                            platform_win32::capture::clipboard::write_rgba(
+                                img.width(),
+                                img.height(),
+                                img.as_raw(),
+                            )?;
+                        }
+                        1 => {
+                            let png = session.export_crop_png_bytes(crop, scale as f64)?;
+                            let cfg = services.settings.load_settings();
+                            let target = cfg
+                                .save_directory
+                                .join(timestamped_filename(&cfg.filename_prefix, "png"));
+                            storage::paths::write_atomic(&target, &png)?;
+                            // A history failure must not disguise successful file saving as a retryable save failure.
+                            if let Err(err) = services.storage.history.create(&png) {
+                                return Ok(Some(format!(
+                                    "截图已保存至 {}，但历史记录写入失败：{err}",
+                                    target.display()
+                                )));
+                            }
+                            services.live.bump_history();
+                        }
+                        _ => {
+                            let png = session.export_crop_png_bytes(crop, scale as f64)?;
+                            let seq = PIN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                            let id =
+                                format!("pin-{}-{seq}", timestamped_filename("capture", "png"));
+                            let geometry = PinWindowGeometry {
+                                x: origin.0 + (crop.x * scale).round() as i32,
+                                y: origin.1 + (crop.y * scale).round() as i32,
+                                width: (crop.w * scale).round().max(16.0) as u32,
+                                height: (crop.h * scale).round().max(16.0) as u32,
+                                scale: 1.0,
+                                sequence: seq,
+                            };
+                            services.pins.create(
+                                id,
+                                Arc::from(png),
+                                geometry,
+                                PinOptions::default(),
+                            )?;
+                        }
+                    }
+                    Ok::<Option<String>, String>(None)
+                })
+                .await;
+            if let Err(err) = this.update_in(cx, |view, window, cx| {
+                view.export_busy = false;
+                match result {
+                    Ok(None) => window.remove_window(),
+                    Ok(Some(warning)) => {
+                        view.status_message = Some(warning.clone());
+                        window.push_notification(Notification::warning(warning), cx);
+                    }
                     Err(err) => {
-                        self.status_message = Some(format!("写入剪贴板失败：{err}"));
-                        cx.notify();
+                        let msg = format!("截图操作失败：{err}；请再次点击按钮重试");
+                        view.status_message = Some(msg.clone());
+                        window.push_notification(Notification::error(msg), cx);
                     }
                 }
-            }
-            Err(err) => {
-                self.status_message = Some(format!("导出截图失败：{err}"));
                 cx.notify();
+            }) {
+                tracing::debug!("截图处理完成时窗口已关闭：{err}");
             }
-        }
-    }
-
-    fn save_capture_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let crop = self.effective_crop_logical();
-        let scale = self.scale_factor as f64;
-        let png = match self.session.export_crop_png_bytes(crop, scale) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.status_message = Some(format!("导出 PNG 失败：{err}"));
-                cx.notify();
-                return;
-            }
-        };
-        match self.services.storage.history.create(&png) {
-            Ok(_) => self.services.live.bump_history(),
-            Err(err) => tracing::warn!("写入截图历史失败：{err}"),
-        }
-        let cfg = self.services.settings.load_settings();
-        let target = cfg
-            .save_directory
-            .join(timestamped_filename(&cfg.filename_prefix, "png"));
-        match storage::paths::write_atomic(&target, &png) {
-            Ok(()) => window.remove_window(),
-            Err(err) => {
-                self.status_message = Some(format!("保存 PNG 失败：{err}"));
-                cx.notify();
-            }
-        }
-    }
-
-    fn pin_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let crop = self.effective_crop_logical();
-        let scale = self.scale_factor as f64;
-        let png = match self.session.export_crop_png_bytes(crop, scale) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.status_message = Some(format!("生成贴图失败：{err}"));
-                cx.notify();
-                return;
-            }
-        };
-        let seq = PIN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let id = format!(
-            "pin-{}-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or(0),
-            seq
-        );
-        let phys_x = self.screen.physical_origin_x + (crop.x * self.scale_factor).round() as i32;
-        let phys_y = self.screen.physical_origin_y + (crop.y * self.scale_factor).round() as i32;
-        let phys_w = (crop.w * self.scale_factor).round().max(16.0) as u32;
-        let phys_h = (crop.h * self.scale_factor).round().max(16.0) as u32;
-        let geometry = PinWindowGeometry {
-            x: phys_x,
-            y: phys_y,
-            width: phys_w,
-            height: phys_h,
-            scale: 1.0,
-            sequence: seq,
-        };
-        match self
-            .services
-            .pins
-            .create(id, Arc::from(png), geometry, PinOptions::default())
-        {
-            Ok(()) => window.remove_window(),
-            Err(err) => {
-                self.status_message = Some(format!("创建贴图失败：{err}"));
-                cx.notify();
-            }
-        }
+        })
+        .detach();
     }
 
     fn open_in_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
+        self.invalidate_results();
         // 清理只读截图蒙版后无缝将同一份 CoreSession 移交 Studio 标签页。
         if let Err(err) = self.session.update_overlay(|o| {
             o.capture_crop = None;
@@ -828,11 +912,19 @@ impl CaptureShell {
     }
 
     fn switch_to_region_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
+        self.invalidate_results();
         let crop = self.effective_crop_logical();
         let max_w = self.screen.physical_width.max(2);
         let max_h = self.screen.physical_height.max(2);
-        let rx = (crop.x * self.scale_factor).round().clamp(0.0, (max_w - 2) as f32) as u32;
-        let ry = (crop.y * self.scale_factor).round().clamp(0.0, (max_h - 2) as f32) as u32;
+        let rx = (crop.x * self.scale_factor)
+            .round()
+            .clamp(0.0, (max_w - 2) as f32) as u32;
+        let ry = (crop.y * self.scale_factor)
+            .round()
+            .clamp(0.0, (max_h - 2) as f32) as u32;
         let rw = (crop.w * self.scale_factor)
             .round()
             .clamp(2.0, (max_w - rx) as f32) as u32;
@@ -874,7 +966,24 @@ impl CaptureShell {
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "escape" {
-            window.remove_window();
+            cx.stop_propagation();
+            if self.export_busy {
+                return;
+            }
+            if self.ocr_enabled || !self.qr_results.is_empty() || self.ocr_busy {
+                self.invalidate_results();
+                self.sync_ocr_overlay(cx);
+            } else if self.active_tool != CaptureTool::Crop {
+                self.select_tool(CaptureTool::Crop, cx);
+            } else if self.crop_rect.is_some() || self.drag_start.is_some() {
+                self.invalidate_results();
+                self.crop_rect = None;
+                self.crop_confirmed = false;
+                self.drag_start = None;
+                self.sync_crop_overlay(cx);
+            } else {
+                window.remove_window();
+            }
             return;
         }
         if event.keystroke.modifiers.control {
@@ -977,7 +1086,7 @@ impl Render for CaptureShell {
                 .border_1()
                 .border_color(rgba(0x3B82F688))
                 .text_xs()
-                .text_color(rgb(0xF3F4F6))
+                .text_color(crate::hud_theme::text())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(div().font_semibold().child("二维码解码结果"));
@@ -1023,10 +1132,10 @@ impl Render for CaptureShell {
                 .gap_1()
                 .items_center()
                 .rounded(px(10.0))
-                .bg(rgba(0x181B23F2))
+                .bg(crate::hud_theme::surface())
                 .border_1()
-                .border_color(rgba(0xFFFFFF26))
-                .text_color(rgb(0xF3F4F6))
+                .border_color(crate::hud_theme::border())
+                .text_color(crate::hud_theme::text())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1034,6 +1143,7 @@ impl Render for CaptureShell {
                 // 标注工具
                 .child(
                     Button::new("cap-tool-select")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label("选择")
@@ -1044,6 +1154,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-tool-rect")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label("矩形")
@@ -1054,6 +1165,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-tool-arrow")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label("箭头")
@@ -1064,6 +1176,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-tool-text")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label("文字")
@@ -1074,6 +1187,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-tool-blur")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label("模糊")
@@ -1085,6 +1199,7 @@ impl Render for CaptureShell {
                 .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xFFFFFF22)))
                 .child(
                     Button::new("cap-beauty-soft")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label("柔和")
@@ -1095,6 +1210,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-beauty-dark")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label("暗色")
@@ -1105,6 +1221,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-beauty-flat")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label("平铺")
@@ -1117,6 +1234,7 @@ impl Render for CaptureShell {
                 .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xFFFFFF22)))
                 .child(
                     Button::new("cap-ocr")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label(if self.ocr_busy { "识别中…" } else { "OCR" })
@@ -1132,6 +1250,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-translate")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label("原位译图")
@@ -1141,6 +1260,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-qr")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label("二维码")
@@ -1152,6 +1272,7 @@ impl Render for CaptureShell {
                 .child(div().w(px(1.0)).h(px(16.0)).bg(rgba(0xFFFFFF22)))
                 .child(
                     Button::new("cap-record")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label("录屏")
@@ -1161,6 +1282,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-studio")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .secondary()
                         .label("在工作台打开")
@@ -1170,6 +1292,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-pin")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .secondary()
                         .label("贴图")
@@ -1179,6 +1302,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-save")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .secondary()
                         .label("保存")
@@ -1188,6 +1312,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-copy")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .primary()
                         .label("复制")
@@ -1197,6 +1322,7 @@ impl Render for CaptureShell {
                 )
                 .child(
                     Button::new("cap-close")
+                        .disabled(self.export_busy)
                         .with_size(Size::XSmall)
                         .ghost()
                         .label("×")
@@ -1209,5 +1335,33 @@ impl Render for CaptureShell {
         }
 
         root
+    }
+}
+
+#[derive(Default)]
+struct RequestGeneration(u64);
+impl RequestGeneration {
+    fn advance(&mut self) {
+        self.0 = self.0.wrapping_add(1);
+    }
+    fn accepts(&self, generation: u64) -> bool {
+        self.0 == generation
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn new_selection_or_request_rejects_old_results() {
+        let mut requests = RequestGeneration::default();
+        requests.advance();
+        let old = requests.0;
+        assert!(requests.accepts(old));
+        requests.advance();
+        assert!(!requests.accepts(old));
+        assert!(requests.accepts(requests.0));
+        requests.0 = u64::MAX;
+        requests.advance();
+        assert!(!requests.accepts(u64::MAX));
     }
 }

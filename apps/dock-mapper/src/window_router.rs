@@ -7,10 +7,17 @@ use app_ui::services::{AppServices, HostRouter, RecordLaunchRequest, timestamped
 use app_ui::tray_menu_popup::TrayMenuPopup;
 use core_session::CoreSession;
 use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::{
+    WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+    notification::Notification,
+};
 use gpui_kit::gpui::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Entity, TitlebarOptions, Window,
     WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
+use gpui_kit::gpui::{ParentElement as _, Styled as _};
 use platform_win32::capture::capture::capture_active_screen_bgra;
 use platform_win32::capture::dxgi_capture::CaptureManager;
 use platform_win32::capture::element_detection::ElementDetectMeta;
@@ -50,6 +57,7 @@ pub enum RouterCommand {
         ui_font: String,
     },
     Quit,
+    QuitConfirmed,
 }
 
 #[derive(Clone)]
@@ -116,6 +124,9 @@ impl HostRouter for ChannelHostRouter {
     fn request_quit(&self) {
         self.send(RouterCommand::Quit);
     }
+    fn confirm_quit(&self) {
+        self.send(RouterCommand::QuitConfirmed);
+    }
 }
 
 /// 按配置字符串应用主题模式（light/dark/system）与 UI 字体到全局 `gpui-kit` 主题。
@@ -141,7 +152,7 @@ pub struct WindowRouter {
     quitting: Arc<AtomicBool>,
     main_window: Option<(AnyWindowHandle, Entity<MainShell>)>,
     capture_window: Option<AnyWindowHandle>,
-    capsule_window: Option<AnyWindowHandle>,
+    capsule_window: Option<(AnyWindowHandle, Entity<RecordCapsuleView>)>,
     quick_paste_window: Option<AnyWindowHandle>,
     tray_menu_window: Option<AnyWindowHandle>,
     capture_manager: Arc<Mutex<CaptureManager>>,
@@ -164,11 +175,7 @@ impl WindowRouter {
         }
     }
 
-    pub async fn run_loop(
-        mut self,
-        rx: async_channel::Receiver<RouterCommand>,
-        cx: &mut AsyncApp,
-    ) {
+    pub async fn run_loop(mut self, rx: async_channel::Receiver<RouterCommand>, cx: &mut AsyncApp) {
         while let Ok(cmd) = rx.recv().await {
             match cmd {
                 RouterCommand::OpenStudio => {
@@ -202,6 +209,9 @@ impl WindowRouter {
                     .await;
                 }
                 RouterCommand::TriggerCapture(intent) => {
+                    if intent == CaptureIntent::RecordRegion && self.focus_active_recording(cx) {
+                        continue;
+                    }
                     self.open_capture_overlay(intent, cx).await;
                 }
                 RouterCommand::StartRegionRecording(req) => {
@@ -222,6 +232,48 @@ impl WindowRouter {
                     });
                 }
                 RouterCommand::Quit => {
+                    if self.focus_active_recording(cx) {
+                        continue;
+                    }
+                    self.open_or_focus_studio(cx, None).await;
+                    if let Some((handle, shell)) = self.main_window.clone() {
+                        let tx_router = self.services.router.clone();
+                        cx.update(|cx| {
+                            if let Err(err) = handle.update(cx, |_, window, cx| {
+                                if shell.read(cx).file_operation_busy(cx) {
+                                    window.push_notification(Notification::warning("文件操作进行中，请完成后再退出"), cx); return;
+                                }
+                                if shell.read(cx).has_pending_work(cx) {
+                                    let save_shell = shell.clone();
+                                    window.open_alert_dialog(cx, move |alert, _, _| {
+                                        let router = tx_router.clone();
+                                        let save_shell = save_shell.clone();
+                                        alert.title("退出 DockMapper").description("存在未保存文档。保存全部文档后退出，或放弃修改；取消将保留工作台。")
+                                            .footer(h_flex().gap_2()
+                                                .child(Button::new("exit-save").primary().label("保存全部并退出").on_click(move |_, window, cx| {
+                                                    window.close_dialog(cx);
+                                                    save_shell.update(cx, |shell, cx| shell.save_all_and_quit(window, cx));
+                                                }))
+                                                .child(Button::new("exit-discard").danger().label("放弃修改并退出").on_click(move |_, window, cx| {
+                                                    window.close_dialog(cx); router.confirm_quit();
+                                                }))
+                                                .child(Button::new("exit-cancel").label("取消").on_click(|_, window, cx| window.close_dialog(cx))))
+                                    });
+                                } else { tx_router.confirm_quit(); }
+                            }) { tracing::warn!("退出守卫无法访问主窗口：{err}"); }
+                        });
+                    }
+                }
+                RouterCommand::QuitConfirmed => {
+                    // Recheck recording and pending I/O after confirmation.
+                    if self.focus_active_recording(cx) {
+                        continue;
+                    }
+                    if self.main_window.as_ref().is_some_and(|(_, shell)| {
+                        cx.update(|cx| shell.read(cx).file_operation_busy(cx))
+                    }) {
+                        continue;
+                    }
                     self.quitting.store(true, Ordering::Release);
                     self.close_all_aux_windows(cx);
                     if let Err(err) = self.services.pins.flush() {
@@ -244,7 +296,7 @@ impl WindowRouter {
     fn close_all_aux_windows(&mut self, cx: &mut AsyncApp) {
         let handles = [
             self.capture_window.take(),
-            self.capsule_window.take(),
+            self.capsule_window.take().map(|(handle, _)| handle),
             self.quick_paste_window.take(),
             self.tray_menu_window.take(),
         ];
@@ -310,6 +362,14 @@ impl WindowRouter {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
+                let appearance_settings = services.settings.clone();
+                window
+                    .observe_window_appearance(move |window, cx| {
+                        if appearance_settings.load_settings().theme_mode == "system" {
+                            Theme::sync_system_appearance(Some(window), cx);
+                        }
+                    })
+                    .detach();
                 // 关闭主窗口时若开启“最小化到托盘”且未触发退出，仅隐藏 HWND，后台热键/剪贴板/托盘继续常驻。
                 let min_flag = minimize_flag.clone();
                 let quit_flag = quitting_flag.clone();
@@ -327,6 +387,7 @@ impl WindowRouter {
                     }
                     if !quit_flag.load(Ordering::Acquire) {
                         router_close.request_quit();
+                        return false;
                     }
                     true
                 });
@@ -363,15 +424,15 @@ impl WindowRouter {
 
         let generation = self.capture_generation.fetch_add(1, Ordering::Relaxed);
         let mgr = self.capture_manager.clone();
-        let captured = std::thread::spawn(move || {
-            let mut guard = mgr
-                .lock()
-                .map_err(|_| "DXGI 截屏管理器锁损坏".to_string())?;
-            capture_active_screen_bgra(&mut guard, generation)
-        })
-        .join()
-        .map_err(|_| "抓屏线程 panic".to_string())
-        .and_then(|res| res);
+        let captured = cx
+            .background_executor()
+            .spawn(async move {
+                let mut guard = mgr
+                    .lock()
+                    .map_err(|_| "DXGI 截屏管理器锁损坏".to_string())?;
+                capture_active_screen_bgra(&mut guard, generation)
+            })
+            .await;
 
         let raw = match captured {
             Ok(r) => r,
@@ -384,7 +445,11 @@ impl WindowRouter {
         let scale = (raw.scale_factor as f32).max(0.5);
         let detect_meta = ElementDetectMeta::from_raw(&raw);
         let screen = raw.screen;
-        let (session, raw_source) = match canvas_bridge::session_from_bgra(raw.frame, scale) {
+        let (session, raw_source) = match cx
+            .background_executor()
+            .spawn(async move { canvas_bridge::session_from_bgra(raw.frame, scale) })
+            .await
+        {
             Ok(pair) => pair,
             Err(err) => {
                 tracing::error!("初始化截图 Session 失败：{err}");
@@ -449,11 +514,40 @@ impl WindowRouter {
         }
     }
 
+    fn focus_active_recording(&self, cx: &mut AsyncApp) -> bool {
+        let Some((handle, entity)) = &self.capsule_window else {
+            return false;
+        };
+        cx.update(|cx| {
+            handle
+                .update(cx, |_, window, cx| {
+                    if !entity.read(cx).active_session() {
+                        return false;
+                    }
+                    if let Some(hwnd) = extract_hwnd(window) {
+                        if let Err(err) = bring_to_front(hwnd) {
+                            tracing::warn!("前置录屏胶囊失败：{err}");
+                        }
+                    }
+                    window.activate_window();
+                    window.push_notification(
+                        Notification::info("已有录屏会话，请先完成或取消当前会话"),
+                        cx,
+                    );
+                    true
+                })
+                .unwrap_or(false)
+        })
+    }
+
     async fn open_record_capsule(&mut self, req: RecordLaunchRequest, cx: &mut AsyncApp) {
-        if let Some(prev) = self.capsule_window.take() {
+        if self.focus_active_recording(cx) {
+            return;
+        }
+        if let Some((prev, _)) = self.capsule_window.take() {
             cx.update(|cx| {
-                if let Err(e) = prev.update(cx, |_, window, _| window.remove_window()) {
-                    tracing::debug!("关闭旧录屏胶囊忽略：{e}");
+                if let Err(err) = prev.update(cx, |_, window, _| window.remove_window()) {
+                    tracing::debug!("旧录屏结果窗口已关闭：{err}");
                 }
             });
         }
@@ -476,13 +570,29 @@ impl WindowRouter {
                         tracing::warn!("设置录屏胶囊 WS_EX_TOOLWINDOW/防捕获失败：{err}");
                     }
                 }
-                cx.new(|cx| RecordCapsuleView::new(req, window, cx))
+                let entity = cx.new(|cx| RecordCapsuleView::new(req, window, cx));
+                let weak = entity.downgrade();
+                window.on_window_should_close(cx, move |window, cx| {
+                    weak.update(cx, |view, cx| {
+                        if view.can_close() {
+                            true
+                        } else {
+                            window.push_notification(
+                                Notification::warning("请先停止录屏并等待保存完成"),
+                                cx,
+                            );
+                            false
+                        }
+                    })
+                    .unwrap_or(true)
+                });
+                entity
             })
         });
 
         match open_task.await {
-            Ok((handle, _)) => {
-                self.capsule_window = Some(handle);
+            Ok((handle, entity)) => {
+                self.capsule_window = Some((handle, entity));
             }
             Err(err) => {
                 tracing::error!("等待录屏控制胶囊打开失败：{err}");
@@ -510,13 +620,8 @@ impl WindowRouter {
         let logical_h = 440.0_f32;
         let phys_w = (logical_w * area.scale_factor).round() as i32;
         let phys_h = (logical_h * area.scale_factor).round() as i32;
-        let (pos_x, pos_y) = clamp_popup_rect(
-            cur_x - phys_w / 2,
-            cur_y - 40,
-            phys_w,
-            phys_h,
-            area,
-        );
+        let (pos_x, pos_y, phys_w, phys_h) =
+            clamp_popup_rect(cur_x - phys_w / 2, cur_y - 40, phys_w, phys_h, area);
 
         let services = self.services.clone();
         let open_task = cx.update(|cx| {
@@ -565,7 +670,8 @@ impl WindowRouter {
         let area = monitor_work_area_at(screen_x, screen_y);
         let phys_w = (TrayMenuPopup::LOGICAL_WIDTH * area.scale_factor).round() as i32;
         let phys_h = (TrayMenuPopup::LOGICAL_HEIGHT * area.scale_factor).round() as i32;
-        let (pos_x, pos_y) = clamp_popup_rect(screen_x, screen_y, phys_w, phys_h, area);
+        let (pos_x, pos_y, phys_w, phys_h) =
+            clamp_popup_rect(screen_x, screen_y, phys_w, phys_h, area);
 
         let services = self.services.clone();
         let open_task = cx.update(|cx| {
@@ -621,7 +727,10 @@ pub fn spawn_event_bridge(
         loop {
             match rx.recv().await {
                 Ok(AppEvent::HotkeyScreenshot) => {
-                    send_router(&cmd_tx, RouterCommand::TriggerCapture(CaptureIntent::Normal));
+                    send_router(
+                        &cmd_tx,
+                        RouterCommand::TriggerCapture(CaptureIntent::Normal),
+                    );
                 }
                 Ok(AppEvent::HotkeyQuickOcr) => {
                     send_router(

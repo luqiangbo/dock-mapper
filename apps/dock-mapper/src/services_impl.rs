@@ -99,39 +99,41 @@ pub fn build_clipboard_sink(
     config: Arc<Mutex<StorageClipboardConfig>>,
 ) -> ClipboardSink {
     let media_dir = storage.root.join("clipboard");
-    Arc::new(move |content: ClipboardContent| -> Result<Option<String>, String> {
-        let cfg = config
-            .lock()
-            .map_err(|_| "剪贴板配置锁损坏".to_string())?
-            .clone();
-        match content {
-            ClipboardContent::Text(text) => clipboard_store::record_text(
-                &storage.database,
-                &text,
-                None,
-                None,
-                &cfg,
-                &media_dir,
-            )
-            .map(|opt| opt.map(|item| item.id)),
-            ClipboardContent::Image {
-                width,
-                height,
-                rgba,
-            } => {
-                let img = image::RgbaImage::from_raw(width, height, rgba)
-                    .ok_or_else(|| "剪贴板图像像素长度无效".to_string())?;
-                clipboard_store::record_rgba_image(
+    Arc::new(
+        move |content: ClipboardContent| -> Result<Option<String>, String> {
+            let cfg = config
+                .lock()
+                .map_err(|_| "剪贴板配置锁损坏".to_string())?
+                .clone();
+            match content {
+                ClipboardContent::Text(text) => clipboard_store::record_text(
                     &storage.database,
-                    &media_dir,
-                    &img,
+                    &text,
+                    None,
                     None,
                     &cfg,
+                    &media_dir,
                 )
-                .map(|opt| opt.map(|item| item.id))
+                .map(|opt| opt.map(|item| item.id)),
+                ClipboardContent::Image {
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    let img = image::RgbaImage::from_raw(width, height, rgba)
+                        .ok_or_else(|| "剪贴板图像像素长度无效".to_string())?;
+                    clipboard_store::record_rgba_image(
+                        &storage.database,
+                        &media_dir,
+                        &img,
+                        None,
+                        &cfg,
+                    )
+                    .map(|opt| opt.map(|item| item.id))
+                }
             }
-        }
-    })
+        },
+    )
 }
 
 /// 根据当前 `AppConfig` 构建 4 个全局热键绑定并宽容启动（返回热键服务及冲突告警）。
@@ -142,26 +144,27 @@ pub fn build_and_start_hotkeys(
     let mut bindings = Vec::new();
     let mut warnings = Vec::new();
 
-    let mut push_binding = |id: i32, name: &str, spec: &str, fallback: Option<&str>, event: AppEvent| {
-        let effective = if spec.trim().is_empty() {
-            fallback.unwrap_or("")
-        } else {
-            spec.trim()
+    let mut push_binding =
+        |id: i32, name: &str, spec: &str, fallback: Option<&str>, event: AppEvent| {
+            let effective = if spec.trim().is_empty() {
+                fallback.unwrap_or("")
+            } else {
+                spec.trim()
+            };
+            if effective.is_empty() {
+                return;
+            }
+            if let Some((modifiers, key)) = parse_hotkey_spec(effective) {
+                bindings.push(HotkeyBinding {
+                    id,
+                    modifiers,
+                    key,
+                    event,
+                });
+            } else {
+                warnings.push(format!("{name} 快捷键格式无效：{effective}"));
+            }
         };
-        if effective.is_empty() {
-            return;
-        }
-        if let Some((modifiers, key)) = parse_hotkey_spec(effective) {
-            bindings.push(HotkeyBinding {
-                id,
-                modifiers,
-                key,
-                event,
-            });
-        } else {
-            warnings.push(format!("{name} 快捷键格式无效：{effective}"));
-        }
-    };
 
     push_binding(
         1,
@@ -238,7 +241,9 @@ impl CaptureBridge for LocalCaptureBridge {
             .as_ref()
             .map_err(|err| format!("PP-OCRv6 服务未就绪：{err}"))?
             .clone();
-        let res = self.runtime.block_on(async move { ocr.recognize(png).await })?;
+        let res = self
+            .runtime
+            .block_on(async move { ocr.recognize(png).await })?;
         Ok(OcrOutput {
             text: res.text,
             blocks: res
@@ -428,7 +433,13 @@ impl TranslationBridge for LocalTranslationBridge {
     ) -> Result<TranslationSettingsSnapshot, String> {
         let res = update_translation_settings(&self.translation, map_settings_draft(update, false))
             .map(map_settings_view)?;
-        record_log(&self.storage, &self.live, LogLevel::Info, LogSource::Settings, "已更新翻译与术语表设置");
+        record_log(
+            &self.storage,
+            &self.live,
+            LogLevel::Info,
+            LogSource::Settings,
+            "已更新翻译与术语表设置",
+        );
         Ok(res)
     }
 
@@ -459,7 +470,13 @@ impl TranslationBridge for LocalTranslationBridge {
             openai_key: None,
         };
         let res = update_translation_settings(&self.translation, draft).map(map_settings_view)?;
-        record_log(&self.storage, &self.live, LogLevel::Info, LogSource::Settings, "已重置翻译设置");
+        record_log(
+            &self.storage,
+            &self.live,
+            LogLevel::Info,
+            LogSource::Settings,
+            "已重置翻译设置",
+        );
         Ok(res)
     }
 }
@@ -505,24 +522,34 @@ impl KeyMapperBridge for LocalKeyMapperBridge {
     }
 
     fn save_and_apply(&self, mappings: Vec<KeyMapping>, enabled: bool) -> Result<(), String> {
-        self.service.configure(&self.events, &mappings, enabled)?;
         let serialized = platform_win32::input::key_types::serialize_mappings_values(&mappings)?;
 
         let _guard = self.translation.lock_mutation()?;
-        let mut next = self
+        let mut config_guard = self
             .translation
             .config
             .lock()
-            .map_err(|_| "配置状态锁损坏".to_string())?
-            .clone();
+            .map_err(|_| "配置状态锁损坏".to_string())?;
+        let mut next = config_guard.clone();
+        let previous = next.clone();
         next.key_mappings = serialized;
         next.key_mapping_enabled = enabled;
+        // Persist before runtime activation; roll disk back if activation fails.
         ocr_translate::config::save(&self.translation.config_path, &next)?;
-        *self
-            .translation
-            .config
-            .lock()
-            .map_err(|_| "配置状态锁损坏".to_string())? = next;
+        if let Err(err) = self.service.configure(&self.events, &mappings, enabled) {
+            let old_rules =
+                platform_win32::input::key_types::parse_mappings_values(&previous.key_mappings);
+            let runtime_rollback =
+                self.service
+                    .configure(&self.events, &old_rules, previous.key_mapping_enabled);
+            let disk_rollback =
+                ocr_translate::config::save(&self.translation.config_path, &previous);
+            return Err(format!(
+                "{err}；运行态恢复：{runtime_rollback:?}；配置恢复：{disk_rollback:?}"
+            ));
+        }
+        *config_guard = next;
+        drop(config_guard);
 
         record_log(
             &self.storage,
@@ -632,7 +659,10 @@ impl LocalSettingsBridge {
         }
     }
 
-    fn snapshot_from_config(&self, cfg: &ocr_translate::config::AppConfig) -> GeneralSettingsSnapshot {
+    fn snapshot_from_config(
+        &self,
+        cfg: &ocr_translate::config::AppConfig,
+    ) -> GeneralSettingsSnapshot {
         let save_directory = cfg
             .screenshot_config
             .save_directory
@@ -798,15 +828,38 @@ impl SettingsBridge for LocalSettingsBridge {
         Ok((self.snapshot_from_config(&next), warnings))
     }
 
-    fn reset_defaults(&self) -> Result<GeneralSettingsSnapshot, String> {
+    fn save_appearance(
+        &self,
+        theme: Option<String>,
+        font: Option<String>,
+    ) -> Result<GeneralSettingsSnapshot, String> {
+        let _guard = self.translation.lock_mutation()?;
+        let mut config = self
+            .translation
+            .config
+            .lock()
+            .map_err(|_| "配置锁损坏".to_string())?;
+        let mut next = config.clone();
+        if let Some(theme) = theme {
+            next.theme = theme;
+        }
+        if let Some(font) = font {
+            next.ui_font = font;
+        }
+        ocr_translate::config::save(&self.translation.config_path, &next)?;
+        *config = next;
+        Ok(self.snapshot_from_config(&config))
+    }
+
+    fn reset_defaults(&self) -> Result<(GeneralSettingsSnapshot, Vec<String>), String> {
         let mut defaults = ocr_translate::config::AppConfig::default();
         defaults.screenshot_config.save_directory = Some(self.storage.root.join("captures"));
         let snap = self.snapshot_from_config(&defaults);
-        let (saved, _warns) = self.save_settings(GeneralSettingsSnapshot {
+        let (saved, warnings) = self.save_settings(GeneralSettingsSnapshot {
             autostart: false,
             ..snap
         })?;
-        Ok(saved)
+        Ok((saved, warnings))
     }
 
     fn copy_clipboard_item(&self, item_id: &str) -> Result<(), String> {

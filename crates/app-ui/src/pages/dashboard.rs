@@ -16,6 +16,7 @@ pub struct DashboardPage {
     samples: Vec<TelemetryEntry>,
     capacity: usize,
     last_rev: u64,
+    active: bool,
     interval_secs: u8,
     _poll_task: Task<()>,
 }
@@ -23,7 +24,11 @@ pub struct DashboardPage {
 impl DashboardPage {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (rev, samples, capacity) = services.live.telemetry_snapshot();
-        let interval_secs = services.settings.load_settings().telemetry_interval_secs.clamp(1, 5);
+        let interval_secs = services
+            .settings
+            .load_settings()
+            .telemetry_interval_secs
+            .clamp(1, 5);
         let live = services.live.clone();
 
         let poll_task = cx.spawn_in(window, async move |this, cx| {
@@ -33,7 +38,7 @@ impl DashboardPage {
                     .await;
                 let current_rev = live.telemetry_rev();
                 let updated = this.update(cx, |view, cx| {
-                    if current_rev != view.last_rev {
+                    if view.active && current_rev != view.last_rev {
                         let (rev, samples, cap) = view.services.live.telemetry_snapshot();
                         view.last_rev = rev;
                         view.samples = samples;
@@ -52,9 +57,14 @@ impl DashboardPage {
             samples,
             capacity,
             last_rev: rev,
+            active: true,
             interval_secs,
             _poll_task: poll_task,
         }
+    }
+
+    pub fn set_active(&mut self, active: bool) {
+        self.active = active;
     }
 
     fn set_interval(&mut self, secs: u8, cx: &mut Context<Self>) {
@@ -111,7 +121,8 @@ impl Render for DashboardPage {
         let latest = self.samples.last().map(|e| &e.point);
         let cpu_val = latest.map_or(0.0, |p| p.cpu_percent);
         let gpu_val = latest.and_then(|p| p.gpu_percent);
-        let (mem_used_mb, mem_total_mb) = latest.map_or((0, 0), |p| (p.mem_used_mb, p.mem_total_mb));
+        let (mem_used_mb, mem_total_mb) =
+            latest.map_or((0, 0), |p| (p.mem_used_mb, p.mem_total_mb));
         let mem_pct = if mem_total_mb > 0 {
             (mem_used_mb as f64 / mem_total_mb as f64) * 100.0
         } else {
@@ -128,18 +139,18 @@ impl Render for DashboardPage {
             .child(
                 v_flex()
                     .gap_0p5()
-                    .child(div().text_lg().font_semibold().child("系统监控与快捷工作台"))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!(
-                                "实时遥测环形缓冲：{} / {} 采样点 · 周期 {}s",
-                                self.samples.len(),
-                                self.capacity,
-                                self.interval_secs
-                            )),
-                    ),
+                            .text_lg()
+                            .font_semibold()
+                            .child("系统监控与快捷工作台"),
+                    )
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "实时遥测环形缓冲：{} / {} 采样点 · 周期 {}s",
+                        self.samples.len(),
+                        self.capacity,
+                        self.interval_secs
+                    ))),
             )
             .child(
                 h_flex()
@@ -254,7 +265,12 @@ impl Render for DashboardPage {
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(div().text_sm().font_semibold().child("CPU & GPU 实时负载 (%)"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child("CPU & GPU 实时负载 (%)"),
+                    )
                     .child(
                         h_flex()
                             .gap_3()
@@ -379,7 +395,12 @@ impl Render for DashboardPage {
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(div().text_sm().font_semibold().child("网络上下行速率 (KB/s)"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child("网络上下行速率 (KB/s)"),
+                    )
                     .child(
                         h_flex()
                             .gap_3()
@@ -442,7 +463,13 @@ impl Render for DashboardPage {
             .child(quick_actions)
             .child(interval_bar)
             .child(kpi_row)
-            .child(h_flex().gap_3().flex_wrap().child(cpu_gpu_card).child(mem_card))
+            .child(
+                h_flex()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(cpu_gpu_card)
+                    .child(mem_card),
+            )
             .child(net_card)
     }
 }

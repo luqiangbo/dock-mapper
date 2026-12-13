@@ -10,3 +10,7 @@ pub mod record_capsule;
 pub mod services;
 pub mod studio_shell;
 pub mod tray_menu_popup;
+
+pub mod hud_theme;
+pub mod icons;
+pub mod layout;

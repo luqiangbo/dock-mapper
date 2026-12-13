@@ -102,6 +102,9 @@ fn kind_badge(kind: &str) -> &'static str {
 pub struct ClipboardPage {
     services: AppServices,
     items: Vec<ClipboardItem>,
+    load_error: Option<String>,
+    image_paths: std::collections::HashMap<String, PathBuf>,
+    search_task: Option<Task<()>>,
     filter: ClipboardFilter,
     search_input: Entity<InputState>,
     scroll_handle: VirtualListScrollHandle,
@@ -112,11 +115,18 @@ pub struct ClipboardPage {
 
 impl ClipboardPage {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索剪贴板文本、代码或来源应用..."));
+        let search_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("搜索剪贴板文本、代码或来源应用..."));
         let search_sub = cx.subscribe_in(&search_input, window, |this, _, ev, _, cx| {
             if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                this.reload(cx);
+                this.search_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(180))
+                        .await;
+                    if let Err(err) = this.update(cx, |view, cx| view.reload(cx)) {
+                        tracing::debug!("剪贴板搜索窗口已关闭：{err}");
+                    }
+                }));
             }
         });
 
@@ -143,6 +153,9 @@ impl ClipboardPage {
         let mut page = Self {
             services,
             items: Vec::new(),
+            load_error: None,
+            image_paths: Default::default(),
+            search_task: None,
             filter: ClipboardFilter::All,
             search_input,
             scroll_handle: VirtualListScrollHandle::new(),
@@ -162,15 +175,36 @@ impl ClipboardPage {
             ClipboardFilter::Text => "all",
             other => other.as_store_filter(),
         };
-        match store::list_items(&self.services.storage.database, store_filter, query_opt, 300) {
+        match store::list_items(
+            &self.services.storage.database,
+            store_filter,
+            query_opt,
+            300,
+        ) {
             Ok(mut rows) => {
+                self.load_error = None;
                 if self.filter == ClipboardFilter::Text {
                     rows.retain(|item| item.kind == "text" || item.kind == "ocr");
                 }
+                let media_dir = self.media_dir();
+                self.image_paths = rows
+                    .iter()
+                    .filter(|row| row.has_image)
+                    .filter_map(|row| {
+                        store::image_file_path(
+                            &self.services.storage.database,
+                            &media_dir,
+                            &row.id,
+                            true,
+                        )
+                        .ok()
+                        .map(|p| (row.id.clone(), p))
+                    })
+                    .collect();
                 self.items = rows;
             }
             Err(err) => {
-                tracing::warn!("读取剪贴板历史失败：{err}");
+                self.load_error = Some(format!("读取剪贴板历史失败：{err}；可点击刷新重试"));
             }
         }
         cx.notify();
@@ -194,7 +228,11 @@ impl ClipboardPage {
             Ok(fav) => {
                 self.reload(cx);
                 window.push_notification(
-                    Notification::info(if fav { "已收藏条目" } else { "已取消收藏" }),
+                    Notification::info(if fav {
+                        "已收藏条目"
+                    } else {
+                        "已取消收藏"
+                    }),
                     cx,
                 );
             }
@@ -224,7 +262,9 @@ impl ClipboardPage {
             alert
                 .confirm()
                 .title("清空未收藏剪贴板记录")
-                .description("将清理所有未收藏的剪贴板文本与图片记录，收藏记录不受影响。确认继续吗？")
+                .description(
+                    "将清理所有未收藏的剪贴板文本与图片记录，收藏记录不受影响。确认继续吗？",
+                )
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| {
@@ -268,17 +308,22 @@ impl Render for ClipboardPage {
                     .w(px(280.0))
                     .child(Input::new(&self.search_input).with_size(Size::Small)),
             )
-            .children(ClipboardFilter::ALL.iter().enumerate().map(|(i, &(f, label))| {
-                Button::new(("clip-cat", i))
-                    .with_size(Size::XSmall)
-                    .ghost()
-                    .toggled(self.filter == f)
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.filter = f;
-                        this.reload(cx);
-                    }))
-            }))
+            .children(
+                ClipboardFilter::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(f, label))| {
+                        Button::new(("clip-cat", i))
+                            .with_size(Size::XSmall)
+                            .ghost()
+                            .toggled(self.filter == f)
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.filter = f;
+                                this.reload(cx);
+                            }))
+                    }),
+            )
             .child(div().flex_1())
             .child(
                 div()
@@ -345,7 +390,6 @@ impl Render for ClipboardPage {
                             let muted = cx.theme().muted_foreground;
                             let card_bg = cx.theme().secondary;
                             let accent = cx.theme().primary;
-                            let media_dir = view.media_dir();
 
                             range
                                 .map(|idx| {
@@ -353,17 +397,7 @@ impl Render for ClipboardPage {
                                     let id_copy = item.id.clone();
                                     let id_fav = item.id.clone();
                                     let id_del = item.id.clone();
-                                    let thumb_path = if item.has_image {
-                                        store::image_file_path(
-                                            &view.services.storage.database,
-                                            &media_dir,
-                                            &item.id,
-                                            true,
-                                        )
-                                        .ok()
-                                    } else {
-                                        None
-                                    };
+                                    let thumb_path = view.image_paths.get(&item.id).cloned();
                                     let preview_line: String =
                                         item.preview.replace(['\r', '\n'], " ");
 
@@ -392,7 +426,11 @@ impl Render for ClipboardPage {
                                                     .rounded(px(4.0))
                                                     .overflow_hidden()
                                                     .bg(cx.theme().background)
-                                                    .child(img(p).size_full().object_fit(ObjectFit::Cover)),
+                                                    .child(
+                                                        img(p)
+                                                            .size_full()
+                                                            .object_fit(ObjectFit::Cover),
+                                                    ),
                                             )
                                         })
                                         .child(
@@ -429,7 +467,9 @@ impl Render for ClipboardPage {
                                                             div()
                                                                 .text_xs()
                                                                 .text_color(muted)
-                                                                .child(format_bytes(item.byte_size)),
+                                                                .child(format_bytes(
+                                                                    item.byte_size,
+                                                                )),
                                                         )
                                                         .when(item.favorite, |el| {
                                                             el.child(
@@ -441,10 +481,7 @@ impl Render for ClipboardPage {
                                                         }),
                                                 )
                                                 .child(
-                                                    div()
-                                                        .text_sm()
-                                                        .truncate()
-                                                        .child(preview_line),
+                                                    div().text_sm().truncate().child(preview_line),
                                                 ),
                                         )
                                         .child(
@@ -502,6 +539,11 @@ impl Render for ClipboardPage {
         v_flex()
             .size_full()
             .overflow_hidden()
+            .children(
+                self.load_error
+                    .clone()
+                    .map(|err| div().p_2().text_color(cx.theme().danger).child(err)),
+            )
             .child(toolbar)
             .child(body)
     }
@@ -539,11 +581,26 @@ mod tests {
             mk_clip("4", "ocr", "OCR 识别文本", false),
         ];
 
-        assert_eq!(filter_clipboard_items(&items, ClipboardFilter::All, "").len(), 4);
-        assert_eq!(filter_clipboard_items(&items, ClipboardFilter::Text, "").len(), 2);
-        assert_eq!(filter_clipboard_items(&items, ClipboardFilter::Image, "").len(), 1);
-        assert_eq!(filter_clipboard_items(&items, ClipboardFilter::Code, "").len(), 1);
-        assert_eq!(filter_clipboard_items(&items, ClipboardFilter::Favorite, "").len(), 1);
+        assert_eq!(
+            filter_clipboard_items(&items, ClipboardFilter::All, "").len(),
+            4
+        );
+        assert_eq!(
+            filter_clipboard_items(&items, ClipboardFilter::Text, "").len(),
+            2
+        );
+        assert_eq!(
+            filter_clipboard_items(&items, ClipboardFilter::Image, "").len(),
+            1
+        );
+        assert_eq!(
+            filter_clipboard_items(&items, ClipboardFilter::Code, "").len(),
+            1
+        );
+        assert_eq!(
+            filter_clipboard_items(&items, ClipboardFilter::Favorite, "").len(),
+            1
+        );
 
         let matched = filter_clipboard_items(&items, ClipboardFilter::All, "dockmapper 世界");
         assert_eq!(matched.len(), 1);

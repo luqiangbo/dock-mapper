@@ -67,9 +67,43 @@ impl MainShell {
         }
     }
 
+    pub fn has_pending_work(&self, cx: &gpui_kit::gpui::App) -> bool {
+        self.studio.read(cx).has_pending_work()
+    }
+    pub fn save_all_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_nav(MainNav::Studio, window, cx);
+        self.studio
+            .update(cx, |studio, cx| studio.save_all_and_quit(window, cx));
+    }
+
+    pub fn file_operation_busy(&self, cx: &gpui_kit::gpui::App) -> bool {
+        self.studio.read(cx).file_operation_busy()
+    }
+
     pub fn select_nav(&mut self, nav: MainNav, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_nav == nav {
+            return;
+        }
+        let refresh_history = nav == MainNav::History && self.history.is_some();
+        let refresh_clipboard = nav == MainNav::Clipboard && self.clipboard.is_some();
         self.active_nav = nav;
         self.ensure_page(nav, window, cx);
+        if let Some(page) = &self.dashboard {
+            page.update(cx, |p, _| p.set_active(nav == MainNav::Dashboard));
+        }
+        if let Some(page) = &self.settings {
+            page.update(cx, |p, _| p.set_active(nav == MainNav::Settings));
+        }
+        if refresh_history {
+            if let Some(page) = &self.history {
+                page.update(cx, |p, cx| p.reload(cx));
+            }
+        }
+        if refresh_clipboard {
+            if let Some(page) = &self.clipboard {
+                page.update(cx, |p, cx| p.reload(cx));
+            }
+        }
         cx.notify();
     }
 
@@ -83,16 +117,12 @@ impl MainShell {
                 }
             }
             MainNav::History => {
-                if let Some(page) = &self.history {
-                    page.update(cx, |p, cx| p.reload(cx));
-                } else {
+                if self.history.is_none() {
                     self.history = Some(cx.new(|cx| HistoryPage::new(services, window, cx)));
                 }
             }
             MainNav::Clipboard => {
-                if let Some(page) = &self.clipboard {
-                    page.update(cx, |p, cx| p.reload(cx));
-                } else {
+                if self.clipboard.is_none() {
                     self.clipboard = Some(cx.new(|cx| ClipboardPage::new(services, window, cx)));
                 }
             }
@@ -117,7 +147,7 @@ impl MainShell {
     }
 
     pub fn open_new_studio_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_nav = MainNav::Studio;
+        self.select_nav(MainNav::Studio, window, cx);
         self.studio.update(cx, |studio, cx| {
             studio.open_new_blank_tab(window, cx);
         });
@@ -131,7 +161,7 @@ impl MainShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_nav = MainNav::Studio;
+        self.select_nav(MainNav::Studio, window, cx);
         self.studio.update(cx, |studio, cx| {
             studio.open_transferred_session(title, session, window, cx);
         });
@@ -145,7 +175,7 @@ impl MainShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.active_nav = MainNav::Studio;
+        self.select_nav(MainNav::Studio, window, cx);
         self.studio.update(cx, |studio, cx| {
             studio.open_image_path(title, path, window, cx);
         });
@@ -234,36 +264,43 @@ impl Render for MainShell {
         let content = match self.active_nav {
             MainNav::Studio => div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .overflow_hidden()
                 .child(self.studio.clone()),
             MainNav::Dashboard => div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .overflow_hidden()
                 .children(self.dashboard.clone()),
             MainNav::History => div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .overflow_hidden()
                 .children(self.history.clone()),
             MainNav::Clipboard => div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .overflow_hidden()
                 .children(self.clipboard.clone()),
             MainNav::KeyMapping => div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .overflow_hidden()
                 .children(self.key_mapper.clone()),
             MainNav::Translation => div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .overflow_hidden()
                 .children(self.translation.clone()),
             MainNav::Settings => div()
                 .flex_1()
+                .min_w_0()
                 .h_full()
                 .overflow_hidden()
                 .children(self.settings.clone()),

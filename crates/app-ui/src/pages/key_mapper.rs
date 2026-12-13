@@ -6,8 +6,7 @@ use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow};
 use gpui_kit::component::{
-    ActiveTheme as _, IndexPath, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, IndexPath, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
@@ -117,20 +116,25 @@ impl KeyMapperPage {
         }
     }
 
-    fn persist_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self
+    fn persist_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let success = match self
             .services
             .key_mapper
             .save_and_apply(self.rules.clone(), self.global_enabled)
         {
             Ok(()) => {
                 window.push_notification(Notification::success("按键映射规则已保存并生效"), cx);
+                true
             }
             Err(err) => {
-                window.push_notification(Notification::error(format!("应用按键映射失败：{err}")), cx);
+                (self.rules, self.global_enabled) = self.services.key_mapper.load_rules();
+                window
+                    .push_notification(Notification::error(format!("应用按键映射失败：{err}")), cx);
+                false
             }
-        }
+        };
         cx.notify();
+        success
     }
 
     fn toggle_global(&mut self, checked: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -156,15 +160,19 @@ impl KeyMapperPage {
             return;
         }
 
-        let duplicate = self.rules.iter().any(|r| {
-            r.source_key == src && self.editing_rule_id.as_deref() != Some(r.id.as_str())
-        });
+        let duplicate = self
+            .rules
+            .iter()
+            .any(|r| r.source_key == src && self.editing_rule_id.as_deref() != Some(r.id.as_str()));
         if duplicate {
-            window.push_notification(Notification::warning("该源按键已存在映射规则，请先编辑或删除原规则"), cx);
+            window.push_notification(
+                Notification::warning("该源按键已存在映射规则，请先编辑或删除原规则"),
+                cx,
+            );
             return;
         }
 
-        if let Some(edit_id) = self.editing_rule_id.take() {
+        if let Some(edit_id) = self.editing_rule_id.clone() {
             if let Some(rule) = self.rules.iter_mut().find(|r| r.id == edit_id) {
                 rule.source_key = src;
                 rule.target_key = dst;
@@ -181,7 +189,9 @@ impl KeyMapperPage {
                 enabled: true,
             });
         }
-        self.persist_and_apply(window, cx);
+        if self.persist_and_apply(window, cx) {
+            self.editing_rule_id = None;
+        }
     }
 
     fn start_edit_rule(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -198,7 +208,13 @@ impl KeyMapperPage {
         cx.notify();
     }
 
-    fn toggle_rule(&mut self, idx: usize, checked: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_rule(
+        &mut self,
+        idx: usize,
+        checked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(rule) = self.rules.get_mut(idx) {
             rule.enabled = checked;
             self.persist_and_apply(window, cx);
@@ -208,10 +224,11 @@ impl KeyMapperPage {
     fn delete_rule(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx < self.rules.len() {
             let removed = self.rules.remove(idx);
-            if self.editing_rule_id.as_deref() == Some(removed.id.as_str()) {
+            if self.persist_and_apply(window, cx)
+                && self.editing_rule_id.as_deref() == Some(removed.id.as_str())
+            {
                 self.editing_rule_id = None;
             }
-            self.persist_and_apply(window, cx);
         }
     }
 
@@ -222,6 +239,7 @@ impl KeyMapperPage {
                 self.scancode_error = None;
             }
             Err(err) => {
+                self.scancode_status = None;
                 self.scancode_error = Some(err);
             }
         }
@@ -232,14 +250,13 @@ impl KeyMapperPage {
         if self.elevated_busy {
             return;
         }
-        let enabled_rules: Vec<KeyMapping> = self
-            .rules
-            .iter()
-            .filter(|r| r.enabled)
-            .cloned()
-            .collect();
+        let enabled_rules: Vec<KeyMapping> =
+            self.rules.iter().filter(|r| r.enabled).cloned().collect();
         if enabled_rules.is_empty() {
-            window.push_notification(Notification::warning("当前没有已启用的规则可写入注册表"), cx);
+            window.push_notification(
+                Notification::warning("当前没有已启用的规则可写入注册表"),
+                cx,
+            );
             return;
         }
         if let Err(err) = platform_win32::scancode_mapper::validate_rules(&enabled_rules) {
@@ -285,7 +302,9 @@ impl KeyMapperPage {
                         view.scancode_status = Some(st);
                         view.scancode_error = None;
                         window.push_notification(
-                            Notification::success("Scancode Map 已写入注册表，重新登录或重启系统后生效"),
+                            Notification::success(
+                                "Scancode Map 已写入注册表，重新登录或重启系统后生效",
+                            ),
                             cx,
                         );
                     }
@@ -406,11 +425,14 @@ impl Render for KeyMapperPage {
             .border_color(border)
             .bg(card_bg)
             .child(
-                div().text_sm().font_semibold().child(if self.editing_rule_id.is_some() {
-                    "编辑映射规则"
-                } else {
-                    "新增映射规则"
-                }),
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child(if self.editing_rule_id.is_some() {
+                        "编辑映射规则"
+                    } else {
+                        "新增映射规则"
+                    }),
             )
             .child(
                 h_flex()
@@ -571,8 +593,16 @@ impl Render for KeyMapperPage {
                     "未配置系统映射"
                 },
                 st.registry_bytes,
-                if st.backup_available { "已有备份" } else { "无" },
-                if st.is_elevated { "管理员" } else { "标准用户（写入时自动请求 UAC）" },
+                if st.backup_available {
+                    "已有备份"
+                } else {
+                    "无"
+                },
+                if st.is_elevated {
+                    "管理员"
+                } else {
+                    "标准用户（写入时自动请求 UAC）"
+                },
                 if st.pending_restart {
                     " · 待重启生效"
                 } else {
@@ -592,7 +622,12 @@ impl Render for KeyMapperPage {
             .border_1()
             .border_color(border)
             .bg(card_bg)
-            .child(div().text_sm().font_semibold().child("系统注册表 Scancode Map（驱动级映射）"))
+            .child(
+                div()
+                    .text_sm()
+                    .font_semibold()
+                    .child("系统注册表 Scancode Map（驱动级映射）"),
+            )
             .child(div().text_xs().text_color(muted).child(status_summary))
             .child(
                 h_flex()

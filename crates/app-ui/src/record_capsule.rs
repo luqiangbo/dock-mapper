@@ -4,7 +4,7 @@ use crate::services::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::{Sizable as _, Size, StyledExt as _, h_flex};
 use gpui_kit::gpui::{
-    Context, IntoElement, ParentElement, Render, Styled, Task, Window, div, px, rgb, rgba,
+    Context, IntoElement, ParentElement, Render, Styled, Task, Window, div, px, rgb,
 };
 use recorder::border_window::BorderOverlay;
 use recorder::{RecordConfig, RecordFormat, RecorderHandle, start_recording_on_monitor};
@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 
 enum CapsulePhase {
     /// 已锁定录屏区域，显示 4 条预览红框，可在开始前切换 MP4/WebP。
-    Armed { _preview_border: Option<BorderOverlay> },
+    Armed {
+        _preview_border: Option<BorderOverlay>,
+    },
     /// 正在录制中（`RecorderHandle` 内部维护 4 条外框与编码线程）。
     Recording {
         handle: RecorderHandle,
@@ -40,18 +42,14 @@ impl RecordCapsuleView {
         let aligned = req.crop.aligned_even();
         let screen_x = req.monitor.x.saturating_add(aligned.x as i32);
         let screen_y = req.monitor.y.saturating_add(aligned.y as i32);
-        let preview_border = match BorderOverlay::create(
-            screen_x,
-            screen_y,
-            aligned.width,
-            aligned.height,
-        ) {
-            Ok(b) => Some(b),
-            Err(e) => {
-                tracing::warn!("创建录屏预览边框失败：{e}");
-                None
-            }
-        };
+        let preview_border =
+            match BorderOverlay::create(screen_x, screen_y, aligned.width, aligned.height) {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    tracing::warn!("创建录屏预览边框失败：{e}");
+                    None
+                }
+            };
         let format = req.format;
         Self {
             req: RecordLaunchRequest {
@@ -64,6 +62,19 @@ impl RecordCapsuleView {
             },
             _ticker: None,
         }
+    }
+
+    pub fn active_session(&self) -> bool {
+        matches!(
+            self.phase,
+            CapsulePhase::Armed { .. } | CapsulePhase::Recording { .. } | CapsulePhase::Finalizing
+        )
+    }
+    pub fn can_close(&self) -> bool {
+        !matches!(
+            self.phase,
+            CapsulePhase::Recording { .. } | CapsulePhase::Finalizing
+        )
     }
 
     fn bitrate_bps(&self) -> u32 {
@@ -107,37 +118,7 @@ impl RecordCapsuleView {
                     last_tick: Instant::now(),
                     paused: false,
                 };
-                self._ticker = Some(cx.spawn(async move |this, cx| {
-                    loop {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(200))
-                            .await;
-                        let keep_going = this
-                            .update(cx, |view, cx| {
-                                if let CapsulePhase::Recording {
-                                    active_elapsed,
-                                    last_tick,
-                                    paused,
-                                    ..
-                                } = &mut view.phase
-                                {
-                                    let now = Instant::now();
-                                    if !*paused {
-                                        *active_elapsed += now.saturating_duration_since(*last_tick);
-                                    }
-                                    *last_tick = now;
-                                    cx.notify();
-                                    true
-                                } else {
-                                    false
-                                }
-                            })
-                            .unwrap_or(false);
-                        if !keep_going {
-                            break;
-                        }
-                    }
-                }));
+                self.start_ticker(cx);
             }
             Err(err) => {
                 self.phase = CapsulePhase::Done {
@@ -147,6 +128,41 @@ impl RecordCapsuleView {
             }
         }
         cx.notify();
+    }
+
+    fn start_ticker(&mut self, cx: &mut Context<Self>) {
+        self._ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if let CapsulePhase::Recording {
+                            active_elapsed,
+                            last_tick,
+                            paused,
+                            ..
+                        } = &mut view.phase
+                        {
+                            let now = Instant::now();
+                            if *paused {
+                                return false;
+                            }
+                            *active_elapsed += now.saturating_duration_since(*last_tick);
+                            *last_tick = now;
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
     }
 
     fn toggle_pause(&mut self, cx: &mut Context<Self>) {
@@ -164,6 +180,11 @@ impl RecordCapsuleView {
             *last_tick = now;
             *paused = !*paused;
             handle.set_paused(*paused);
+            if *paused {
+                self._ticker = None;
+            } else {
+                self.start_ticker(cx);
+            }
             cx.notify();
         }
     }
@@ -221,22 +242,17 @@ impl Render for RecordCapsuleView {
             .px_3()
             .gap_2()
             .items_center()
-            .bg(rgb(0x181B22))
-            .text_color(rgb(0xF3F4F6))
+            .bg(crate::hud_theme::surface())
+            .text_color(crate::hud_theme::text())
             .border_1()
-            .border_color(rgba(0xFFFFFF26))
+            .border_color(crate::hud_theme::border())
             .rounded(px(10.0))
             .text_xs();
 
         match &self.phase {
             CapsulePhase::Armed { .. } => {
                 bar = bar
-                    .child(
-                        div()
-                            .size(px(8.0))
-                            .rounded_full()
-                            .bg(rgb(0xF59E0B)),
-                    )
+                    .child(div().size(px(8.0)).rounded_full().bg(rgb(0xF59E0B)))
                     .child(div().font_semibold().child(region_text))
                     .child(
                         Button::new("rec-fmt-mp4")
@@ -285,18 +301,17 @@ impl Render for RecordCapsuleView {
                 let is_paused = *paused;
                 let elapsed_str = Self::format_elapsed(*active_elapsed);
                 bar = bar
-                    .child(
-                        div()
-                            .size(px(9.0))
-                            .rounded_full()
-                            .bg(rgb(if is_paused { 0xF59E0B } else { 0xEF4444 })),
-                    )
+                    .child(div().size(px(9.0)).rounded_full().bg(rgb(if is_paused {
+                        0xF59E0B
+                    } else {
+                        0xEF4444
+                    })))
                     .child(div().font_semibold().child(elapsed_str))
-                    .child(
-                        div()
-                            .text_color(rgb(0x9CA3AF))
-                            .child(format!("{} · {}", self.format.label(), region_text)),
-                    )
+                    .child(div().text_color(rgb(0x9CA3AF)).child(format!(
+                        "{} · {}",
+                        self.format.label(),
+                        region_text
+                    )))
                     .child(
                         Button::new("rec-pause")
                             .with_size(Size::XSmall)

@@ -3,6 +3,7 @@ use crate::services::{
     TranslationSettingsSnapshot, TranslationSettingsUpdate, parse_glossary_rows,
     serialize_glossary_rows,
 };
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::notification::Notification;
@@ -11,8 +12,7 @@ use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow};
 use gpui_kit::component::{
-    ActiveTheme as _, IndexPath, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
-    v_flex,
+    ActiveTheme as _, IndexPath, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
@@ -59,6 +59,7 @@ pub struct TranslationSettingsPage {
     glossary_dst_input: Entity<InputState>,
     editing_glossary_idx: Option<usize>,
     testing: bool,
+    tested_config: Option<String>,
     last_test_output: Option<Result<String, String>>,
     _subs: Vec<Subscription>,
 }
@@ -106,22 +107,28 @@ impl TranslationSettingsPage {
             .position(|i| i.lang == snapshot.target)
             .map(IndexPath::new);
 
-        let source_select = cx.new(|cx| SelectState::new(SearchableVec::new(src_items), src_idx, window, cx));
-        let target_select = cx.new(|cx| SelectState::new(SearchableVec::new(dst_items), dst_idx, window, cx));
+        let source_select =
+            cx.new(|cx| SelectState::new(SearchableVec::new(src_items), src_idx, window, cx));
+        let target_select =
+            cx.new(|cx| SelectState::new(SearchableVec::new(dst_items), dst_idx, window, cx));
 
         let mut subs = Vec::new();
-        subs.push(cx.subscribe_in(&source_select, window, |this, _, ev, _, cx| {
-            if let SelectEvent::Confirm(Some(lang)) = ev {
-                this.source_lang = *lang;
-                cx.notify();
-            }
-        }));
-        subs.push(cx.subscribe_in(&target_select, window, |this, _, ev, _, cx| {
-            if let SelectEvent::Confirm(Some(lang)) = ev {
-                this.target_lang = *lang;
-                cx.notify();
-            }
-        }));
+        subs.push(
+            cx.subscribe_in(&source_select, window, |this, _, ev, _, cx| {
+                if let SelectEvent::Confirm(Some(lang)) = ev {
+                    this.source_lang = *lang;
+                    cx.notify();
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe_in(&target_select, window, |this, _, ev, _, cx| {
+                if let SelectEvent::Confirm(Some(lang)) = ev {
+                    this.target_lang = *lang;
+                    cx.notify();
+                }
+            }),
+        );
 
         let baidu_app_id = cx.new(|cx| {
             InputState::new(window, cx)
@@ -129,18 +136,22 @@ impl TranslationSettingsPage {
                 .default_value(snapshot.baidu_app_id.clone())
         });
         let baidu_key = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(if snapshot.baidu_key_configured {
-                "已配置密钥（留空保持不变）"
-            } else {
-                "输入百度翻译密钥"
-            })
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(if snapshot.baidu_key_configured {
+                    "已配置密钥（留空保持不变）"
+                } else {
+                    "输入百度翻译密钥"
+                })
         });
         let deepl_key = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(if snapshot.deepl_key_configured {
-                "已配置 API Key（留空保持不变）"
-            } else {
-                "输入 DeepL Auth Key"
-            })
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(if snapshot.deepl_key_configured {
+                    "已配置 API Key（留空保持不变）"
+                } else {
+                    "输入 DeepL Auth Key"
+                })
         });
         let openai_base_url = cx.new(|cx| {
             InputState::new(window, cx)
@@ -153,19 +164,23 @@ impl TranslationSettingsPage {
                 .default_value(snapshot.openai_model.clone())
         });
         let openai_key = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(if snapshot.openai_key_configured {
-                "已配置 API Key（留空保持不变）"
-            } else {
-                "输入 OpenAI 兼容 API Key"
-            })
+            InputState::new(window, cx).masked(true).placeholder(
+                if snapshot.openai_key_configured {
+                    "已配置 API Key（留空保持不变）"
+                } else {
+                    "输入 OpenAI 兼容 API Key"
+                },
+            )
         });
         let test_text_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("用于连通性测试的文本")
                 .default_value("Hello DockMapper")
         });
-        let glossary_src_input = cx.new(|cx| InputState::new(window, cx).placeholder("原文术语，如 Canvas"));
-        let glossary_dst_input = cx.new(|cx| InputState::new(window, cx).placeholder("固定译文，如 画布"));
+        let glossary_src_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("原文术语，如 Canvas"));
+        let glossary_dst_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("固定译文，如 画布"));
 
         let glossary_rows = parse_glossary_rows(&snapshot.custom_glossary);
 
@@ -190,9 +205,27 @@ impl TranslationSettingsPage {
             glossary_dst_input,
             editing_glossary_idx: None,
             testing: false,
+            tested_config: None,
             last_test_output: None,
             _subs: subs,
         }
+    }
+
+    fn config_fingerprint(&self, cx: &Context<Self>) -> String {
+        format!(
+            "{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}",
+            self.provider,
+            self.source_lang,
+            self.target_lang,
+            self.deepl_free,
+            self.baidu_app_id.read(cx).value(),
+            self.baidu_key.read(cx).value(),
+            self.deepl_key.read(cx).value(),
+            self.openai_base_url.read(cx).value(),
+            self.openai_model.read(cx).value(),
+            self.openai_key.read(cx).value(),
+            serialize_glossary_rows(&self.glossary_rows)
+        )
     }
 
     fn build_update(&self, cx: &Context<Self>) -> TranslationSettingsUpdate {
@@ -230,12 +263,15 @@ impl TranslationSettingsPage {
             .update(cx, |s, cx| s.set_selected_value(&snap.source, window, cx));
         self.target_select
             .update(cx, |s, cx| s.set_selected_value(&snap.target, window, cx));
-        self.baidu_app_id
-            .update(cx, |i, cx| i.set_value(snap.baidu_app_id.clone(), window, cx));
-        self.openai_base_url
-            .update(cx, |i, cx| i.set_value(snap.openai_base_url.clone(), window, cx));
-        self.openai_model
-            .update(cx, |i, cx| i.set_value(snap.openai_model.clone(), window, cx));
+        self.baidu_app_id.update(cx, |i, cx| {
+            i.set_value(snap.baidu_app_id.clone(), window, cx)
+        });
+        self.openai_base_url.update(cx, |i, cx| {
+            i.set_value(snap.openai_base_url.clone(), window, cx)
+        });
+        self.openai_model.update(cx, |i, cx| {
+            i.set_value(snap.openai_model.clone(), window, cx)
+        });
         self.baidu_key
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         self.deepl_key
@@ -254,7 +290,8 @@ impl TranslationSettingsPage {
                 window.push_notification(Notification::success("翻译与术语表设置已保存"), cx);
             }
             Err(err) => {
-                window.push_notification(Notification::error(format!("保存翻译设置失败：{err}")), cx);
+                window
+                    .push_notification(Notification::error(format!("保存翻译设置失败：{err}")), cx);
             }
         }
     }
@@ -264,6 +301,7 @@ impl TranslationSettingsPage {
             return;
         }
         let update = self.build_update(cx);
+        let fingerprint = self.config_fingerprint(cx);
         let sample = self.test_text_input.read(cx).value().to_string();
         let bridge = self.services.translation.clone();
         self.testing = true;
@@ -277,6 +315,11 @@ impl TranslationSettingsPage {
                 .await;
             if let Err(err) = this.update_in(cx, |view, window, cx| {
                 view.testing = false;
+                if view.config_fingerprint(cx) != fingerprint {
+                    view.last_test_output = None;
+                    cx.notify();
+                    return;
+                }
                 match &res {
                     Ok(translated) => {
                         window.push_notification(
@@ -291,6 +334,7 @@ impl TranslationSettingsPage {
                         );
                     }
                 }
+                view.tested_config = Some(fingerprint);
                 view.last_test_output = Some(res);
                 cx.notify();
             }) {
@@ -307,20 +351,25 @@ impl TranslationSettingsPage {
             alert
                 .confirm()
                 .title("重置翻译与术语表配置")
-                .description("将清空已保存的翻译 API 密钥、接口地址和术语表并恢复默认值。确认继续吗？")
+                .description(
+                    "将清空已保存的翻译 API 密钥、接口地址和术语表并恢复默认值。确认继续吗？",
+                )
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
-                    entity.update(cx, |this, cx| match this.services.translation.reset_settings() {
-                        Ok(snap) => {
-                            this.sync_from_snapshot(snap, window, cx);
-                            this.last_test_output = None;
-                            window.push_notification(Notification::success("已重置翻译配置"), cx);
-                        }
-                        Err(err) => {
-                            window.push_notification(
-                                Notification::error(format!("重置失败：{err}")),
-                                cx,
-                            );
+                    entity.update(cx, |this, cx| {
+                        match this.services.translation.reset_settings() {
+                            Ok(snap) => {
+                                this.sync_from_snapshot(snap, window, cx);
+                                this.last_test_output = None;
+                                window
+                                    .push_notification(Notification::success("已重置翻译配置"), cx);
+                            }
+                            Err(err) => {
+                                window.push_notification(
+                                    Notification::error(format!("重置失败：{err}")),
+                                    cx,
+                                );
+                            }
                         }
                     });
                     true
@@ -350,7 +399,7 @@ impl TranslationSettingsPage {
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         self.glossary_dst_input
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
-        self.save(window, cx);
+        cx.notify();
     }
 
     fn edit_glossary_row(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -365,13 +414,11 @@ impl TranslationSettingsPage {
         cx.notify();
     }
 
-    fn delete_glossary_row(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    fn delete_glossary_row(&mut self, idx: usize, _window: &mut Window, cx: &mut Context<Self>) {
         if idx < self.glossary_rows.len() {
             self.glossary_rows.remove(idx);
-            if self.editing_glossary_idx == Some(idx) {
-                self.editing_glossary_idx = None;
-            }
-            self.save(window, cx);
+            self.editing_glossary_idx = editing_index_after_delete(self.editing_glossary_idx, idx);
+            cx.notify();
         }
     }
 
@@ -386,6 +433,14 @@ impl TranslationSettingsPage {
 
 impl Render for TranslationSettingsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .tested_config
+            .as_ref()
+            .is_some_and(|old| *old != self.config_fingerprint(cx))
+        {
+            self.last_test_output = None;
+            self.tested_config = None;
+        }
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let card_bg = cx.theme().secondary;
@@ -393,23 +448,27 @@ impl Render for TranslationSettingsPage {
         let err_color = cx.theme().danger;
 
         let provider_bar = h_flex().gap_2().flex_wrap().children(
-            TranslationProviderKind::ALL.iter().enumerate().map(|(i, &p)| {
-                let verified = self.provider_verified(p);
-                let label = if verified {
-                    format!("{} ✓", p.label())
-                } else {
-                    p.label().to_string()
-                };
-                Button::new(("tr-prov", i))
-                    .with_size(Size::Small)
-                    .secondary()
-                    .toggled(self.provider == p)
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.provider = p;
-                        cx.notify();
-                    }))
-            }),
+            TranslationProviderKind::ALL
+                .iter()
+                .enumerate()
+                .map(|(i, &p)| {
+                    let verified = self.provider_verified(p);
+                    let label = if verified {
+                        format!("{} ✓", p.label())
+                    } else {
+                        p.label().to_string()
+                    };
+                    Button::new(("tr-prov", i))
+                        .disabled(self.testing)
+                        .with_size(Size::Small)
+                        .secondary()
+                        .toggled(self.provider == p)
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.provider = p;
+                            cx.notify();
+                        }))
+                }),
         );
 
         let provider_fields = match self.provider {
@@ -419,21 +478,28 @@ impl Render for TranslationSettingsPage {
                     v_flex()
                         .gap_1()
                         .child(div().text_xs().text_color(muted).child("百度翻译 App ID"))
-                        .child(Input::new(&self.baidu_app_id).with_size(Size::Small)),
+                        .child(
+                            Input::new(&self.baidu_app_id)
+                                .disabled(self.testing)
+                                .with_size(Size::Small),
+                        ),
                 )
                 .child(
                     v_flex()
                         .gap_1()
+                        .child(div().text_xs().text_color(muted).child(
+                            if self.snapshot.baidu_key_configured {
+                                "百度密钥（已配置，留空保持不变）"
+                            } else {
+                                "百度密钥（Secret Key）"
+                            },
+                        ))
                         .child(
-                            div().text_xs().text_color(muted).child(
-                                if self.snapshot.baidu_key_configured {
-                                    "百度密钥（已配置，留空保持不变）"
-                                } else {
-                                    "百度密钥（Secret Key）"
-                                },
-                            ),
-                        )
-                        .child(Input::new(&self.baidu_key).with_size(Size::Small)),
+                            Input::new(&self.baidu_key)
+                                .disabled(self.testing)
+                                .mask_toggle()
+                                .with_size(Size::Small),
+                        ),
                 )
                 .into_any_element(),
             TranslationProviderKind::Deepl => v_flex()
@@ -441,19 +507,23 @@ impl Render for TranslationSettingsPage {
                 .child(
                     v_flex()
                         .gap_1()
+                        .child(div().text_xs().text_color(muted).child(
+                            if self.snapshot.deepl_key_configured {
+                                "DeepL API Key（已配置，留空保持不变）"
+                            } else {
+                                "DeepL API Key"
+                            },
+                        ))
                         .child(
-                            div().text_xs().text_color(muted).child(
-                                if self.snapshot.deepl_key_configured {
-                                    "DeepL API Key（已配置，留空保持不变）"
-                                } else {
-                                    "DeepL API Key"
-                                },
-                            ),
-                        )
-                        .child(Input::new(&self.deepl_key).with_size(Size::Small)),
+                            Input::new(&self.deepl_key)
+                                .disabled(self.testing)
+                                .mask_toggle()
+                                .with_size(Size::Small),
+                        ),
                 )
                 .child(
                     Switch::new("tr-deepl-free")
+                        .disabled(self.testing)
                         .with_size(Size::Small)
                         .checked(self.deepl_free)
                         .label("使用 DeepL Free API（api-free.deepl.com）")
@@ -468,28 +538,44 @@ impl Render for TranslationSettingsPage {
                 .child(
                     v_flex()
                         .gap_1()
-                        .child(div().text_xs().text_color(muted).child("OpenAI 兼容接口 Base URL"))
-                        .child(Input::new(&self.openai_base_url).with_size(Size::Small)),
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child("OpenAI 兼容接口 Base URL"),
+                        )
+                        .child(
+                            Input::new(&self.openai_base_url)
+                                .disabled(self.testing)
+                                .with_size(Size::Small),
+                        ),
                 )
                 .child(
                     v_flex()
                         .gap_1()
                         .child(div().text_xs().text_color(muted).child("模型名称（Model）"))
-                        .child(Input::new(&self.openai_model).with_size(Size::Small)),
+                        .child(
+                            Input::new(&self.openai_model)
+                                .disabled(self.testing)
+                                .with_size(Size::Small),
+                        ),
                 )
                 .child(
                     v_flex()
                         .gap_1()
+                        .child(div().text_xs().text_color(muted).child(
+                            if self.snapshot.openai_key_configured {
+                                "API Key（已配置，留空保持不变）"
+                            } else {
+                                "API Key"
+                            },
+                        ))
                         .child(
-                            div().text_xs().text_color(muted).child(
-                                if self.snapshot.openai_key_configured {
-                                    "API Key（已配置，留空保持不变）"
-                                } else {
-                                    "API Key"
-                                },
-                            ),
-                        )
-                        .child(Input::new(&self.openai_key).with_size(Size::Small)),
+                            Input::new(&self.openai_key)
+                                .disabled(self.testing)
+                                .mask_toggle()
+                                .with_size(Size::Small),
+                        ),
                 )
                 .into_any_element(),
         };
@@ -515,14 +601,22 @@ impl Render for TranslationSettingsPage {
                             .w(px(180.0))
                             .gap_1()
                             .child(div().text_xs().text_color(muted).child("源语言"))
-                            .child(Select::new(&self.source_select).with_size(Size::Small)),
+                            .child(
+                                Select::new(&self.source_select)
+                                    .disabled(self.testing)
+                                    .with_size(Size::Small),
+                            ),
                     )
                     .child(
                         v_flex()
                             .w(px(180.0))
                             .gap_1()
                             .child(div().text_xs().text_color(muted).child("目标语言"))
-                            .child(Select::new(&self.target_select).with_size(Size::Small)),
+                            .child(
+                                Select::new(&self.target_select)
+                                    .disabled(self.testing)
+                                    .with_size(Size::Small),
+                            ),
                     ),
             )
             .child(provider_fields)
@@ -532,21 +626,29 @@ impl Render for TranslationSettingsPage {
                     .items_center()
                     .flex_wrap()
                     .child(
-                        div()
-                            .w(px(240.0))
-                            .child(Input::new(&self.test_text_input).with_size(Size::Small)),
+                        div().w(px(240.0)).child(
+                            Input::new(&self.test_text_input)
+                                .disabled(self.testing)
+                                .with_size(Size::Small),
+                        ),
                     )
                     .child(
                         Button::new("tr-test-btn")
+                            .disabled(self.testing)
                             .with_size(Size::Small)
                             .secondary()
-                            .label(if self.testing { "测试中..." } else { "连通性测试" })
+                            .label(if self.testing {
+                                "测试中..."
+                            } else {
+                                "连通性测试"
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.test_connection(window, cx);
                             })),
                     )
                     .child(
                         Button::new("tr-save-btn")
+                            .disabled(self.testing)
                             .with_size(Size::Small)
                             .primary()
                             .label("保存设置")
@@ -556,6 +658,7 @@ impl Render for TranslationSettingsPage {
                     )
                     .child(
                         Button::new("tr-reset-btn")
+                            .disabled(self.testing)
                             .with_size(Size::Small)
                             .danger()
                             .label("一键重置")
@@ -565,12 +668,9 @@ impl Render for TranslationSettingsPage {
                     ),
             )
             .when_some(self.last_test_output.clone(), |el, out| match out {
-                Ok(text) => el.child(
-                    div()
-                        .text_xs()
-                        .text_color(ok_color)
-                        .child(format!("测试成功，译文：{text}（点击「保存设置」即可生效）")),
-                ),
+                Ok(text) => el.child(div().text_xs().text_color(ok_color).child(format!(
+                    "测试成功，译文：{text}（点击「保存设置」即可生效）"
+                ))),
                 Err(err) => el.child(
                     div()
                         .text_xs()
@@ -599,6 +699,7 @@ impl Render for TranslationSettingsPage {
                                     .gap_1()
                                     .child(
                                         Button::new(("gl-edit", idx))
+                                            .disabled(self.testing)
                                             .with_size(Size::XSmall)
                                             .ghost()
                                             .label("编辑")
@@ -608,6 +709,7 @@ impl Render for TranslationSettingsPage {
                                     )
                                     .child(
                                         Button::new(("gl-del", idx))
+                                            .disabled(self.testing)
                                             .with_size(Size::XSmall)
                                             .ghost()
                                             .danger()
@@ -646,7 +748,12 @@ impl Render for TranslationSettingsPage {
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(div().text_sm().font_semibold().child("自定义术语表（Glossary）"))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child("自定义术语表（草稿，点击「保存设置」后生效）"),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -660,18 +767,23 @@ impl Render for TranslationSettingsPage {
                     .items_center()
                     .flex_wrap()
                     .child(
-                        div()
-                            .w(px(220.0))
-                            .child(Input::new(&self.glossary_src_input).with_size(Size::Small)),
+                        div().w(px(220.0)).child(
+                            Input::new(&self.glossary_src_input)
+                                .disabled(self.testing)
+                                .with_size(Size::Small),
+                        ),
                     )
                     .child(div().text_xs().text_color(muted).child("→"))
                     .child(
-                        div()
-                            .w(px(220.0))
-                            .child(Input::new(&self.glossary_dst_input).with_size(Size::Small)),
+                        div().w(px(220.0)).child(
+                            Input::new(&self.glossary_dst_input)
+                                .disabled(self.testing)
+                                .with_size(Size::Small),
+                        ),
                     )
                     .child(
                         Button::new("gl-add-btn")
+                            .disabled(self.testing)
                             .with_size(Size::Small)
                             .primary()
                             .label(if self.editing_glossary_idx.is_some() {
@@ -686,6 +798,7 @@ impl Render for TranslationSettingsPage {
                     .when(self.editing_glossary_idx.is_some(), |el| {
                         el.child(
                             Button::new("gl-cancel-edit")
+                                .disabled(self.testing)
                                 .with_size(Size::Small)
                                 .ghost()
                                 .label("取消")
@@ -712,14 +825,34 @@ impl Render for TranslationSettingsPage {
                 v_flex()
                     .gap_0p5()
                     .child(div().text_lg().font_semibold().child("翻译源与术语表设置"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("截图 OCR 划词与一键原位译图将使用此处验证通过的翻译源与术语对照。"),
-                    ),
+                    .child(div().text_xs().text_color(muted).child(
+                        "截图 OCR 划词与一键原位译图将使用此处验证通过的翻译源与术语对照。",
+                    )),
             )
             .child(config_card)
             .child(glossary_card)
+    }
+}
+
+fn editing_index_after_delete(editing: Option<usize>, removed: usize) -> Option<usize> {
+    editing.and_then(|index| {
+        if index == removed {
+            None
+        } else if index > removed {
+            Some(index - 1)
+        } else {
+            Some(index)
+        }
+    })
+}
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    #[test]
+    fn deleting_glossary_row_preserves_edit_target() {
+        assert_eq!(editing_index_after_delete(Some(3), 1), Some(2));
+        assert_eq!(editing_index_after_delete(Some(1), 1), None);
+        assert_eq!(editing_index_after_delete(Some(0), 1), Some(0));
+        assert_eq!(editing_index_after_delete(None, 1), None);
     }
 }

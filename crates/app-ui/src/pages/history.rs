@@ -12,8 +12,8 @@ use gpui_kit::gpui::{
     ParentElement, Render, StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription,
     Task, Window, div, img, prelude::FluentBuilder as _, px, size,
 };
-use platform_win32::pin::pin_runtime::PinOptions;
 use platform_win32::pin::pin_geometry::PinWindowGeometry;
+use platform_win32::pin::pin_runtime::PinOptions;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -130,6 +130,7 @@ pub struct HistoryPage {
     ocr_preview_text: Option<String>,
     qr_results: Vec<QrDecodedItem>,
     last_history_rev: u64,
+    load_error: Option<String>,
     _subs: Vec<Subscription>,
     _watch_task: Task<()>,
 }
@@ -179,6 +180,7 @@ impl HistoryPage {
             ocr_preview_text: None,
             qr_results: Vec::new(),
             last_history_rev: initial_rev,
+            load_error: None,
             _subs: vec![search_sub],
             _watch_task: watch_task,
         };
@@ -189,10 +191,11 @@ impl HistoryPage {
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         match self.services.storage.history.list() {
             Ok(entries) => {
+                self.load_error = None;
                 self.all_entries = entries;
             }
             Err(err) => {
-                tracing::warn!("读取截图历史列表失败：{err}");
+                self.load_error = Some(format!("读取截图历史失败：{err}；点击刷新重试"));
             }
         }
         self.apply_filters(cx);
@@ -235,17 +238,29 @@ impl HistoryPage {
     }
 
     fn copy_entry(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        match self.services.storage.history.image(&id) {
-            Ok(bytes) => match platform_win32::capture::clipboard::write_png(&bytes) {
-                Ok(()) => window.push_notification(Notification::success("已复制截图到剪贴板"), cx),
-                Err(err) => {
-                    window.push_notification(Notification::error(format!("复制失败：{err}")), cx)
-                }
-            },
-            Err(err) => {
-                window.push_notification(Notification::error(format!("读取图片失败：{err}")), cx)
+        let services = self.services.clone();
+        window.push_notification(Notification::info("正在复制截图…"), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = services.storage.history.image(&id)?;
+                    platform_win32::capture::clipboard::write_png(&bytes)
+                })
+                .await;
+            if let Err(err) = this.update_in(cx, |_, window, cx| {
+                window.push_notification(
+                    match result {
+                        Ok(()) => Notification::success("已复制截图到剪贴板"),
+                        Err(err) => Notification::error(format!("复制失败：{err}")),
+                    },
+                    cx,
+                );
+            }) {
+                tracing::debug!("复制完成时历史页已关闭：{err}");
             }
-        }
+        })
+        .detach();
     }
 
     fn toggle_favorite(
@@ -259,7 +274,11 @@ impl HistoryPage {
             Ok(_) => {
                 self.reload(cx);
                 window.push_notification(
-                    Notification::info(if !current { "已加入收藏" } else { "已取消收藏" }),
+                    Notification::info(if !current {
+                        "已加入收藏"
+                    } else {
+                        "已取消收藏"
+                    }),
                     cx,
                 );
             }
@@ -270,6 +289,23 @@ impl HistoryPage {
     }
 
     fn delete_entry(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        let entity = cx.entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let entity = entity.clone();
+            let id = id.clone();
+            alert
+                .confirm()
+                .title("删除截图历史")
+                .description("将删除此截图文件，无法恢复。确认继续吗？")
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    entity.update(cx, |view, cx| view.delete_confirmed(id.clone(), window, cx));
+                    true
+                })
+        });
+    }
+
+    fn delete_confirmed(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         match self.services.storage.history.delete(&id) {
             Ok(_) => {
                 self.reload(cx);
@@ -314,35 +350,44 @@ impl HistoryPage {
     }
 
     fn pin_entry(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        match self.services.storage.history.image(&id) {
-            Ok(bytes) => {
-                let (w, h) = image::load_from_memory(&bytes)
-                    .map(|img| (img.width(), img.height()))
-                    .unwrap_or((480, 320));
-                let geom = PinWindowGeometry {
-                    x: 160,
-                    y: 120,
-                    width: w.min(720).max(32),
-                    height: h.min(540).max(32),
-                    scale: 1.0,
-                    sequence: 1,
-                };
-                let pin_id = format!("pin-hist-{}-{}", id, current_epoch_ms());
-                match self
-                    .services
-                    .pins
-                    .create(pin_id, Arc::from(bytes), geom, PinOptions::default())
-                {
-                    Ok(_) => window.push_notification(Notification::success("已置顶为原生贴图"), cx),
-                    Err(err) => {
-                        window.push_notification(Notification::error(format!("贴图失败：{err}")), cx)
-                    }
-                }
+        let services = self.services.clone();
+        window.push_notification(Notification::info("正在生成贴图…"), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let bytes = services.storage.history.image(&id)?;
+                    let image = image::load_from_memory(&bytes)
+                        .map_err(|e| format!("解码截图失败：{e}"))?;
+                    let geom = PinWindowGeometry {
+                        x: 160,
+                        y: 120,
+                        width: image.width().clamp(32, 720),
+                        height: image.height().clamp(32, 540),
+                        scale: 1.0,
+                        sequence: 1,
+                    };
+                    services.pins.create(
+                        format!("pin-hist-{id}-{}", current_epoch_ms()),
+                        Arc::from(bytes),
+                        geom,
+                        PinOptions::default(),
+                    )
+                })
+                .await;
+            if let Err(err) = this.update_in(cx, |_, window, cx| {
+                window.push_notification(
+                    match result {
+                        Ok(()) => Notification::success("已置顶为原生贴图"),
+                        Err(err) => Notification::error(format!("贴图失败：{err}")),
+                    },
+                    cx,
+                );
+            }) {
+                tracing::debug!("贴图完成时历史页已关闭：{err}");
             }
-            Err(err) => {
-                window.push_notification(Notification::error(format!("读取截图失败：{err}")), cx)
-            }
-        }
+        })
+        .detach();
     }
 
     fn open_in_studio(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -362,27 +407,20 @@ impl HistoryPage {
         if self.ocr_busy {
             return;
         }
-        let png = match self.services.storage.history.image(&id) {
-            Ok(b) => b,
-            Err(err) => {
-                window.push_notification(Notification::error(format!("读取截图失败：{err}")), cx);
-                return;
-            }
-        };
         self.ocr_busy = true;
         cx.notify();
 
         let ocr = self.services.ocr.clone();
         let storage = self.services.storage.clone();
+        let target_id = id.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let png = storage.history.image(&id)?;
                     let out = ocr.recognize_png(png)?;
                     if !out.text.trim().is_empty() {
-                        if let Err(err) = storage.history.save_ocr_text(&id, &out.text) {
-                            tracing::warn!("写回历史 OCR 文本失败：{err}");
-                        }
+                        storage.history.save_ocr_text(&id, &out.text)?;
                     }
                     Ok::<String, String>(out.text)
                 })
@@ -390,6 +428,10 @@ impl HistoryPage {
 
             if let Err(err) = this.update_in(cx, |view, window, cx| {
                 view.ocr_busy = false;
+                if view.selected_id.as_deref() != Some(target_id.as_str()) {
+                    view.reload(cx);
+                    return;
+                }
                 match result {
                     Ok(text) if !text.trim().is_empty() => {
                         view.ocr_preview_text = Some(text);
@@ -401,7 +443,8 @@ impl HistoryPage {
                         window.push_notification(Notification::info("未识别到文字"), cx);
                     }
                     Err(err) => {
-                        window.push_notification(Notification::error(format!("OCR 失败：{err}")), cx);
+                        window
+                            .push_notification(Notification::error(format!("OCR 失败：{err}")), cx);
                     }
                 }
                 cx.notify();
@@ -413,31 +456,41 @@ impl HistoryPage {
     }
 
     fn decode_qr_on_entry(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let png = match self.services.storage.history.image(&id) {
-            Ok(b) => b,
-            Err(err) => {
-                window.push_notification(Notification::error(format!("读取截图失败：{err}")), cx);
-                return;
-            }
-        };
-        match self.services.ocr.decode_qr_png(&png) {
-            Ok(items) if !items.is_empty() => {
-                self.qr_results = items;
-                window.push_notification(
-                    Notification::success(format!("解析到 {} 个二维码", self.qr_results.len())),
-                    cx,
-                );
+        let services = self.services.clone();
+        let target_id = id.clone();
+        window.push_notification(Notification::info("正在解析二维码…"), cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let png = services.storage.history.image(&id)?;
+                    services.ocr.decode_qr_png(&png)
+                })
+                .await;
+            if let Err(err) = this.update_in(cx, |view, window, cx| {
+                if view.selected_id.as_deref() != Some(target_id.as_str()) {
+                    return;
+                }
+                match result {
+                    Ok(items) => {
+                        let count = items.len();
+                        view.qr_results = items;
+                        window.push_notification(
+                            Notification::info(format!("解析到 {count} 个二维码")),
+                            cx,
+                        );
+                    }
+                    Err(err) => window.push_notification(
+                        Notification::error(format!("二维码解析失败：{err}")),
+                        cx,
+                    ),
+                }
                 cx.notify();
+            }) {
+                tracing::debug!("二维码完成时历史页已关闭：{err}");
             }
-            Ok(_) => {
-                self.qr_results.clear();
-                window.push_notification(Notification::info("未检测到二维码"), cx);
-                cx.notify();
-            }
-            Err(err) => {
-                window.push_notification(Notification::error(format!("二维码解析失败：{err}")), cx);
-            }
-        }
+        })
+        .detach();
     }
 
     fn thumb_path_for(&self, id: &str) -> Option<PathBuf> {
@@ -480,17 +533,22 @@ impl Render for HistoryPage {
                         this.apply_filters(cx);
                     })),
             )
-            .children(HistoryTimeFilter::ALL.iter().enumerate().map(|(i, &(tf, label))| {
-                Button::new(("hist-tf", i))
-                    .with_size(Size::XSmall)
-                    .ghost()
-                    .toggled(self.time_filter == tf)
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.time_filter = tf;
-                        this.apply_filters(cx);
-                    }))
-            }))
+            .children(
+                HistoryTimeFilter::ALL
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(tf, label))| {
+                        Button::new(("hist-tf", i))
+                            .with_size(Size::XSmall)
+                            .ghost()
+                            .toggled(self.time_filter == tf)
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.time_filter = tf;
+                                this.apply_filters(cx);
+                            }))
+                    }),
+            )
             .child(div().flex_1())
             .child(
                 Button::new("hist-mode-grid")
@@ -540,7 +598,12 @@ impl Render for HistoryPage {
                 .items_center()
                 .justify_center()
                 .gap_2()
-                .child(div().text_sm().text_color(muted).child("暂无符合条件的截图历史"))
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child("暂无符合条件的截图历史"),
+                )
                 .child(
                     Button::new("hist-empty-shot")
                         .with_size(Size::Small)
@@ -631,16 +694,17 @@ impl Render for HistoryPage {
                                                             .gap_2()
                                                             .items_center()
                                                             .child(
-                                                                div().text_xs().font_semibold().child(
-                                                                    format!(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .font_semibold()
+                                                                    .child(format!(
                                                                         "{} × {} · {}",
                                                                         entry.width,
                                                                         entry.height,
                                                                         format_bytes(
                                                                             entry.total_bytes
                                                                         )
-                                                                    ),
-                                                                ),
+                                                                    )),
                                                             )
                                                             .when(entry.favorite, |el| {
                                                                 el.child(
@@ -707,11 +771,9 @@ impl Render for HistoryPage {
                                                                 .overflow_hidden()
                                                                 .bg(cx.theme().background)
                                                                 .children(thumb.map(|p| {
-                                                                    img(p)
-                                                                        .size_full()
-                                                                        .object_fit(
-                                                                            ObjectFit::Contain,
-                                                                        )
+                                                                    img(p).size_full().object_fit(
+                                                                        ObjectFit::Contain,
+                                                                    )
                                                                 })),
                                                         )
                                                         .child(
@@ -960,15 +1022,31 @@ impl Render for HistoryPage {
                 .border_color(border)
                 .items_center()
                 .justify_center()
-                .child(div().text_xs().text_color(muted).child("选择左侧截图查看详情"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("选择左侧截图查看详情"),
+                )
                 .into_any_element()
         };
 
         v_flex()
             .size_full()
             .overflow_hidden()
+            .children(
+                self.load_error
+                    .clone()
+                    .map(|err| div().p_2().text_color(cx.theme().danger).child(err)),
+            )
             .child(toolbar)
-            .child(h_flex().flex_1().overflow_hidden().child(list_area).child(preview_pane))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .overflow_hidden()
+                    .child(list_area)
+                    .child(preview_pane),
+            )
     }
 }
 
@@ -976,7 +1054,12 @@ impl Render for HistoryPage {
 mod tests {
     use super::*;
 
-    fn mk(id: &str, created_at_ms: u64, favorite: bool, ocr_text: &str) -> ScreenshotHistorySummary {
+    fn mk(
+        id: &str,
+        created_at_ms: u64,
+        favorite: bool,
+        ocr_text: &str,
+    ) -> ScreenshotHistorySummary {
         ScreenshotHistorySummary {
             id: id.into(),
             created_at_ms,
@@ -1010,7 +1093,8 @@ mod tests {
         let last7 = filter_history_entries(&items, "", false, HistoryTimeFilter::Last7Days, now);
         assert_eq!(last7.len(), 2);
 
-        let by_dim = filter_history_entries(&items, "1920x1080", false, HistoryTimeFilter::All, now);
+        let by_dim =
+            filter_history_entries(&items, "1920x1080", false, HistoryTimeFilter::All, now);
         assert_eq!(by_dim.len(), 3);
     }
 }

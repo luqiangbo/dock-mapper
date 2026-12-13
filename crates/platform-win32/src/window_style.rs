@@ -4,8 +4,8 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
-    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+    RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -61,7 +61,11 @@ pub fn apply_tool_window(
             next |= WS_EX_TOPMOST.0 as isize;
         }
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
-        let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+        let insert_after = if topmost {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
         SetWindowPos(
             hwnd,
             Some(insert_after),
@@ -92,7 +96,11 @@ pub fn position_tool_window(
 ) -> Result<(), String> {
     apply_tool_window(hwnd_raw, topmost, exclude_from_capture)?;
     let hwnd = hwnd_from_raw(hwnd_raw)?;
-    let insert_after = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    let insert_after = if topmost {
+        HWND_TOPMOST
+    } else {
+        HWND_NOTOPMOST
+    };
     unsafe {
         SetWindowPos(
             hwnd,
@@ -222,7 +230,7 @@ pub fn monitor_work_area_at(screen_x: i32, screen_y: i32) -> WorkArea {
     }
 }
 
-/// 计算托盘弹出菜单等浮窗的防溢出左上角物理像素坐标：
+/// 返回浮窗的物理像素 `(x, y, width, height)`；超大尺寸先缩小至工作区：
 /// - 优先贴近光标右侧/下方弹出；若右侧或底边溢出（例如右下角任务栏托盘），自动向左侧/上方翻转；
 /// - 最终严格钳制在显示器工作区 `[work_left, work_right - popup_w]` × `[work_top, work_bottom - popup_h]` 内。
 pub fn clamp_popup_rect(
@@ -231,10 +239,22 @@ pub fn clamp_popup_rect(
     popup_w: i32,
     popup_h: i32,
     area: WorkArea,
-) -> (i32, i32) {
-    let margin = 8;
-    let w = popup_w.max(1);
-    let h = popup_h.max(1);
+) -> (i32, i32, i32, i32) {
+    let margin = 8
+        .min((area.right.saturating_sub(area.left).max(1) - 1) / 2)
+        .min((area.bottom.saturating_sub(area.top).max(1) - 1) / 2);
+    let w = popup_w.max(1).min(
+        area.right
+            .saturating_sub(area.left)
+            .saturating_sub(margin * 2)
+            .max(1),
+    );
+    let h = popup_h.max(1).min(
+        area.bottom
+            .saturating_sub(area.top)
+            .saturating_sub(margin * 2)
+            .max(1),
+    );
 
     let min_x = area.left + margin;
     let max_x = (area.right - margin - w).max(min_x);
@@ -250,7 +270,7 @@ pub fn clamp_popup_rect(
         y = anchor_y - h;
     }
 
-    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y), w, h)
 }
 
 const RUN_SUBKEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -316,9 +336,8 @@ pub fn set_autostart(app_name: &str, enabled: bool) -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败：{e}"))?;
         let quoted = format!("\"{}\"", exe.display());
         let val_w = wide_z(&quoted);
-        let bytes = unsafe {
-            std::slice::from_raw_parts(val_w.as_ptr() as *const u8, val_w.len() * 2)
-        };
+        let bytes =
+            unsafe { std::slice::from_raw_parts(val_w.as_ptr() as *const u8, val_w.len() * 2) };
         unsafe { RegSetValueExW(key, PCWSTR(name_w.as_ptr()), None, REG_SZ, Some(bytes)) }
     } else {
         unsafe { RegDeleteValueW(key, PCWSTR(name_w.as_ptr())) }
@@ -403,6 +422,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn oversized_popup_shrinks_to_work_area() {
+        let area = WorkArea {
+            left: -800,
+            top: 0,
+            right: 0,
+            bottom: 600,
+            scale_factor: 1.5,
+        };
+        let (x, y, w, h) = clamp_popup_rect(-10, 590, 1200, 900, area);
+        assert_eq!((x, y, w, h), (-792, 8, 784, 584));
+        assert!(x + w <= area.right && y + h <= area.bottom);
+        let tiny = WorkArea {
+            left: 0,
+            top: 0,
+            right: 1,
+            bottom: 1,
+            scale_factor: 1.0,
+        };
+        assert_eq!(clamp_popup_rect(0, 0, 100, 100, tiny), (0, 0, 1, 1));
+    }
+
+    #[test]
     fn parses_common_hotkey_specs() {
         let (mods, key) = parse_hotkey_spec("Control+1").unwrap();
         assert_eq!(mods, MOD_CONTROL);
@@ -430,14 +471,14 @@ mod tests {
             scale_factor: 1.0,
         };
         // 右下角托盘点击（接近任务栏）：向左、向上翻转并保留 8px 屏幕边缘留白
-        let (x, y) = clamp_popup_rect(1900, 1035, 220, 260, area);
+        let (x, y, _, _) = clamp_popup_rect(1900, 1035, 220, 260, area);
         assert!(x >= area.left + 8 && x + 220 <= area.right - 8);
         assert!(y >= area.top + 8 && y + 260 <= area.bottom - 8);
         assert_eq!(x, 1900 - 220);
         assert_eq!(y, area.bottom - 8 - 260);
 
         // 左上角越界：钳制到留白边缘
-        let (x2, y2) = clamp_popup_rect(-20, -10, 220, 260, area);
+        let (x2, y2, _, _) = clamp_popup_rect(-20, -10, 220, 260, area);
         assert_eq!((x2, y2), (8, 8));
 
         // 多屏负坐标副屏（左侧屏）同样严格限制在副屏工作区内
@@ -448,7 +489,7 @@ mod tests {
             bottom: 1080,
             scale_factor: 1.25,
         };
-        let (x3, y3) = clamp_popup_rect(-20, 1070, 240, 260, left_screen);
+        let (x3, y3, _, _) = clamp_popup_rect(-20, 1070, 240, 260, left_screen);
         assert!(x3 >= left_screen.left + 8 && x3 + 240 <= left_screen.right - 8);
         assert!(y3 >= left_screen.top + 8 && y3 + 260 <= left_screen.bottom - 8);
     }
