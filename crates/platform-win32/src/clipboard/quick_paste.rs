@@ -72,14 +72,29 @@ fn paste_to((raw, pid): (isize, u32)) -> bool {
     unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QuickPaste {
     target: Option<(isize, u32)>,
 }
 impl QuickPaste {
+    pub fn from_hwnd(hwnd: isize, pid: u32) -> Self {
+        Self {
+            target: (hwnd != 0 && pid != 0).then_some((hwnd, pid)),
+        }
+    }
+
     pub fn remember_target(&mut self) {
         self.target = foreground();
     }
+
+    pub fn target_hwnd(&self) -> Option<isize> {
+        self.target.map(|(hwnd, _)| hwnd)
+    }
+
+    pub fn has_target(&self) -> bool {
+        self.target.is_some()
+    }
+
     /// Returns false when copied successfully but focus cannot be restored: UI should offer manual paste.
     pub fn paste(&self, copy: impl FnOnce() -> Result<(), String>) -> Result<bool, String> {
         copy()?;

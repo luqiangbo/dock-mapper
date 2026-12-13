@@ -414,6 +414,13 @@ fn format_hms_from_ms(ts_ms: i64) -> String {
     format!("{h:02}:{m:02}:{s:02}")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserNoticeLevel {
+    Info,
+    Warning,
+    Error,
+}
+
 /// 由 `apps/dock-mapper/src/window_router.rs` 实现的窗口路由回调。
 pub trait HostRouter: Send + Sync {
     fn open_studio(&self);
@@ -424,8 +431,12 @@ pub trait HostRouter: Send + Sync {
     fn trigger_screenshot(&self);
     fn trigger_quick_ocr(&self);
     fn trigger_quick_paste(&self);
+    fn trigger_quick_paste_from_tray(&self) {
+        self.trigger_quick_paste();
+    }
     fn trigger_record_region(&self);
     fn apply_theme_and_font(&self, theme_mode: String, ui_font: String);
+    fn notify_user(&self, _level: UserNoticeLevel, _message: String) {}
     fn request_quit(&self);
     fn confirm_quit(&self);
 }

@@ -1,4 +1,5 @@
 use crate::events::{AppEvent, EventBus};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::{cell::RefCell, mem::size_of, thread::JoinHandle};
 use windows::{
     Win32::{
@@ -9,7 +10,43 @@ use windows::{
     core::{HRESULT, w},
 };
 const TRAY_MESSAGE: u32 = WM_APP + 72;
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 thread_local! { static EVENTS: RefCell<Option<EventBus>> = const { RefCell::new(None) }; }
+
+/// Show a non-blocking Windows tray balloon notification when the main window is hidden.
+pub fn show_balloon(title: &str, body: &str, is_error: bool) -> bool {
+    let raw = TRAY_HWND.load(Ordering::Acquire);
+    if raw == 0 {
+        return false;
+    }
+    let mut data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: HWND(raw as *mut _),
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: if is_error { NIIF_ERROR } else { NIIF_WARNING },
+        ..Default::default()
+    };
+    let title_cap = data.szInfoTitle.len().saturating_sub(1);
+    for (dst, ch) in data
+        .szInfoTitle
+        .iter_mut()
+        .take(title_cap)
+        .zip(title.encode_utf16())
+    {
+        *dst = ch;
+    }
+    let body_cap = data.szInfo.len().saturating_sub(1);
+    for (dst, ch) in data
+        .szInfo
+        .iter_mut()
+        .take(body_cap)
+        .zip(body.encode_utf16())
+    {
+        *dst = ch;
+    }
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, &data).as_bool() }
+}
 pub struct TrayService {
     tid: u32,
     thread: Option<JoinHandle<()>>,
@@ -106,6 +143,7 @@ impl TrayService {
                         }
                         return Err("创建系统托盘图标失败".into());
                     }
+                    TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
                     Ok((hwnd, data))
                 })();
                 let (hwnd, data) = match result {
@@ -133,6 +171,7 @@ impl TrayService {
                     let _translated = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
+                TRAY_HWND.store(0, Ordering::Release);
                 if !Shell_NotifyIconW(NIM_DELETE, &data).as_bool() {
                     events.report("tray", "移除系统托盘图标失败");
                 }

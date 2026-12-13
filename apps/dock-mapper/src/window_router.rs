@@ -2,10 +2,16 @@ use crate::services_impl::record_log;
 use app_ui::capture_shell::{CaptureIntent, CaptureShell};
 use app_ui::main_shell::MainShell;
 use app_ui::quick_paste_popup::QuickPastePopup;
-use app_ui::record_capsule::RecordCapsuleView;
-use app_ui::services::{AppServices, HostRouter, RecordLaunchRequest, timestamped_filename};
+use app_ui::record_capsule::{
+    RECORD_CAPSULE_LOGICAL_HEIGHT, RECORD_CAPSULE_LOGICAL_WIDTH, RecordCapsuleView,
+    compute_record_capsule_rect,
+};
+use app_ui::services::{
+    AppServices, HostRouter, RecordLaunchRequest, UserNoticeLevel, timestamped_filename,
+};
 use app_ui::tray_menu_popup::TrayMenuPopup;
 use core_session::CoreSession;
+use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::component::{
     WindowExt as _,
@@ -25,8 +31,8 @@ use platform_win32::clipboard::quick_paste::QuickPaste;
 use platform_win32::events::{AppEvent, EventBus, PinEvent};
 use platform_win32::pin::native_pin;
 use platform_win32::window_style::{
-    apply_capture_overlay, apply_tool_window, bring_to_front, clamp_popup_rect, cursor_screen_pos,
-    hide_window, monitor_work_area_at, position_tool_window,
+    apply_capture_overlay, bring_to_front, clamp_popup_rect, cursor_screen_pos, hide_window,
+    monitor_work_area_at, position_tool_window,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
@@ -47,7 +53,9 @@ pub enum RouterCommand {
     },
     TriggerCapture(CaptureIntent),
     StartRegionRecording(RecordLaunchRequest),
-    OpenQuickPaste,
+    OpenQuickPaste {
+        use_tray_origin: bool,
+    },
     OpenTrayMenu {
         screen_x: i32,
         screen_y: i32,
@@ -55,6 +63,10 @@ pub enum RouterCommand {
     ApplyThemeAndFont {
         theme_mode: String,
         ui_font: String,
+    },
+    NotifyUser {
+        level: UserNoticeLevel,
+        message: String,
     },
     Quit,
     QuitConfirmed,
@@ -107,7 +119,15 @@ impl HostRouter for ChannelHostRouter {
     }
 
     fn trigger_quick_paste(&self) {
-        self.send(RouterCommand::OpenQuickPaste);
+        self.send(RouterCommand::OpenQuickPaste {
+            use_tray_origin: false,
+        });
+    }
+
+    fn trigger_quick_paste_from_tray(&self) {
+        self.send(RouterCommand::OpenQuickPaste {
+            use_tray_origin: true,
+        });
     }
 
     fn trigger_record_region(&self) {
@@ -119,6 +139,10 @@ impl HostRouter for ChannelHostRouter {
             theme_mode,
             ui_font,
         });
+    }
+
+    fn notify_user(&self, level: UserNoticeLevel, message: String) {
+        self.send(RouterCommand::NotifyUser { level, message });
     }
 
     fn request_quit(&self) {
@@ -155,6 +179,8 @@ pub struct WindowRouter {
     capsule_window: Option<(AnyWindowHandle, Entity<RecordCapsuleView>)>,
     quick_paste_window: Option<AnyWindowHandle>,
     tray_menu_window: Option<AnyWindowHandle>,
+    tray_menu_hwnd: Option<isize>,
+    tray_origin_target: Option<Arc<QuickPaste>>,
     capture_manager: Arc<Mutex<CaptureManager>>,
     capture_generation: AtomicU64,
 }
@@ -170,6 +196,8 @@ impl WindowRouter {
             capsule_window: None,
             quick_paste_window: None,
             tray_menu_window: None,
+            tray_menu_hwnd: None,
+            tray_origin_target: None,
             capture_manager: Arc::new(Mutex::new(CaptureManager::default())),
             capture_generation: AtomicU64::new(1),
         }
@@ -217,8 +245,8 @@ impl WindowRouter {
                 RouterCommand::StartRegionRecording(req) => {
                     self.open_record_capsule(req, cx).await;
                 }
-                RouterCommand::OpenQuickPaste => {
-                    self.open_quick_paste_popup(cx).await;
+                RouterCommand::OpenQuickPaste { use_tray_origin } => {
+                    self.open_quick_paste_popup(use_tray_origin, cx).await;
                 }
                 RouterCommand::OpenTrayMenu { screen_x, screen_y } => {
                     self.open_tray_menu_popup(screen_x, screen_y, cx).await;
@@ -230,6 +258,9 @@ impl WindowRouter {
                     cx.update(|cx| {
                         apply_theme_and_font_to_app(&theme_mode, &ui_font, cx);
                     });
+                }
+                RouterCommand::NotifyUser { level, message } => {
+                    self.deliver_user_notice(level, message, cx);
                 }
                 RouterCommand::Quit => {
                     if self.focus_active_recording(cx) {
@@ -540,6 +571,49 @@ impl WindowRouter {
         })
     }
 
+    fn deliver_user_notice(&self, level: UserNoticeLevel, message: String, cx: &mut AsyncApp) {
+        let log_level = match level {
+            UserNoticeLevel::Info => LogLevel::Info,
+            UserNoticeLevel::Warning => LogLevel::Warn,
+            UserNoticeLevel::Error => LogLevel::Error,
+        };
+        record_log(
+            &self.services.storage,
+            &self.services.live,
+            log_level,
+            LogSource::Application,
+            &message,
+        );
+        let delivered_in_main = self
+            .main_window
+            .as_ref()
+            .is_some_and(|(handle, _)| {
+                cx.update(|cx| {
+                    handle
+                        .update(cx, |_, window, cx| {
+                            if !window.is_visible() {
+                                return false;
+                            }
+                            let notice = match level {
+                                UserNoticeLevel::Info => Notification::info(message.clone()),
+                                UserNoticeLevel::Warning => Notification::warning(message.clone()),
+                                UserNoticeLevel::Error => Notification::error(message.clone()),
+                            };
+                            window.push_notification(notice, cx);
+                            true
+                        })
+                        .unwrap_or(false)
+                })
+            });
+        if !delivered_in_main {
+            let _shown = platform_win32::tray::show_balloon(
+                "DockMapper",
+                &message,
+                matches!(level, UserNoticeLevel::Error),
+            );
+        }
+    }
+
     async fn open_record_capsule(&mut self, req: RecordLaunchRequest, cx: &mut AsyncApp) {
         if self.focus_active_recording(cx) {
             return;
@@ -552,8 +626,34 @@ impl WindowRouter {
             });
         }
 
+        let aligned = req.crop.aligned_even();
+        let center_x = req
+            .monitor
+            .x
+            .saturating_add((aligned.x + aligned.width / 2) as i32);
+        let center_y = req
+            .monitor
+            .y
+            .saturating_add((aligned.y + aligned.height / 2) as i32);
+        let area = monitor_work_area_at(center_x, center_y);
+        let (pos_x, pos_y, phys_w, phys_h) = compute_record_capsule_rect(
+            req.monitor,
+            aligned,
+            RECORD_CAPSULE_LOGICAL_WIDTH,
+            RECORD_CAPSULE_LOGICAL_HEIGHT,
+            area,
+        );
+        let router = self.services.router.clone();
+
         let open_task = cx.update(|cx| {
-            let bounds = Bounds::centered(None, size(px(470.0), px(46.0)), cx);
+            let bounds = Bounds::centered(
+                None,
+                size(
+                    px(RECORD_CAPSULE_LOGICAL_WIDTH),
+                    px(RECORD_CAPSULE_LOGICAL_HEIGHT),
+                ),
+                cx,
+            );
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
@@ -566,11 +666,13 @@ impl WindowRouter {
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
                 if let Some(hwnd) = extract_hwnd(window) {
-                    if let Err(err) = apply_tool_window(hwnd, true, true) {
-                        tracing::warn!("设置录屏胶囊 WS_EX_TOOLWINDOW/防捕获失败：{err}");
+                    if let Err(err) =
+                        position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, true)
+                    {
+                        tracing::warn!("设置录屏胶囊位置/防捕获样式失败：{err}");
                     }
                 }
-                let entity = cx.new(|cx| RecordCapsuleView::new(req, window, cx));
+                let entity = cx.new(|cx| RecordCapsuleView::new(req, router, window, cx));
                 let weak = entity.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
                     weak.update(cx, |view, cx| {
@@ -600,11 +702,20 @@ impl WindowRouter {
         }
     }
 
-    async fn open_quick_paste_popup(&mut self, cx: &mut AsyncApp) {
-        // 先记录唤起前的前台窗口句柄（在关闭旧浮窗或创建新窗口之前！）
-        let mut qp_target = QuickPaste::default();
-        qp_target.remember_target();
-        let target = Arc::new(qp_target);
+    async fn open_quick_paste_popup(&mut self, use_tray_origin: bool, cx: &mut AsyncApp) {
+        // 先记录唤起前的前台窗口句柄；若从托盘菜单唤起或前台仍是托盘浮窗本身，则回退到打开托盘前的业务窗口。
+        let mut current_fg = QuickPaste::default();
+        current_fg.remember_target();
+        let tray_hwnd = self.tray_menu_hwnd.take();
+        let tray_origin = self.tray_origin_target.take();
+        let target = if (use_tray_origin
+            || (tray_hwnd.is_some() && current_fg.target_hwnd() == tray_hwnd))
+            && tray_origin.as_ref().is_some_and(|t| t.has_target())
+        {
+            tray_origin.unwrap_or_else(|| Arc::new(current_fg))
+        } else {
+            Arc::new(current_fg)
+        };
 
         if let Some(prev) = self.quick_paste_window.take() {
             cx.update(|cx| {
@@ -659,6 +770,13 @@ impl WindowRouter {
     }
 
     async fn open_tray_menu_popup(&mut self, screen_x: i32, screen_y: i32, cx: &mut AsyncApp) {
+        // 在打开托盘菜单前先记录当前业务前台窗口，避免从托盘打开 Quick Paste 时误把托盘浮窗当成目标窗口。
+        let mut origin = QuickPaste::default();
+        origin.remember_target();
+        if origin.has_target() && origin.target_hwnd() != self.tray_menu_hwnd {
+            self.tray_origin_target = Some(Arc::new(origin));
+        }
+
         if let Some(prev) = self.tray_menu_window.take() {
             cx.update(|cx| {
                 if let Err(e) = prev.update(cx, |_, window, _| window.remove_window()) {
@@ -667,21 +785,19 @@ impl WindowRouter {
             });
         }
 
+        let font_scale = cx.update(|cx| (f32::from(cx.theme().font_size) / 14.0).clamp(0.85, 2.0));
+        let (logical_w, logical_h) = TrayMenuPopup::logical_size_for_scale(font_scale);
         let area = monitor_work_area_at(screen_x, screen_y);
-        let phys_w = (TrayMenuPopup::LOGICAL_WIDTH * area.scale_factor).round() as i32;
-        let phys_h = (TrayMenuPopup::LOGICAL_HEIGHT * area.scale_factor).round() as i32;
+        let phys_w = (logical_w * area.scale_factor).round() as i32;
+        let phys_h = (logical_h * area.scale_factor).round() as i32;
         let (pos_x, pos_y, phys_w, phys_h) =
             clamp_popup_rect(screen_x, screen_y, phys_w, phys_h, area);
 
         let services = self.services.clone();
+        let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
+        let opened_hwnd_slot = opened_hwnd.clone();
         let open_task = cx.update(|cx| {
-            let bounds = Bounds::new(
-                point(px(0.0), px(0.0)),
-                size(
-                    px(TrayMenuPopup::LOGICAL_WIDTH),
-                    px(TrayMenuPopup::LOGICAL_HEIGHT),
-                ),
-            );
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(logical_w), px(logical_h)));
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: None,
@@ -694,6 +810,9 @@ impl WindowRouter {
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
                 if let Some(hwnd) = extract_hwnd(window) {
+                    if let Ok(mut guard) = opened_hwnd_slot.lock() {
+                        *guard = Some(hwnd);
+                    }
                     if let Err(err) =
                         position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, false)
                     {
@@ -707,6 +826,7 @@ impl WindowRouter {
         match open_task.await {
             Ok((handle, _)) => {
                 self.tray_menu_window = Some(handle);
+                self.tray_menu_hwnd = opened_hwnd.lock().ok().and_then(|g| *g);
             }
             Err(err) => {
                 tracing::error!("打开托盘弹出菜单浮窗失败：{err}");
@@ -745,7 +865,12 @@ pub fn spawn_event_bridge(
                     );
                 }
                 Ok(AppEvent::HotkeyQuickPaste) => {
-                    send_router(&cmd_tx, RouterCommand::OpenQuickPaste);
+                    send_router(
+                        &cmd_tx,
+                        RouterCommand::OpenQuickPaste {
+                            use_tray_origin: false,
+                        },
+                    );
                 }
                 Ok(AppEvent::TrayOpenStudio) => {
                     send_router(&cmd_tx, RouterCommand::OpenStudio);
