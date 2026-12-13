@@ -19,6 +19,7 @@ pub enum AppEvent {
         screen_x: i32,
         screen_y: i32,
     },
+    TaskbarWidgetScreenshot,
     TrayToggleMainWindow,
     TrayOpenStudio,
     TrayQuit,

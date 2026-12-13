@@ -7,11 +7,13 @@ use platform_win32::clipboard::config::ClipboardConfig as PlatformClipboardConfi
 use platform_win32::clipboard::listener::ClipboardListener;
 use platform_win32::events::EventBus;
 use platform_win32::pin::PinContext;
+use platform_win32::taskbar_widget::TaskbarWidgetService;
 use platform_win32::telemetry::sys_monitor::{SysMonitorControl, start_sys_monitor};
 use platform_win32::tray::TrayService;
 use services_impl::{
     LocalCaptureBridge, LocalKeyMapperBridge, LocalSettingsBridge, LocalTranslationBridge,
     StoragePinRepository, build_and_start_hotkeys, build_clipboard_sink, record_log,
+    to_platform_widget_spec,
 };
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -226,6 +228,26 @@ fn main() {
         }
     };
 
+    // Windows 任务栏挂件服务（消费共享遥测流，无重复采样线程）
+    let taskbar_widget_service = match TaskbarWidgetService::start(
+        to_platform_widget_spec(&app_config.taskbar_widget),
+        events.clone(),
+    ) {
+        Ok(svc) => Some(svc),
+        Err(err) => {
+            tracing::warn!("启动任务栏挂件失败（非致命）：{err}");
+            record_log(
+                &local_storage,
+                &live,
+                LogLevel::Warn,
+                LogSource::Application,
+                &format!("任务栏挂件启动失败：{err}"),
+            );
+            None
+        }
+    };
+    let taskbar_widget_slot = Arc::new(Mutex::new(taskbar_widget_service));
+
     let minimize_to_tray = Arc::new(AtomicBool::new(app_config.minimize_to_tray));
     let (cmd_tx, cmd_rx) = async_channel::bounded::<RouterCommand>(64);
     let host_router = Arc::new(ChannelHostRouter::new(cmd_tx.clone()));
@@ -255,6 +277,7 @@ fn main() {
         self_clipboard_seq,
         minimize_to_tray.clone(),
         hotkey_slot.clone(),
+        taskbar_widget_slot.clone(),
         sys_monitor_ctrl.clone(),
         events.clone(),
         live.clone(),
@@ -295,7 +318,13 @@ fn main() {
         "DockMapper Pure-Rust 启动完成",
     );
 
-    spawn_event_bridge(events, cmd_tx.clone(), services.clone(), runtime.clone());
+    spawn_event_bridge(
+        events,
+        cmd_tx.clone(),
+        services.clone(),
+        taskbar_widget_slot.clone(),
+        runtime.clone(),
+    );
 
     if let Err(err) = cmd_tx.try_send(RouterCommand::OpenStudio) {
         tracing::warn!("投递初始工作台路由失败：{err}");
@@ -336,6 +365,9 @@ fn main() {
         listener.stop();
     }
     if let Ok(mut slot) = hotkey_slot.lock() {
+        let _dropped = slot.take();
+    }
+    if let Ok(mut slot) = taskbar_widget_slot.lock() {
         let _dropped = slot.take();
     }
     drop(tray_service);

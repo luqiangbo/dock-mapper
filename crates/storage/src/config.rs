@@ -58,6 +58,124 @@ pub struct ColorPaletteConfig {
     pub recent: Vec<String>,
     pub favorites: Vec<String>,
 }
+
+/// 任务栏挂件可独立开关与排序的 5 个功能项。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskbarWidgetItemKind {
+    Network,
+    Cpu,
+    Memory,
+    Gpu,
+    ScreenshotAction,
+}
+
+impl TaskbarWidgetItemKind {
+    pub const ALL: &'static [Self] = &[
+        Self::Network,
+        Self::Cpu,
+        Self::Memory,
+        Self::Gpu,
+        Self::ScreenshotAction,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskbarWidgetItemConfig {
+    pub kind: TaskbarWidgetItemKind,
+    pub visible: bool,
+}
+
+impl Default for TaskbarWidgetItemConfig {
+    fn default() -> Self {
+        Self {
+            kind: TaskbarWidgetItemKind::Network,
+            visible: true,
+        }
+    }
+}
+
+/// 任务栏挂件持久化配置（开关 + 有序显隐项列表）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TaskbarWidgetConfig {
+    pub enabled: bool,
+    pub items: Vec<TaskbarWidgetItemConfig>,
+}
+
+impl Default for TaskbarWidgetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            items: TaskbarWidgetItemKind::ALL
+                .iter()
+                .map(|&kind| TaskbarWidgetItemConfig {
+                    kind,
+                    visible: true,
+                })
+                .collect(),
+        }
+    }
+}
+
+impl TaskbarWidgetConfig {
+    /// 去重并按默认顺序补齐缺失的挂件项（兼容旧配置升级）。
+    pub fn normalize(&mut self) {
+        let mut seen = Vec::with_capacity(TaskbarWidgetItemKind::ALL.len());
+        let mut normalized = Vec::with_capacity(TaskbarWidgetItemKind::ALL.len());
+        for item in std::mem::take(&mut self.items) {
+            if !seen.contains(&item.kind) {
+                seen.push(item.kind);
+                normalized.push(item);
+            }
+        }
+        for &kind in TaskbarWidgetItemKind::ALL {
+            if !seen.contains(&kind) {
+                normalized.push(TaskbarWidgetItemConfig {
+                    kind,
+                    visible: true,
+                });
+            }
+        }
+        self.items = normalized;
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.normalize();
+        self
+    }
+
+    pub fn set_item_visible(&mut self, kind: TaskbarWidgetItemKind, visible: bool) -> bool {
+        self.normalize();
+        if let Some(item) = self.items.iter_mut().find(|item| item.kind == kind) {
+            if item.visible != visible {
+                item.visible = visible;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn move_item_up(&mut self, index: usize) -> bool {
+        self.normalize();
+        if index == 0 || index >= self.items.len() {
+            return false;
+        }
+        self.items.swap(index - 1, index);
+        true
+    }
+
+    pub fn move_item_down(&mut self, index: usize) -> bool {
+        self.normalize();
+        if index + 1 >= self.items.len() {
+            return false;
+        }
+        self.items.swap(index, index + 1);
+        true
+    }
+}
+
 /// Translation payload is owned by ocr-translate; storage has no reverse dependency.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, bound(deserialize = "T: DeserializeOwned + Default"))]
@@ -78,6 +196,7 @@ pub struct AppConfig<T: Default = serde_json::Value> {
     pub studio: StudioConfig,
     pub recorder: RecorderConfig,
     pub clipboard: crate::clipboard::config::ClipboardConfig,
+    pub taskbar_widget: TaskbarWidgetConfig,
 }
 impl<T: Default> Default for AppConfig<T> {
     fn default() -> Self {
@@ -97,13 +216,18 @@ impl<T: Default> Default for AppConfig<T> {
             studio: Default::default(),
             recorder: Default::default(),
             clipboard: Default::default(),
+            taskbar_widget: Default::default(),
         }
     }
 }
 pub fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<AppConfig<T>, String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{FEFF}'))
-            .map_err(|e| format!("配置损坏：{e}")),
+        Ok(text) => {
+            let mut cfg: AppConfig<T> = serde_json::from_str(text.trim_start_matches('\u{FEFF}'))
+                .map_err(|e| format!("配置损坏：{e}"))?;
+            cfg.taskbar_widget.normalize();
+            Ok(cfg)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
         Err(e) => Err(format!("读取配置失败：{e}")),
     }
@@ -205,5 +329,75 @@ mod tests {
         assert!(!cfg.autostart);
         assert!(cfg.key_mappings.is_empty());
         assert!(!cfg.key_mapping_enabled);
+        assert!(cfg.taskbar_widget.enabled);
+        assert_eq!(cfg.taskbar_widget.items.len(), 5);
+    }
+
+    #[test]
+    fn taskbar_widget_config_defaults_normalize_toggle_reorder_and_roundtrip() {
+        let mut cfg = TaskbarWidgetConfig::default();
+        assert!(cfg.enabled);
+        assert_eq!(
+            cfg.items.iter().map(|i| i.kind).collect::<Vec<_>>(),
+            vec![
+                TaskbarWidgetItemKind::Network,
+                TaskbarWidgetItemKind::Cpu,
+                TaskbarWidgetItemKind::Memory,
+                TaskbarWidgetItemKind::Gpu,
+                TaskbarWidgetItemKind::ScreenshotAction,
+            ]
+        );
+        assert!(cfg.items.iter().all(|i| i.visible));
+
+        // 边界：首项不可上移，末项不可下移
+        assert!(!cfg.move_item_up(0));
+        assert!(!cfg.move_item_down(4));
+        assert!(!cfg.move_item_up(10));
+        assert!(!cfg.move_item_down(10));
+
+        // 合法上移与下移
+        assert!(cfg.move_item_down(0));
+        assert_eq!(cfg.items[0].kind, TaskbarWidgetItemKind::Cpu);
+        assert_eq!(cfg.items[1].kind, TaskbarWidgetItemKind::Network);
+        assert!(cfg.move_item_up(4));
+        assert_eq!(cfg.items[3].kind, TaskbarWidgetItemKind::ScreenshotAction);
+        assert_eq!(cfg.items[4].kind, TaskbarWidgetItemKind::Gpu);
+
+        // 显隐切换
+        assert!(cfg.set_item_visible(TaskbarWidgetItemKind::Gpu, false));
+        assert!(!cfg.set_item_visible(TaskbarWidgetItemKind::Gpu, false));
+        assert!(!cfg.items[4].visible);
+
+        // 序列化往返
+        let json = serde_json::to_string(&cfg).unwrap();
+        let parsed: TaskbarWidgetConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, cfg);
+
+        // 缺失项与重复项自动补齐
+        let mut partial: TaskbarWidgetConfig = serde_json::from_str(
+            r#"{"enabled": false, "items": [{"kind": "gpu", "visible": false}, {"kind": "gpu", "visible": true}]}"#,
+        )
+        .unwrap();
+        partial.normalize();
+        assert!(!partial.enabled);
+        assert_eq!(partial.items.len(), 5);
+        assert_eq!(partial.items[0].kind, TaskbarWidgetItemKind::Gpu);
+        assert!(!partial.items[0].visible);
+        assert_eq!(partial.items[1].kind, TaskbarWidgetItemKind::Network);
+        assert!(partial.items[1].visible);
+        assert_eq!(partial.items[2].kind, TaskbarWidgetItemKind::Cpu);
+        assert_eq!(partial.items[3].kind, TaskbarWidgetItemKind::Memory);
+        assert_eq!(
+            partial.items[4].kind,
+            TaskbarWidgetItemKind::ScreenshotAction
+        );
+
+        // 旧配置文件缺少 taskbar_widget 字段时自动按默认补齐
+        let dir = crate::test_support::temporary_directory("dockmapper-taskbar-legacy");
+        let path = dir.join("config.json");
+        std::fs::write(&path, r#"{"theme": "dark"}"#).unwrap();
+        let loaded = load::<serde_json::Value>(&path).unwrap();
+        assert_eq!(loaded.taskbar_widget, TaskbarWidgetConfig::default());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -247,6 +247,7 @@ pub struct GeneralSettingsSnapshot {
     pub clipboard_record_images: bool,
     pub clipboard_max_items: u32,
     pub telemetry_interval_secs: u8,
+    pub taskbar_widget: storage::config::TaskbarWidgetConfig,
 }
 
 /// 由 `apps/dock-mapper` 注入的常规设置、剪贴板回写与遥测采样控制接口。
@@ -263,6 +264,10 @@ pub trait SettingsBridge: Send + Sync {
         dark_theme_name: Option<String>,
         font: Option<String>,
     ) -> Result<GeneralSettingsSnapshot, String>;
+    fn save_taskbar_widget(
+        &self,
+        config: storage::config::TaskbarWidgetConfig,
+    ) -> Result<storage::config::TaskbarWidgetConfig, String>;
     fn reset_defaults(&self) -> Result<(GeneralSettingsSnapshot, Vec<String>), String>;
     fn copy_clipboard_item(&self, item_id: &str) -> Result<(), String>;
     fn paste_clipboard_item_to_target(

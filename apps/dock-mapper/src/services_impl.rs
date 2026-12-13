@@ -21,6 +21,10 @@ use platform_win32::input::admin::{self, AdminAction};
 use platform_win32::input::key_types::KeyMapping;
 use platform_win32::input::scancode_mapper;
 use platform_win32::pin::{PinGroup, PinRepository, PinSnapshot};
+use platform_win32::taskbar_widget::TaskbarWidgetService;
+use platform_win32::taskbar_widget::layout::{
+    TaskbarWidgetSpec, WidgetItemKind, WidgetItemSpec,
+};
 use platform_win32::telemetry::sys_monitor::SysMonitorControl;
 use platform_win32::window_style::{autostart_enabled, parse_hotkey_spec, set_autostart};
 use std::path::PathBuf;
@@ -33,6 +37,31 @@ use storage::runtime_logs::{LogLevel, LogSource};
 use storage::settings::LocalStorage;
 
 pub const AUTOSTART_APP_NAME: &str = "DockMapper";
+
+pub fn to_platform_widget_spec(
+    cfg: &storage::config::TaskbarWidgetConfig,
+) -> TaskbarWidgetSpec {
+    let normalized = cfg.clone().normalized();
+    TaskbarWidgetSpec {
+        enabled: normalized.enabled,
+        items: normalized
+            .items
+            .into_iter()
+            .map(|item| WidgetItemSpec {
+                kind: match item.kind {
+                    storage::config::TaskbarWidgetItemKind::Network => WidgetItemKind::Network,
+                    storage::config::TaskbarWidgetItemKind::Cpu => WidgetItemKind::Cpu,
+                    storage::config::TaskbarWidgetItemKind::Memory => WidgetItemKind::Memory,
+                    storage::config::TaskbarWidgetItemKind::Gpu => WidgetItemKind::Gpu,
+                    storage::config::TaskbarWidgetItemKind::ScreenshotAction => {
+                        WidgetItemKind::ScreenshotAction
+                    }
+                },
+                visible: item.visible,
+            })
+            .collect(),
+    }
+}
 
 /// 将 `platform-win32` 的 `PinRepository` 契约接到 `storage::LocalStorage`（含 `PinArchive::export_image`）。
 pub struct StoragePinRepository {
@@ -665,6 +694,7 @@ pub struct LocalSettingsBridge {
     self_clipboard_seq: Arc<AtomicU32>,
     minimize_to_tray: Arc<AtomicBool>,
     hotkey_slot: Arc<Mutex<Option<HotkeyService>>>,
+    taskbar_widget: Arc<Mutex<Option<TaskbarWidgetService>>>,
     sys_monitor: Arc<SysMonitorControl>,
     telemetry_interval: AtomicU8,
     events: EventBus,
@@ -681,6 +711,7 @@ impl LocalSettingsBridge {
         self_clipboard_seq: Arc<AtomicU32>,
         minimize_to_tray: Arc<AtomicBool>,
         hotkey_slot: Arc<Mutex<Option<HotkeyService>>>,
+        taskbar_widget: Arc<Mutex<Option<TaskbarWidgetService>>>,
         sys_monitor: Arc<SysMonitorControl>,
         events: EventBus,
         live: Arc<LiveStateHub>,
@@ -693,10 +724,19 @@ impl LocalSettingsBridge {
             self_clipboard_seq,
             minimize_to_tray,
             hotkey_slot,
+            taskbar_widget,
             sys_monitor,
             telemetry_interval: AtomicU8::new(1),
             events,
             live,
+        }
+    }
+
+    fn sync_taskbar_widget(&self, cfg: &storage::config::TaskbarWidgetConfig) {
+        if let Ok(guard) = self.taskbar_widget.lock() {
+            if let Some(svc) = guard.as_ref() {
+                svc.update_spec(to_platform_widget_spec(cfg));
+            }
         }
     }
 
@@ -757,6 +797,7 @@ impl LocalSettingsBridge {
             clipboard_record_images: cfg.clipboard.record_images,
             clipboard_max_items: cfg.clipboard.max_items,
             telemetry_interval_secs: self.telemetry_interval.load(Ordering::Acquire),
+            taskbar_widget: cfg.taskbar_widget.clone().normalized(),
         }
     }
 
@@ -843,6 +884,7 @@ impl SettingsBridge for LocalSettingsBridge {
         } else {
             next_ui.ui_font.trim().to_string()
         };
+        next.taskbar_widget = next_ui.taskbar_widget.clone().normalized();
 
         // 更新开机自启注册表项（仅当与现状不一致时写入）
         if autostart_enabled(AUTOSTART_APP_NAME) != next.autostart {
@@ -859,6 +901,7 @@ impl SettingsBridge for LocalSettingsBridge {
         // 热同步各后台服务
         self.minimize_to_tray
             .store(next.minimize_to_tray, Ordering::Release);
+        self.sync_taskbar_widget(&next.taskbar_widget);
         if let Ok(mut guard) = self.storage_clip_cfg.lock() {
             *guard = next.clipboard.clone();
         }
@@ -924,6 +967,38 @@ impl SettingsBridge for LocalSettingsBridge {
         Ok(self.snapshot_from_config(&config))
     }
 
+    fn save_taskbar_widget(
+        &self,
+        mut widget_cfg: storage::config::TaskbarWidgetConfig,
+    ) -> Result<storage::config::TaskbarWidgetConfig, String> {
+        widget_cfg.normalize();
+        let _guard = self.translation.lock_mutation()?;
+        let mut config = self
+            .translation
+            .config
+            .lock()
+            .map_err(|_| "配置锁损坏".to_string())?;
+        let mut next = config.clone();
+        next.taskbar_widget = widget_cfg.clone();
+        ocr_translate::config::save(&self.translation.config_path, &next)?;
+        *config = next;
+        drop(config);
+
+        self.sync_taskbar_widget(&widget_cfg);
+        record_log(
+            &self.storage,
+            &self.live,
+            LogLevel::Info,
+            LogSource::Settings,
+            &format!(
+                "任务栏挂件配置已更新（启用={}，可见项={}）",
+                widget_cfg.enabled,
+                widget_cfg.items.iter().filter(|i| i.visible).count()
+            ),
+        );
+        Ok(widget_cfg)
+    }
+
     fn reset_defaults(&self) -> Result<(GeneralSettingsSnapshot, Vec<String>), String> {
         let _guard = self.translation.lock_mutation()?;
         let mut defaults = ocr_translate::config::AppConfig::default();
@@ -943,6 +1018,7 @@ impl SettingsBridge for LocalSettingsBridge {
 
         self.minimize_to_tray
             .store(defaults.minimize_to_tray, Ordering::Release);
+        self.sync_taskbar_widget(&defaults.taskbar_widget);
         if let Ok(mut guard) = self.storage_clip_cfg.lock() {
             *guard = defaults.clipboard.clone();
         }

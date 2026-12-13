@@ -6,6 +6,7 @@ use crate::pages::dashboard::DashboardPage;
 use crate::pages::history::HistoryPage;
 use crate::pages::key_mapper::KeyMapperPage;
 use crate::pages::settings::{SettingsAndLogsPage, SettingsPageEvent};
+use crate::pages::taskbar_widget::TaskbarWidgetPage;
 use crate::pages::translation::TranslationSettingsPage;
 use crate::services::AppServices;
 use crate::studio_shell::StudioShell;
@@ -38,12 +39,23 @@ pub enum MainNav {
     Translation,
     Clipboard,
     KeyMapping,
+    TaskbarWidget,
     Studio,
     Settings,
 }
 
 impl MainNav {
     pub const DEFAULT: Self = Self::Dashboard;
+
+    /// 一级功能导航顺序（用于渲染基准与导航顺序回归单测）。
+    pub const PRIMARY_SIDEBAR_ORDER: &'static [Self] = &[
+        Self::Dashboard,
+        Self::CaptureSettings,
+        Self::Clipboard,
+        Self::KeyMapping,
+        Self::TaskbarWidget,
+        Self::Studio,
+    ];
 
     pub const CAPTURE_GROUP: &'static [(Self, &'static str, ActionIcon)] = &[
         (
@@ -63,6 +75,7 @@ impl MainNav {
             Self::Translation => "翻译设置",
             Self::Clipboard => "剪贴板",
             Self::KeyMapping => "按键映射",
+            Self::TaskbarWidget => "任务栏挂件",
             Self::Studio => "工作台",
             Self::Settings => "常规设置",
         }
@@ -96,6 +109,7 @@ pub struct MainShell {
     history: Option<Entity<HistoryPage>>,
     clipboard: Option<Entity<ClipboardPage>>,
     key_mapper: Option<Entity<KeyMapperPage>>,
+    taskbar_widget: Option<Entity<TaskbarWidgetPage>>,
     translation: Option<Entity<TranslationSettingsPage>>,
     settings: Option<Entity<SettingsAndLogsPage>>,
     _settings_sub: Option<gpui_kit::gpui::Subscription>,
@@ -116,6 +130,7 @@ impl MainShell {
             history: None,
             clipboard: None,
             key_mapper: None,
+            taskbar_widget: None,
             translation: None,
             settings: None,
             _settings_sub: None,
@@ -144,6 +159,8 @@ impl MainShell {
             nav == MainNav::CaptureSettings && self.capture_settings.is_some();
         let refresh_history = nav == MainNav::History && self.history.is_some();
         let refresh_clipboard = nav == MainNav::Clipboard && self.clipboard.is_some();
+        let refresh_taskbar_widget =
+            nav == MainNav::TaskbarWidget && self.taskbar_widget.is_some();
         self.active_nav = nav;
         if nav.is_capture_group() {
             self.last_capture_nav = nav;
@@ -151,6 +168,9 @@ impl MainShell {
         self.ensure_page(nav, window, cx);
         if let Some(page) = &self.dashboard {
             page.update(cx, |p, _| p.set_active(nav == MainNav::Dashboard));
+        }
+        if let Some(page) = &self.taskbar_widget {
+            page.update(cx, |p, _| p.set_active(nav == MainNav::TaskbarWidget));
         }
         if let Some(page) = &self.settings {
             page.update(cx, |p, _| p.set_active(nav == MainNav::Settings));
@@ -168,6 +188,11 @@ impl MainShell {
         if refresh_clipboard {
             if let Some(page) = &self.clipboard {
                 page.update(cx, |p, cx| p.reload(cx));
+            }
+        }
+        if refresh_taskbar_widget {
+            if let Some(page) = &self.taskbar_widget {
+                page.update(cx, |p, cx| p.reload_from_store(window, cx));
             }
         }
         cx.notify();
@@ -201,6 +226,12 @@ impl MainShell {
             MainNav::KeyMapping => {
                 if self.key_mapper.is_none() {
                     self.key_mapper = Some(cx.new(|cx| KeyMapperPage::new(services, window, cx)));
+                }
+            }
+            MainNav::TaskbarWidget => {
+                if self.taskbar_widget.is_none() {
+                    self.taskbar_widget =
+                        Some(cx.new(|cx| TaskbarWidgetPage::new(services, window, cx)));
                 }
             }
             MainNav::Translation => {
@@ -239,6 +270,9 @@ impl MainShell {
             page.update(cx, |p, cx| p.reload_from_store(window, cx));
         }
         if let Some(page) = &self.key_mapper {
+            page.update(cx, |p, cx| p.reload_from_store(window, cx));
+        }
+        if let Some(page) = &self.taskbar_widget {
             page.update(cx, |p, cx| p.reload_from_store(window, cx));
         }
         cx.notify();
@@ -378,7 +412,7 @@ impl Render for MainShell {
                     ),
             );
 
-        // 1. 系统监控 | 2. 截图（含 3 个子页面）| 3. 剪贴板 | 4. 按键映射 | 5. 工作台
+        // 1. 系统监控 | 2. 截图（含 3 个子页面）| 3. 剪贴板 | 4. 按键映射 | 5. 任务栏挂件 | 6. 工作台
         let capture_children: Vec<SidebarMenuItem> = MainNav::CAPTURE_GROUP
             .iter()
             .enumerate()
@@ -456,6 +490,15 @@ impl Render for MainShell {
                     .active(self.active_nav == MainNav::KeyMapping)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.select_nav(MainNav::KeyMapping, window, cx)
+                    })),
+            )
+            .child(
+                SidebarMenuItem::new("任务栏挂件")
+                    .id("nav-taskbar-widget")
+                    .icon(icon(ActionIcon::TaskbarWidget))
+                    .active(self.active_nav == MainNav::TaskbarWidget)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_nav(MainNav::TaskbarWidget, window, cx)
                     })),
             )
             .child(studio_item);
@@ -550,6 +593,13 @@ impl Render for MainShell {
                 .h_full()
                 .overflow_hidden()
                 .children(self.key_mapper.clone()),
+            MainNav::TaskbarWidget => div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_hidden()
+                .children(self.taskbar_widget.clone()),
             MainNav::Studio => div()
                 .flex_1()
                 .min_w_0()
@@ -637,7 +687,33 @@ mod tests {
             assert!(nav.capture_group_index().is_some());
         }
         assert!(!MainNav::Dashboard.is_capture_group());
+        assert!(!MainNav::TaskbarWidget.is_capture_group());
         assert!(!MainNav::Studio.is_capture_group());
         assert!(!MainNav::Settings.is_capture_group());
+    }
+
+    #[test]
+    fn taskbar_widget_nav_is_placed_between_key_mapping_and_studio() {
+        let order = MainNav::PRIMARY_SIDEBAR_ORDER;
+        let key_idx = order
+            .iter()
+            .position(|&nav| nav == MainNav::KeyMapping)
+            .expect("KeyMapping must exist in primary sidebar");
+        let widget_idx = order
+            .iter()
+            .position(|&nav| nav == MainNav::TaskbarWidget)
+            .expect("TaskbarWidget must exist in primary sidebar");
+        let studio_idx = order
+            .iter()
+            .position(|&nav| nav == MainNav::Studio)
+            .expect("Studio must exist in primary sidebar");
+
+        assert_eq!(widget_idx, key_idx + 1);
+        assert_eq!(studio_idx, widget_idx + 1);
+        assert_eq!(MainNav::TaskbarWidget.title(), "任务栏挂件");
+        assert_eq!(
+            MainNav::TaskbarWidget.window_title(),
+            "DockMapper — 任务栏挂件"
+        );
     }
 }

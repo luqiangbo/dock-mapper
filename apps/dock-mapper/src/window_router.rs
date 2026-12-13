@@ -31,6 +31,7 @@ use platform_win32::capture::element_detection::ElementDetectMeta;
 use platform_win32::clipboard::quick_paste::QuickPaste;
 use platform_win32::events::{AppEvent, EventBus, PinEvent};
 use platform_win32::pin::native_pin;
+use platform_win32::taskbar_widget::TaskbarWidgetService;
 use platform_win32::window_style::{
     apply_capture_overlay, bring_to_front, clamp_popup_rect, cursor_screen_pos, flush_dwm_frame,
     hide_window, is_window_active_on_desktop, is_window_visible_on_screen, monitor_work_area_at,
@@ -1328,6 +1329,7 @@ pub fn spawn_event_bridge(
     events: EventBus,
     cmd_tx: async_channel::Sender<RouterCommand>,
     services: AppServices,
+    taskbar_widget: Arc<Mutex<Option<TaskbarWidgetService>>>,
     runtime: Arc<tokio::runtime::Runtime>,
 ) {
     let mut rx = events.subscribe();
@@ -1374,10 +1376,28 @@ pub fn spawn_event_bridge(
                 Ok(AppEvent::TrayMenuRequested { screen_x, screen_y }) => {
                     send_router(&cmd_tx, RouterCommand::OpenTrayMenu { screen_x, screen_y });
                 }
+                Ok(AppEvent::TaskbarWidgetScreenshot) => {
+                    record_log(
+                        &services.storage,
+                        &services.live,
+                        LogLevel::Info,
+                        LogSource::Screenshot,
+                        "收到任务栏挂件截图快捷图标点击事件，准备呼出极速截图窗口",
+                    );
+                    send_router(
+                        &cmd_tx,
+                        RouterCommand::TriggerCapture(CaptureIntent::Normal),
+                    );
+                }
                 Ok(AppEvent::TrayQuit) => {
                     send_router(&cmd_tx, RouterCommand::Quit);
                 }
                 Ok(AppEvent::TelemetrySample(point)) => {
+                    if let Ok(guard) = taskbar_widget.lock() {
+                        if let Some(svc) = guard.as_ref() {
+                            svc.update_telemetry(point.clone());
+                        }
+                    }
                     services.live.push_telemetry(point);
                 }
                 Ok(AppEvent::ClipboardCaptured { .. }) => {
