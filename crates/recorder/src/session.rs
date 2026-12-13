@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use platform_win32::capture::dxgi_capture::{CaptureManager, MonitorRect};
+use platform_win32::capture::dxgi_capture::{
+    CaptureManager, MonitorRect, shared_capture_manager,
+};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::{MF_VERSION, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -178,8 +180,17 @@ fn run_recording_inner(
     stop: Arc<AtomicBool>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> Result<PathBuf, RecordError> {
+    // 释放同进程内截图预热缓存持有的该显示器 IDXGIOutputDuplication，
+    // 避免 Windows DXGI Desktop Duplication 因单进程双重复用同一输出返回 E_INVALIDARG (0x80070057)。
+    if let Ok(mut shared) = shared_capture_manager().lock() {
+        shared.release_output(monitor);
+    }
+
     let mut capture = CaptureManager::default();
-    let device = match capture.device(monitor).map_err(RecordError::Capture) {
+    let device = match capture
+        .device(monitor)
+        .map_err(|e| RecordError::Capture(format!("DXGI 设备初始化失败: {e}")))
+    {
         Ok(dev) => dev,
         Err(err) => {
             // 通知启动方失败；主线程若已退出则忽略通道关闭。
@@ -194,7 +205,9 @@ fn run_recording_inner(
         rect,
         is_webp,
         !is_webp && config.include_cursor,
-    ) {
+    )
+    .map_err(|e| RecordError::Capture(format!("GPU 裁剪管线初始化失败: {e}")))
+    {
         Ok(p) => p,
         Err(err) => {
             // 通知启动方失败；主线程若已退出则忽略通道关闭。
@@ -222,11 +235,18 @@ fn run_recording_inner(
                 config.fps,
                 bitrate_bps,
                 &config.output_path,
-            ) {
+            )
+            .map_err(|e| RecordError::Capture(format!("MP4 硬件编码器初始化失败: {e}")))
+            {
                 Ok(s) => {
                     let use_nv12 = s.input_format() == Mp4InputFormat::Nv12;
                     if use_nv12 {
-                        if let Err(err) = pipeline.enable_nv12_converter(&device, config.fps) {
+                        if let Err(err) = pipeline
+                            .enable_nv12_converter(&device, config.fps)
+                            .map_err(|e| {
+                                RecordError::Capture(format!("NV12 视频转换器初始化失败: {e}"))
+                            })
+                        {
                             // 通知启动方失败；主线程若已退出则忽略通道关闭。
                             let _ = ready_tx.send(Err(err.to_string()));
                             return Err(err);
@@ -248,7 +268,9 @@ fn run_recording_inner(
         monitor.y + rect.y as i32,
         rect.width,
         rect.height,
-    ) {
+    )
+    .map_err(|e| RecordError::Capture(format!("录屏边框初始化失败: {e}")))
+    {
         Ok(b) => b,
         Err(err) => {
             // 通知启动方失败；主线程若已退出则忽略通道关闭。
@@ -612,5 +634,69 @@ mod tests {
         ));
         assert!(is_dxgi_timeout("DXGI_ERROR_WAIT_TIMEOUT"));
         assert!(!is_dxgi_timeout("DXGI_ERROR_ACCESS_LOST (0x887A0026)"));
+    }
+
+    #[test]
+    fn mp4_hardware_recording_with_cursor_and_prewarmed_dxgi_starts_and_finishes() {
+        unsafe {
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
+                windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            );
+        }
+        let Ok(screen) = platform_win32::capture::active_screen() else {
+            return;
+        };
+        let monitor = MonitorRect {
+            x: screen.physical_origin_x,
+            y: screen.physical_origin_y,
+            width: screen.physical_width,
+            height: screen.physical_height,
+        };
+        // 模拟 WindowRouter 常驻 prewarm 后的进程共享 DXGI CaptureManager 同时存活的场景
+        if let Ok(mut shared) = shared_capture_manager().lock() {
+            shared.prewarm();
+        }
+
+        let out_path = std::env::temp_dir().join(format!(
+            "dockmapper_rec_verify_{}.mp4",
+            std::process::id()
+        ));
+        if out_path.exists() {
+            let _ = std::fs::remove_file(&out_path);
+        }
+        let config = RecordConfig {
+            rect: CropRect {
+                x: 0,
+                y: 0,
+                width: 160.min(monitor.width & !1).max(2),
+                height: 120.min(monitor.height & !1).max(2),
+            },
+            fps: 30,
+            format: RecordFormat::Mp4H264 {
+                bitrate_bps: 2_000_000,
+            },
+            output_path: out_path.clone(),
+            include_cursor: true,
+        };
+        let handle = start_recording_on_monitor(config, monitor)
+            .expect("MP4 录屏（开启光标 + 预热 DXGI 共存）必须能够成功启动");
+        std::thread::sleep(Duration::from_millis(160));
+        let finished = handle.stop_and_finish();
+
+        let saved = match finished {
+            Ok(p) => p,
+            Err(RecordError::Capture(msg)) if msg.contains("未采集到任何可编码 MP4 帧") => {
+                // 静止桌面短窗口内可能无新帧，但启动阶段已完整通过 D3D11/GDI/MF/NV12/Border 验证
+                let _ = std::fs::remove_file(&out_path);
+                return;
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&out_path);
+                panic!("MP4 录屏结束阶段失败：{err}");
+            }
+        };
+        let meta = std::fs::metadata(&saved).expect("应生成 MP4 文件");
+        assert!(meta.len() > 0, "生成的 MP4 文件大小必须大于 0");
+        let _ = std::fs::remove_file(&saved);
     }
 }

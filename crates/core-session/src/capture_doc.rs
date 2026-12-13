@@ -1,12 +1,168 @@
 use crate::protocol::CaptureBgraSource;
-use figcraft_doc::{Document, NodeId, NodeKind, color::ImageScaleMode, color::Paint};
+use figcraft_doc::{
+    Document, NodeId, NodeKind, VectorNetwork,
+    color::{ImageScaleMode, Paint},
+    geom::{Affine, Point},
+};
 use figcraft_engine::{EngineError, Session};
 use image::RgbaImage;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const DEFAULT_ANNOTATION_COLOR: &str = "#EF4444";
+pub const DEFAULT_LINE_STROKE_WIDTH: f64 = 4.0;
+pub const ARROW_PLUGIN_KEY: &str = "dockmapper.arrow.v1";
 const MOSAIC_LAYER_PREFIX: &str = "CaptureMosaic";
+
+/// 参数化流线型燕尾箭头的本地几何元数据，写入 `node.plugin_data`，
+/// 使工作台在修改箭头粗细时能按中轴线原地重生成箭头多边形且头部随粗细等比缩放。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ParametricArrowMeta {
+    pub start_local: [f32; 2],
+    pub end_local: [f32; 2],
+    pub stroke_width: f32,
+    pub ref_width: f64,
+    pub ref_height: f64,
+}
+
+/// 读取节点的参数化箭头元数据（兼容截图转入与工作台直接绘制的流线型箭头）。
+pub fn is_parametric_arrow(node: &figcraft_doc::Node) -> Option<ParametricArrowMeta> {
+    let raw = node.plugin_data.get(ARROW_PLUGIN_KEY)?;
+    serde_json::from_str(raw).ok()
+}
+
+/// 由端点与线宽构建局部坐标系 `[0..w, 0..h]` 内的流线型燕尾箭头 `VectorNetwork`、外接框原点偏移与元数据。
+pub fn build_arrow_geometry_local(
+    start: [f32; 2],
+    end: [f32; 2],
+    stroke_width: f32,
+) -> Option<(VectorNetwork, [f64; 2], [f64; 2], ParametricArrowMeta)> {
+    let sw = stroke_width.clamp(1.0, 32.0);
+    let poly = compute_arrow_polygon(start, end, sw)?;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for pt in poly {
+        let x = pt[0] as f64;
+        let y = pt[1] as f64;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    let w = (max_x - min_x).max(1e-3);
+    let h = (max_y - min_y).max(1e-3);
+    let local_pts: Vec<Point> = poly
+        .iter()
+        .map(|pt| Point::new(pt[0] as f64 - min_x, pt[1] as f64 - min_y))
+        .collect();
+    let network = VectorNetwork::from_points(&local_pts, true);
+    let meta = ParametricArrowMeta {
+        start_local: [start[0] - min_x as f32, start[1] - min_y as f32],
+        end_local: [end[0] - min_x as f32, end[1] - min_y as f32],
+        stroke_width: sw,
+        ref_width: w,
+        ref_height: h,
+    };
+    Some((network, [min_x, min_y], [w, h], meta))
+}
+
+/// 原地更新参数化箭头的粗细：按当前缩放比例恢复起止端点并重新生成流线型燕尾几何体，
+/// 同时平移 `transform` 保持箭头中轴线起止点在世界坐标中纹丝不动。
+pub fn update_parametric_arrow_stroke_weight(
+    node: &mut figcraft_doc::Node,
+    new_weight: f64,
+) -> bool {
+    let Some(meta) = is_parametric_arrow(node) else {
+        return false;
+    };
+    let sw = (new_weight as f32).clamp(1.0, 32.0);
+    let sx = if meta.ref_width > 1e-3 {
+        (node.width / meta.ref_width) as f32
+    } else {
+        1.0
+    };
+    let sy = if meta.ref_height > 1e-3 {
+        (node.height / meta.ref_height) as f32
+    } else {
+        1.0
+    };
+    let start_scaled = [meta.start_local[0] * sx, meta.start_local[1] * sy];
+    let end_scaled = [meta.end_local[0] * sx, meta.end_local[1] * sy];
+    let Some((network, [dx, dy], [new_w, new_h], next_meta)) =
+        build_arrow_geometry_local(start_scaled, end_scaled, sw)
+    else {
+        return false;
+    };
+    node.kind = NodeKind::Vector {
+        network: network.into(),
+    };
+    node.width = new_w;
+    node.height = new_h;
+    node.transform = node.transform * Affine::translate((dx, dy));
+    node.stroke.weight = sw as f64;
+    if let Ok(encoded) = serde_json::to_string(&next_meta) {
+        node.plugin_data.insert(ARROW_PLUGIN_KEY.into(), encoded);
+    }
+    true
+}
+
+/// 在当前页创建参数化流线型燕尾箭头（截图与工作台共用，保证视觉一致且粗细/颜色均可在工作台实时调节）。
+pub fn create_streamlined_arrow_node(
+    s: &mut Session,
+    start: [f32; 2],
+    end: [f32; 2],
+    color: &str,
+    stroke_width: f64,
+    name: &str,
+    select: bool,
+) -> Result<NodeId, String> {
+    let sw = stroke_width.clamp(1.0, 32.0);
+    let path = build_arrow_svg_path(start, end, sw as f32).ok_or("箭头过短")?;
+    let (_, [min_x, min_y], _, mut meta) =
+        build_arrow_geometry_local(start, end, sw as f32).ok_or("箭头几何构造失败")?;
+    let page = s.page().map_err(|e| e.to_string())?;
+    let mut created_id = None;
+    s.grouped("Create arrow", |s| {
+        let made = s.execute(
+            "vector.create",
+            &json!({
+                "name": name,
+                "parent": page,
+                "path": path,
+                "closed": true,
+                "x": 0.0,
+                "y": 0.0,
+                "props": {
+                    "fill": color,
+                    "strokes": []
+                },
+                "select": select
+            }),
+        )?;
+        let id: NodeId = serde_json::from_value(made["id"].clone())
+            .map_err(|e| EngineError::Other(e.to_string()))?;
+        let doc = s.doc_mut()?;
+        let node = doc.get_mut(id)?;
+        let [_, _, _, _, tx, ty] = node.transform.as_coeffs();
+        // 与 vector.create 的外接框偏移对齐，保证后续调整粗细时世界坐标不漂移
+        let ox = if (tx - min_x).abs() < 1.0 { tx } else { min_x };
+        let oy = if (ty - min_y).abs() < 1.0 { ty } else { min_y };
+        meta.start_local = [start[0] - ox as f32, start[1] - oy as f32];
+        meta.end_local = [end[0] - ox as f32, end[1] - oy as f32];
+        meta.ref_width = node.width.max(1e-3);
+        meta.ref_height = node.height.max(1e-3);
+        node.stroke.weight = sw;
+        if let Ok(encoded) = serde_json::to_string(&meta) {
+            node.plugin_data.insert(ARROW_PLUGIN_KEY.into(), encoded);
+        }
+        created_id = Some(id);
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    created_id.ok_or_else(|| "创建箭头失败".into())
+}
 
 /// 判断是否为截图马赛克/模糊层（始终固定置于底图之上、全部矢量标注之下）。
 pub fn is_capture_mosaic_node(node: &figcraft_doc::Node) -> bool {
@@ -299,7 +455,7 @@ pub fn add_line_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
-/// 在当前页顶层添加实心流线型燕尾矢量箭头标注（线身与箭头一体化无接缝）。
+/// 在当前页顶层添加实心流线型燕尾矢量箭头标注（线身与箭头一体化无接缝，且附带参数化元数据支持工作台调粗细）。
 pub fn add_arrow_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
     let start_arr = p["start"].as_array().ok_or("缺少 start")?;
     let end_arr = p["end"].as_array().ok_or("缺少 end")?;
@@ -315,28 +471,12 @@ pub fn add_arrow_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
         end_arr[1].as_f64().ok_or("end.y 无效")? as f32,
     ];
     let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
-    let stroke_width = p["strokeWidth"].as_f64().unwrap_or(3.0).clamp(1.0, 32.0);
-    let path = build_arrow_svg_path(start, end, stroke_width as f32).ok_or("箭头过短")?;
-    let page = s.page().map_err(|e| e.to_string())?;
-
-    s.execute(
-        "vector.create",
-        &json!({
-            "name": "ArrowAnnotation",
-            "parent": page,
-            "path": path,
-            "closed": true,
-            "x": 0.0,
-            "y": 0.0,
-            "props": {
-                "fill": color,
-                "strokes": []
-            },
-            "select": false
-        }),
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    let stroke_width = p["strokeWidth"]
+        .as_f64()
+        .unwrap_or(DEFAULT_LINE_STROKE_WIDTH)
+        .clamp(1.0, 32.0);
+    create_streamlined_arrow_node(s, start, end, color, stroke_width, "ArrowAnnotation", false)?;
+    Ok(())
 }
 
 /// 在当前页顶层添加平滑自由手绘笔迹（点距抽稀 + 中点二次贝塞尔 + round cap/join）。
@@ -386,32 +526,52 @@ pub fn add_freehand_annotation(s: &mut Session, p: &Value) -> Result<(), String>
     .map_err(|e| e.to_string())
 }
 
-/// 在当前页顶层添加文字标注。
+/// 在当前页顶层添加文字标注（默认采用 `AutoWidth / widthAndHeight` 模式，绝不因窄容器自动折行，仅响应显式 `\n`）。
 pub fn add_text_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
+    crate::session::ensure_system_fonts_scanned();
     let x = p["x"].as_f64().ok_or("缺少 x")?;
     let y = p["y"].as_f64().ok_or("缺少 y")?;
-    let text = p["text"].as_str().unwrap_or("").trim();
-    if !x.is_finite() || !y.is_finite() || text.is_empty() {
+    let raw_text = p["text"].as_str().unwrap_or("");
+    if !x.is_finite() || !y.is_finite() || raw_text.trim().is_empty() {
         return Err("文字标注坐标或内容无效".into());
     }
     let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
-    let font_size = p["fontSize"].as_f64().unwrap_or(18.0).clamp(10.0, 96.0);
+    let font_size = p["fontSize"].as_f64().unwrap_or(18.0).clamp(10.0, 192.0);
+    let font_family = p["fontFamily"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Microsoft YaHei UI");
+    let font_style = p["fontStyle"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("Regular");
+    let auto_resize = p["textAutoResize"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("widthAndHeight");
+    let select = p["select"].as_bool().unwrap_or(false);
+    let name = p["name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("TextAnnotation");
     let page = s.page().map_err(|e| e.to_string())?;
 
     s.execute(
         "text.create",
         &json!({
-            "name": "TextAnnotation",
+            "name": name,
             "parent": page,
-            "text": text,
+            "text": raw_text,
             "x": x,
             "y": y,
             "props": {
                 "fill": color,
                 "fontSize": font_size,
-                "fontFamily": "Microsoft YaHei UI"
+                "fontFamily": font_family,
+                "fontStyle": font_style,
+                "textAutoResize": auto_resize
             },
-            "select": false
+            "select": select
         }),
     )
     .map(|_| ())

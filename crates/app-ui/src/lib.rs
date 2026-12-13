@@ -14,44 +14,20 @@ pub mod tray_menu_popup;
 pub mod hud_theme;
 pub mod icons;
 pub mod layout;
+pub mod themes;
 
 pub mod components;
 
-/// 统一将外观模式（`light` / `dark` / `system`）与 UI 字体应用到全局 `gpui-kit` 默认浅色/深色主题。
-/// 历史配置中残留的 `theme_name` 仅保留反序列化兼容，运行时始终使用 `gpui-kit` 内置 Default Light / Default Dark。
-pub fn apply_default_theme_and_font(
+/// 统一将外观模式（`light` / `dark` / `system`）、亮色/暗色主题名与 UI 字体应用到全局 `gpui-kit` 主题系统。
+/// 历史配置中缺失或不合法的亮/暗主题名自动回退到各自第 1 项（`Default Light` / `Default Dark`）。
+pub fn apply_theme_and_font(
     theme_mode: &str,
+    light_theme_name: &str,
+    dark_theme_name: &str,
     ui_font: &str,
     cx: &mut gpui_kit::gpui::App,
 ) {
-    use gpui_kit::component::theme::{Theme, ThemeMode, ThemeRegistry};
-    use std::rc::Rc;
-
-    let (default_light, default_dark) = {
-        let registry = ThemeRegistry::global(cx);
-        (
-            Rc::clone(registry.default_light_theme()),
-            Rc::clone(registry.default_dark_theme()),
-        )
-    };
-    Theme::update(cx, |theme| {
-        theme.light_theme = default_light;
-        theme.dark_theme = default_dark;
-    });
-
-    match theme_mode.trim().to_ascii_lowercase().as_str() {
-        "dark" => Theme::change(ThemeMode::Dark, None, cx),
-        "system" => Theme::sync_system_appearance(None, cx),
-        _ => Theme::change(ThemeMode::Light, None, cx),
-    }
-
-    let font = ui_font.trim();
-    if !font.is_empty() {
-        let font_owned = font.to_string();
-        Theme::update(cx, |theme| {
-            theme.font_family = font_owned.into();
-        });
-    }
+    themes::apply_theme_and_font(theme_mode, light_theme_name, dark_theme_name, ui_font, cx);
 }
 
 /// 根据当前是否为深色模式，返回一键切换后的目标外观模式（`"light"` 或 `"dark"`）。

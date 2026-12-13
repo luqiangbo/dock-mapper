@@ -710,7 +710,9 @@ impl Render for TranslationSettingsPage {
             self.last_test_outcome = None;
             self.tested_config = None;
         }
-        let compact = Breakpoint::from_window(window).is_compact();
+        let win_w: f32 = window.viewport_size().width.into();
+        let compact = Breakpoint::from_width(win_w).is_compact();
+        let expanded = win_w >= 1280.0;
         let dirty = self.dirty(cx);
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
@@ -1303,19 +1305,48 @@ impl Render for TranslationSettingsPage {
                     .id("translation-page-scroll")
                     .flex_1()
                     .min_h_0()
+                    .w_full()
                     .overflow_y_scrollbar()
-                    .p_4()
-                    .child(
+                    .px_6()
+                    .py_4()
+                    .child(if expanded {
                         v_flex()
                             .w_full()
                             .min_w_0()
-                            .max_w(px(960.0))
-                            .mx_auto()
+                            .gap_4()
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_4()
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .flex_basis(px(460.0))
+                                            .flex_grow(1.0)
+                                            .min_w_0()
+                                            .child(config_card),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_basis(px(560.0))
+                                            .flex_grow(1.2)
+                                            .min_w_0()
+                                            .child(test_card),
+                                    ),
+                            )
+                            .child(glossary_card)
+                            .into_any_element()
+                    } else {
+                        v_flex()
+                            .w_full()
+                            .min_w_0()
                             .gap_4()
                             .child(config_card)
                             .child(test_card)
-                            .child(glossary_card),
-                    ),
+                            .child(glossary_card)
+                            .into_any_element()
+                    }),
             )
     }
 }

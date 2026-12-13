@@ -665,8 +665,13 @@ fn parse_virtual_key(token: &str) -> Option<u32> {
     match token {
         "printscreen" | "prtsc" => Some(0x2C),
         "space" => Some(0x20),
+        "tab" => Some(0x09),
         "insert" => Some(0x2D),
         "delete" => Some(0x2E),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
         _ => None,
     }
 }

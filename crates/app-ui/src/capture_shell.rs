@@ -91,14 +91,6 @@ enum MosaicMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BeautifyPreset {
-    None,
-    Soft,
-    Dark,
-    Flat,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CaptureAsyncOp {
     Copy,
     Save,
@@ -146,22 +138,64 @@ enum AnnotationDrag {
     Freehand {
         points: Vec<[f32; 2]>,
     },
+    MoveText {
+        node_id: u64,
+        start_world: [f32; 2],
+        initial_pos: [f32; 2],
+        moved: bool,
+    },
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PendingTextAnchor {
     screen_pos: [f32; 2],
     world_pos: [f32; 2],
+    editing_node_id: Option<u64>,
+    font_family: String,
+}
+
+/// 按当前多行文本最长行估算 `AutoWidth` 无框原位输入框宽度（绝不因窄容器强制折行）。
+pub(crate) fn compute_inline_text_width(text: &str, font_size: f32, max_w: f32) -> f32 {
+    let fs = font_size.clamp(10.0, 192.0);
+    let max_line_px = text
+        .split('\n')
+        .map(|line| {
+            line.chars()
+                .map(|c| if c.is_ascii() { fs * 0.62 } else { fs * 1.08 })
+                .sum::<f32>()
+        })
+        .fold(0.0_f32, f32::max);
+    let min_w = (fs * 4.5).clamp(84.0, 220.0);
+    (max_line_px + fs * 1.6 + 24.0)
+        .max(min_w)
+        .min(max_w.max(min_w))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HorizontalAnchor {
+    /// 对称居中槽位：`[left, left + width]` 的中点严格等于 `crop.x + crop.w * 0.5`，
+    /// 配合 `v_flex().items_center()` 让主工具栏与二级属性条彼此居中且精准对齐选区水平中线。
+    CenterSlot { left: f32, width: f32 },
+    /// 贴近屏幕左缘时按左边界钳制，仍由 `v_flex().items_center()` 保持主/二级条彼此居中。
+    ClampLeft { left: f32, max_width: f32 },
+    /// 贴近屏幕右缘时按右边界钳制，仍由 `v_flex().items_center()` 保持主/二级条彼此居中。
+    ClampRight { right: f32, max_width: f32 },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct CaptureToolbarLayout {
-    left: f32,
+    horizontal: HorizontalAnchor,
     top: f32,
-    width: f32,
-    height: f32,
+    max_bar_width: f32,
+    stack_height: f32,
     wrapped: bool,
     placement: ToolbarPlacement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StatusPillLayout {
+    TopLeft { left: f32, top: f32, max_w: f32 },
+    TopRightAnchored { right: f32, top: f32, max_w: f32 },
 }
 
 const HUD_MARGIN: f32 = 8.0;
@@ -172,7 +206,8 @@ const HUD_SEP_W: f32 = 9.0;
 const HUD_PAD_X: f32 = 16.0;
 const HUD_SINGLE_ROW_H: f32 = 38.0;
 const HUD_TWO_ROW_H: f32 = 72.0;
-const CAPTURE_TOOLBAR_BUTTONS: usize = 20;
+const HUD_SECONDARY_ROW_H: f32 = 36.0;
+const CAPTURE_TOOLBAR_BUTTONS: usize = 19;
 const CAPTURE_TOOLBAR_SEPARATORS: usize = 3;
 const HANDLE_HIT_RADIUS: f32 = 10.0;
 
@@ -191,22 +226,6 @@ fn capture_featured_colors() -> Vec<Hsla> {
         0xFFFFFF,    // 纯白
         0xA855F7,    // 紫色
         0x06B6D4,    // 青色
-    ]
-    .into_iter()
-    .map(|hex| rgb(hex).into())
-    .collect()
-}
-
-fn beautify_featured_colors() -> Vec<Hsla> {
-    [
-        0xE8EDF5u32,
-        0x171B24,
-        0xFFFFFF,
-        0xDCE7FE,
-        0xFDE8E8,
-        0xDCFCE7,
-        0xFEF3C7,
-        0x1E293B,
     ]
     .into_iter()
     .map(|hex| rgb(hex).into())
@@ -232,13 +251,15 @@ fn parse_hex_to_hsla(hex: &str) -> Hsla {
     rgb(rgba >> 8).into()
 }
 
-/// 根据选区水平中线居中定位主工具栏，按「选区下方 → 选区上方 → 选区内底部」自动翻转并钳制在工作区内。
+/// 根据选区水平中线整体居中定位主工具栏 + 二级属性栏纵向栈，
+/// 按「选区下方 → 选区上方 → 选区内底部」自动翻转并严格钳制在当前显示器工作区内。
 fn compute_capture_toolbar_layout(
     crop: RectF,
     viewport_w: f32,
     viewport_h: f32,
     button_count: usize,
     separator_count: usize,
+    has_secondary: bool,
 ) -> CaptureToolbarLayout {
     let vw = viewport_w.max(200.0);
     let vh = viewport_h.max(160.0);
@@ -249,41 +270,65 @@ fn compute_capture_toolbar_layout(
         + (button_count.saturating_sub(1) as f32) * HUD_BTN_GAP
         + (separator_count as f32) * HUD_SEP_W;
 
-    let (width, height, wrapped) = if natural_w <= avail_w {
+    let (max_bar_width, main_h, wrapped) = if natural_w <= avail_w {
         (natural_w, HUD_SINGLE_ROW_H, false)
     } else {
         let two_row_w = ((natural_w * 0.56).max(260.0)).min(avail_w);
         (two_row_w, HUD_TWO_ROW_H, true)
     };
 
-    let max_left = (vw - width - HUD_MARGIN).max(HUD_MARGIN);
-    let crop_center_x = crop.x + crop.w * 0.5;
-    let left = (crop_center_x - width * 0.5).clamp(HUD_MARGIN, max_left);
+    let stack_height = if has_secondary {
+        main_h + HUD_GAP + HUD_SECONDARY_ROW_H
+    } else {
+        main_h
+    };
 
-    let max_top = (vh - height - HUD_MARGIN).max(HUD_MARGIN);
+    let crop_center_x = (crop.x + crop.w * 0.5).clamp(HUD_MARGIN, vw - HUD_MARGIN);
+    let left_room = (crop_center_x - HUD_MARGIN).max(0.0);
+    let right_room = (vw - HUD_MARGIN - crop_center_x).max(0.0);
+    let needed_half = max_bar_width * 0.5;
+    let horizontal = if left_room >= needed_half && right_room >= needed_half {
+        let slot_half = left_room.min(right_room);
+        HorizontalAnchor::CenterSlot {
+            left: crop_center_x - slot_half,
+            width: slot_half * 2.0,
+        }
+    } else if left_room < right_room {
+        HorizontalAnchor::ClampLeft {
+            left: HUD_MARGIN,
+            max_width: avail_w,
+        }
+    } else {
+        HorizontalAnchor::ClampRight {
+            right: HUD_MARGIN,
+            max_width: avail_w,
+        }
+    };
+
+    let max_top = (vh - stack_height - HUD_MARGIN).max(HUD_MARGIN);
     let below = crop.y + crop.h + HUD_GAP;
-    let above = crop.y - height - HUD_GAP;
+    let above = crop.y - stack_height - HUD_GAP;
 
-    let (top, placement) = if below + height + HUD_MARGIN <= vh {
+    let (top, placement) = if below + stack_height + HUD_MARGIN <= vh {
         (below.clamp(HUD_MARGIN, max_top), ToolbarPlacement::Below)
     } else if above >= HUD_MARGIN {
         (above.clamp(HUD_MARGIN, max_top), ToolbarPlacement::Above)
     } else {
-        let inside = (crop.y + crop.h - height - HUD_GAP).clamp(HUD_MARGIN, max_top);
+        let inside = (crop.y + crop.h - stack_height - HUD_GAP).clamp(HUD_MARGIN, max_top);
         (inside, ToolbarPlacement::InsideBottom)
     };
 
     CaptureToolbarLayout {
-        left,
+        horizontal,
         top,
-        width,
-        height,
+        max_bar_width,
+        stack_height,
         wrapped,
         placement,
     }
 }
 
-/// 为二级属性栏 / 二维码浮层计算以选区中线居中、紧邻主工具栏且不重叠、不越界的位置。
+/// 为二维码结果等独立浮层计算以选区中线居中、紧邻工具栏栈且不重叠不越界的位置。
 fn compute_secondary_hud_pos(
     crop: RectF,
     toolbar: &CaptureToolbarLayout,
@@ -299,7 +344,7 @@ fn compute_secondary_hud_pos(
     let left = (crop_center_x - clamped_w * 0.5)
         .clamp(HUD_MARGIN, (vw - clamped_w - HUD_MARGIN).max(HUD_MARGIN));
 
-    let below_bar = toolbar.top + toolbar.height + HUD_GAP;
+    let below_bar = toolbar.top + toolbar.stack_height + HUD_GAP;
     let above_bar = toolbar.top - panel_h - HUD_GAP;
     let max_top = (vh - panel_h - HUD_MARGIN).max(HUD_MARGIN);
 
@@ -327,48 +372,56 @@ fn compute_secondary_hud_pos(
     (left, top.clamp(HUD_MARGIN, max_top))
 }
 
-/// 计算状态提示胶囊位置：跟随选区框右上角，与左上角尺寸徽章左右呼应且互不遮挡；
-/// 贴顶/贴右时自动向选区内侧或下方避让钳制。
-fn compute_status_pill_pos(
+/// 计算状态提示胶囊位置：
+/// 选区确定后采用严格右边界锚定（`right = viewport_w - anchor_right`），
+/// 确保无论文案长短都严丝合缝贴齐选区框右上角，贴边时向内钳制，窄选区时避让左上角尺寸徽章。
+fn compute_status_pill_layout(
     crop: Option<RectF>,
     size_badge_rect: Option<(f32, f32, f32, f32)>,
-    pill_w: f32,
     pill_h: f32,
     viewport_w: f32,
     viewport_h: f32,
-) -> (f32, f32) {
+) -> StatusPillLayout {
     let vw = viewport_w.max(200.0);
     let vh = viewport_h.max(160.0);
-    let clamped_w = pill_w.min((vw - HUD_MARGIN * 2.0).max(140.0));
-    let max_left = (vw - clamped_w - HUD_MARGIN).max(HUD_MARGIN);
     let max_top = (vh - pill_h - HUD_MARGIN).max(HUD_MARGIN);
 
     let Some(c) = crop else {
-        return (HUD_MARGIN + 4.0, HUD_MARGIN + 4.0);
+        return StatusPillLayout::TopLeft {
+            left: HUD_MARGIN + 4.0,
+            top: HUD_MARGIN + 4.0,
+            max_w: (vw - HUD_MARGIN * 2.0 - 8.0).clamp(140.0, 380.0),
+        };
     };
 
-    let mut left = (c.x + c.w - clamped_w).clamp(HUD_MARGIN, max_left);
+    let min_pill_w = 112.0_f32.min((vw - HUD_MARGIN * 2.0).max(60.0));
+    let anchor_right = (c.x + c.w).clamp(HUD_MARGIN + min_pill_w, vw - HUD_MARGIN);
+    let right = (vw - anchor_right).max(HUD_MARGIN);
     let mut top = if c.y >= pill_h + HUD_MARGIN + 4.0 {
         c.y - pill_h - 6.0
     } else {
         (c.y + 6.0).clamp(HUD_MARGIN, max_top)
     };
+    let mut max_w = (anchor_right - HUD_MARGIN).clamp(min_pill_w, 360.0);
 
-    // 若与左上角尺寸徽章发生碰撞，优先向右避让，再向下移入选区内侧右上角。
+    // 若与左上角尺寸徽章处于同一水平带：有足够宽度则直接缩减 max_w 防撞，否则下移至徽章下方并继续严格右对齐选区右缘。
     if let Some((bx, by, bw, bh)) = size_badge_rect {
-        let overlaps_x = left < bx + bw + 6.0 && left + clamped_w > bx - 6.0;
         let overlaps_y = top < by + bh + 4.0 && top + pill_h > by - 4.0;
-        if overlaps_x && overlaps_y {
-            let shifted_right = bx + bw + 8.0;
-            if shifted_right + clamped_w + HUD_MARGIN <= vw {
-                left = shifted_right;
+        if overlaps_y {
+            let room_beside_badge = anchor_right - (bx + bw + 8.0);
+            if room_beside_badge >= min_pill_w {
+                max_w = room_beside_badge.min(360.0);
             } else {
                 top = (by + bh + 6.0).clamp(HUD_MARGIN, max_top);
             }
         }
     }
 
-    (left.clamp(HUD_MARGIN, max_left), top.clamp(HUD_MARGIN, max_top))
+    StatusPillLayout::TopRightAnchored {
+        right,
+        top: top.clamp(HUD_MARGIN, max_top),
+        max_w,
+    }
 }
 
 fn hit_test_crop_drag(crop: RectF, pos: [f32; 2]) -> Option<CropDragKind> {
@@ -505,12 +558,7 @@ pub struct CaptureShell {
     mosaic_mode: MosaicMode,
     mosaic_block_size: f32,
 
-    beautify: BeautifyPreset,
-    beautify_bg_hex: String,
-    beautify_bar_open: bool,
-
     color_picker: Entity<ColorPickerState>,
-    beautify_bg_picker: Entity<ColorPickerState>,
     text_input: Entity<TextareaState>,
     pending_text: Option<PendingTextAnchor>,
 
@@ -570,14 +618,11 @@ impl CaptureShell {
             ColorPickerState::new(window, cx)
                 .default_value(parse_hex_to_hsla(DEFAULT_ANNOTATION_COLOR))
         });
-        let beautify_bg_picker = cx.new(|cx| {
-            ColorPickerState::new(window, cx).default_value(parse_hex_to_hsla("#E8EDF5"))
-        });
         let text_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .auto_grow(1, 12)
+                .auto_grow(1, 16)
                 .submit_on_enter(false)
-                .soft_wrap(true)
+                .soft_wrap(false)
         });
 
         let mut subs = Vec::new();
@@ -598,27 +643,20 @@ impl CaptureShell {
                 }
             },
         ));
-        subs.push(cx.subscribe_in(
-            &beautify_bg_picker,
-            window,
-            |this, _, ev: &ColorPickerEvent, _, cx| {
-                if let ColorPickerEvent::Change(Some(color)) = ev {
-                    this.beautify_bg_hex = color.to_hex();
-                    let preset = if this.beautify == BeautifyPreset::None {
-                        BeautifyPreset::Soft
-                    } else {
-                        this.beautify
-                    };
-                    this.apply_beautify(preset, cx);
-                }
-            },
-        ));
         subs.push(
             cx.subscribe_in(&text_input, window, |this, state, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { secondary: true, .. } = ev {
-                    if !state.read(cx).is_composing() {
-                        this.commit_pending_text(window, cx);
+                match ev {
+                    InputEvent::PressEnter { secondary: true, .. } => {
+                        if !state.read(cx).is_composing() {
+                            this.commit_pending_text(window, cx);
+                        }
                     }
+                    InputEvent::Change => {
+                        if this.pending_text.is_some() {
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
                 }
             }),
         );
@@ -678,11 +716,7 @@ impl CaptureShell {
             text_font_size: 20.0,
             mosaic_mode: MosaicMode::Pixelate,
             mosaic_block_size: 14.0,
-            beautify: BeautifyPreset::None,
-            beautify_bg_hex: "#E8EDF5".to_string(),
-            beautify_bar_open: false,
             color_picker,
-            beautify_bg_picker,
             text_input,
             pending_text: None,
             crop_rect: None,
@@ -748,15 +782,111 @@ impl CaptureShell {
         parse_hex_u32_rgba(&self.annotation_color)
     }
 
+    fn cancel_pending_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(anchor) = self.pending_text.take() {
+            if anchor.editing_node_id.is_some() {
+                if let Err(err) = self.session.set_editing_text_node(None) {
+                    tracing::warn!("取消文字编辑后恢复节点可见性失败：{err}");
+                }
+                self.canvas
+                    .update(cx, |c, cx| c.notify_document_changed(cx));
+            }
+            self.text_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    fn begin_reedit_text_node(
+        &mut self,
+        info: core_session::TextNodeEditInfo,
+        viewport: ViewportState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.annotation_drag = None;
+        if let Err(err) = self.session.set_editing_text_node(Some(info.node_id)) {
+            tracing::warn!("标记正在编辑的文字节点失败：{err}");
+        }
+        self.canvas
+            .update(cx, |c, cx| c.notify_document_changed(cx));
+        let screen_pos = [
+            (info.world_pos[0] - viewport.origin_world[0]) * viewport.zoom,
+            (info.world_pos[1] - viewport.origin_world[1]) * viewport.zoom,
+        ];
+        self.annotation_color = info.color_hex;
+        self.text_font_size = (info.font_size as f32).clamp(10.0, 192.0);
+        self.pending_text = Some(PendingTextAnchor {
+            screen_pos,
+            world_pos: info.world_pos,
+            editing_node_id: Some(info.node_id),
+            font_family: info.font_family,
+        });
+        let chars = info.characters;
+        self.text_input.update(cx, |i, cx| {
+            i.set_value(chars, window, cx);
+            i.focus(window, cx);
+        });
+        self.status_message = Some("双击原位编辑文字（Enter 换行，Ctrl+Enter 提交）".into());
+        cx.notify();
+    }
+
     fn commit_pending_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(anchor) = self.pending_text.take() else {
             return;
         };
-        let text = self.text_input.read(cx).value().trim().to_string();
+        let raw_text = self.text_input.read(cx).value().to_string();
+        let trimmed_empty = raw_text.trim().is_empty();
         self.text_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         window.focus(&self.focus_handle, cx);
-        if text.is_empty() {
+        if let Err(err) = self.session.set_editing_text_node(None) {
+            tracing::warn!("提交文字后恢复节点可见性失败：{err}");
+        }
+
+        if let Some(node_id) = anchor.editing_node_id {
+            if trimmed_empty {
+                if let Err(err) = self
+                    .session
+                    .run_command("node.delete", &json!({"ids": [node_id]}).to_string())
+                {
+                    self.status_message = Some(format!("删除空文字失败：{err}"));
+                } else {
+                    self.canvas
+                        .update(cx, |c, cx| c.notify_document_changed(cx));
+                    self.status_message = Some("已删除空文字标注".into());
+                }
+                cx.notify();
+                return;
+            }
+            match self.session.run_command(
+                "node.set",
+                &json!({
+                    "id": node_id,
+                    "props": {
+                        "characters": raw_text,
+                        "fill": self.annotation_color,
+                        "fontSize": self.text_font_size,
+                        "textAutoResize": "widthAndHeight"
+                    }
+                })
+                .to_string(),
+            ) {
+                Ok(()) => {
+                    self.canvas
+                        .update(cx, |c, cx| c.notify_document_changed(cx));
+                    self.status_message = Some("已更新文字标注".into());
+                }
+                Err(err) => {
+                    self.status_message = Some(format!("更新文字失败：{err}"));
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if trimmed_empty {
             cx.notify();
             return;
         }
@@ -766,9 +896,11 @@ impl CaptureShell {
             &json!({
                 "x": anchor.world_pos[0],
                 "y": anchor.world_pos[1],
-                "text": text,
+                "text": raw_text,
                 "color": self.annotation_color,
                 "fontSize": self.text_font_size,
+                "fontFamily": anchor.font_family,
+                "textAutoResize": "widthAndHeight"
             })
             .to_string(),
         ) {
@@ -804,6 +936,7 @@ impl CaptureShell {
         let filled = self.shape_filled;
 
         let res = match drag {
+            AnnotationDrag::MoveText { .. } => Ok(()),
             AnnotationDrag::Freehand { mut points } => {
                 if points
                     .last()
@@ -948,20 +1081,28 @@ impl CaptureShell {
         &mut self,
         tool: CaptureTool,
         event: CanvasPointerEvent,
+        viewport: ViewportState,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if tool == CaptureTool::Text {
             match event {
+                CanvasPointerEvent::DoubleClick { world_pos, .. } => {
+                    self.annotation_drag = None;
+                    if self.pending_text.is_some() {
+                        if self.text_input.read(cx).is_composing() {
+                            return;
+                        }
+                        self.commit_pending_text(window, cx);
+                    }
+                    if let Ok(Some(existing)) = self.session.text_node_at_world(world_pos) {
+                        self.begin_reedit_text_node(existing, viewport, window, cx);
+                    }
+                }
                 CanvasPointerEvent::Down {
                     screen_pos,
                     world_pos,
                     button: 0,
-                    ..
-                }
-                | CanvasPointerEvent::DoubleClick {
-                    screen_pos,
-                    world_pos,
                     ..
                 } => {
                     if self.pending_text.is_some() {
@@ -970,14 +1111,33 @@ impl CaptureShell {
                         }
                         let has_text = !self.text_input.read(cx).value().trim().is_empty();
                         if has_text {
-                            // PS 习惯：点击画布他处无缝提交当前文字并退出编辑态
                             self.commit_pending_text(window, cx);
                             return;
                         }
+                        self.cancel_pending_text(window, cx);
+                    }
+                    if let Ok(Some(existing)) = self.session.text_node_at_world(world_pos) {
+                        if let Err(err) = self.session.run_command(
+                            "select.set",
+                            &json!({"ids": [existing.node_id]}).to_string(),
+                        ) {
+                            tracing::warn!("选中已有文字标注失败：{err}");
+                        }
+                        self.annotation_drag = Some(AnnotationDrag::MoveText {
+                            node_id: existing.node_id,
+                            start_world: world_pos,
+                            initial_pos: existing.world_pos,
+                            moved: false,
+                        });
+                        self.canvas.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                        return;
                     }
                     self.pending_text = Some(PendingTextAnchor {
                         screen_pos,
                         world_pos,
+                        editing_node_id: None,
+                        font_family: "Microsoft YaHei UI".to_string(),
                     });
                     self.text_input.update(cx, |i, cx| {
                         i.set_value("", window, cx);
@@ -985,11 +1145,52 @@ impl CaptureShell {
                     });
                     cx.notify();
                 }
+                CanvasPointerEvent::Move { world_pos, .. } => {
+                    let next_pos = match self.annotation_drag.as_mut() {
+                        Some(AnnotationDrag::MoveText {
+                            node_id,
+                            start_world,
+                            initial_pos,
+                            moved,
+                        }) => {
+                            let dx = world_pos[0] - start_world[0];
+                            let dy = world_pos[1] - start_world[1];
+                            if dx.hypot(dy) > 2.0 {
+                                *moved = true;
+                            }
+                            if *moved {
+                                Some((*node_id, initial_pos[0] + dx, initial_pos[1] + dy))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((node_id, nx, ny)) = next_pos {
+                        if let Err(err) = self.session.run_command(
+                            "node.set",
+                            &json!({"id": node_id, "props": {"x": nx, "y": ny}}).to_string(),
+                        ) {
+                            tracing::warn!("拖拽移动文字标注失败：{err}");
+                        }
+                        self.canvas
+                            .update(cx, |c, cx| c.notify_document_changed(cx));
+                    }
+                }
+                CanvasPointerEvent::Up { button: 0, .. } => {
+                    if let Some(AnnotationDrag::MoveText { moved, .. }) = self.annotation_drag.take()
+                    {
+                        if moved {
+                            self.status_message = Some("已移动文字位置".into());
+                            self.canvas
+                                .update(cx, |c, cx| c.notify_document_changed(cx));
+                            cx.notify();
+                        }
+                    }
+                }
                 CanvasPointerEvent::Down { button: 1, .. } => {
                     if self.pending_text.is_some() && !self.text_input.read(cx).is_composing() {
-                        self.pending_text = None;
-                        window.focus(&self.focus_handle, cx);
-                        cx.notify();
+                        self.cancel_pending_text(window, cx);
                     }
                 }
                 _ => {}
@@ -1081,6 +1282,7 @@ impl CaptureShell {
                             corner_radius,
                         )
                     }
+                    Some(AnnotationDrag::MoveText { .. }) => return,
                     None => return,
                 };
                 if let Err(err) = self.session.update_overlay(|o| o.draft_preview = preview) {
@@ -1121,8 +1323,18 @@ impl CaptureShell {
         }
         if uses_lightweight_draft_preview(self.active_tool) || self.active_tool == CaptureTool::Text
         {
-            self.handle_annotation_draft_pointer(self.active_tool, event, window, cx);
+            self.handle_annotation_draft_pointer(self.active_tool, event, _viewport, window, cx);
             return;
+        }
+        // 在选区调整模式下双击已有文字标注，也可直接进入原位重编辑
+        if let CanvasPointerEvent::DoubleClick { world_pos, .. } = &event {
+            if self.crop_confirmed {
+                if let Ok(Some(existing)) = self.session.text_node_at_world(*world_pos) {
+                    self.active_tool = CaptureTool::Text;
+                    self.begin_reedit_text_node(existing, _viewport, window, cx);
+                    return;
+                }
+            }
         }
 
         let vp = window.viewport_size();
@@ -1482,7 +1694,6 @@ impl CaptureShell {
         self.invalidate_results();
         self.cancel_uia_probe();
         self.clear_draft_preview(cx);
-        self.beautify_bar_open = false;
         self.active_tool = tool;
         self.ocr_enabled = false;
         self.sync_ocr_overlay(cx);
@@ -1537,47 +1748,6 @@ impl CaptureShell {
             self.canvas
                 .update(cx, |c, cx| c.notify_document_changed(cx));
             self.status_message = Some(if redo { "已重做" } else { "已撤销" }.into());
-        }
-        cx.notify();
-    }
-
-    fn apply_beautify(&mut self, preset: BeautifyPreset, cx: &mut Context<Self>) {
-        if self.export_busy {
-            return;
-        }
-        let frame_id = match self.session.ensure_screenshot_injected() {
-            Ok(id) => id,
-            Err(err) => {
-                self.status_message = Some(format!("加载底图失败：{err}"));
-                cx.notify();
-                return;
-            }
-        };
-        // 截图美化需要整体页面背景色与圆角阴影，切换为完整引擎帧渲染。
-        self.engine_active = true;
-        self.canvas
-            .update(cx, |c, cx| c.set_layered_capture_mode(false, cx));
-        let preset_name = match preset {
-            BeautifyPreset::Soft => "soft",
-            BeautifyPreset::Dark => "dark",
-            BeautifyPreset::Flat | BeautifyPreset::None => "flat",
-        };
-        let payload = json!({
-            "frame": frame_id,
-            "preset": preset_name,
-            "background": self.beautify_bg_hex,
-        });
-        match self
-            .session
-            .run_command("capture.beautify", &payload.to_string())
-        {
-            Ok(()) => {
-                self.beautify = preset;
-                self.status_message = Some("已应用截图美化".into());
-                self.canvas
-                    .update(cx, |c, cx| c.notify_document_changed(cx));
-            }
-            Err(err) => self.status_message = Some(format!("美化失败：{err}")),
         }
         cx.notify();
     }
@@ -2054,11 +2224,7 @@ impl CaptureShell {
                 }
                 InlineTextKeyAction::Cancel => {
                     cx.stop_propagation();
-                    self.pending_text = None;
-                    self.text_input
-                        .update(cx, |i, cx| i.set_value("", window, cx));
-                    window.focus(&self.focus_handle, cx);
-                    cx.notify();
+                    self.cancel_pending_text(window, cx);
                     return;
                 }
             }
@@ -2069,17 +2235,10 @@ impl CaptureShell {
                 return;
             }
             if self.pending_text.is_some() {
-                self.pending_text = None;
-                window.focus(&self.focus_handle, cx);
-                cx.notify();
+                self.cancel_pending_text(window, cx);
                 return;
             }
-            if self.ocr_enabled
-                || !self.qr_results.is_empty()
-                || self.ocr_busy
-                || self.beautify_bar_open
-            {
-                self.beautify_bar_open = false;
+            if self.ocr_enabled || !self.qr_results.is_empty() || self.ocr_busy {
                 self.invalidate_results();
                 self.sync_ocr_overlay(cx);
             } else if self.active_tool != CaptureTool::Crop {
@@ -2137,31 +2296,22 @@ impl CaptureShell {
     }
 
     fn has_secondary_property_bar(&self) -> bool {
-        self.beautify_bar_open
-            || matches!(
-                self.active_tool,
-                CaptureTool::Brush
-                    | CaptureTool::Rectangle
-                    | CaptureTool::Ellipse
-                    | CaptureTool::Line
-                    | CaptureTool::Arrow
-                    | CaptureTool::Text
-                    | CaptureTool::Mosaic
-            )
+        matches!(
+            self.active_tool,
+            CaptureTool::Brush
+                | CaptureTool::Rectangle
+                | CaptureTool::Ellipse
+                | CaptureTool::Line
+                | CaptureTool::Arrow
+                | CaptureTool::Text
+                | CaptureTool::Mosaic
+        )
     }
 
-    fn render_secondary_bar(
-        &mut self,
-        crop: RectF,
-        layout: &CaptureToolbarLayout,
-        win_w: f32,
-        win_h: f32,
-        cx: &mut Context<Self>,
-    ) -> Option<Div> {
+    fn render_secondary_bar(&mut self, max_w: f32, cx: &mut Context<Self>) -> Option<Div> {
         if !self.has_secondary_property_bar() {
             return None;
         }
-        let is_busy = self.export_busy;
         let hud_btn = hud_theme::button_variant(cx);
         let hud_active = hud_theme::active_button_variant(cx);
         let hud_surface = hud_theme::surface();
@@ -2169,24 +2319,9 @@ impl CaptureShell {
         let hud_sep = hud_theme::separator();
         let hud_text = hud_theme::text();
 
-        let (sub_w, sub_h) = if self.beautify_bar_open {
-            (256.0_f32, 36.0_f32)
-        } else {
-            match self.active_tool {
-                CaptureTool::Rectangle => (376.0, 36.0),
-                CaptureTool::Ellipse => (256.0, 36.0),
-                CaptureTool::Brush | CaptureTool::Line | CaptureTool::Arrow => (214.0, 36.0),
-                CaptureTool::Text => (206.0, 36.0),
-                CaptureTool::Mosaic => (224.0, 36.0),
-                _ => (220.0, 36.0),
-            }
-        };
-        let (sub_left, sub_top) = compute_secondary_hud_pos(crop, layout, sub_w, sub_h, win_w, win_h);
         let mut bar = isolate_hud_events(
             h_flex()
-                .absolute()
-                .left(px(sub_left))
-                .top(px(sub_top))
+                .max_w(px(max_w))
                 .px_2()
                 .py_1()
                 .gap_1p5()
@@ -2205,37 +2340,6 @@ impl CaptureShell {
                 .mx(px(1.0))
                 .color(hud_sep)
         };
-
-        if self.beautify_bar_open {
-            for (id, preset, label) in [
-                ("cap-beauty-soft", BeautifyPreset::Soft, "柔和"),
-                ("cap-beauty-dark", BeautifyPreset::Dark, "暗色"),
-                ("cap-beauty-flat", BeautifyPreset::Flat, "平铺"),
-            ] {
-                let selected = self.beautify == preset;
-                bar = bar.child(
-                    Button::new(id)
-                        .with_size(Size::XSmall)
-                        .compact()
-                        .custom(if selected { hud_active } else { hud_btn })
-                        .selected(selected)
-                        .disabled(is_busy)
-                        .label(label)
-                        .tooltip(format!("应用{label}美化预设"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.apply_beautify(preset, cx);
-                        })),
-                );
-            }
-            bar = bar.child(make_sep()).child(
-                ColorPicker::new(&self.beautify_bg_picker)
-                    .with_size(Size::XSmall)
-                    .anchor(Anchor::TopLeft)
-                    .featured_colors(beautify_featured_colors())
-                    .accessibility_label("选择美化背景色"),
-            );
-            return Some(bar);
-        }
 
         match self.active_tool {
             CaptureTool::Brush
@@ -2452,6 +2556,7 @@ impl Render for CaptureShell {
             (left, top, badge_w, badge_h, format!("{pw} × {ph} px"))
         });
 
+        let has_secondary = self.has_secondary_property_bar();
         let toolbar_layout = crop.filter(|_| self.crop_confirmed).map(|c| {
             compute_capture_toolbar_layout(
                 c,
@@ -2459,6 +2564,7 @@ impl Render for CaptureShell {
                 win_h,
                 CAPTURE_TOOLBAR_BUTTONS,
                 CAPTURE_TOOLBAR_SEPARATORS,
+                has_secondary,
             )
         });
 
@@ -2521,86 +2627,102 @@ impl Render for CaptureShell {
             );
         }
 
-        // 紧凑状态胶囊：动态跟随选区右上角，与左上角尺寸徽章对称且互不遮挡
+        // 紧凑状态胶囊：选区确定后严格基于右边界锚定贴齐选区框右上角，避免随文案长短向左漂移
         if let Some(status) = &self.status_message {
             let has_retry = self.retryable_op.is_some();
             let any_async_busy = self.active_async_op.is_some();
-            let est_w = ((status.chars().count() as f32) * 11.5
-                + if has_retry { 78.0 } else { 28.0 }
-                + if any_async_busy { 22.0 } else { 0.0 })
-            .clamp(112.0, (win_w - HUD_MARGIN * 2.0).min(360.0));
             let pill_h = 26.0_f32;
             let badge_rect = size_badge.as_ref().map(|(l, t, w, h, _)| (*l, *t, *w, *h));
-            let (pill_left, pill_top) =
-                compute_status_pill_pos(crop, badge_rect, est_w, pill_h, win_w, win_h);
+            let pill_layout = compute_status_pill_layout(crop, badge_rect, pill_h, win_w, win_h);
 
-            let status_pill = isolate_hud_events(
-                h_flex()
-                    .absolute()
-                    .left(px(pill_left))
-                    .top(px(pill_top))
-                    .max_w(px(est_w))
-                    .px_2p5()
-                    .py(px(3.0))
-                    .gap_1p5()
-                    .items_center()
-                    .rounded(px(6.0))
-                    .bg(hud_surface)
-                    .border_1()
-                    .border_color(if has_retry {
-                        hud_theme::danger()
-                    } else {
-                        hud_subtle
-                    })
-                    .text_xs()
-                    .text_color(if has_retry {
-                        hud_theme::danger()
-                    } else {
-                        hud_text
-                    }),
-            )
-            .when(any_async_busy, |this| {
-                this.child(
-                    Spinner::new()
-                        .with_size(Size::XSmall)
-                        .color(hud_theme::accent_border()),
+            let mut pill_box = h_flex()
+                .absolute()
+                .px_2p5()
+                .py(px(3.0))
+                .gap_1p5()
+                .items_center()
+                .rounded(px(6.0))
+                .bg(hud_surface)
+                .border_1()
+                .border_color(if has_retry {
+                    hud_theme::danger()
+                } else {
+                    hud_subtle
+                })
+                .text_xs()
+                .text_color(if has_retry {
+                    hud_theme::danger()
+                } else {
+                    hud_text
+                });
+
+            let right_aligned = match pill_layout {
+                StatusPillLayout::TopLeft { left, top, max_w } => {
+                    pill_box = pill_box.left(px(left)).top(px(top)).max_w(px(max_w));
+                    false
+                }
+                StatusPillLayout::TopRightAnchored { right, top, max_w } => {
+                    pill_box = pill_box
+                        .right(px(right))
+                        .top(px(top))
+                        .max_w(px(max_w))
+                        .justify_end();
+                    true
+                }
+            };
+
+            let status_pill = isolate_hud_events(pill_box)
+                .when(any_async_busy, |this| {
+                    this.child(
+                        Spinner::new()
+                            .with_size(Size::XSmall)
+                            .color(hud_theme::accent_border()),
+                    )
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .when(right_aligned, |d| d.text_right())
+                        .child(status.clone()),
                 )
-            })
-            .child(div().min_w_0().truncate().child(status.clone()))
-            .when(has_retry && !any_async_busy, |this| {
-                this.child(
-                    Button::new("cap-status-retry")
-                        .with_size(Size::XSmall)
-                        .custom(hud_btn)
-                        .compact()
-                        .icon(icon(ActionIcon::Retry))
-                        .label("重试")
-                        .tooltip("重试上次失败的操作")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.retry_last_failed(window, cx);
-                        })),
-                )
-            });
+                .when(has_retry && !any_async_busy, |this| {
+                    this.child(
+                        Button::new("cap-status-retry")
+                            .with_size(Size::XSmall)
+                            .custom(hud_btn)
+                            .compact()
+                            .icon(icon(ActionIcon::Retry))
+                            .label("重试")
+                            .tooltip("重试上次失败的操作")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.retry_last_failed(window, cx);
+                            })),
+                    )
+                });
             root = root.child(status_pill);
         }
 
-        // PS 式无边框原位文字直输（透明无框底，即时按选中色与字号渲染，Enter 换行、Ctrl+Enter 或点画布他处提交、Esc 取消）
-        if let Some(anchor) = self.pending_text {
-            let max_w = (win_w - anchor.screen_pos[0] - HUD_MARGIN).clamp(160.0, 560.0);
+        // PS 式无边框原位文字直输（默认 AutoWidth 不自动换行，仅手动 Enter 换行；Ctrl+Enter 或点画布他处提交，Esc 取消）
+        if let Some(anchor) = &self.pending_text {
+            let max_w = (win_w - anchor.screen_pos[0] - HUD_MARGIN).max(160.0);
+            let live_text = self.text_input.read(cx).value();
+            let font_size = self.text_font_size;
+            let dyn_w = compute_inline_text_width(live_text.as_ref(), font_size, max_w);
             // 补偿 XSmall Textarea 的 4px 水平内边距 + 1px 极轻参考虚线，确保提交落盘零跳变。
             let left = (anchor.screen_pos[0] - 5.0)
-                .clamp(HUD_MARGIN, (win_w - 160.0 - HUD_MARGIN).max(HUD_MARGIN));
+                .clamp(HUD_MARGIN, (win_w - dyn_w.min(win_w - HUD_MARGIN * 2.0) - HUD_MARGIN).max(HUD_MARGIN));
             let top = (anchor.screen_pos[1] - 1.0)
-                .clamp(HUD_MARGIN, (win_h - self.text_font_size - 16.0).max(HUD_MARGIN));
+                .clamp(HUD_MARGIN, (win_h - font_size - 16.0).max(HUD_MARGIN));
             let text_color = parse_hex_to_hsla(&self.annotation_color);
+            let font_family = anchor.font_family.clone();
             root = root.child(
                 isolate_hud_events(
                     div()
                         .absolute()
                         .left(px(left))
                         .top(px(top))
-                        .min_w(px(120.0))
-                        .max_w(px(max_w))
+                        .w(px(dyn_w))
                         .bg(transparent_black())
                         .border_1()
                         .border_dashed()
@@ -2614,8 +2736,8 @@ impl Render for CaptureShell {
                         .with_size(Size::XSmall)
                         .bg(transparent_black())
                         .text_color(text_color)
-                        .text_size(px(self.text_font_size))
-                        .font_family("Microsoft YaHei UI"),
+                        .text_size(px(font_size))
+                        .font_family(font_family),
                 ),
             );
         }
@@ -2692,8 +2814,8 @@ impl Render for CaptureShell {
             root = root.child(qr_box);
         }
 
-        // 主浮动工具栏（按选区居中，仅当前激活绘制工具/美化面板高亮；复制为普通中性按钮）
-        if let (Some(c), Some(layout)) = (crop, toolbar_layout) {
+        // 主浮动工具栏 + 二级属性栏纵向统一居中栈（彼此居中且以选区水平中线整体居中）
+        if let (Some(_), Some(layout)) = (crop, toolbar_layout) {
             let make_tool_btn = |id: &'static str,
                                  ic: ActionIcon,
                                  tip: &'static str,
@@ -2720,10 +2842,7 @@ impl Render for CaptureShell {
 
             let toolbar = isolate_hud_events(
                 h_flex()
-                    .absolute()
-                    .left(px(layout.left))
-                    .top(px(layout.top))
-                    .max_w(px(layout.width))
+                    .max_w(px(layout.max_bar_width))
                     .px_2()
                     .py_1()
                     .gap_1()
@@ -2843,20 +2962,7 @@ impl Render for CaptureShell {
                     .on_click(cx.listener(|this, _, _, cx| this.run_undo_redo(true, cx))),
             )
             .child(make_sep())
-            // 美化 / OCR / 译图 / 二维码
-            .child(
-                make_tool_btn(
-                    "cap-beautify-toggle",
-                    ActionIcon::Beautify,
-                    "截图美化",
-                    self.beautify_bar_open,
-                    false,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.beautify_bar_open = !this.beautify_bar_open;
-                    cx.notify();
-                })),
-            )
+            // OCR / 译图 / 二维码
             .child(
                 make_tool_btn(
                     "cap-ocr",
@@ -2955,11 +3061,33 @@ impl Render for CaptureShell {
                     }),
             );
 
-            root = root.child(toolbar);
-
-            if let Some(secondary) = self.render_secondary_bar(c, &layout, win_w, win_h, cx) {
-                root = root.child(secondary);
-            }
+            let secondary = self.render_secondary_bar(
+                (win_w - HUD_MARGIN * 2.0).max(160.0),
+                cx,
+            );
+            let mut stack = v_flex()
+                .absolute()
+                .top(px(layout.top))
+                .gap(px(HUD_GAP))
+                .items_center();
+            stack = match layout.horizontal {
+                HorizontalAnchor::CenterSlot { left, width } => stack.left(px(left)).w(px(width)),
+                HorizontalAnchor::ClampLeft { left, max_width } => {
+                    stack.left(px(left)).max_w(px(max_width))
+                }
+                HorizontalAnchor::ClampRight { right, max_width } => {
+                    stack.right(px(right)).max_w(px(max_width))
+                }
+            };
+            stack = match layout.placement {
+                ToolbarPlacement::Below => stack
+                    .child(toolbar)
+                    .when_some(secondary, |s, sub| s.child(sub)),
+                ToolbarPlacement::Above | ToolbarPlacement::InsideBottom => stack
+                    .when_some(secondary, |s, sub| s.child(sub))
+                    .child(toolbar),
+            };
+            root = root.child(stack);
         }
 
         root
@@ -3059,32 +3187,57 @@ mod tests {
 
     #[test]
     fn toolbar_centers_on_crop_and_flips_near_edges() {
+        assert_eq!(CAPTURE_TOOLBAR_BUTTONS, 19, "已移除截图美化按钮");
         let mid = RectF {
             x: 500.0,
             y: 200.0,
             w: 600.0,
             h: 300.0,
         };
+        // 含二级属性条时整体栈仍严格居中于选区中线 (500 + 300 = 800)
         let layout = compute_capture_toolbar_layout(
             mid,
             1920.0,
             1080.0,
             CAPTURE_TOOLBAR_BUTTONS,
             CAPTURE_TOOLBAR_SEPARATORS,
+            true,
         );
         assert_eq!(layout.placement, ToolbarPlacement::Below);
         assert!(!layout.wrapped);
-        // 水平居中对齐选区中线 (500 + 300 = 800)
-        let center_x = layout.left + layout.width * 0.5;
-        assert!((center_x - 800.0).abs() < 1.0);
+        match layout.horizontal {
+            HorizontalAnchor::CenterSlot { left, width } => {
+                let center_x = left + width * 0.5;
+                assert!((center_x - 800.0).abs() < 0.5);
+                assert!(left >= HUD_MARGIN - 0.5);
+                assert!(left + width <= 1920.0 - HUD_MARGIN + 0.5);
+            }
+            other => panic!("expected symmetric CenterSlot, got {other:?}"),
+        }
         assert!(layout.top >= mid.y + mid.h);
+        assert!(layout.stack_height > HUD_SINGLE_ROW_H);
 
-        // 二级工具栏也居中于选区且不与主工具栏垂直重叠
-        let (sub_left, sub_top) = compute_secondary_hud_pos(mid, &layout, 240.0, 36.0, 1920.0, 1080.0);
-        assert!(((sub_left + 120.0) - 800.0).abs() < 1.0);
-        assert!(sub_top >= layout.top + layout.height);
+        // 贴近右缘自动以 ClampRight 钳制
+        let right_edge = RectF {
+            x: 1720.0,
+            y: 200.0,
+            w: 180.0,
+            h: 200.0,
+        };
+        let r_layout = compute_capture_toolbar_layout(
+            right_edge,
+            1920.0,
+            1080.0,
+            CAPTURE_TOOLBAR_BUTTONS,
+            CAPTURE_TOOLBAR_SEPARATORS,
+            true,
+        );
+        assert!(matches!(
+            r_layout.horizontal,
+            HorizontalAnchor::ClampRight { right, .. } if (right - HUD_MARGIN).abs() < 0.5
+        ));
 
-        // 贴底自动翻到选区上方
+        // 贴底自动翻到选区上方（含二级条总高也不越界）
         let bottom = RectF {
             x: 400.0,
             y: 780.0,
@@ -3097,9 +3250,10 @@ mod tests {
             1080.0,
             CAPTURE_TOOLBAR_BUTTONS,
             CAPTURE_TOOLBAR_SEPARATORS,
+            true,
         );
         assert_eq!(layout.placement, ToolbarPlacement::Above);
-        assert!(layout.top + layout.height <= bottom.y);
+        assert!(layout.top + layout.stack_height <= bottom.y);
 
         // 全屏选区落入选区内底部
         let full = RectF {
@@ -3114,13 +3268,23 @@ mod tests {
             1080.0,
             CAPTURE_TOOLBAR_BUTTONS,
             CAPTURE_TOOLBAR_SEPARATORS,
+            true,
         );
         assert_eq!(layout.placement, ToolbarPlacement::InsideBottom);
-        assert!(layout.top >= HUD_MARGIN && layout.top + layout.height <= 1080.0 - HUD_MARGIN);
+        assert!(
+            layout.top >= HUD_MARGIN
+                && layout.top + layout.stack_height <= 1080.0 - HUD_MARGIN + 0.5
+        );
     }
 
     #[test]
-    fn status_pill_follows_crop_top_right_and_avoids_size_badge() {
+    fn status_pill_right_anchors_to_crop_top_right_and_avoids_size_badge() {
+        // 无选区时在左上角
+        assert!(matches!(
+            compute_status_pill_layout(None, None, 26.0, 1920.0, 1080.0),
+            StatusPillLayout::TopLeft { .. }
+        ));
+
         let crop = RectF {
             x: 300.0,
             y: 120.0,
@@ -3128,23 +3292,33 @@ mod tests {
             h: 320.0,
         };
         let badge = Some((300.0, 90.0, 136.0, 24.0));
-        let (left, top) = compute_status_pill_pos(Some(crop), badge, 180.0, 26.0, 1920.0, 1080.0);
-        // 与选区右缘 900 对齐，位于选区顶部上方
-        assert!(((left + 180.0) - 900.0).abs() < 1.0);
-        assert!(top + 26.0 <= crop.y);
+        // 无论文案长短，右边界始终严丝合缝贴齐选区右缘 x=900 (right = 1920 - 900 = 1020)
+        match compute_status_pill_layout(Some(crop), badge, 26.0, 1920.0, 1080.0) {
+            StatusPillLayout::TopRightAnchored { right, top, max_w } => {
+                assert!(((1920.0 - right) - 900.0).abs() < 0.5);
+                assert!(top + 26.0 <= crop.y);
+                assert!(max_w <= 360.0 && max_w >= 112.0);
+            }
+            other => panic!("expected TopRightAnchored, got {other:?}"),
+        }
 
-        // 选区贴顶贴右且极窄时，自动避让尺寸徽章并严格钳制在视口内
+        // 选区贴顶贴右且极窄时，自动避让尺寸徽章并严格右缘向内钳制
         let tiny_top = RectF {
             x: 1800.0,
             y: 4.0,
-            w: 100.0,
+            w: 118.0,
             h: 80.0,
         };
         let badge2 = Some((1776.0, 10.0, 136.0, 24.0));
-        let (l2, t2) = compute_status_pill_pos(Some(tiny_top), badge2, 180.0, 26.0, 1920.0, 1080.0);
-        assert!(l2 >= HUD_MARGIN && l2 + 180.0 <= 1920.0 - HUD_MARGIN + 0.5);
-        assert!(t2 >= HUD_MARGIN && t2 + 26.0 <= 1080.0 - HUD_MARGIN + 0.5);
-        assert!(t2 >= 10.0 + 24.0, "窄选区下状态胶囊应避让尺寸徽章");
+        match compute_status_pill_layout(Some(tiny_top), badge2, 26.0, 1920.0, 1080.0) {
+            StatusPillLayout::TopRightAnchored { right, top, max_w } => {
+                assert!(right >= HUD_MARGIN - 0.5);
+                assert!(top >= 10.0 + 24.0, "窄选区下状态胶囊应下移避让尺寸徽章");
+                assert!(top + 26.0 <= 1080.0 - HUD_MARGIN + 0.5);
+                assert!(max_w >= 112.0);
+            }
+            other => panic!("expected TopRightAnchored, got {other:?}"),
+        }
     }
 
     #[test]
@@ -3161,17 +3335,24 @@ mod tests {
             360.0,
             CAPTURE_TOOLBAR_BUTTONS,
             CAPTURE_TOOLBAR_SEPARATORS,
+            true,
         );
         assert!(layout.wrapped);
-        assert!(layout.left >= HUD_MARGIN);
-        assert!(layout.left + layout.width <= 460.0 - HUD_MARGIN + 0.5);
-        assert!(layout.top >= HUD_MARGIN && layout.top + layout.height <= 360.0 - HUD_MARGIN);
+        assert!(matches!(
+            layout.horizontal,
+            HorizontalAnchor::ClampLeft { left, max_width }
+                if (left - HUD_MARGIN).abs() < 0.5 && left + max_width <= 460.0 - HUD_MARGIN + 0.5
+        ));
+        assert!(
+            layout.top >= HUD_MARGIN
+                && layout.top + layout.stack_height <= 360.0 - HUD_MARGIN + 0.5
+        );
 
         let (sub_left, sub_top) =
             compute_secondary_hud_pos(left_edge, &layout, 240.0, 36.0, 460.0, 360.0);
         assert!(sub_left >= HUD_MARGIN && sub_left + 240.0 <= 460.0 - HUD_MARGIN + 0.5);
         assert!(sub_top >= HUD_MARGIN && sub_top + 36.0 <= 360.0 - HUD_MARGIN + 0.5);
-        let overlaps_y = sub_top < layout.top + layout.height && sub_top + 36.0 > layout.top;
+        let overlaps_y = sub_top < layout.top + layout.stack_height && sub_top + 36.0 > layout.top;
         assert!(!overlaps_y);
     }
 
@@ -3327,5 +3508,26 @@ mod tests {
             decide_inline_text_key_action("escape", false, false),
             InlineTextKeyAction::Cancel
         );
+    }
+
+    #[test]
+    fn inline_text_width_expands_horizontally_and_tracks_longest_explicit_line() {
+        let w_empty = compute_inline_text_width("", 20.0, 1200.0);
+        let w_short = compute_inline_text_width("Hi", 20.0, 1200.0);
+        let w_long = compute_inline_text_width(
+            "这是一段很长的单行截图标注文字用于验证不自动折行",
+            20.0,
+            1200.0,
+        );
+        assert!(w_empty >= 84.0);
+        assert!(w_short >= w_empty);
+        assert!(
+            w_long > w_short * 3.0,
+            "AutoWidth inline box must expand horizontally with text: short={w_short}, long={w_long}"
+        );
+
+        let w_multiline = compute_inline_text_width("短行\n第二行稍微长一点\n短", 20.0, 1200.0);
+        let w_longest_single = compute_inline_text_width("第二行稍微长一点", 20.0, 1200.0);
+        assert!((w_multiline - w_longest_single).abs() < 0.01);
     }
 }

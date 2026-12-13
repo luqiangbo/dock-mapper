@@ -211,34 +211,44 @@ impl D3dCropPipeline {
         gdi_compatible_gpu_ring: bool,
     ) -> Result<Self, RecordError> {
         let rect = rect.aligned_even();
-        let misc_flags = if gdi_compatible_gpu_ring {
-            D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32
-        } else {
-            0
-        };
-
-        let make_default = || -> Result<ID3D11Texture2D, RecordError> {
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: rect.width,
-                Height: rect.height,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: misc_flags,
+        let make_ring_with_flags = |misc_flags: u32| -> Result<[ID3D11Texture2D; RING_LEN], RecordError> {
+            let make_default = || -> Result<ID3D11Texture2D, RecordError> {
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: rect.width,
+                    Height: rect.height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: misc_flags,
+                };
+                let mut tex = None;
+                unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
+                tex.ok_or_else(|| RecordError::Capture("创建 GPU 环形裁剪纹理返回空".into()))
             };
-            let mut tex = None;
-            unsafe { device.CreateTexture2D(&desc, None, Some(&mut tex))? };
-            tex.ok_or_else(|| RecordError::Capture("创建 GPU 环形裁剪纹理返回空".into()))
+            Ok([make_default()?, make_default()?, make_default()?])
         };
 
-        let gpu_ring = [make_default()?, make_default()?, make_default()?];
+        let gpu_ring = if gdi_compatible_gpu_ring {
+            match make_ring_with_flags(D3D11_RESOURCE_MISC_GDI_COMPATIBLE.0 as u32) {
+                Ok(ring) => ring,
+                Err(err) => {
+                    tracing::warn!(
+                        %err,
+                        "创建 GDI 兼容 GPU 纹理失败，回退为普通 DEFAULT 纹理（将跳过 MP4 光标叠加）"
+                    );
+                    make_ring_with_flags(0)?
+                }
+            }
+        } else {
+            make_ring_with_flags(0)?
+        };
 
         let staging = if need_cpu_readback {
             let desc = D3D11_TEXTURE2D_DESC {

@@ -1,6 +1,5 @@
 use crate::icons::{ActionIcon, icon};
 use crate::services::AppServices;
-use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _, h_flex, v_flex};
@@ -23,25 +22,58 @@ pub enum TrayMenuAction {
 
 pub const TRAY_MENU_ITEM_COUNT: usize = 6;
 pub const TRAY_MENU_SEPARATOR_COUNT: usize = 2;
+pub const TRAY_MENU_BASE_WIDTH: f32 = 216.0;
+pub const TRAY_MENU_ROW_HEIGHT: f32 = 26.0;
+pub const TRAY_MENU_SEPARATOR_HEIGHT: f32 = 7.0;
+pub const TRAY_MENU_OUTER_PADDING: f32 = 4.0;
+pub const TRAY_MENU_ROW_GAP: f32 = 1.0;
 
-/// 计算托盘菜单的动态逻辑尺寸（随条目数、分割线数与字体缩放比例自适应）。
+/// 计算托盘菜单的紧凑动态逻辑尺寸（贴合原生 Win11 / macOS 上下文菜单密度，无多余上下空白）。
 pub fn compute_tray_menu_logical_size(
     item_count: usize,
     separator_count: usize,
     font_scale: f32,
 ) -> (f32, f32) {
-    let scale = font_scale.clamp(0.85, 2.0);
-    let width = (256.0 * scale).clamp(240.0, 380.0);
-    let header_h = 28.0 * scale;
-    let row_h = 32.0 * scale;
-    let sep_h = 9.0;
-    let chrome_v = 22.0 + item_count.saturating_sub(1) as f32 * 2.0;
-    let height = (header_h
-        + item_count as f32 * row_h
-        + separator_count as f32 * sep_h
+    let scale = font_scale.clamp(0.85, 1.75);
+    let width = (TRAY_MENU_BASE_WIDTH * scale).clamp(204.0, 304.0);
+    let row_h = (TRAY_MENU_ROW_HEIGHT * scale).round();
+    let total_children = item_count + separator_count;
+    let gaps = total_children.saturating_sub(1) as f32 * TRAY_MENU_ROW_GAP;
+    let chrome_v = TRAY_MENU_OUTER_PADDING * 2.0 + 2.0; // 上下内边距 + 1px 顶底边框
+    let height = (item_count as f32 * row_h
+        + separator_count as f32 * TRAY_MENU_SEPARATOR_HEIGHT
+        + gaps
         + chrome_v)
         .ceil();
     (width.ceil(), height)
+}
+
+/// 将存储层热键文案标准化为轻量紧凑展示格式（如 `Control+Shift+V` -> `Ctrl+Shift+V`）。
+pub fn format_compact_shortcut(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = trimmed
+        .split('+')
+        .map(|part| {
+            let p = part.trim();
+            match p.to_ascii_lowercase().as_str() {
+                "control" | "ctrl" => "Ctrl".to_string(),
+                "shift" => "Shift".to_string(),
+                "alt" => "Alt".to_string(),
+                "win" | "super" | "meta" => "Win".to_string(),
+                "printscreen" | "prtsc" => "PrtSc".to_string(),
+                _ => p.to_string(),
+            }
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("+"))
+    }
 }
 
 /// 托盘菜单键盘循环导航索引计算（纯函数，便于单测）。
@@ -69,8 +101,7 @@ struct TrayMenuItemSpec {
 }
 
 fn non_empty_shortcut(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    format_compact_shortcut(raw)
 }
 
 /// 自定义系统托盘弹出菜单轻量工具浮窗：
@@ -215,26 +246,32 @@ impl TrayMenuPopup {
 
 impl Render for TrayMenuPopup {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = cx.theme().background;
-        let fg = cx.theme().foreground;
+        let bg = cx.theme().popover;
+        let fg = cx.theme().popover_foreground;
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let danger = cx.theme().danger;
-        let active_bg = cx.theme().list_active;
-        let active_border = cx.theme().list_active_border;
+        let hover_bg = cx.theme().accent;
+        let active_bg = cx.theme().accent;
+        let danger_hover_bg = danger.opacity(0.12);
+        let mono_font = cx.theme().mono_font_family.clone();
+        let font_scale = (f32::from(cx.theme().font_size) / 16.0).clamp(0.85, 1.75);
+        let row_h = (TRAY_MENU_ROW_HEIGHT * font_scale).round();
 
         let mut rows = v_flex()
             .id("tray-menu-scroll")
             .flex_1()
             .min_w_0()
             .w_full()
-            .gap_0p5()
+            .gap(px(TRAY_MENU_ROW_GAP))
             .overflow_y_scrollbar();
 
         for (idx, item) in self.items.iter().enumerate() {
             let selected = idx == self.selected_index;
             let action = item.action;
             let item_fg = if item.danger { danger } else { fg };
+            let row_active_bg = if item.danger { danger_hover_bg } else { active_bg };
+            let row_hover_bg = if item.danger { danger_hover_bg } else { hover_bg };
             let shortcut = item.shortcut.clone();
 
             rows = rows.child(
@@ -242,22 +279,16 @@ impl Render for TrayMenuPopup {
                     .id(item.id)
                     .w_full()
                     .min_w_0()
-                    .h(px(32.0))
-                    .px_2p5()
-                    .gap_2()
+                    .h(px(row_h))
+                    .px(px(8.0))
+                    .gap(px(8.0))
                     .items_center()
                     .justify_between()
-                    .rounded(cx.theme().radius)
-                    .border_1()
-                    .border_color(if selected {
-                        active_border
-                    } else {
-                        cx.theme().transparent
-                    })
-                    .when(selected, |el| el.bg(active_bg))
-                    .hover(|s| s.bg(cx.theme().list_hover))
+                    .rounded(px(5.0))
+                    .when(selected, |el| el.bg(row_active_bg))
+                    .hover(move |s| s.bg(row_hover_bg))
                     .cursor_pointer()
-                    .text_sm()
+                    .text_xs()
                     .text_color(item_fg)
                     .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                         if *hovered && this.selected_index != idx {
@@ -272,18 +303,31 @@ impl Render for TrayMenuPopup {
                         h_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_2()
+                            .gap(px(7.0))
                             .items_center()
-                            .child(Icon::new(icon(item.icon)).small().text_color(item_fg))
-                            .child(div().truncate().child(item.label)),
+                            .child(Icon::new(icon(item.icon)).xsmall().text_color(item_fg))
+                            .child(div().truncate().font_medium().child(item.label)),
                     )
                     .when_some(shortcut, |el, kbd_text| {
-                        el.child(div().flex_shrink_0().child(Kbd::label(kbd_text)))
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .font_family(mono_font.clone())
+                                .text_size(px(10.5))
+                                .text_color(muted)
+                                .child(kbd_text),
+                        )
                     }),
             );
 
             if item.separator_after {
-                rows = rows.child(div().py_1().child(Separator::horizontal()));
+                rows = rows.child(
+                    div()
+                        .w_full()
+                        .px(px(6.0))
+                        .py(px(3.0))
+                        .child(Separator::horizontal()),
+                );
             }
         }
 
@@ -294,29 +338,11 @@ impl Render for TrayMenuPopup {
             .text_color(fg)
             .border_1()
             .border_color(border)
-            .rounded(cx.theme().radius_lg)
-            .p_1p5()
-            .gap_1()
+            .rounded(px(8.0))
+            .p(px(TRAY_MENU_OUTER_PADDING))
             .overflow_hidden()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(
-                h_flex()
-                    .w_full()
-                    .min_w_0()
-                    .px_2()
-                    .py_1()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(muted)
-                            .child("DockMapper"),
-                    )
-                    .child(Kbd::label("↑↓")),
-            )
             .child(rows)
     }
 }
@@ -333,7 +359,21 @@ mod tests {
         assert!(w2 > w1);
         assert!(h2 > h1);
         assert!(h_more > h1);
-        assert!(h1 >= 240.0);
+        assert!((204.0..=224.0).contains(&w1), "compact tray width: {w1}");
+        assert!((178.0..=196.0).contains(&h1), "compact tray height: {h1}");
+    }
+
+    #[test]
+    fn tray_menu_compact_shortcut_normalizes_modifiers() {
+        assert_eq!(
+            format_compact_shortcut("Control+Shift+V").as_deref(),
+            Some("Ctrl+Shift+V")
+        );
+        assert_eq!(
+            format_compact_shortcut("Ctrl + Alt + PrintScreen").as_deref(),
+            Some("Ctrl+Alt+PrtSc")
+        );
+        assert_eq!(format_compact_shortcut("   "), None);
     }
 
     #[test]

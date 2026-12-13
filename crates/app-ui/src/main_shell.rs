@@ -257,12 +257,13 @@ impl MainShell {
         match self
             .services
             .settings
-            .save_appearance(Some(next.into()), None, None)
+            .save_appearance(Some(next.into()), None, None, None)
         {
             Ok(saved) => {
                 self.services.router.apply_theme_and_font(
                     saved.theme_mode.clone(),
-                    String::new(),
+                    saved.light_theme_name.clone(),
+                    saved.dark_theme_name.clone(),
                     saved.ui_font.clone(),
                 );
                 if let Some(page) = &self.settings {

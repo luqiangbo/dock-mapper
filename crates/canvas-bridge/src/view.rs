@@ -1,11 +1,11 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::gpui::{
     App, Bounds, ContentMask, Context, Corners, CursorStyle, EventEmitter, FocusHandle,
     InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
-    ScrollEvent, Styled, Subscription, Task, Window, canvas, div, point, px, rgb, rgba, size,
+    ScrollEvent, Styled, Subscription, Task, Window, canvas, div, fill, point, px, rgb, rgba, size,
 };
 
 use crate::overlay::paint_overlay;
@@ -14,12 +14,15 @@ use crate::protocol::{
     AlphaMode, CanvasCursorHint, CanvasMode, CanvasPointerEvent, CanvasViewEvent, FrameSource,
     RectF, RenderBackground, RenderJob, RenderQuality, SessionPort, ViewportState,
 };
-use crate::viewport::compute_reprojection_rect;
+use crate::viewport::{
+    SETTLE_FULL_RENDER_MS, compute_reprojection_rect, resolve_canvas_backdrop_rgb,
+    should_submit_interactive_pan, should_submit_interactive_zoom,
+};
 use crate::worker::RenderWorkerHandle;
 
-const SETTLE_FULL_RENDER_MS: u64 = 120;
 const MIN_ZOOM: f32 = 0.05;
 const MAX_ZOOM: f32 = 32.0;
+const DEFAULT_LIGHT_BACKDROP_RGB: u32 = 0xF3F4F6;
 
 #[derive(Debug, Clone, Copy)]
 struct PanDragState {
@@ -33,6 +36,8 @@ pub struct FigCanvasView {
     mode: CanvasMode,
     alpha: AlphaMode,
     background: RenderBackground,
+    fallback_backdrop_rgb: u32,
+    page_backdrop_rgba: Option<[u8; 4]>,
     debug_bar: bool,
     dark: bool,
     forward_pointer_to_session: bool,
@@ -49,6 +54,7 @@ pub struct FigCanvasView {
     last_bounds: Bounds<Pixels>,
     next_generation: u64,
     last_applied_generation: u64,
+    last_interactive_submit: Option<Instant>,
 
     space_pressed: bool,
     pan_drag: Option<PanDragState>,
@@ -150,6 +156,8 @@ impl FigCanvasView {
             window.focus(&focus_handle, cx);
         }
 
+        let page_backdrop_rgba = read_page_backdrop_rgba(session.as_ref());
+
         Self {
             mode,
             alpha: AlphaMode::Straight,
@@ -158,6 +166,8 @@ impl FigCanvasView {
             } else {
                 RenderBackground::PageDefault
             },
+            fallback_backdrop_rgb: DEFAULT_LIGHT_BACKDROP_RGB,
+            page_backdrop_rgba,
             debug_bar: false,
             dark: false,
             forward_pointer_to_session: mode == CanvasMode::Studio,
@@ -172,6 +182,7 @@ impl FigCanvasView {
             last_bounds: Bounds::default(),
             next_generation: 0,
             last_applied_generation: 0,
+            last_interactive_submit: None,
             space_pressed: false,
             pan_drag: None,
             focus_handle,
@@ -184,6 +195,40 @@ impl FigCanvasView {
     pub fn with_background(mut self, background: RenderBackground) -> Self {
         self.background = background;
         self
+    }
+
+    pub fn with_fallback_backdrop_rgb(mut self, rgb_hex: u32) -> Self {
+        self.fallback_backdrop_rgb = rgb_hex;
+        self
+    }
+
+    pub fn set_fallback_backdrop_rgb(&mut self, rgb_hex: u32, cx: &mut Context<Self>) {
+        if self.fallback_backdrop_rgb != rgb_hex {
+            self.fallback_backdrop_rgb = rgb_hex;
+            cx.notify();
+        }
+    }
+
+    fn refresh_page_backdrop(&mut self) {
+        self.page_backdrop_rgba = read_page_backdrop_rgba(self.session.as_ref());
+    }
+
+    fn effective_backdrop_rgb(&self) -> u32 {
+        resolve_canvas_backdrop_rgb(
+            self.background,
+            self.page_backdrop_rgba,
+            self.fallback_backdrop_rgb,
+        )
+    }
+
+    fn current_rendered_zoom(&self) -> Option<f32> {
+        match self.image_slot.current() {
+            Some(FrameSource::EngineFrame(frame)) => {
+                let scale_factor = self.viewport.scale_factor.max(0.5) as f64;
+                Some((frame.actual_view.scale / scale_factor) as f32)
+            }
+            _ => None,
+        }
     }
 
     pub fn with_debug_bar(mut self, enabled: bool) -> Self {
@@ -314,6 +359,7 @@ impl FigCanvasView {
     }
 
     pub fn notify_document_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh_page_backdrop();
         self.request_render(RenderQuality::Full, cx);
         cx.notify();
     }
@@ -340,11 +386,13 @@ impl FigCanvasView {
         } else {
             None
         };
+        let skip_nodes = self.session.skip_render_nodes().unwrap_or_default();
         if let Err(e) = worker.submit(RenderJob {
             generation: self.next_generation,
             input,
             viewport: self.viewport,
             region_world,
+            skip_nodes,
             quality,
             alpha: self.alpha,
             background: self.background,
@@ -425,6 +473,20 @@ impl FigCanvasView {
         if !self.is_raw_capture() {
             self.request_render(RenderQuality::Full, cx);
         }
+    }
+
+    pub fn world_to_local(&self, world_pos: [f32; 2]) -> [f32; 2] {
+        [
+            (world_pos[0] - self.viewport.origin_world[0]) * self.viewport.zoom,
+            (world_pos[1] - self.viewport.origin_world[1]) * self.viewport.zoom,
+        ]
+    }
+
+    pub fn last_logical_size(&self) -> [f32; 2] {
+        [
+            f32::from(self.last_bounds.size.width),
+            f32::from(self.last_bounds.size.height),
+        ]
     }
 
     fn to_local_and_world(&self, pos: Point<Pixels>) -> ([f32; 2], [f32; 2]) {
@@ -508,6 +570,39 @@ impl FigCanvasView {
         if event.button != MouseButton::Left {
             return;
         }
+        if self.mode == CanvasMode::Studio {
+            cx.emit(CanvasViewEvent::CanvasLeftDown {
+                screen_pos,
+                world_pos,
+            });
+            let active_tool = self
+                .session
+                .document_overview()
+                .ok()
+                .map(|o| o.active_tool)
+                .unwrap_or_default();
+            if active_tool == "text" {
+                let existing = self.session.text_node_at_world(world_pos).ok().flatten();
+                cx.emit(CanvasViewEvent::TextEditRequested {
+                    screen_pos,
+                    world_pos,
+                    existing,
+                });
+                cx.notify();
+                return;
+            }
+            if event.click_count >= 2 {
+                if let Ok(Some(existing)) = self.session.text_node_at_world(world_pos) {
+                    cx.emit(CanvasViewEvent::TextEditRequested {
+                        screen_pos,
+                        world_pos,
+                        existing: Some(existing),
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let dirty = self.session.handle_pointer(pointer_ev, self.viewport);
         if self.pointer_result(dirty) {
             self.request_render(RenderQuality::InteractiveLod, cx);
@@ -537,7 +632,15 @@ impl FigCanvasView {
                     drag.start_origin_world[0] - dx,
                     drag.start_origin_world[1] - dy,
                 ];
-                self.request_render(RenderQuality::InteractiveLod, cx);
+                let elapsed_ms = self
+                    .last_interactive_submit
+                    .map(|t| t.elapsed().as_millis() as u64);
+                if should_submit_interactive_pan(self.image_slot.current().is_some(), elapsed_ms) {
+                    self.last_interactive_submit = Some(Instant::now());
+                    self.request_render(RenderQuality::InteractiveLod, cx);
+                } else {
+                    self.schedule_settle_full_render(cx);
+                }
                 cx.notify();
             }
             return;
@@ -616,6 +719,39 @@ impl FigCanvasView {
         if event.button != MouseButton::Left {
             return;
         }
+        if self.mode == CanvasMode::Studio {
+            cx.emit(CanvasViewEvent::CanvasLeftDown {
+                screen_pos,
+                world_pos,
+            });
+            let active_tool = self
+                .session
+                .document_overview()
+                .ok()
+                .map(|o| o.active_tool)
+                .unwrap_or_default();
+            if active_tool == "text" {
+                let existing = self.session.text_node_at_world(world_pos).ok().flatten();
+                cx.emit(CanvasViewEvent::TextEditRequested {
+                    screen_pos,
+                    world_pos,
+                    existing,
+                });
+                cx.notify();
+                return;
+            }
+            if event.click_count >= 2 {
+                if let Ok(Some(existing)) = self.session.text_node_at_world(world_pos) {
+                    cx.emit(CanvasViewEvent::TextEditRequested {
+                        screen_pos,
+                        world_pos,
+                        existing: Some(existing),
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         let dirty = self.session.handle_pointer(pointer_ev, self.viewport);
         if self.pointer_result(dirty) {
             self.request_render(RenderQuality::Full, cx);
@@ -638,6 +774,9 @@ impl FigCanvasView {
             ScrollDelta::Lines(l) => (l.x * 24.0, l.y * 24.0),
         };
 
+        let elapsed_ms = self
+            .last_interactive_submit
+            .map(|t| t.elapsed().as_millis() as u64);
         if event.modifiers.control {
             let (screen_pos, world_before) = self.to_local_and_world(event.position);
             let factor = (1.0 + dy * 0.0025).clamp(0.5, 2.0);
@@ -648,12 +787,24 @@ impl FigCanvasView {
                 world_before[1] - screen_pos[1] / next_zoom,
             ];
             cx.emit(CanvasViewEvent::ViewportChanged { zoom: next_zoom });
+            // 保留上一帧 GPU 纹理即时重投影；高频滚轮期间跳过冗余全量光栅化，停手 80ms 后清晰重绘。
+            if should_submit_interactive_zoom(self.current_rendered_zoom(), next_zoom, elapsed_ms) {
+                self.last_interactive_submit = Some(Instant::now());
+                self.request_render(RenderQuality::InteractiveLod, cx);
+            } else {
+                self.schedule_settle_full_render(cx);
+            }
         } else {
             self.viewport.origin_world[0] -= dx / self.viewport.zoom;
             self.viewport.origin_world[1] -= dy / self.viewport.zoom;
+            if should_submit_interactive_pan(self.image_slot.current().is_some(), elapsed_ms) {
+                self.last_interactive_submit = Some(Instant::now());
+                self.request_render(RenderQuality::InteractiveLod, cx);
+            } else {
+                self.schedule_settle_full_render(cx);
+            }
         }
 
-        self.request_render(RenderQuality::InteractiveLod, cx);
         cx.notify();
     }
 
@@ -841,6 +992,39 @@ impl Render for FigCanvasView {
         } else {
             Vec::new()
         };
+        let canvas_w = f32::from(self.last_bounds.size.width).max(1.0);
+        let canvas_h = f32::from(self.last_bounds.size.height).max(1.0);
+        let size_badge_ui: Option<(f32, f32, String)> = if self.mode == CanvasMode::Studio {
+            overlay_snapshot.size_badge.map(|sb| {
+                let label = format!("{} × {}", sb.width.round() as i64, sb.height.round() as i64);
+                let est_w = (label.chars().count() as f32 * 6.8 + 14.0).clamp(44.0, 140.0);
+                let cx_screen = (sb.bounds_world.x + sb.bounds_world.w * 0.5
+                    - viewport.origin_world[0])
+                    * viewport.zoom;
+                let bottom_screen =
+                    (sb.bounds_world.y + sb.bounds_world.h - viewport.origin_world[1])
+                        * viewport.zoom;
+                let left = (cx_screen - est_w * 0.5).clamp(4.0, (canvas_w - est_w - 4.0).max(4.0));
+                let top = (bottom_screen + 8.0).clamp(4.0, (canvas_h - 24.0).max(4.0));
+                (left, top, label)
+            })
+        } else {
+            None
+        };
+        let rotation_badge_ui: Option<(f32, f32, String)> = if self.mode == CanvasMode::Studio {
+            overlay_snapshot.rotation_badge.map(|rb| {
+                let label = format!("{:.0}°", rb.angle_deg);
+                let ax = (rb.anchor_world[0] - viewport.origin_world[0]) * viewport.zoom + 10.0;
+                let ay = (rb.anchor_world[1] - viewport.origin_world[1]) * viewport.zoom - 12.0;
+                (
+                    ax.clamp(4.0, (canvas_w - 48.0).max(4.0)),
+                    ay.clamp(4.0, (canvas_h - 24.0).max(4.0)),
+                    label,
+                )
+            })
+        } else {
+            None
+        };
         let studio_cursor = if self.mode == CanvasMode::Studio {
             Some(map_cursor_hint(overlay_snapshot.cursor_hint))
         } else {
@@ -872,6 +1056,12 @@ impl Render for FigCanvasView {
         if let Some(cursor) = studio_cursor {
             root = root.cursor(cursor);
         }
+
+        let studio_backdrop_rgb = if self.mode == CanvasMode::Studio && !self.debug_bar {
+            Some(self.effective_backdrop_rgb())
+        } else {
+            None
+        };
 
         if self.debug_bar {
             let status = format!(
@@ -906,8 +1096,8 @@ impl Render for FigCanvasView {
                         .bg(gpui_kit::gpui::rgb(0x202631))
                         .child(status),
                 );
-        } else {
-            root = root.bg(gpui_kit::gpui::rgb(0x1E2026));
+        } else if let Some(backdrop_rgb) = studio_backdrop_rgb {
+            root = root.bg(rgb(backdrop_rgb));
         }
 
         root.child(
@@ -920,6 +1110,10 @@ impl Render for FigCanvasView {
                 },
                 move |bounds, _state, window, _cx| {
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        // 工作台缩放/平移露出纹理外缘时，始终铺满与页面/主题一致的底色，绝不闪现纯黑底。
+                        if let Some(backdrop_rgb) = studio_backdrop_rgb {
+                            window.paint_quad(fill(bounds, rgb(backdrop_rgb)));
+                        }
                         // 分层截图模式：常驻 GPU 截屏底图（0 CPU 重绘、0 GPU 重传），其上叠加透明标注层。
                         if let Some(base) = &base_capture {
                             if let Err(e) = window.paint_image(
@@ -950,22 +1144,30 @@ impl Render for FigCanvasView {
                                 FrameSource::EngineFrame(frame) => {
                                     let reproj =
                                         compute_reprojection_rect(&frame.actual_view, viewport);
-                                    let draw_bounds = Bounds::new(
-                                        point(
-                                            bounds.origin.x + px(reproj.x),
-                                            bounds.origin.y + px(reproj.y),
-                                        ),
-                                        size(px(reproj.w), px(reproj.h)),
-                                    );
-                                    if let Err(e) = window.paint_image(
-                                        bounds,
-                                        draw_bounds,
-                                        Corners::default(),
-                                        Arc::clone(&frame.image),
-                                        0,
-                                        false,
-                                    ) {
-                                        tracing::warn!("paint_image: {e}");
+                                    if reproj.x.is_finite()
+                                        && reproj.y.is_finite()
+                                        && reproj.w.is_finite()
+                                        && reproj.h.is_finite()
+                                        && reproj.w > 0.5
+                                        && reproj.h > 0.5
+                                    {
+                                        let draw_bounds = Bounds::new(
+                                            point(
+                                                bounds.origin.x + px(reproj.x),
+                                                bounds.origin.y + px(reproj.y),
+                                            ),
+                                            size(px(reproj.w), px(reproj.h)),
+                                        );
+                                        if let Err(e) = window.paint_image(
+                                            bounds,
+                                            draw_bounds,
+                                            Corners::default(),
+                                            Arc::clone(&frame.image),
+                                            0,
+                                            false,
+                                        ) {
+                                            tracing::warn!("paint_image: {e}");
+                                        }
                                     }
                                 }
                             }
@@ -988,9 +1190,56 @@ impl Render for FigCanvasView {
                 .bg(rgba(0xFF4D_4FFF))
                 .text_color(rgb(0xFFFFFF))
                 .font_family("Consolas")
-                .text_xs()
+                .text_size(px(10.5))
                 .child(label)
         }))
+        .children(size_badge_ui.into_iter().map(|(left, top, label)| {
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .bg(rgba(0x1677_FFFF))
+                .text_color(rgb(0xFFFFFF))
+                .font_family("Consolas")
+                .text_size(px(11.0))
+                .child(label)
+        }))
+        .children(rotation_badge_ui.into_iter().map(|(left, top, label)| {
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .px(px(6.0))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .bg(rgba(0x1E29_3BE6))
+                .text_color(rgb(0xFFFFFF))
+                .font_family("Consolas")
+                .text_size(px(11.0))
+                .child(label)
+        }))
+    }
+}
+
+fn read_page_backdrop_rgba(session: &dyn SessionPort) -> Option<[u8; 4]> {
+    let ov = session.document_overview().ok()?;
+    let raw = ov.page_background_hex.trim().trim_start_matches('#');
+    if raw.len() == 6 {
+        let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+        Some([r, g, b, 255])
+    } else if raw.len() == 8 {
+        let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+        let a = u8::from_str_radix(&raw[6..8], 16).ok()?;
+        Some([r, g, b, a])
+    } else {
+        None
     }
 }
 

@@ -16,6 +16,8 @@ pub struct RenderJob {
     pub viewport: ViewportState,
     /// 可选局部光栅化世界坐标区域（分层截图模式下仅渲染选区标注层，避免整屏 4K 重绘）
     pub region_world: Option<RectF>,
+    /// 渲染阶段跳过绘制的节点列表（如正在原位编辑中的文本节点，避免重影）
+    pub skip_nodes: Vec<core_session::session::LayerId>,
     pub quality: RenderQuality,
     pub alpha: AlphaMode,
     pub background: RenderBackground,
@@ -51,6 +53,17 @@ pub enum CanvasViewEvent {
     },
     /// Studio 画布右键单击（未拖动平移）请求打开上下文菜单
     ContextMenuRequested {
+        screen_pos: [f32; 2],
+        world_pos: [f32; 2],
+    },
+    /// Studio 画布点击文字工具或双击已有文字节点时请求原位无框输入
+    TextEditRequested {
+        screen_pos: [f32; 2],
+        world_pos: [f32; 2],
+        existing: Option<TextNodeEditInfo>,
+    },
+    /// Studio 画布发生左键按下（用于点击画布外部时无缝提交当前原位文本）
+    CanvasLeftDown {
         screen_pos: [f32; 2],
         world_pos: [f32; 2],
     },

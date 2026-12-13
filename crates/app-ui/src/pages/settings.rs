@@ -2,6 +2,10 @@ use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
 use crate::services::{AppServices, GeneralSettingsSnapshot};
+use crate::themes::{
+    DARK_THEME_CATALOG, LIGHT_THEME_CATALOG, ThemeCatalogEntry, resolve_dark_theme_name,
+    resolve_light_theme_name,
+};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
@@ -139,8 +143,36 @@ fn font_preset_selection_value(font: &str) -> String {
     }
 }
 
-/// 常规设置与运行日志页：快捷粘贴热键、开机自启、关闭到托盘、剪贴板监听、
-/// 默认浅/深外观与 UI 字体，以及实时运行日志查看/筛选/清空/导出。
+#[derive(Clone, Debug)]
+struct ThemeSelectItem {
+    value: String,
+    label: SharedString,
+}
+
+impl SelectItem for ThemeSelectItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
+fn build_theme_select_items(catalog: &[ThemeCatalogEntry]) -> Vec<ThemeSelectItem> {
+    catalog
+        .iter()
+        .map(|entry| ThemeSelectItem {
+            value: entry.name.to_string(),
+            label: entry.label.into(),
+        })
+        .collect()
+}
+
+/// 常规设置与运行日志页：开机自启、关闭到托盘、外观模式与全量亮/暗双组主题、UI 字体、
+/// 恢复默认，以及实时运行日志查看/筛选/清空/导出。
 pub struct SettingsAndLogsPage {
     services: AppServices,
     active_tab: SettingsTab,
@@ -148,8 +180,9 @@ pub struct SettingsAndLogsPage {
     saved_snapshot: GeneralSettingsSnapshot,
     selected_log: Option<LogLine>,
 
-    // General inputs
-    paste_hotkey: Entity<InputState>,
+    // Appearance & general inputs
+    light_theme_select: Entity<SelectState<SearchableVec<ThemeSelectItem>>>,
+    dark_theme_select: Entity<SelectState<SearchableVec<ThemeSelectItem>>>,
     font_select: Entity<SelectState<SearchableVec<FontSelectItem>>>,
     font_input: Entity<InputState>,
     using_custom_font: bool,
@@ -163,7 +196,6 @@ pub struct SettingsAndLogsPage {
     last_log_rev: u64,
     active: bool,
     log_error: Option<String>,
-    hotkey_warnings: Vec<String>,
 
     _subs: Vec<Subscription>,
     _log_watch: Task<()>,
@@ -173,11 +205,38 @@ impl SettingsAndLogsPage {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft = services.settings.load_settings();
 
-        let paste_hotkey = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如 Control+Shift+V")
-                .default_value(draft.quick_paste_shortcut.clone())
+        let light_items = build_theme_select_items(LIGHT_THEME_CATALOG);
+        let initial_light = resolve_light_theme_name(&draft.light_theme_name);
+        let initial_light_idx = light_items
+            .iter()
+            .position(|it| it.value == initial_light)
+            .map(IndexPath::new)
+            .or_else(|| Some(IndexPath::new(0)));
+        let light_theme_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(light_items),
+                initial_light_idx,
+                window,
+                cx,
+            )
         });
+
+        let dark_items = build_theme_select_items(DARK_THEME_CATALOG);
+        let initial_dark = resolve_dark_theme_name(&draft.dark_theme_name);
+        let initial_dark_idx = dark_items
+            .iter()
+            .position(|it| it.value == initial_dark)
+            .map(IndexPath::new)
+            .or_else(|| Some(IndexPath::new(0)));
+        let dark_theme_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(dark_items),
+                initial_dark_idx,
+                window,
+                cx,
+            )
+        });
+
         let font_items = build_font_select_items();
         let initial_font_val = font_preset_selection_value(&draft.ui_font);
         let using_custom_font = initial_font_val == CUSTOM_FONT_VALUE;
@@ -203,6 +262,20 @@ impl SettingsAndLogsPage {
             cx.new(|cx| InputState::new(window, cx).placeholder("按关键词或模块筛选日志…"));
 
         let mut subs = Vec::new();
+        subs.push(
+            cx.subscribe_in(&light_theme_select, window, |this, _, ev, window, cx| {
+                if let SelectEvent::Confirm(Some(val)) = ev {
+                    this.persist_appearance(None, Some(val.clone()), None, None, window, cx);
+                }
+            }),
+        );
+        subs.push(
+            cx.subscribe_in(&dark_theme_select, window, |this, _, ev, window, cx| {
+                if let SelectEvent::Confirm(Some(val)) = ev {
+                    this.persist_appearance(None, None, Some(val.clone()), None, window, cx);
+                }
+            }),
+        );
         subs.push(cx.subscribe_in(&font_select, window, |this, _, ev, window, cx| {
             if let SelectEvent::Confirm(Some(val)) = ev {
                 if val == CUSTOM_FONT_VALUE {
@@ -210,7 +283,7 @@ impl SettingsAndLogsPage {
                     cx.notify();
                 } else {
                     this.using_custom_font = false;
-                    this.persist_appearance(None, Some(val.clone()), window, cx);
+                    this.persist_appearance(None, None, None, Some(val.clone()), window, cx);
                 }
             }
         }));
@@ -219,14 +292,11 @@ impl SettingsAndLogsPage {
                 this.apply_log_filter(cx);
             }
         }));
-
-        for input in [&paste_hotkey, &font_input] {
-            subs.push(cx.subscribe(input, |_, _, ev, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    cx.notify();
-                }
-            }));
-        }
+        subs.push(cx.subscribe(&font_input, |_, _, ev, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        }));
         let live = services.live.clone();
         let init_log_rev = live.log_rev();
         let log_watch = cx.spawn_in(window, async move |this, cx| {
@@ -259,7 +329,8 @@ impl SettingsAndLogsPage {
             saved_snapshot: draft.clone(),
             selected_log: None,
             draft,
-            paste_hotkey,
+            light_theme_select,
+            dark_theme_select,
             font_select,
             font_input,
             using_custom_font,
@@ -271,7 +342,6 @@ impl SettingsAndLogsPage {
             last_log_rev: init_log_rev,
             active: true,
             log_error: None,
-            hotkey_warnings: Vec::new(),
             _subs: subs,
             _log_watch: log_watch,
         };
@@ -287,21 +357,30 @@ impl SettingsAndLogsPage {
     fn persist_appearance(
         &mut self,
         theme: Option<String>,
+        light_theme_name: Option<String>,
+        dark_theme_name: Option<String>,
         font: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let change_font = font.is_some();
-        match self.services.settings.save_appearance(theme, None, font) {
+        match self
+            .services
+            .settings
+            .save_appearance(theme, light_theme_name, dark_theme_name, font)
+        {
             Ok(saved) => {
                 self.sync_saved_appearance(saved.clone(), window, cx);
                 if change_font {
                     self.font_input
                         .update(cx, |i, cx| i.set_value(saved.ui_font.clone(), window, cx));
                 }
-                self.services
-                    .router
-                    .apply_theme_and_font(saved.theme_mode, String::new(), saved.ui_font);
+                self.services.router.apply_theme_and_font(
+                    saved.theme_mode,
+                    saved.light_theme_name,
+                    saved.dark_theme_name,
+                    saved.ui_font,
+                );
             }
             Err(err) => window
                 .push_notification(Notification::error(format!("保存外观偏好失败：{err}")), cx),
@@ -317,10 +396,20 @@ impl SettingsAndLogsPage {
         cx: &mut Context<Self>,
     ) {
         let font_was_clean = self.font_input.read(cx).value().trim() == self.saved_snapshot.ui_font;
+        let light_val = resolve_light_theme_name(&saved.light_theme_name).to_string();
+        let dark_val = resolve_dark_theme_name(&saved.dark_theme_name).to_string();
         self.draft.theme_mode = saved.theme_mode.clone();
+        self.draft.light_theme_name = light_val.clone();
+        self.draft.dark_theme_name = dark_val.clone();
         self.draft.ui_font = saved.ui_font.clone();
         self.saved_snapshot.theme_mode = saved.theme_mode;
+        self.saved_snapshot.light_theme_name = light_val.clone();
+        self.saved_snapshot.dark_theme_name = dark_val.clone();
         self.saved_snapshot.ui_font = saved.ui_font.clone();
+        self.light_theme_select
+            .update(cx, |s, cx| s.set_selected_value(&light_val, window, cx));
+        self.dark_theme_select
+            .update(cx, |s, cx| s.set_selected_value(&dark_val, window, cx));
         if font_was_clean {
             let sel_val = font_preset_selection_value(&saved.ui_font);
             self.using_custom_font = sel_val == CUSTOM_FONT_VALUE;
@@ -338,13 +427,11 @@ impl SettingsAndLogsPage {
         cx: &Context<Self>,
     ) -> GeneralSettingsSnapshot {
         let mut next = base.clone();
-        next.quick_paste_shortcut = self.paste_hotkey.read(cx).value().trim().to_string();
         next.autostart = self.draft.autostart;
         next.minimize_to_tray = self.draft.minimize_to_tray;
-        next.clipboard_enabled = self.draft.clipboard_enabled;
-        next.clipboard_record_images = self.draft.clipboard_record_images;
         next.theme_mode = self.draft.theme_mode.clone();
-        next.theme_name = self.draft.theme_name.clone();
+        next.light_theme_name = self.draft.light_theme_name.clone();
+        next.dark_theme_name = self.draft.dark_theme_name.clone();
         let font_text = self.font_input.read(cx).value().trim().to_string();
         if !font_text.is_empty() {
             next.ui_font = font_text;
@@ -358,9 +445,12 @@ impl SettingsAndLogsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.paste_hotkey.update(cx, |i, cx| {
-            i.set_value(snap.quick_paste_shortcut.clone(), window, cx)
-        });
+        let light_val = resolve_light_theme_name(&snap.light_theme_name).to_string();
+        let dark_val = resolve_dark_theme_name(&snap.dark_theme_name).to_string();
+        self.light_theme_select
+            .update(cx, |s, cx| s.set_selected_value(&light_val, window, cx));
+        self.dark_theme_select
+            .update(cx, |s, cx| s.set_selected_value(&dark_val, window, cx));
         let sel_val = font_preset_selection_value(&snap.ui_font);
         self.using_custom_font = sel_val == CUSTOM_FONT_VALUE;
         self.font_select
@@ -373,15 +463,15 @@ impl SettingsAndLogsPage {
     }
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 先读取最新持久化配置，只覆写常规设置字段，避免覆盖「截图设置」页的更改。
+        // 先读取最新持久化配置，只覆写常规设置字段，避免覆盖「截图设置」「剪贴板设置」的更改。
         let latest = self.services.settings.load_settings();
         let next = self.collect_general_fields(&latest, cx);
         match self.services.settings.save_settings(next) {
             Ok((saved, warnings)) => {
-                self.hotkey_warnings = warnings.clone();
                 self.services.router.apply_theme_and_font(
                     saved.theme_mode.clone(),
-                    saved.theme_name.clone(),
+                    saved.light_theme_name.clone(),
+                    saved.dark_theme_name.clone(),
                     saved.ui_font.clone(),
                 );
                 self.sync_inputs_from_draft(saved, window, cx);
@@ -410,16 +500,18 @@ impl SettingsAndLogsPage {
             alert
                 .confirm()
                 .title("恢复默认设置")
-                .description("将把快捷键、截图目录、录屏参数、主题与字体恢复为默认值（保留截图与剪贴板历史）。确认继续吗？")
+                .description("将把快捷键、截图目录、录屏参数、亮/暗色主题与字体恢复为默认值（保留截图与剪贴板历史）。确认继续吗？")
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| match this.services.settings.reset_defaults() {
                         Ok((saved, warnings)) => {
-                            this.hotkey_warnings = warnings.clone();
-                            if !warnings.is_empty() { window.push_notification(Notification::warning(warnings.join("；")), cx); }
+                            if !warnings.is_empty() {
+                                window.push_notification(Notification::warning(warnings.join("；")), cx);
+                            }
                             this.services.router.apply_theme_and_font(
                                 saved.theme_mode.clone(),
-                                saved.theme_name.clone(),
+                                saved.light_theme_name.clone(),
+                                saved.dark_theme_name.clone(),
                                 saved.ui_font.clone(),
                             );
                             this.sync_inputs_from_draft(saved, window, cx);
@@ -516,113 +608,189 @@ impl SettingsAndLogsPage {
 
     fn render_general_tab(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let bp = Breakpoint::from_window(window);
         let fg = cx.theme().foreground;
-        let field = |label: &'static str, input: &Entity<InputState>| {
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .gap_1p5()
-                .child(div().text_sm().font_medium().text_color(fg).child(label))
-                .child(Input::new(input).with_size(Size::Small))
-        };
-        let hotkeys = GroupBox::new()
-            .id("settings-hotkeys")
-            .fill()
-            .title("快捷键")
-            .when(!self.hotkey_warnings.is_empty(), |box_el| {
-                box_el.child(
-                    Alert::warning("settings-hotkey-warn", self.hotkey_warnings.join("；"))
-                        .title("热键注册冲突"),
-                )
-            })
-            .child(field("快捷粘贴", &self.paste_hotkey));
-        let mut behavior = v_flex().gap_2p5();
-        for (idx, (title, tip, checked)) in [
-            ("开机自动启动", "登录 Windows 后自动启动", self.draft.autostart),
-            ("关闭到托盘", "关闭主窗口时保持后台常驻", self.draft.minimize_to_tray),
-            ("剪贴板历史", "自动监听并记录剪贴板内容", self.draft.clipboard_enabled),
-            ("记录剪贴板图片", "开启监听时同时保存图片", self.draft.clipboard_record_images),
+        let muted = cx.theme().muted_foreground;
+
+        let mut behavior_rows = v_flex().gap_2p5();
+        for (idx, (title, desc, checked)) in [
+            ("开机自动启动", "登录 Windows 后自动在后台启动 DockMapper", self.draft.autostart),
+            ("关闭到托盘", "点击主窗口关闭按钮时隐藏至系统托盘继续常驻", self.draft.minimize_to_tray),
         ]
         .into_iter()
         .enumerate()
         {
             if idx > 0 {
-                behavior = behavior.child(Separator::horizontal());
+                behavior_rows = behavior_rows.child(Separator::horizontal());
             }
-            behavior = behavior.child(
+            behavior_rows = behavior_rows.child(
                 h_flex()
                     .gap_3()
                     .items_center()
                     .justify_between()
-                    .child(div().text_sm().text_color(fg).child(title))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(div().text_sm().font_medium().text_color(fg).child(title))
+                            .child(div().text_xs().text_color(muted).child(desc)),
+                    )
                     .child(
                         Switch::new(("settings-behavior", idx))
                             .accessibility_label(title)
-                            .tooltip(tip)
+                            .tooltip(desc)
                             .with_size(Size::Small)
                             .checked(checked)
                             .on_change(cx.listener(move |this, value, _, cx| {
-                                match idx {
-                                    0 => this.draft.autostart = *value,
-                                    1 => this.draft.minimize_to_tray = *value,
-                                    2 => this.draft.clipboard_enabled = *value,
-                                    _ => this.draft.clipboard_record_images = *value,
+                                if idx == 0 {
+                                    this.draft.autostart = *value;
+                                } else {
+                                    this.draft.minimize_to_tray = *value;
                                 }
                                 cx.notify();
                             })),
                     ),
             );
         }
-        let behavior = GroupBox::new()
+        behavior_rows = behavior_rows
+            .child(Separator::horizontal())
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("提示：快捷粘贴热键与剪贴板监听开关已归位至「剪贴板 → 剪贴板设置」页面统一管理。"),
+            );
+
+        let behavior_card = GroupBox::new()
             .id("settings-behavior-group")
             .fill()
-            .title("常驻与剪贴板")
-            .child(behavior);
+            .title("应用行为")
+            .child(behavior_rows);
+
         let theme_index = match self.draft.theme_mode.as_str() {
             "light" => 0,
             "dark" => 1,
             _ => 2,
         };
 
-        let appearance = GroupBox::new()
+        let light_theme_field = v_flex()
+            .flex_1()
+            .min_w_0()
+            .max_w(px(360.0))
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_sm().font_medium().text_color(fg).child("亮色主题"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{} 套可选", LIGHT_THEME_CATALOG.len())),
+                    ),
+            )
+            .child(
+                Select::new(&self.light_theme_select)
+                    .with_size(Size::Small)
+                    .placeholder("选择亮色主题"),
+            );
+
+        let dark_theme_field = v_flex()
+            .flex_1()
+            .min_w_0()
+            .max_w(px(360.0))
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().text_sm().font_medium().text_color(fg).child("暗色主题"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{} 套可选", DARK_THEME_CATALOG.len())),
+                    ),
+            )
+            .child(
+                Select::new(&self.dark_theme_select)
+                    .with_size(Size::Small)
+                    .placeholder("选择暗色主题"),
+            );
+
+        let theme_pair_row = if bp.is_compact() {
+            v_flex()
+                .w_full()
+                .gap_3()
+                .child(light_theme_field)
+                .child(dark_theme_field)
+                .into_any_element()
+        } else {
+            h_flex()
+                .w_full()
+                .gap_3()
+                .items_start()
+                .child(light_theme_field)
+                .child(dark_theme_field)
+                .into_any_element()
+        };
+
+        let appearance_card = GroupBox::new()
             .id("settings-appearance")
             .fill()
-            .title("外观与字体")
+            .title("外观与主题")
             .child(
                 v_flex()
                     .gap_2()
                     .child(div().text_sm().font_medium().text_color(fg).child("外观模式"))
                     .child(
-                        TabBar::new("settings-theme")
-                            .segmented()
-                            .with_size(Size::Small)
-                            .selected_index(theme_index)
-                            .children(
-                                [
-                                    (ActionIcon::Sun, "浅色"),
-                                    (ActionIcon::Moon, "深色"),
-                                    (ActionIcon::System, "跟随系统"),
-                                ]
-                                .into_iter()
-                                .map(|(i, label)| Tab::new().icon(icon(i)).label(label)),
-                            )
-                            .on_click(cx.listener(|this, index: &usize, window, cx| {
-                                this.persist_appearance(
-                                    Some(["light", "dark", "system"][*index].into()),
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            })),
+                        div().max_w(px(360.0)).child(
+                            TabBar::new("settings-theme")
+                                .segmented()
+                                .with_size(Size::Small)
+                                .selected_index(theme_index)
+                                .children(
+                                    [
+                                        (ActionIcon::Sun, "浅色"),
+                                        (ActionIcon::Moon, "深色"),
+                                        (ActionIcon::System, "跟随系统"),
+                                    ]
+                                    .into_iter()
+                                    .map(|(i, label)| Tab::new().icon(icon(i)).label(label)),
+                                )
+                                .on_click(cx.listener(|this, index: &usize, window, cx| {
+                                    this.persist_appearance(
+                                        Some(["light", "dark", "system"][*index].into()),
+                                        None,
+                                        None,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("浅色与深色模式各自独立记忆主题，顶栏一键切换或跟随系统时自动映射。"),
                     ),
             )
+            .child(Separator::horizontal())
+            .child(theme_pair_row)
             .child(Separator::horizontal())
             .child(
                 v_flex()
                     .gap_2()
+                    .max_w(px(360.0))
                     .child(div().text_sm().font_medium().text_color(fg).child("界面字体"))
                     .child(
                         Select::new(&self.font_select)
@@ -631,8 +799,32 @@ impl SettingsAndLogsPage {
                     ),
             )
             .when(self.using_custom_font, |el| {
-                el.child(field("自定义字体名", &self.font_input))
+                el.child(
+                    v_flex()
+                        .max_w(px(360.0))
+                        .gap_1p5()
+                        .child(div().text_sm().font_medium().text_color(fg).child("自定义字体名"))
+                        .child(Input::new(&self.font_input).with_size(Size::Small)),
+                )
             });
+
+        let grid_body = if bp == Breakpoint::Expanded {
+            h_flex()
+                .w_full()
+                .gap_4()
+                .items_start()
+                .child(div().flex_1().min_w_0().child(appearance_card))
+                .child(div().flex_1().min_w_0().child(behavior_card))
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap_4()
+                .child(appearance_card)
+                .child(behavior_card)
+                .into_any_element()
+        };
+
         v_flex()
             .flex_1()
             .min_h_0()
@@ -643,17 +835,9 @@ impl SettingsAndLogsPage {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .p_4()
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(px(960.0))
-                            .mx_auto()
-                            .gap_4()
-                            .child(hotkeys)
-                            .child(behavior)
-                            .child(appearance),
-                    ),
+                    .px_6()
+                    .py_4()
+                    .child(grid_body),
             )
     }
 

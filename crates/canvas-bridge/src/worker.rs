@@ -162,6 +162,7 @@ fn render(
     };
     let opts = figcraft_render::Options {
         background,
+        skip: job.skip_nodes.clone(),
         lod: job.quality == RenderQuality::InteractiveLod,
         ..Default::default()
     };
@@ -256,6 +257,7 @@ mod tests {
                 scale_factor: 1.5,
             },
             region_world: None,
+            skip_nodes: Vec::new(),
             quality: RenderQuality::Full,
             alpha: AlphaMode::Straight,
             background: RenderBackground::Transparent,
@@ -360,6 +362,7 @@ mod tests {
                     scale_factor: 1.0,
                 },
                 region_world: None,
+                skip_nodes: Vec::new(),
                 quality: RenderQuality::Full,
                 alpha: AlphaMode::Straight,
                 background: RenderBackground::PageDefault,

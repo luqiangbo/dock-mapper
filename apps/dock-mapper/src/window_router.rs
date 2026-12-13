@@ -25,7 +25,7 @@ use gpui_kit::gpui::{
 };
 use gpui_kit::gpui::{ParentElement as _, Styled as _};
 use platform_win32::capture::capture::capture_active_screen_bgra_fast;
-use platform_win32::capture::dxgi_capture::CaptureManager;
+use platform_win32::capture::dxgi_capture::shared_capture_manager;
 use platform_win32::capture::element_detection::ElementDetectMeta;
 use platform_win32::clipboard::quick_paste::QuickPaste;
 use platform_win32::events::{AppEvent, EventBus, PinEvent};
@@ -63,7 +63,8 @@ pub enum RouterCommand {
     },
     ApplyThemeAndFont {
         theme_mode: String,
-        theme_name: String,
+        light_theme_name: String,
+        dark_theme_name: String,
         ui_font: String,
     },
     NotifyUser {
@@ -136,10 +137,17 @@ impl HostRouter for ChannelHostRouter {
         self.send(RouterCommand::TriggerCapture(CaptureIntent::RecordRegion));
     }
 
-    fn apply_theme_and_font(&self, theme_mode: String, theme_name: String, ui_font: String) {
+    fn apply_theme_and_font(
+        &self,
+        theme_mode: String,
+        light_theme_name: String,
+        dark_theme_name: String,
+        ui_font: String,
+    ) {
         self.send(RouterCommand::ApplyThemeAndFont {
             theme_mode,
-            theme_name,
+            light_theme_name,
+            dark_theme_name,
             ui_font,
         });
     }
@@ -156,14 +164,15 @@ impl HostRouter for ChannelHostRouter {
     }
 }
 
-/// 按配置字符串应用主题模式（light/dark/system）与 UI 字体到全局 `gpui-kit` 默认浅/深主题。
+/// 按配置字符串应用外观模式（light/dark/system）、亮/暗色主题与 UI 字体到全局 `gpui-kit` 主题系统。
 pub fn apply_theme_and_font_to_app(
     theme_mode: &str,
-    _theme_name: &str,
+    light_theme_name: &str,
+    dark_theme_name: &str,
     ui_font: &str,
     cx: &mut App,
 ) {
-    app_ui::apply_default_theme_and_font(theme_mode, ui_font, cx);
+    app_ui::apply_theme_and_font(theme_mode, light_theme_name, dark_theme_name, ui_font, cx);
 }
 
 /// 统一管理全应用 4 类窗口的创建、复用、前置唤醒、托盘隐藏与 Win32 样式补设。
@@ -178,7 +187,6 @@ pub struct WindowRouter {
     tray_menu_window: Option<AnyWindowHandle>,
     tray_menu_hwnd: Option<isize>,
     tray_origin_target: Option<Arc<QuickPaste>>,
-    capture_manager: Arc<Mutex<CaptureManager>>,
     capture_generation: AtomicU64,
 }
 
@@ -195,18 +203,16 @@ impl WindowRouter {
             tray_menu_window: None,
             tray_menu_hwnd: None,
             tray_origin_target: None,
-            capture_manager: Arc::new(Mutex::new(CaptureManager::default())),
             capture_generation: AtomicU64::new(1),
         }
     }
 
     pub async fn run_loop(mut self, rx: async_channel::Receiver<RouterCommand>, cx: &mut AsyncApp) {
-        // 启动后异步预热 DXGI 桌面复制管线，避免首次触发截图时现建 D3D11 设备。
-        let prewarm_mgr = self.capture_manager.clone();
+        // 启动后异步预热 DXGI 桌面复制管线与 FigCraft 系统字体库，避免首次截图或首次输入文字时冷启动卡顿。
         cx.background_executor()
             .spawn(async move {
                 let t0 = std::time::Instant::now();
-                if let Ok(mut guard) = prewarm_mgr.lock() {
+                if let Ok(mut guard) = shared_capture_manager().lock() {
                     guard.prewarm();
                     tracing::debug!(
                         target: "dock_mapper::capture_perf",
@@ -214,6 +220,13 @@ impl WindowRouter {
                         "DXGI CaptureManager 后台预热完成"
                     );
                 }
+                let t_fonts = std::time::Instant::now();
+                core_session::ensure_system_fonts_scanned();
+                tracing::debug!(
+                    target: "dock_mapper::text_perf",
+                    elapsed_ms = t_fonts.elapsed().as_secs_f64() * 1000.0,
+                    "FigCraft 系统字体库后台预热完成"
+                );
             })
             .detach();
 
@@ -269,11 +282,18 @@ impl WindowRouter {
                 }
                 RouterCommand::ApplyThemeAndFont {
                     theme_mode,
-                    theme_name,
+                    light_theme_name,
+                    dark_theme_name,
                     ui_font,
                 } => {
                     cx.update(|cx| {
-                        apply_theme_and_font_to_app(&theme_mode, &theme_name, &ui_font, cx);
+                        apply_theme_and_font_to_app(
+                            &theme_mode,
+                            &light_theme_name,
+                            &dark_theme_name,
+                            &ui_font,
+                            cx,
+                        );
                     });
                 }
                 RouterCommand::NotifyUser { level, message } => {
@@ -517,11 +537,10 @@ impl WindowRouter {
         }
 
         let generation = self.capture_generation.fetch_add(1, Ordering::Relaxed);
-        let mgr = self.capture_manager.clone();
         let captured = cx
             .background_executor()
             .spawn(async move {
-                let mut guard = mgr
+                let mut guard = shared_capture_manager()
                     .lock()
                     .map_err(|_| "DXGI 截屏管理器锁损坏".to_string())?;
                 capture_active_screen_bgra_fast(&mut guard, generation)
@@ -735,6 +754,13 @@ impl WindowRouter {
             area,
         );
         let router = self.services.router.clone();
+        // 在 cx.update 持有 App 可变借用之前于主线程创建 Win32 预览红框，
+        // 彻底避免 CreateWindowExW / ShowWindow / 消息泵重入 GPUI 窗口触发 RefCell already borrowed。
+        let aligned_req = RecordLaunchRequest {
+            crop: aligned,
+            ..req
+        };
+        let preview_border = RecordCapsuleView::create_preview_border(&aligned_req);
 
         let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
         let opened_hwnd_slot = opened_hwnd.clone();
@@ -763,7 +789,9 @@ impl WindowRouter {
                         *guard = Some(hwnd);
                     }
                 }
-                let entity = cx.new(|cx| RecordCapsuleView::new(req, router, window, cx));
+                let entity = cx.new(|cx| {
+                    RecordCapsuleView::new(aligned_req, preview_border, router, window, cx)
+                });
                 let weak = entity.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
                     weak.update(cx, |view, cx| {
@@ -890,7 +918,7 @@ impl WindowRouter {
             });
         }
 
-        let font_scale = cx.update(|cx| (f32::from(cx.theme().font_size) / 14.0).clamp(0.85, 2.0));
+        let font_scale = cx.update(|cx| (f32::from(cx.theme().font_size) / 16.0).clamp(0.85, 1.75));
         let (logical_w, logical_h) = TrayMenuPopup::logical_size_for_scale(font_scale);
         let area = monitor_work_area_at(screen_x, screen_y);
         let phys_w = (logical_w * area.scale_factor).round() as i32;

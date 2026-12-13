@@ -131,6 +131,7 @@ pub struct RecordCapsuleView {
 impl RecordCapsuleView {
     pub fn new(
         req: RecordLaunchRequest,
+        preview_border: Option<BorderOverlay>,
         router: Arc<dyn HostRouter>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -141,7 +142,6 @@ impl RecordCapsuleView {
             crop: aligned,
             ..req
         };
-        let preview_border = Self::create_preview_border(&aligned_req);
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         Self {
@@ -156,7 +156,7 @@ impl RecordCapsuleView {
         }
     }
 
-    fn create_preview_border(req: &RecordLaunchRequest) -> Option<BorderOverlay> {
+    pub fn create_preview_border(req: &RecordLaunchRequest) -> Option<BorderOverlay> {
         let screen_x = req.monitor.x.saturating_add(req.crop.x as i32);
         let screen_y = req.monitor.y.saturating_add(req.crop.y as i32);
         match BorderOverlay::create(screen_x, screen_y, req.crop.width, req.crop.height) {
@@ -241,6 +241,7 @@ impl RecordCapsuleView {
                         view.start_ticker(cx);
                     }
                     Err(err_msg) => {
+                        tracing::error!("{err_msg}");
                         router.notify_user(UserNoticeLevel::Error, err_msg.clone());
                         view.phase = CapsulePhase::Done {
                             summary: err_msg.clone(),

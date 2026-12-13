@@ -158,7 +158,42 @@ pub struct TextInspectorSnapshot {
     pub font_family: String,
     pub font_style: String,
     pub font_size: f64,
+    pub line_height_mode: String,
+    pub line_height_value: Option<f64>,
+    pub line_height_label: String,
+    pub letter_spacing_percent: f64,
+    pub letter_spacing_pixels: Option<f64>,
+    pub paragraph_spacing: f64,
+    pub auto_resize: String,
     pub text_align: String,
+    pub text_align_v: String,
+}
+
+/// 画布原位文本编辑目标信息（新建或双击已有文本节点复用同一协议）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextNodeEditInfo {
+    pub node_id: u64,
+    pub world_pos: [f32; 2],
+    pub world_size: [f32; 2],
+    pub characters: String,
+    pub font_family: String,
+    pub font_style: String,
+    pub font_size: f64,
+    pub color_hex: String,
+    pub auto_resize: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SizeBadge {
+    pub bounds_world: RectF,
+    pub width: f32,
+    pub height: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RotationBadge {
+    pub angle_deg: f32,
+    pub anchor_world: [f32; 2],
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -175,13 +210,24 @@ pub struct InspectorSnapshot {
     pub height: f64,
     pub rotation: f64,
     pub fill_hex: Option<String>,
+    pub fill_visible: bool,
     pub stroke_hex: Option<String>,
+    pub stroke_visible: bool,
     pub stroke_weight: f64,
+    pub stroke_align: String,
+    pub stroke_cap: String,
+    pub stroke_dashed: bool,
     pub corner_radius: f64,
     pub corner_radii: [f64; 4],
     pub supports_corners: bool,
     pub is_frame: bool,
+    pub is_arrow: bool,
+    pub is_line: bool,
+    pub is_mask: bool,
     pub has_parent_frame: bool,
+    pub parent_has_auto_layout: bool,
+    pub sizing_h: String,
+    pub sizing_v: String,
     pub auto_layout: Option<AutoLayoutSnapshot>,
     pub effects: Vec<EffectItemSnapshot>,
     pub has_shadow: bool,
@@ -353,6 +399,10 @@ pub struct OverlaySnapshot {
     pub ocr_blocks: Vec<OcrOverlayBlock>,
     /// 交互期轻量几何预览（拖动期间仅由 GPU 叠加层绘制，松手后再提交到 CoreSession）
     pub draft_preview: Option<DraftPreview>,
+    /// 选中/拖拽缩放/新建图形时的包围盒正下方尺寸徽章（如 `292 × 75`）
+    pub size_badge: Option<SizeBadge>,
+    /// 旋转拖动时的实时角度浮标（如 `45°`）
+    pub rotation_badge: Option<RotationBadge>,
 }
 
 #[derive(Debug, Clone)]
@@ -411,5 +461,25 @@ pub trait SessionPort: Send + Sync {
     /// 右键打开画布菜单前，如点击点命中了未选中的节点，则自动将其选中（类似 Figma 右键体验）。
     fn hit_select_at_world(&self, _world_pos: [f32; 2]) -> Result<bool, String> {
         Ok(false)
+    }
+
+    /// 命中测试文档世界坐标处的顶层文本节点，用于双击原位重编辑。
+    fn text_node_at_world(&self, _world_pos: [f32; 2]) -> Result<Option<TextNodeEditInfo>, String> {
+        Ok(None)
+    }
+
+    /// 按节点 ID 查询文本节点原位编辑信息。
+    fn text_node_info(&self, _node_id: u64) -> Result<Option<TextNodeEditInfo>, String> {
+        Ok(None)
+    }
+
+    /// 标记当前正由 GPUI 原位编辑器接管的文本节点（渲染层通过 `Options.skip` 隐藏原节点避免重影）。
+    fn set_editing_text_node(&self, _node_id: Option<u64>) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// 查询当前需要在 `figcraft-render` 中跳过绘制的节点列表。
+    fn skip_render_nodes(&self) -> Result<Vec<NodeId>, String> {
+        Ok(Vec::new())
     }
 }

@@ -6,7 +6,11 @@
 
 #![cfg(target_os = "windows")]
 
-use std::{collections::HashMap, slice};
+use std::{
+    collections::HashMap,
+    slice,
+    sync::{Mutex, OnceLock},
+};
 
 use windows::{
     Win32::{
@@ -14,9 +18,11 @@ use windows::{
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL},
             Direct3D11::{
-                D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
-                D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
-                ID3D11DeviceContext, ID3D11Texture2D,
+                D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+                D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC,
+                D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
+                ID3D11Texture2D,
             },
             Dxgi::{
                 CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
@@ -56,7 +62,23 @@ pub struct CaptureManager {
     outputs: HashMap<MonitorRect, OutputCapture>,
 }
 
+/// 进程级共享 `CaptureManager`（Windows DXGI Desktop Duplication 限制同一进程对同一显示器
+/// 仅允许存在一个活跃 `IDXGIOutputDuplication` 实例，截图预热与区域录屏必须协调释放）。
+pub fn shared_capture_manager() -> &'static Mutex<CaptureManager> {
+    static SHARED: OnceLock<Mutex<CaptureManager>> = OnceLock::new();
+    SHARED.get_or_init(|| Mutex::new(CaptureManager::default()))
+}
+
 impl CaptureManager {
+    /// 释放指定显示器缓存的 DXGI 输出复制句柄（供同进程内区域录屏独占接管前调用）。
+    pub fn release_output(&mut self, rect: MonitorRect) {
+        self.outputs.remove(&rect);
+    }
+
+    /// 释放全部缓存的 DXGI 输出复制句柄。
+    pub fn clear(&mut self) {
+        self.outputs.clear();
+    }
     /// Borrow the desktop texture while the duplication frame is acquired.
     /// The consumer must submit its GPU copy before returning; no CPU map/readback occurs.
     /// Use the supplied device/context for destination textures (same adapter).
@@ -179,26 +201,7 @@ impl CaptureManager {
                 let desc = unsafe { output.GetDesc() }.map_err(display_error)?;
                 if rect_from_dxgi(desc.DesktopCoordinates) == wanted {
                     let output: IDXGIOutput1 = output.cast().map_err(display_error)?;
-                    let mut device = None;
-                    let mut context = None;
-                    unsafe {
-                        D3D11CreateDevice(
-                            &adapter,
-                            D3D_DRIVER_TYPE_UNKNOWN,
-                            HMODULE::default(),
-                            Default::default(),
-                            None::<&[D3D_FEATURE_LEVEL]>,
-                            D3D11_SDK_VERSION,
-                            Some(&mut device),
-                            None,
-                            Some(&mut context),
-                        )
-                    }
-                    .map_err(display_error)?;
-                    let device =
-                        device.ok_or_else(|| "DXGI did not create a D3D11 device".to_string())?;
-                    let context =
-                        context.ok_or_else(|| "DXGI did not create a D3D11 context".to_string())?;
+                    let (device, context) = create_d3d11_device_for_adapter(&adapter)?;
                     let duplication =
                         unsafe { output.DuplicateOutput(&device) }.map_err(display_error)?;
                     self.outputs.insert(
@@ -220,6 +223,52 @@ impl CaptureManager {
         }
         Err("No DXGI output matches the active monitor".into())
     }
+}
+
+/// 创建支持 BGRA（`D3D11_RESOURCE_MISC_GDI_COMPATIBLE` 必需）与视频加速（`ID3D11VideoDevice` / MF DXGI 硬编）
+/// 的 D3D11 设备，并在老旧驱动不支持 `VIDEO_SUPPORT` 时逐级回退。
+fn create_d3d11_device_for_adapter(
+    adapter: &IDXGIAdapter1,
+) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+    let candidates = [
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        D3D11_CREATE_DEVICE_FLAG(0),
+    ];
+    let mut last_err = None;
+    for flags in candidates {
+        let mut device = None;
+        let mut context = None;
+        let res = unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                flags,
+                None::<&[D3D_FEATURE_LEVEL]>,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        match res {
+            Ok(()) => {
+                let device =
+                    device.ok_or_else(|| "DXGI did not create a D3D11 device".to_string())?;
+                let context =
+                    context.ok_or_else(|| "DXGI did not create a D3D11 context".to_string())?;
+                return Ok((device, context));
+            }
+            Err(err) => {
+                tracing::debug!(?flags, %err, "D3D11CreateDevice 标志组合不可用，尝试降级");
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err
+        .map(display_error)
+        .unwrap_or_else(|| "D3D11CreateDevice 失败".to_string()))
 }
 
 struct AcquiredFrame(Option<IDXGIOutputDuplication>);

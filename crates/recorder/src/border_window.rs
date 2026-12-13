@@ -115,15 +115,17 @@ impl BorderOverlay {
         self.hwnds.len()
     }
 
-    /// 排空当前线程上的边框窗口消息队列，确保绘制与响应及时。
+    /// 仅排空这 4 个边框窗口自身的消息队列，严禁传 `None` 误派发同线程上的 GPUI 窗口消息导致 `RefCell already borrowed`。
     pub fn pump_messages(&self) {
         unsafe {
             let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                // TranslateMessage 返回是否发生按键翻译，非错误码。
-                let _translated = TranslateMessage(&msg);
-                // DispatchMessageW 返回窗口过程返回值，非错误码。
-                let _dispatched = DispatchMessageW(&msg);
+            for &hwnd in &self.hwnds {
+                while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    // TranslateMessage 返回是否发生按键翻译，非错误码。
+                    let _translated = TranslateMessage(&msg);
+                    // DispatchMessageW 返回窗口过程返回值，非错误码。
+                    let _dispatched = DispatchMessageW(&msg);
+                }
             }
         }
     }
@@ -218,6 +220,35 @@ mod tests {
             let overlaps_x = bx < 740 && bx + bw > 100;
             let overlaps_y = by < 680 && by + bh > 200;
             assert!(!(overlaps_x && overlaps_y));
+        }
+    }
+
+    #[test]
+    fn pump_messages_only_drains_border_hwnds_not_unrelated_thread_messages() {
+        let overlay = BorderOverlay::create(40, 40, 120, 80).expect("border overlay must create");
+        assert_eq!(overlay.hwnd_count(), 4);
+
+        unsafe {
+            let tid = windows::Win32::System::Threading::GetCurrentThreadId();
+            // 模拟同线程上属于其他子系统（如 GPUI 窗口/事件循环）的待处理消息
+            PostThreadMessageW(tid, WM_APP + 77, WPARAM(123), LPARAM(456))
+                .expect("PostThreadMessageW should succeed");
+            overlay.pump_messages();
+
+            let mut msg = MSG::default();
+            let preserved = PeekMessageW(
+                &mut msg,
+                Some(HWND(-1isize as *mut _)),
+                WM_APP + 77,
+                WM_APP + 77,
+                PM_REMOVE,
+            )
+            .as_bool();
+            assert!(
+                preserved,
+                "BorderOverlay::pump_messages 不得消费不属于 4 条边框 HWND 的线程/窗口消息"
+            );
+            assert_eq!(msg.wParam.0, 123);
         }
     }
 }

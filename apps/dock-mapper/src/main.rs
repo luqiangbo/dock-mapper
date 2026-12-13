@@ -294,13 +294,21 @@ fn main() {
     }
 
     let initial_theme = app_config.theme.clone();
+    let initial_light_theme = app_config.light_theme_name.clone();
+    let initial_dark_theme = app_config.dark_theme_name.clone();
     let initial_font = app_config.ui_font.clone();
 
     gpui_kit::application()
         .with_assets(DockMapperAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            apply_theme_and_font_to_app(&initial_theme, "", &initial_font, cx);
+            apply_theme_and_font_to_app(
+                &initial_theme,
+                &initial_light_theme,
+                &initial_dark_theme,
+                &initial_font,
+                cx,
+            );
             let router = WindowRouter::new(services, minimize_to_tray);
             cx.spawn(async move |cx| {
                 router.run_loop(cmd_rx, cx).await;

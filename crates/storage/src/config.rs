@@ -70,6 +70,8 @@ pub struct AppConfig<T: Default = serde_json::Value> {
     pub ui_font: String,
     pub theme: String,
     pub theme_name: String,
+    pub light_theme_name: String,
+    pub dark_theme_name: String,
     pub autostart: bool,
     pub color_palette: ColorPaletteConfig,
     pub minimize_to_tray: bool,
@@ -87,6 +89,8 @@ impl<T: Default> Default for AppConfig<T> {
             ui_font: "Microsoft YaHei UI".into(),
             theme: "light".into(),
             theme_name: "Default".into(),
+            light_theme_name: "Default Light".into(),
+            dark_theme_name: "Default Dark".into(),
             autostart: false,
             color_palette: Default::default(),
             minimize_to_tray: true,
@@ -123,6 +127,8 @@ mod tests {
         let mut cfg = AppConfig::<serde_json::Value>::default();
         cfg.theme = "dark".into();
         cfg.theme_name = "Slate Ocean".into();
+        cfg.light_theme_name = "Catppuccin Latte".into();
+        cfg.dark_theme_name = "Tokyo Night".into();
         cfg.ui_font = "Segoe UI".into();
         cfg.autostart = true;
         cfg.minimize_to_tray = false;
@@ -140,6 +146,8 @@ mod tests {
         let loaded = load::<serde_json::Value>(&path).unwrap();
         assert_eq!(loaded.theme, "dark");
         assert_eq!(loaded.theme_name, "Slate Ocean");
+        assert_eq!(loaded.light_theme_name, "Catppuccin Latte");
+        assert_eq!(loaded.dark_theme_name, "Tokyo Night");
         assert_eq!(loaded.ui_font, "Segoe UI");
         assert!(loaded.autostart);
         assert!(!loaded.minimize_to_tray);
@@ -171,6 +179,8 @@ mod tests {
         assert!(!loaded.minimize_to_tray);
         assert_eq!(loaded.theme, "dark");
         assert_eq!(loaded.theme_name, "Default");
+        assert_eq!(loaded.light_theme_name, "Default Light");
+        assert_eq!(loaded.dark_theme_name, "Default Dark");
 
         if let Err(err) = std::fs::remove_dir_all(dir) {
             tracing::warn!(?err, "cleanup temp bom config dir failed");

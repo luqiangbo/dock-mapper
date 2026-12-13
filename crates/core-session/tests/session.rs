@@ -659,3 +659,179 @@ fn batch8_studio_engine_group_zorder_align_autolayout_corners_effects_booleans_a
         .unwrap();
     assert_eq!(session.document_overview().unwrap().pages.len(), 1);
 }
+
+#[test]
+fn batch9_studio_line_and_arrow_default_red_and_adjustable_stroke_weight() {
+    let vp = ViewportState {
+        origin_world: [0.0, 0.0],
+        zoom: 1.0,
+        viewport_px: [800, 600],
+        scale_factor: 1.0,
+    };
+    let session = CoreSession::new();
+
+    // 1. 工作台「直线」工具拖拽：默认 #EF4444、4.0px，且修改描边粗细同步生效
+    session.run_command("tool.line", "{}").unwrap();
+    session
+        .handle_pointer(
+            CanvasPointerEvent::Down {
+                world_pos: [20.0, 40.0],
+                screen_pos: [20.0, 40.0],
+                button: 0,
+                shift: false,
+                alt: false,
+                ctrl: false,
+            },
+            vp,
+        )
+        .unwrap();
+    session
+        .handle_pointer(
+            CanvasPointerEvent::Move {
+                world_pos: [180.0, 40.0],
+                screen_pos: [180.0, 40.0],
+                shift: true,
+                alt: false,
+                ctrl: false,
+            },
+            vp,
+        )
+        .unwrap();
+    session
+        .handle_pointer(
+            CanvasPointerEvent::Up {
+                world_pos: [180.0, 40.0],
+                screen_pos: [180.0, 40.0],
+                button: 0,
+                shift: true,
+                alt: false,
+                ctrl: false,
+            },
+            vp,
+        )
+        .unwrap();
+
+    let line_insp = session
+        .document_overview()
+        .unwrap()
+        .inspector
+        .expect("drawn line should be selected");
+    assert_eq!(line_insp.stroke_hex.as_deref(), Some("#EF4444"));
+    assert!((line_insp.stroke_weight - 4.0).abs() < 1e-3);
+
+    session
+        .run_command(
+            "node.set",
+            &json!({"id": line_insp.node_id, "props": {"strokeWeight": 8.0}}).to_string(),
+        )
+        .unwrap();
+    let updated_line = session.document_overview().unwrap().inspector.unwrap();
+    assert!((updated_line.stroke_weight - 8.0).abs() < 1e-3);
+
+    // 2. 工作台「箭头」工具拖拽：复用流线型燕尾箭头、默认 #EF4444 与 4.0px，修改粗细与颜色同步重生成几何体
+    session.run_command("tool.arrow", "{}").unwrap();
+    session
+        .handle_pointer(
+            CanvasPointerEvent::Down {
+                world_pos: [20.0, 120.0],
+                screen_pos: [20.0, 120.0],
+                button: 0,
+                shift: false,
+                alt: false,
+                ctrl: false,
+            },
+            vp,
+        )
+        .unwrap();
+    session
+        .handle_pointer(
+            CanvasPointerEvent::Move {
+                world_pos: [220.0, 124.0],
+                screen_pos: [220.0, 124.0],
+                shift: true,
+                alt: false,
+                ctrl: false,
+            },
+            vp,
+        )
+        .unwrap();
+    // 拖拽中应存在流线型箭头 GPU 预览
+    assert!(matches!(
+        session.overlay_snapshot().unwrap().draft_preview,
+        Some(core_session::DraftPreview::Arrow {
+            color_rgba: 0xEF44_44FF,
+            ..
+        })
+    ));
+    session
+        .handle_pointer(
+            CanvasPointerEvent::Up {
+                world_pos: [220.0, 124.0],
+                screen_pos: [220.0, 124.0],
+                button: 0,
+                shift: true,
+                alt: false,
+                ctrl: false,
+            },
+            vp,
+        )
+        .unwrap();
+    assert!(session.overlay_snapshot().unwrap().draft_preview.is_none());
+
+    let arrow_insp = session
+        .document_overview()
+        .unwrap()
+        .inspector
+        .expect("drawn arrow should be selected");
+    assert_eq!(arrow_insp.kind, "Arrow");
+    assert_eq!(arrow_insp.stroke_hex.as_deref(), Some("#EF4444"));
+    assert!((arrow_insp.stroke_weight - 4.0).abs() < 1e-3);
+    let height_at_4 = arrow_insp.height;
+
+    // 调大箭头粗细 4px -> 8px，并改色为 #3B82F6，验证几何高度（箭头头部）同步放大且渲染像素更新
+    session
+        .run_command(
+            "node.set",
+            &json!({"id": arrow_insp.node_id, "props": {"strokeWeight": 8.0, "stroke": "#3B82F6"}})
+                .to_string(),
+        )
+        .unwrap();
+    let arrow_thick = session.document_overview().unwrap().inspector.unwrap();
+    assert!((arrow_thick.stroke_weight - 8.0).abs() < 1e-3);
+    assert_eq!(arrow_thick.stroke_hex.as_deref(), Some("#3B82F6"));
+    assert!(
+        arrow_thick.height > height_at_4 * 1.4,
+        "arrow head height must scale up when strokeWeight doubles (before={height_at_4}, after={})",
+        arrow_thick.height
+    );
+
+    let rendered = session
+        .export_rgba(figcraft_doc::NodeId(arrow_insp.node_id), 1.0)
+        .unwrap();
+    let has_blue_pixel = rendered
+        .pixels()
+        .any(|p| p[3] > 200 && p[2] > 200 && p[0] < 100);
+    assert!(has_blue_pixel, "rendered arrow must reflect updated #3B82F6 fill");
+
+    // 3. 命令创建 shape.line / shape.arrow 同样默认红色 #EF4444 与 4.0px
+    session
+        .run_command(
+            "shape.line",
+            &json!({"x": 10.0, "y": 200.0, "width": 120.0}).to_string(),
+        )
+        .unwrap();
+    let cmd_line = session.document_overview().unwrap().inspector.unwrap();
+    assert_eq!(cmd_line.stroke_hex.as_deref(), Some("#EF4444"));
+    assert!((cmd_line.stroke_weight - 4.0).abs() < 1e-3);
+
+    session
+        .run_command(
+            "shape.arrow",
+            &json!({"x": 10.0, "y": 260.0, "width": 120.0}).to_string(),
+        )
+        .unwrap();
+    let cmd_arrow = session.document_overview().unwrap().inspector.unwrap();
+    assert_eq!(cmd_arrow.kind, "Arrow");
+    assert_eq!(cmd_arrow.stroke_hex.as_deref(), Some("#EF4444"));
+    assert!((cmd_arrow.stroke_weight - 4.0).abs() < 1e-3);
+}

@@ -204,26 +204,13 @@ fn paint_draft_preview(
             filled,
         } => {
             let b = world_rect_to_bounds(canvas_bounds, viewport, *rect);
-            let r = f32::from(b.size.width).min(f32::from(b.size.height)) * 0.5;
-            if *filled {
-                window.paint_quad(quad(
-                    b,
-                    Corners::all(px(r.max(0.0))),
-                    rgba(*color_rgba),
-                    Edges::default(),
-                    transparent_black(),
-                    BorderStyle::Solid,
-                ));
-            } else {
-                window.paint_quad(quad(
-                    b,
-                    Corners::all(px(r.max(0.0))),
-                    transparent_black(),
-                    Edges::all(px(stroke_width.max(1.0))),
-                    rgba(*color_rgba),
-                    BorderStyle::Solid,
-                ));
-            }
+            paint_ellipse_preview(
+                window,
+                b,
+                *color_rgba,
+                (stroke_width * viewport.zoom).max(1.0),
+                *filled,
+            );
         }
         DraftPreview::Line {
             start,
@@ -416,4 +403,168 @@ fn world_x_to_screen(canvas: Bounds<Pixels>, vp: ViewportState, wx: f32) -> f32 
 #[inline]
 fn world_y_to_screen(canvas: Bounds<Pixels>, vp: ViewportState, wy: f32) -> f32 {
     f32::from(canvas.origin.y) + (wy - vp.origin_world[1]) * vp.zoom
+}
+
+/// 4 段三次贝塞尔近似单位圆/椭圆的标准控制点系数：4 * (sqrt(2) - 1) / 3。
+const ELLIPSE_KAPPA: f32 = 0.552_284_75;
+
+/// 一段三次贝塞尔曲线：`(control_a, control_b, to)`。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EllipseCubicSegment {
+    pub control_a: [f32; 2],
+    pub control_b: [f32; 2],
+    pub to: [f32; 2],
+}
+
+/// 数学椭圆的 4 段闭环三次贝塞尔几何描述（用于 GPUI `PathBuilder` 描边与填充）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EllipseBezierPath {
+    pub start: [f32; 2],
+    pub segments: [EllipseCubicSegment; 4],
+}
+
+/// 构造严格贴合 `[x, y, w, h]` 外接框的 4 段三次贝塞尔闭环椭圆路径。
+pub fn build_ellipse_bezier_path(x: f32, y: f32, w: f32, h: f32) -> Option<EllipseBezierPath> {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return None;
+    }
+    let rx = w * 0.5;
+    let ry = h * 0.5;
+    if rx < 0.25 || ry < 0.25 {
+        return None;
+    }
+    let cx = x + rx;
+    let cy = y + ry;
+    let kx = rx * ELLIPSE_KAPPA;
+    let ky = ry * ELLIPSE_KAPPA;
+
+    let top = [cx, cy - ry];
+    let right = [cx + rx, cy];
+    let bottom = [cx, cy + ry];
+    let left = [cx - rx, cy];
+
+    Some(EllipseBezierPath {
+        start: top,
+        segments: [
+            EllipseCubicSegment {
+                control_a: [cx + kx, cy - ry],
+                control_b: [cx + rx, cy - ky],
+                to: right,
+            },
+            EllipseCubicSegment {
+                control_a: [cx + rx, cy + ky],
+                control_b: [cx + kx, cy + ry],
+                to: bottom,
+            },
+            EllipseCubicSegment {
+                control_a: [cx - kx, cy + ry],
+                control_b: [cx - rx, cy + ky],
+                to: left,
+            },
+            EllipseCubicSegment {
+                control_a: [cx - rx, cy - ky],
+                control_b: [cx - kx, cy - ry],
+                to: top,
+            },
+        ],
+    })
+}
+
+fn paint_ellipse_preview(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    color_rgba: u32,
+    stroke_width: f32,
+    filled: bool,
+) {
+    let x = f32::from(bounds.origin.x);
+    let y = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    let Some(ellipse) = build_ellipse_bezier_path(x, y, w, h) else {
+        return;
+    };
+
+    let mut pb = if filled {
+        PathBuilder::fill()
+    } else {
+        PathBuilder::stroke(px(stroke_width.max(1.0)))
+    };
+    pb.move_to(point(px(ellipse.start[0]), px(ellipse.start[1])));
+    for seg in ellipse.segments {
+        // GPUI `PathBuilder::cubic_bezier_to` 参数顺序为 `(to, control_a, control_b)`。
+        pb.cubic_bezier_to(
+            point(px(seg.to[0]), px(seg.to[1])),
+            point(px(seg.control_a[0]), px(seg.control_a[1])),
+            point(px(seg.control_b[0]), px(seg.control_b[1])),
+        );
+    }
+    pb.close();
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, rgba(color_rgba));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn eval_cubic(p0: [f32; 2], c1: [f32; 2], c2: [f32; 2], p3: [f32; 2], t: f32) -> [f32; 2] {
+        let u = 1.0 - t;
+        let b0 = u * u * u;
+        let b1 = 3.0 * u * u * t;
+        let b2 = 3.0 * u * t * t;
+        let b3 = t * t * t;
+        [
+            b0 * p0[0] + b1 * c1[0] + b2 * c2[0] + b3 * p3[0],
+            b0 * p0[1] + b1 * c1[1] + b2 * c2[1] + b3 * p3[1],
+        ]
+    }
+
+    #[test]
+    fn ellipse_bezier_matches_true_ellipse_not_rounded_rect() {
+        // 扁长椭圆：圆角矩形（stadium）在 (cx + 0.5*rx, y) 处会有水平直边，
+        // 而真正的数学椭圆每一点都满足 ((x-cx)/rx)^2 + ((y-cy)/ry)^2 ≈ 1。
+        let (x, y, w, h) = (100.0_f32, 50.0_f32, 300.0_f32, 80.0_f32);
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let rx = w * 0.5;
+        let ry = h * 0.5;
+
+        let path = build_ellipse_bezier_path(x, y, w, h).expect("valid ellipse");
+        assert_eq!(path.start, [cx, y]);
+        assert_eq!(path.segments[3].to, path.start, "ellipse path must be closed");
+
+        let mut prev = path.start;
+        for seg in path.segments {
+            for step in 1..10 {
+                let t = step as f32 / 10.0;
+                let pt = eval_cubic(prev, seg.control_a, seg.control_b, seg.to, t);
+                let nx = (pt[0] - cx) / rx;
+                let ny = (pt[1] - cy) / ry;
+                let r_sq = nx * nx + ny * ny;
+                assert!(
+                    (r_sq - 1.0).abs() < 0.002,
+                    "point {pt:?} deviates from true ellipse equation (r^2={r_sq})"
+                );
+            }
+            prev = seg.to;
+        }
+
+        // 在 t=0.5（第一象限中点）处，真正椭圆的 y 明显低于顶边 y=50（绝不是圆角矩形顶部的水平直段）
+        let mid_q1 = eval_cubic(
+            path.start,
+            path.segments[0].control_a,
+            path.segments[0].control_b,
+            path.segments[0].to,
+            0.5,
+        );
+        let expected_y = cy - ry * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((mid_q1[1] - expected_y).abs() < 0.2);
+        assert!(mid_q1[1] > y + 8.0, "must curve downward rather than stay flat like a stadium");
+
+        // 退化尺寸返回 None
+        assert!(build_ellipse_bezier_path(0.0, 0.0, 0.0, 40.0).is_none());
+        assert!(build_ellipse_bezier_path(0.0, 0.0, 40.0, 0.1).is_none());
+    }
 }

@@ -1,22 +1,28 @@
+use crate::components::hotkey_picker::{
+    HotkeyPicker, HotkeyPickerEvent, canonicalize_hotkey,
+};
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
 use crate::pages::history::{distribute_masonry_columns, masonry_columns_for_width};
-use crate::services::{AppServices, format_bytes};
+use crate::services::{AppServices, GeneralSettingsSnapshot, format_bytes};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle};
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::skeleton::Skeleton;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, StyledExt as _,
+    WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::gpui::{
     AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable as _,
@@ -30,6 +36,13 @@ use std::time::Duration;
 use storage::clipboard::store::{self, ClipboardItem};
 
 pub const CLIPBOARD_PAGE_LIMIT: usize = 300;
+const DEFAULT_QUICK_PASTE_HOTKEY: &str = "Ctrl+Shift+V";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardTab {
+    History,
+    Settings,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClipboardFilter {
@@ -223,9 +236,10 @@ fn preview_excerpt(content: &str, max_lines: usize, max_chars: usize) -> String 
     out
 }
 
-/// 剪贴板历史页面（自适应多列瀑布流 + `Clipboard` 一键复制 + `Dialog` 长内容查看）。
+/// 剪贴板历史与设置页面（自适应多列瀑布流 + `Clipboard` 一键复制 + `Dialog` 长内容查看 + 剪贴板快捷键/监听配置）。
 pub struct ClipboardPage {
     services: AppServices,
+    active_tab: ClipboardTab,
     items: Vec<ClipboardItem>,
     selected_id: Option<String>,
     loading: bool,
@@ -235,6 +249,10 @@ pub struct ClipboardPage {
     search_task: Option<Task<()>>,
     filter: ClipboardFilter,
     search_input: Entity<InputState>,
+    settings_draft: GeneralSettingsSnapshot,
+    settings_saved: GeneralSettingsSnapshot,
+    paste_hotkey: Entity<HotkeyPicker>,
+    hotkey_warnings: Vec<String>,
     focus_handle: FocusHandle,
     last_clipboard_rev: u64,
     _subs: Vec<Subscription>,
@@ -243,6 +261,18 @@ pub struct ClipboardPage {
 
 impl ClipboardPage {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings_draft = services.settings.load_settings();
+        let paste_hotkey = cx.new(|cx| {
+            HotkeyPicker::new(
+                &settings_draft.quick_paste_shortcut,
+                DEFAULT_QUICK_PASTE_HOTKEY,
+                window,
+                cx,
+            )
+        });
+        let hotkey_sub = cx.subscribe(&paste_hotkey, |_, _, _: &HotkeyPickerEvent, cx| {
+            cx.notify();
+        });
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索文本、代码或来源应用..."));
         let search_sub = cx.subscribe_in(&search_input, window, |this, _, ev, _, cx| {
@@ -287,6 +317,7 @@ impl ClipboardPage {
 
         let mut page = Self {
             services,
+            active_tab: ClipboardTab::History,
             items: Vec::new(),
             selected_id: None,
             loading: true,
@@ -296,13 +327,211 @@ impl ClipboardPage {
             search_task: None,
             filter: ClipboardFilter::All,
             search_input,
+            settings_saved: settings_draft.clone(),
+            settings_draft,
+            paste_hotkey,
+            hotkey_warnings: Vec::new(),
             focus_handle: cx.focus_handle(),
             last_clipboard_rev: init_rev,
-            _subs: vec![search_sub],
+            _subs: vec![search_sub, hotkey_sub],
             _watch_task: watch_task,
         };
         page.reload(cx);
         page
+    }
+
+    pub fn reload_settings_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = self.services.settings.load_settings();
+        self.sync_settings_from_snapshot(saved, window, cx);
+    }
+
+    fn sync_settings_from_snapshot(
+        &mut self,
+        snap: GeneralSettingsSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.paste_hotkey.update(cx, |picker, cx| {
+            picker.set_value(&snap.quick_paste_shortcut, window, cx);
+        });
+        self.settings_saved = snap.clone();
+        self.settings_draft = snap;
+        cx.notify();
+    }
+
+    fn collect_clipboard_settings(
+        &self,
+        base: &GeneralSettingsSnapshot,
+        cx: &Context<Self>,
+    ) -> GeneralSettingsSnapshot {
+        let mut next = base.clone();
+        next.quick_paste_shortcut = self.paste_hotkey.read(cx).value();
+        next.clipboard_enabled = self.settings_draft.clipboard_enabled;
+        next.clipboard_record_images = self.settings_draft.clipboard_record_images;
+        next
+    }
+
+    fn settings_dirty(&self, cx: &Context<Self>) -> bool {
+        let mut baseline = self.settings_saved.clone();
+        baseline.quick_paste_shortcut = canonicalize_hotkey(
+            &baseline.quick_paste_shortcut,
+            DEFAULT_QUICK_PASTE_HOTKEY,
+        );
+        self.collect_clipboard_settings(&baseline, cx) != baseline
+    }
+
+    fn save_clipboard_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let latest = self.services.settings.load_settings();
+        let next = self.collect_clipboard_settings(&latest, cx);
+        match self.services.settings.save_settings(next) {
+            Ok((saved, warnings)) => {
+                self.hotkey_warnings = warnings.clone();
+                self.sync_settings_from_snapshot(saved, window, cx);
+                if warnings.is_empty() {
+                    window.push_notification(Notification::success("剪贴板设置已保存并立即生效"), cx);
+                } else {
+                    window.push_notification(
+                        Notification::warning(format!(
+                            "已保存，热键冲突：{}",
+                            warnings.join("；")
+                        )),
+                        cx,
+                    );
+                }
+            }
+            Err(err) => {
+                window.push_notification(
+                    Notification::error(format!("保存剪贴板设置失败：{err}")),
+                    cx,
+                );
+            }
+        }
+    }
+
+    fn render_settings_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let win_w: f32 = window.viewport_size().width.into();
+        let expanded = win_w >= 1280.0;
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+
+        let hotkey_card = GroupBox::new()
+            .id("clip-settings-hotkey")
+            .fill()
+            .min_w_0()
+            .title("快捷粘贴热键")
+            .when(!self.hotkey_warnings.is_empty(), |box_el| {
+                box_el.child(
+                    Alert::warning("clip-hotkey-warn", self.hotkey_warnings.join("；"))
+                        .title("热键冲突"),
+                )
+            })
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap_1p5()
+                    .child(div().text_sm().font_medium().text_color(fg).child("快捷粘贴快捷键"))
+                    .child(div().w_full().max_w(px(380.0)).child(self.paste_hotkey.clone()))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("在任意应用窗口按下此组合键，即可呼出快捷粘贴浮窗并一键回填。"),
+                    ),
+            );
+
+        let monitor_card = GroupBox::new()
+            .id("clip-settings-monitor")
+            .fill()
+            .min_w_0()
+            .title("历史监听与记录")
+            .child(
+                v_flex()
+                    .gap_2p5()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(div().text_sm().text_color(fg).child("启用剪贴板历史监听"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("自动记录复制的文本、代码、链接与颜色"),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("clip-cfg-enabled")
+                                    .with_size(Size::Small)
+                                    .checked(self.settings_draft.clipboard_enabled)
+                                    .on_change(cx.listener(|this, value, _, cx| {
+                                        this.settings_draft.clipboard_enabled = *value;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(Separator::horizontal())
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .gap_0p5()
+                                    .child(div().text_sm().text_color(fg).child("剪贴板记录图片"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(muted)
+                                            .child("开启监听时同时归档剪贴板位图与截图"),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("clip-cfg-images")
+                                    .with_size(Size::Small)
+                                    .disabled(!self.settings_draft.clipboard_enabled)
+                                    .checked(self.settings_draft.clipboard_record_images)
+                                    .on_change(cx.listener(|this, value, _, cx| {
+                                        this.settings_draft.clipboard_record_images = *value;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+
+        let grid = if expanded {
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_4()
+                .items_start()
+                .child(div().flex_1().min_w_0().child(hotkey_card))
+                .child(div().flex_1().min_w_0().child(monitor_card))
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .min_w_0()
+                .gap_4()
+                .child(hotkey_card)
+                .child(monitor_card)
+                .into_any_element()
+        };
+
+        div()
+            .id("clip-settings-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scrollbar()
+            .px_6()
+            .py_4()
+            .child(grid)
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
@@ -701,51 +930,112 @@ impl Render for ClipboardPage {
             })
             .into_any_element();
 
-        let header_actions = h_flex()
-            .gap_2()
-            .flex_wrap()
-            .items_center()
-            .child(
-                Button::new("clip-quick-paste")
-                    .with_size(Size::Small)
-                    .outline()
-                    .icon(icon(ActionIcon::Clipboard))
-                    .label("快捷粘贴")
-                    .tooltip("打开快捷粘贴浮窗")
-                    .on_click(cx.listener(|this, _, _, _| {
-                        this.services.router.trigger_quick_paste();
-                    })),
-            )
-            .child(
-                Button::new("clip-refresh")
-                    .with_size(Size::Small)
-                    .secondary()
-                    .icon(icon(ActionIcon::Refresh))
-                    .label("刷新")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reload(cx);
-                    })),
-            )
-            .child(
-                Button::new("clip-clear")
-                    .with_size(Size::Small)
-                    .danger()
-                    .icon(icon(ActionIcon::ClearAll))
-                    .label("清空未收藏")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.confirm_clear_unfavorited(window, cx);
-                    })),
-            )
-            .into_any_element();
+        let page_tabs = TabBar::new("clip-page-tabs")
+            .with_size(Size::Small)
+            .selected_index(usize::from(self.active_tab == ClipboardTab::Settings))
+            .children(["剪贴板历史", "剪贴板设置"])
+            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                this.active_tab = if *index == 0 {
+                    ClipboardTab::History
+                } else {
+                    ClipboardTab::Settings
+                };
+                if this.active_tab == ClipboardTab::Settings && !this.settings_dirty(cx) {
+                    this.reload_settings_from_store(window, cx);
+                }
+                cx.notify();
+            }));
+
+        let settings_dirty = self.settings_dirty(cx);
+        let header_actions = if self.active_tab == ClipboardTab::Settings {
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .items_center()
+                .when(settings_dirty, |e| {
+                    e.child(Tag::warning().small().child("未保存"))
+                })
+                .child(
+                    Button::new("clip-cfg-discard")
+                        .with_size(Size::Small)
+                        .ghost()
+                        .disabled(!settings_dirty)
+                        .icon(icon(ActionIcon::Reset))
+                        .label("放弃更改")
+                        .tooltip("恢复已保存的剪贴板设置")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reload_settings_from_store(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("clip-cfg-save")
+                        .with_size(Size::Small)
+                        .primary()
+                        .disabled(!settings_dirty)
+                        .icon(icon(ActionIcon::Save))
+                        .label("保存设置")
+                        .tooltip("保存剪贴板设置并热重载快捷粘贴热键")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_clipboard_settings(window, cx);
+                        })),
+                )
+                .into_any_element()
+        } else {
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .items_center()
+                .child(
+                    Button::new("clip-quick-paste")
+                        .with_size(Size::Small)
+                        .outline()
+                        .icon(icon(ActionIcon::Clipboard))
+                        .label("快捷粘贴")
+                        .tooltip("打开快捷粘贴浮窗")
+                        .on_click(cx.listener(|this, _, _, _| {
+                            this.services.router.trigger_quick_paste();
+                        })),
+                )
+                .child(
+                    Button::new("clip-refresh")
+                        .with_size(Size::Small)
+                        .secondary()
+                        .icon(icon(ActionIcon::Refresh))
+                        .label("刷新")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reload(cx);
+                        })),
+                )
+                .child(
+                    Button::new("clip-clear")
+                        .with_size(Size::Small)
+                        .danger()
+                        .icon(icon(ActionIcon::ClearAll))
+                        .label("清空未收藏")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_clear_unfavorited(window, cx);
+                        })),
+                )
+                .into_any_element()
+        };
 
         let header = page_header(
-            "剪贴板历史",
+            "剪贴板",
             None,
-            Some(badges),
-            None,
+            (self.active_tab == ClipboardTab::History).then_some(badges),
+            Some(page_tabs.into_any_element()),
             Some(header_actions),
             cx,
         );
+
+        if self.active_tab == ClipboardTab::Settings {
+            return v_flex()
+                .size_full()
+                .min_w_0()
+                .overflow_hidden()
+                .child(header)
+                .child(self.render_settings_tab(window, cx));
+        }
 
         let filter_bar = h_flex()
             .w_full()

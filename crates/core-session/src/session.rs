@@ -1,22 +1,50 @@
 use crate::{capture_doc, protocol::*};
 use figcraft_doc::{
-    Document, EffectKind, NodeId, NodeKind,
-    color::{Color, PaintKind},
-    props::{CrossAlign, LayoutMode, MainAlign},
-    text::TextAlignH,
+    Document, EffectKind, NodeId, NodeKind, StrokeCap, StrokeJoin,
+    color::{Color, Paint, PaintKind},
+    props::{CrossAlign, LayoutMode, MainAlign, Sizing, StrokeAlign},
+    text::{LetterSpacing, LineHeight, TextAlignH, TextAlignV, TextAutoResize},
 };
-use figcraft_engine::{PointerEvent, PointerKind, Session};
+use figcraft_engine::{PointerEvent, PointerKind, Session, tools::ToolId};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Once};
+
+/// 确保 FigCraft 全局字体库已完成一次本机系统字体扫描（Windows `C:\Windows\Fonts` 与用户字体目录）。
+/// 锁定版 `figcraft-text` 在无 `CRAFT_FONTS_DIR` 内嵌字体且未开启 `ON_DEMAND` 时默认字体库为空，
+/// 会导致所有文本节点排版宽度退化为 `1px` 且画布渲染空白；通过无副作用只读命令 `text.standIns`
+/// 触发一次 `figcraft_text::scan_system_fonts()` 即可永久修复（零额外依赖、零撤销历史污染）。
+pub fn ensure_system_fonts_scanned() {
+    static SCAN_ONCE: Once = Once::new();
+    SCAN_ONCE.call_once(|| {
+        let mut s = Session::new();
+        if let Err(err) = s.execute("text.standIns", &json!({})) {
+            eprintln!("core-session: 初始化 FigCraft 系统字体扫描失败：{err}");
+        }
+    });
+}
 
 pub type RenderInput = (u64, Arc<Document>, NodeId);
 pub type LayerId = NodeId;
+
+const DEFAULT_STUDIO_RED_RGBA: u32 = 0xEF44_44FF;
+
+fn default_studio_red() -> Color {
+    Color::from_rgba8(0xEF, 0x44, 0x44, 0xFF)
+}
+
+fn configure_studio_session_defaults(session: &mut Session) {
+    session.tool.pencil_ink.color = Some(default_studio_red());
+    session.tool.pencil_ink.weight = capture_doc::DEFAULT_LINE_STROKE_WIDTH;
+}
 
 pub struct CoreSession {
     session: Mutex<Session>,
     overlay: Mutex<OverlaySnapshot>,
     capture_source: Mutex<Option<Arc<dyn CaptureBgraSource>>>,
+    studio_arrow_drag: Mutex<Option<([f32; 2], [f32; 2])>>,
+    editing_text_node: Mutex<Option<NodeId>>,
+    rotating_gesture: Mutex<bool>,
 }
 
 impl Default for CoreSession {
@@ -27,24 +55,33 @@ impl Default for CoreSession {
 
 impl CoreSession {
     pub fn new() -> Self {
+        let mut session = Session::new();
+        configure_studio_session_defaults(&mut session);
         Self {
-            session: Mutex::new(Session::new()),
+            session: Mutex::new(session),
             overlay: Mutex::new(OverlaySnapshot::default()),
             capture_source: Mutex::new(None),
+            studio_arrow_drag: Mutex::new(None),
+            editing_text_node: Mutex::new(None),
+            rotating_gesture: Mutex::new(false),
         }
     }
 
     pub fn new_named(name: &str) -> Result<Self, String> {
         let trimmed = name.trim();
-        let session = if trimmed.is_empty() {
+        let mut session = if trimmed.is_empty() {
             Session::new()
         } else {
             Session::with_document(Document::new(trimmed))
         };
+        configure_studio_session_defaults(&mut session);
         Ok(Self {
             session: Mutex::new(session),
             overlay: Mutex::new(OverlaySnapshot::default()),
             capture_source: Mutex::new(None),
+            studio_arrow_drag: Mutex::new(None),
+            editing_text_node: Mutex::new(None),
+            rotating_gesture: Mutex::new(false),
         })
     }
 
@@ -90,14 +127,19 @@ impl CoreSession {
 
     /// 打开本地 `.figcraft` / `.svg` / 图片等 FigCraft 支持的文件。
     pub fn open_file(path: &Path) -> Result<Self, String> {
+        ensure_system_fonts_scanned();
         let path_str = path.to_str().ok_or("文件路径包含非 UTF-8 字符")?;
         let mut s = Session::empty();
         s.execute("file.open", &json!({"path": path_str}))
             .map_err(|e| format!("打开文件失败：{e}"))?;
+        configure_studio_session_defaults(&mut s);
         Ok(Self {
             session: Mutex::new(s),
             overlay: Mutex::new(OverlaySnapshot::default()),
             capture_source: Mutex::new(None),
+            studio_arrow_drag: Mutex::new(None),
+            editing_text_node: Mutex::new(None),
+            rotating_gesture: Mutex::new(false),
         })
     }
 
@@ -186,6 +228,7 @@ impl CoreSession {
 
     /// 导入本地 `.svg`（可编辑矢量 Frame）或图片到当前画板。
     pub fn import_svg(&self, path: &Path) -> Result<(), String> {
+        ensure_system_fonts_scanned();
         let path_str = path.to_str().ok_or("导入路径包含非 UTF-8 字符")?;
         let mut s = self.lock()?;
         s.execute("file.import", &json!({"path": path_str}))
@@ -478,7 +521,10 @@ impl SessionPort for CoreSession {
         let p: Value = serde_json::from_str(params).map_err(|e| format!("命令 JSON 无效：{e}"))?;
         let mut s = self.lock()?;
         match id {
-            "capture.translate" => capture_doc::translate(&mut s, &p),
+            "capture.translate" => {
+                ensure_system_fonts_scanned();
+                capture_doc::translate(&mut s, &p)
+            }
             "capture.beautify" => {
                 let frame: NodeId = serde_json::from_value(p["frame"].clone())
                     .map_err(|e| format!("底图 Frame 无效：{e}"))?;
@@ -527,6 +573,25 @@ impl SessionPort for CoreSession {
                 capture_doc::add_mosaic_or_blur(&mut s, &p, false, false, src.as_deref())
             }
             "capture.addBlur" => capture_doc::add_mosaic_or_blur(&mut s, &p, true, true, None),
+            "shape.line" => execute_line_with_defaults(&mut s, "shape.line", &p),
+            "shape.arrow" => execute_arrow_with_defaults(&mut s, &p),
+            "text.create" => execute_text_create_with_defaults(&mut s, &p),
+            "node.create" if p["type"].as_str() == Some("line") => {
+                execute_line_with_defaults(&mut s, "node.create", &p)
+            }
+            "node.create" if p["type"].as_str() == Some("arrow") => {
+                execute_arrow_with_defaults(&mut s, &p)
+            }
+            "node.set" => execute_node_set_with_stroke_support(&mut s, &p),
+            cmd if cmd.starts_with("tool.") => {
+                if let Ok(mut drag) = self.studio_arrow_drag.lock() {
+                    *drag = None;
+                }
+                if let Ok(mut ov) = self.overlay.lock() {
+                    ov.draft_preview = None;
+                }
+                s.execute(cmd, &p).map(|_| ()).map_err(|e| e.to_string())
+            }
             _ => s.execute(id, &p).map(|_| ()).map_err(|e| e.to_string()),
         }
     }
@@ -581,7 +646,85 @@ impl SessionPort for CoreSession {
             _ => return Ok(false),
         };
         let mut s = self.lock()?;
+        let tool_before = s.tool.tool;
+
+        // 工作台「箭头」工具：复用与截图一致的流线型燕尾箭头造型（默认 #EF4444、4px，Shift 45° 吸附）
+        if tool_before == ToolId::Arrow {
+            match kind {
+                PointerKind::Down => {
+                    if let Ok(mut drag) = self.studio_arrow_drag.lock() {
+                        *drag = Some((w, w));
+                    }
+                    if let Ok(mut ov) = self.overlay.lock() {
+                        ov.draft_preview = Some(DraftPreview::Arrow {
+                            start: w,
+                            end: w,
+                            color_rgba: DEFAULT_STUDIO_RED_RGBA,
+                            stroke_width: capture_doc::DEFAULT_LINE_STROKE_WIDTH as f32,
+                        });
+                    }
+                    return Ok(false);
+                }
+                PointerKind::Move => {
+                    let preview = self.studio_arrow_drag.lock().ok().and_then(|mut g| {
+                        let (start, last) = g.as_mut()?;
+                        let end = capture_doc::snap_endpoint_angle(*start, w, shift);
+                        *last = end;
+                        Some(DraftPreview::Arrow {
+                            start: *start,
+                            end,
+                            color_rgba: DEFAULT_STUDIO_RED_RGBA,
+                            stroke_width: capture_doc::DEFAULT_LINE_STROKE_WIDTH as f32,
+                        })
+                    });
+                    if let Ok(mut ov) = self.overlay.lock() {
+                        ov.draft_preview = preview;
+                    }
+                    return Ok(false);
+                }
+                PointerKind::Up => {
+                    if let Ok(mut ov) = self.overlay.lock() {
+                        ov.draft_preview = None;
+                    }
+                    let taken = self.studio_arrow_drag.lock().ok().and_then(|mut g| g.take());
+                    if let Some((start, _)) = taken {
+                        let snapped = capture_doc::snap_endpoint_angle(start, w, shift);
+                        let end = if (snapped[0] - start[0]).hypot(snapped[1] - start[1]) < 3.0 {
+                            [start[0] + 100.0, start[1]]
+                        } else {
+                            snapped
+                        };
+                        capture_doc::create_streamlined_arrow_node(
+                            &mut s,
+                            start,
+                            end,
+                            capture_doc::DEFAULT_ANNOTATION_COLOR,
+                            capture_doc::DEFAULT_LINE_STROKE_WIDTH,
+                            "Arrow",
+                            true,
+                        )?;
+                        s.execute("tool.move", &json!({}))
+                            .map_err(|e| e.to_string())?;
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                _ => {}
+            }
+        }
+
         let before = s.ds().map_err(|e| e.to_string())?.revision;
+        if matches!(kind, PointerKind::Down)
+            && matches!(s.tool.overlay.cursor, figcraft_engine::tools::Cursor::Rotate(_))
+        {
+            if let Ok(mut rot) = self.rotating_gesture.lock() {
+                *rot = true;
+            }
+        } else if matches!(kind, PointerKind::Up) {
+            if let Ok(mut rot) = self.rotating_gesture.lock() {
+                *rot = false;
+            }
+        }
         s.pointer(&PointerEvent {
             kind,
             x: w[0] as f64,
@@ -597,6 +740,22 @@ impl SessionPort for CoreSession {
             pressure: None,
         })
         .map_err(|e| e.to_string())?;
+
+        // 工作台「直线」工具拖动预览与落盘：默认采用与截图一致的经典红色 #EF4444 与 4.0px 粗细
+        if tool_before == ToolId::Line && matches!(kind, PointerKind::Move | PointerKind::Up) {
+            let sel = s.selection();
+            if let Ok(doc) = s.doc_mut() {
+                for id in sel {
+                    if let Some(node) = doc.node_mut(id) {
+                        if matches!(node.kind, NodeKind::Line) && is_engine_default_black_line(node)
+                        {
+                            apply_studio_line_defaults(node);
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(before != s.ds().map_err(|e| e.to_string())?.revision)
     }
 
@@ -609,9 +768,11 @@ impl SessionPort for CoreSession {
     fn overlay_snapshot(&self) -> Result<OverlaySnapshot, String> {
         let mut o = self.overlay.lock().map_err(|_| "覆盖层锁损坏")?.clone();
         let s = self.lock()?;
-        let doc = s.doc().map_err(|e| e.to_string())?;
+        let ds = s.ds().map_err(|e| e.to_string())?;
+        let doc = &ds.doc;
+        let sel = &ds.selection;
         let mut bounds = None::<figcraft_doc::geom::Rect>;
-        for id in s.selection() {
+        for &id in sel {
             if let Some(b) = doc.world_bounds(id) {
                 bounds = Some(bounds.map_or(b, |a| a.union(b)));
             }
@@ -622,6 +783,16 @@ impl SessionPort for CoreSession {
             w: r.width() as f32,
             h: r.height() as f32,
         });
+        o.hover_bounds = ds
+            .hover
+            .filter(|id| !sel.contains(id))
+            .and_then(|id| doc.world_bounds(id))
+            .map(|r| RectF {
+                x: r.x0 as f32,
+                y: r.y0 as f32,
+                w: r.width() as f32,
+                h: r.height() as f32,
+            });
         o.marquee_rect = s.tool.overlay.marquee.map(|m| RectF {
             x: m[0].min(m[2]) as f32,
             y: m[1].min(m[3]) as f32,
@@ -647,6 +818,55 @@ impl SessionPort for CoreSession {
             })
             .collect();
         o.cursor_hint = map_engine_cursor(s.tool.overlay.cursor);
+
+        // 实时尺寸徽章：优先取交互草稿框，其次取当前选中节点包围盒（截图裁切期不叠加避免干扰选区框）。
+        o.size_badge = if let Some(preview) = &o.draft_preview {
+            draft_preview_size_badge(preview)
+        } else if o.capture_crop.is_none() {
+            o.selection_bounds.and_then(|b| {
+                let (w, h) = if sel.len() == 1 {
+                    doc.node(sel[0])
+                        .map(|n| (n.width as f32, n.height as f32))
+                        .unwrap_or((b.w, b.h))
+                } else {
+                    (b.w, b.h)
+                };
+                if w > 0.5 || h > 0.5 {
+                    Some(SizeBadge {
+                        bounds_world: b,
+                        width: w,
+                        height: h,
+                    })
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        // 旋转拖动时的实时角度浮标
+        let is_rotating = self.rotating_gesture.lock().map(|g| *g).unwrap_or(false);
+        o.rotation_badge = if is_rotating {
+            o.selection_bounds.map(|b| {
+                let deg = if sel.len() == 1 {
+                    doc.node(sel[0])
+                        .map(node_rotation_degrees)
+                        .unwrap_or_else(|| {
+                            figcraft_engine::tools::shared_rotation_degrees(doc, sel)
+                        })
+                } else {
+                    figcraft_engine::tools::shared_rotation_degrees(doc, sel)
+                };
+                RotationBadge {
+                    angle_deg: deg as f32,
+                    anchor_world: [b.x + b.w, b.y],
+                }
+            })
+        } else {
+            None
+        };
+
         Ok(o)
     }
 
@@ -806,6 +1026,141 @@ impl SessionPort for CoreSession {
             Ok(false)
         }
     }
+
+    fn text_node_at_world(&self, world_pos: [f32; 2]) -> Result<Option<TextNodeEditInfo>, String> {
+        let s = self.lock()?;
+        let ds = s.ds().map_err(|e| e.to_string())?;
+        let (wx, wy) = (world_pos[0] as f64, world_pos[1] as f64);
+        let Some(hit_id) = hit_topmost_text_node(&ds.doc, ds.page, wx, wy) else {
+            return Ok(None);
+        };
+        Ok(build_text_edit_info(&ds.doc, hit_id))
+    }
+
+    fn text_node_info(&self, node_id: u64) -> Result<Option<TextNodeEditInfo>, String> {
+        let s = self.lock()?;
+        let ds = s.ds().map_err(|e| e.to_string())?;
+        Ok(build_text_edit_info(&ds.doc, NodeId(node_id)))
+    }
+
+    fn set_editing_text_node(&self, node_id: Option<u64>) -> Result<(), String> {
+        *self
+            .editing_text_node
+            .lock()
+            .map_err(|_| "文本编辑态锁损坏")? = node_id.map(NodeId);
+        Ok(())
+    }
+
+    fn skip_render_nodes(&self) -> Result<Vec<NodeId>, String> {
+        let guard = self
+            .editing_text_node
+            .lock()
+            .map_err(|_| "文本编辑态锁损坏")?;
+        Ok(guard.into_iter().collect())
+    }
+}
+
+fn hit_topmost_text_node(doc: &Document, container: NodeId, wx: f64, wy: f64) -> Option<NodeId> {
+    let parent = doc.node(container)?;
+    for &child_id in parent.children.iter().rev() {
+        let Some(node) = doc.node(child_id) else {
+            continue;
+        };
+        if !node.visible || node.locked {
+            continue;
+        }
+        if matches!(node.kind, NodeKind::Text(_)) {
+            if let Some(wb) = doc.world_bounds(child_id) {
+                let pad = 6.0;
+                if wx >= wb.x0 - pad
+                    && wx <= wb.x1 + pad
+                    && wy >= wb.y0 - pad
+                    && wy <= wb.y1 + pad
+                {
+                    return Some(child_id);
+                }
+            }
+        } else if !node.children.is_empty() {
+            if let Some(nested) = hit_topmost_text_node(doc, child_id, wx, wy) {
+                return Some(nested);
+            }
+        }
+    }
+    None
+}
+
+fn build_text_edit_info(doc: &Document, id: NodeId) -> Option<TextNodeEditInfo> {
+    let node = doc.node(id)?;
+    let NodeKind::Text(td) = &node.kind else {
+        return None;
+    };
+    let wb = doc.world_bounds(id)?;
+    let world_tf = doc.world_transform(id);
+    let [_, _, _, _, tx, ty] = world_tf.as_coeffs();
+    let color_hex = node
+        .fills
+        .iter()
+        .find_map(|p| match &p.kind {
+            PaintKind::Solid { color } if p.visible => Some(format_color_hex(*color)),
+            _ => None,
+        })
+        .unwrap_or_else(|| "#111827".to_string());
+    let auto_resize = match td.auto_resize {
+        TextAutoResize::WidthAndHeight => "widthAndHeight",
+        TextAutoResize::Height => "height",
+        TextAutoResize::None => "none",
+        TextAutoResize::Truncate => "truncate",
+    }
+    .to_string();
+    Some(TextNodeEditInfo {
+        node_id: id.0,
+        world_pos: [tx as f32, ty as f32],
+        world_size: [wb.width() as f32, wb.height() as f32],
+        characters: td.characters.clone(),
+        font_family: td.style.font_family.clone(),
+        font_style: td.style.font_style.clone(),
+        font_size: td.style.font_size,
+        color_hex,
+        auto_resize,
+    })
+}
+
+fn draft_preview_size_badge(preview: &DraftPreview) -> Option<SizeBadge> {
+    let rect = match preview {
+        DraftPreview::Rect { rect, .. }
+        | DraftPreview::Ellipse { rect, .. }
+        | DraftPreview::Blur { rect } => *rect,
+        DraftPreview::Line { start, end, .. } | DraftPreview::Arrow { start, end, .. } => {
+            let min_x = start[0].min(end[0]);
+            let min_y = start[1].min(end[1]);
+            RectF {
+                x: min_x,
+                y: min_y,
+                w: (end[0] - start[0]).abs(),
+                h: (end[1] - start[1]).abs(),
+            }
+        }
+        DraftPreview::Freehand { .. } => return None,
+    };
+    if rect.w < 1.0 && rect.h < 1.0 {
+        return None;
+    }
+    Some(SizeBadge {
+        bounds_world: rect,
+        width: rect.w,
+        height: rect.h,
+    })
+}
+
+fn node_rotation_degrees(node: &figcraft_doc::Node) -> f64 {
+    let [a, b, _, _, _, _] = node.transform.as_coeffs();
+    let mut rotation = -b.atan2(a).to_degrees();
+    if rotation.abs() < 1e-9 {
+        rotation = 0.0;
+    } else if rotation <= -180.0 {
+        rotation += 360.0;
+    }
+    rotation
 }
 
 fn hit_topmost_node(doc: &Document, container: NodeId, wx: f64, wy: f64) -> Option<NodeId> {
@@ -894,8 +1249,13 @@ fn collect_layers(
     let Some(node) = doc.node(id) else {
         return;
     };
-    let display_name = if node.name.trim().is_empty() {
+    let display_kind = if capture_doc::is_parametric_arrow(node).is_some() {
+        "Arrow".to_string()
+    } else {
         node.kind.label().to_string()
+    };
+    let display_name = if node.name.trim().is_empty() {
+        display_kind.clone()
     } else {
         node.name.clone()
     };
@@ -903,7 +1263,7 @@ fn collect_layers(
         id: id.0,
         parent_id: node.parent.map(|p| p.0),
         name: display_name,
-        kind: node.kind.label().to_string(),
+        kind: display_kind,
         depth,
         visible: node.visible,
         locked: node.locked,
@@ -925,24 +1285,54 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
         rotation += 360.0;
     }
 
-    let fill_hex = node.fills.iter().find_map(|p| {
-        if !p.visible {
-            return None;
-        }
-        match &p.kind {
-            PaintKind::Solid { color } => Some(format_color_hex(*color)),
+    let arrow_meta = capture_doc::is_parametric_arrow(node);
+    let (fill_hex, fill_visible) = node
+        .fills
+        .iter()
+        .find_map(|p| match &p.kind {
+            PaintKind::Solid { color } => Some((Some(format_color_hex(*color)), p.visible)),
             _ => None,
-        }
-    });
-    let stroke_hex = node.strokes.iter().find_map(|p| {
-        if !p.visible {
-            return None;
-        }
-        match &p.kind {
-            PaintKind::Solid { color } => Some(format_color_hex(*color)),
-            _ => None,
-        }
-    });
+        })
+        .unwrap_or((None, true));
+    let (stroke_hex, stroke_visible) = if arrow_meta.is_some() {
+        (fill_hex.clone(), fill_visible)
+    } else {
+        node.strokes
+            .iter()
+            .find_map(|p| match &p.kind {
+                PaintKind::Solid { color } => Some((Some(format_color_hex(*color)), p.visible)),
+                _ => None,
+            })
+            .unwrap_or((None, true))
+    };
+    let effective_stroke_weight = arrow_meta
+        .map(|m| m.stroke_width as f64)
+        .unwrap_or(node.stroke.weight);
+    let stroke_align = match node.stroke.align {
+        StrokeAlign::Inside => "inside",
+        StrokeAlign::Center => "center",
+        StrokeAlign::Outside => "outside",
+    }
+    .to_string();
+    let stroke_cap = match node.stroke.cap_end {
+        StrokeCap::None => "none",
+        StrokeCap::Round => "round",
+        StrokeCap::Square => "square",
+        StrokeCap::LineArrow => "lineArrow",
+        StrokeCap::TriangleArrow => "triangleArrow",
+        StrokeCap::DiamondFilled => "diamondFilled",
+        StrokeCap::CircleFilled => "circleFilled",
+        _ => "round",
+    }
+    .to_string();
+    let stroke_dashed = !node.stroke.dashes.is_empty();
+    let is_arrow = arrow_meta.is_some();
+    let is_line = matches!(node.kind, NodeKind::Line);
+    let effective_kind = if is_arrow {
+        "Arrow".to_string()
+    } else {
+        node.kind.label().to_string()
+    };
 
     let mut has_shadow = false;
     let mut shadow_radius = 12.0;
@@ -1039,6 +1429,17 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
         doc.node(pid)
             .is_some_and(|p| !matches!(p.kind, NodeKind::Page { .. }))
     });
+    let parent_has_auto_layout = node.parent.is_some_and(|pid| {
+        doc.node(pid).is_some_and(|p| p.layout.is_some())
+    });
+    let sizing_label = |s: Sizing| match s {
+        Sizing::Fixed => "fixed",
+        Sizing::Hug => "hug",
+        Sizing::Fill => "fill",
+    };
+    let sizing_h = sizing_label(node.child_layout.sizing_h).to_string();
+    let sizing_v = sizing_label(node.child_layout.sizing_v).to_string();
+    let is_mask = node.is_mask;
     let auto_layout = node.layout.as_ref().map(|al| AutoLayoutSnapshot {
         direction: match al.mode {
             LayoutMode::Horizontal => "horizontal",
@@ -1074,12 +1475,47 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
                 TextAlignH::Right => "right",
                 TextAlignH::Justified => "justified",
             };
+            let align_v = match td.align_v {
+                TextAlignV::Top => "top",
+                TextAlignV::Middle => "middle",
+                TextAlignV::Bottom => "bottom",
+            };
+            let auto_resize = match td.auto_resize {
+                TextAutoResize::WidthAndHeight => "widthAndHeight",
+                TextAutoResize::Height => "height",
+                TextAutoResize::None => "none",
+                TextAutoResize::Truncate => "truncate",
+            };
+            let (line_height_mode, line_height_value) = match td.style.line_height {
+                LineHeight::Auto => ("auto", None),
+                LineHeight::Pixels(v) => ("pixels", Some(v)),
+                LineHeight::Percent(p) => ("percent", Some(p)),
+            };
+            let (letter_spacing_percent, letter_spacing_pixels) = match td.style.letter_spacing {
+                LetterSpacing::Percent(p) => (p, None),
+                LetterSpacing::Pixels(px) => {
+                    let pct = if td.style.font_size > 1e-6 {
+                        px / td.style.font_size * 100.0
+                    } else {
+                        0.0
+                    };
+                    (pct, Some(px))
+                }
+            };
             Some(TextInspectorSnapshot {
                 characters: td.characters.clone(),
                 font_family: td.style.font_family.clone(),
                 font_style: td.style.font_style.clone(),
                 font_size: td.style.font_size,
+                line_height_mode: line_height_mode.to_string(),
+                line_height_value,
+                line_height_label: td.style.line_height.label(),
+                letter_spacing_percent,
+                letter_spacing_pixels,
+                paragraph_spacing: td.paragraph_spacing,
+                auto_resize: auto_resize.to_string(),
                 text_align: align.to_string(),
+                text_align_v: align_v.to_string(),
             })
         }
         _ => None,
@@ -1088,11 +1524,11 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
     Some(InspectorSnapshot {
         node_id: id.0,
         name: if node.name.trim().is_empty() {
-            node.kind.label().to_string()
+            effective_kind.clone()
         } else {
             node.name.clone()
         },
-        kind: node.kind.label().to_string(),
+        kind: effective_kind,
         visible: node.visible,
         locked: node.locked,
         opacity: node.opacity,
@@ -1102,13 +1538,24 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
         height: node.height,
         rotation,
         fill_hex,
+        fill_visible,
         stroke_hex,
-        stroke_weight: node.stroke.weight,
+        stroke_visible,
+        stroke_weight: effective_stroke_weight,
+        stroke_align,
+        stroke_cap,
+        stroke_dashed,
         corner_radius: node.corners.radii[0],
         corner_radii: node.corners.radii,
         supports_corners,
         is_frame,
+        is_arrow,
+        is_line,
+        is_mask,
         has_parent_frame,
+        parent_has_auto_layout,
+        sizing_h,
+        sizing_v,
         auto_layout,
         effects,
         has_shadow,
@@ -1120,4 +1567,485 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
         background_blur_radius,
         text,
     })
+}
+
+fn is_engine_default_black_line(node: &figcraft_doc::Node) -> bool {
+    (node.stroke.weight - 1.0).abs() < 1e-6
+        && node.strokes.len() == 1
+        && matches!(
+            node.strokes[0].kind,
+            PaintKind::Solid { color } if color == Color::BLACK
+        )
+}
+
+fn apply_studio_line_defaults(node: &mut figcraft_doc::Node) {
+    node.strokes = vec![Paint::solid(default_studio_red())];
+    node.stroke.weight = capture_doc::DEFAULT_LINE_STROKE_WIDTH;
+    node.stroke.cap_start = StrokeCap::Round;
+    node.stroke.cap_end = StrokeCap::Round;
+    node.stroke.join = StrokeJoin::Round;
+}
+
+fn execute_line_with_defaults(s: &mut Session, cmd: &str, p: &Value) -> Result<(), String> {
+    let mut patched = p.clone();
+    if let Some(obj) = patched.as_object_mut() {
+        let props = obj
+            .entry("props")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(pmap) = props.as_object_mut() {
+            if !pmap.contains_key("stroke") && !pmap.contains_key("strokes") {
+                pmap.insert(
+                    "stroke".into(),
+                    json!(capture_doc::DEFAULT_ANNOTATION_COLOR),
+                );
+            }
+            if !pmap.contains_key("strokeWeight") {
+                pmap.insert(
+                    "strokeWeight".into(),
+                    json!(capture_doc::DEFAULT_LINE_STROKE_WIDTH),
+                );
+            }
+            if !pmap.contains_key("strokeCap")
+                && !pmap.contains_key("startCap")
+                && !pmap.contains_key("endCap")
+            {
+                pmap.insert("strokeCap".into(), json!("round"));
+            }
+            if !pmap.contains_key("strokeJoin") {
+                pmap.insert("strokeJoin".into(), json!("round"));
+            }
+        }
+    }
+    s.execute(cmd, &patched)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn execute_arrow_with_defaults(s: &mut Session, p: &Value) -> Result<(), String> {
+    let x = p["x"].as_f64().unwrap_or(0.0) as f32;
+    let y = p["y"].as_f64().unwrap_or(0.0) as f32;
+    let width = p["width"].as_f64().unwrap_or(100.0).max(8.0) as f32;
+    let height = p["height"].as_f64().unwrap_or(0.0) as f32;
+    let props = p["props"].as_object();
+    let color = props
+        .and_then(|m| {
+            m.get("stroke")
+                .or_else(|| m.get("fill"))
+                .and_then(|v| v.as_str())
+        })
+        .unwrap_or(capture_doc::DEFAULT_ANNOTATION_COLOR);
+    let stroke_width = props
+        .and_then(|m| m.get("strokeWeight").and_then(|v| v.as_f64()))
+        .unwrap_or(capture_doc::DEFAULT_LINE_STROKE_WIDTH);
+    let name = p["name"].as_str().unwrap_or("Arrow");
+    let select = p["select"].as_bool().unwrap_or(true);
+    let start = [x, y];
+    let end = [x + width, y + height];
+    capture_doc::create_streamlined_arrow_node(s, start, end, color, stroke_width, name, select)?;
+    Ok(())
+}
+
+fn resolve_node_set_targets(s: &Session, p: &Value) -> Vec<NodeId> {
+    if let Ok(id) = serde_json::from_value::<NodeId>(p["id"].clone()) {
+        return vec![id];
+    }
+    if let Ok(ids) = serde_json::from_value::<Vec<NodeId>>(p["ids"].clone()) {
+        if !ids.is_empty() {
+            return ids;
+        }
+    }
+    s.selection()
+}
+
+fn default_readable_studio_text_hex(s: &Session) -> &'static str {
+    let dark_page = s
+        .ds()
+        .ok()
+        .and_then(|ds| {
+            ds.doc.node(ds.page).and_then(|p| match p.kind {
+                NodeKind::Page { background, .. } => {
+                    let luma = 0.2126 * background.r + 0.7152 * background.g + 0.0722 * background.b;
+                    Some(luma < 0.42 && background.a > 0.2)
+                }
+                _ => None,
+            })
+        })
+        .unwrap_or(false);
+    if dark_page { "#F8FAFC" } else { "#111827" }
+}
+
+fn execute_text_create_with_defaults(s: &mut Session, p: &Value) -> Result<(), String> {
+    ensure_system_fonts_scanned();
+    let mut patched = p.clone();
+    let default_fill = default_readable_studio_text_hex(s);
+    if let Some(obj) = patched.as_object_mut() {
+        let has_explicit_width = obj
+            .get("width")
+            .and_then(|v| v.as_f64())
+            .is_some_and(|w| w.is_finite() && w > 0.0);
+        let props = obj
+            .entry("props")
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if let Some(pmap) = props.as_object_mut() {
+            if !pmap.contains_key("fontFamily") {
+                pmap.insert("fontFamily".into(), json!("Microsoft YaHei UI"));
+            }
+            if !pmap.contains_key("fontSize") {
+                pmap.insert("fontSize".into(), json!(18.0));
+            }
+            if !pmap.contains_key("fill") && !pmap.contains_key("fills") {
+                pmap.insert("fill".into(), json!(default_fill));
+            }
+            if !pmap.contains_key("textAutoResize") && !has_explicit_width {
+                pmap.insert("textAutoResize".into(), json!("widthAndHeight"));
+            }
+        }
+    }
+    s.execute("text.create", &patched)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn execute_node_set_with_stroke_support(s: &mut Session, p: &Value) -> Result<(), String> {
+    let Some(props_obj) = p.get("props").and_then(|v| v.as_object()) else {
+        return s.execute("node.set", p).map(|_| ()).map_err(|e| e.to_string());
+    };
+    let targets = resolve_node_set_targets(s, p);
+    if targets.is_empty() {
+        return s.execute("node.set", p).map(|_| ()).map_err(|e| e.to_string());
+    }
+
+    // 处理自定义填充/描边显隐开关（保留色值本身不丢弃）
+    let fill_vis = props_obj.get("fillVisible").and_then(|v| v.as_bool());
+    let stroke_vis = props_obj.get("strokeVisible").and_then(|v| v.as_bool());
+    if fill_vis.is_some() || stroke_vis.is_some() {
+        let mut rest = props_obj.clone();
+        rest.remove("fillVisible");
+        rest.remove("strokeVisible");
+        return s
+            .grouped("Toggle paint visibility", |s| {
+                if !rest.is_empty() {
+                    let mut next = p.clone();
+                    next["props"] = Value::Object(rest);
+                    s.execute("node.set", &next)?;
+                }
+                let doc = s.doc_mut()?;
+                for tid in &targets {
+                    if let Ok(node) = doc.get_mut(*tid) {
+                        let is_arrow = capture_doc::is_parametric_arrow(node).is_some();
+                        if let Some(vis) = fill_vis {
+                            if let Some(paint) = node.fills.first_mut() {
+                                paint.visible = vis;
+                            }
+                        }
+                        if let Some(vis) = stroke_vis {
+                            if is_arrow {
+                                if let Some(paint) = node.fills.first_mut() {
+                                    paint.visible = vis;
+                                }
+                            } else if let Some(paint) = node.strokes.first_mut() {
+                                paint.visible = vis;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string());
+    }
+
+    let has_arrow_target = {
+        let doc = s.doc().map_err(|e| e.to_string())?;
+        targets.iter().any(|&id| {
+            doc.node(id)
+                .is_some_and(|n| capture_doc::is_parametric_arrow(n).is_some())
+        })
+    };
+
+    if has_arrow_target {
+        return s
+            .grouped("Update node properties", |s| {
+                for tid in &targets {
+                    let is_arrow = s
+                        .doc()?
+                        .node(*tid)
+                        .is_some_and(|n| capture_doc::is_parametric_arrow(n).is_some());
+                    if is_arrow {
+                        let mut pmap = props_obj.clone();
+                        let new_weight = pmap
+                            .remove("strokeWeight")
+                            .and_then(|v| v.as_f64())
+                            .filter(|w| w.is_finite() && *w > 0.0);
+                        if let Some(stroke_val) = pmap.remove("stroke") {
+                            let is_none = stroke_val.is_null()
+                                || stroke_val
+                                    .as_str()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case("none"));
+                            if !is_none && !pmap.contains_key("fill") && !pmap.contains_key("fills")
+                            {
+                                pmap.insert("fill".into(), stroke_val);
+                            }
+                        }
+                        if !pmap.is_empty() {
+                            s.execute(
+                                "node.set",
+                                &json!({"id": tid, "props": Value::Object(pmap)}),
+                            )?;
+                        }
+                        if let Some(weight) = new_weight {
+                            let doc = s.doc_mut()?;
+                            if let Ok(node) = doc.get_mut(*tid) {
+                                capture_doc::update_parametric_arrow_stroke_weight(node, weight);
+                            }
+                        }
+                    } else {
+                        let patched = patch_stroke_weight_props(s, *tid, props_obj);
+                        s.execute(
+                            "node.set",
+                            &json!({"id": tid, "props": Value::Object(patched)}),
+                        )?;
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| e.to_string());
+    }
+
+    if props_obj.contains_key("strokeWeight")
+        && !props_obj.contains_key("stroke")
+        && !props_obj.contains_key("strokes")
+    {
+        let wants_weight = props_obj
+            .get("strokeWeight")
+            .and_then(|v| v.as_f64())
+            .is_some_and(|w| w.is_finite() && w > 0.0);
+        if wants_weight && targets.len() == 1 {
+            let tid = targets[0];
+            let patched = patch_stroke_weight_props(s, tid, props_obj);
+            let mut next = p.clone();
+            next["props"] = Value::Object(patched);
+            return s
+                .execute("node.set", &next)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+        }
+    }
+
+    s.execute("node.set", p)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+fn patch_stroke_weight_props(
+    s: &Session,
+    tid: NodeId,
+    props_obj: &serde_json::Map<String, Value>,
+) -> serde_json::Map<String, Value> {
+    let mut pmap = props_obj.clone();
+    let wants_weight = pmap
+        .get("strokeWeight")
+        .and_then(|v| v.as_f64())
+        .is_some_and(|w| w.is_finite() && w > 0.0);
+    if wants_weight && !pmap.contains_key("stroke") && !pmap.contains_key("strokes") {
+        if let Ok(doc) = s.doc() {
+            if let Some(node) = doc.node(tid) {
+                let has_visible_stroke = node.strokes.iter().any(|st| st.visible);
+                if !has_visible_stroke {
+                    let default_stroke = if matches!(node.kind, NodeKind::Line | NodeKind::Vector { .. }) {
+                        capture_doc::DEFAULT_ANNOTATION_COLOR
+                    } else {
+                        "#111827"
+                    };
+                    pmap.insert("stroke".into(), json!(default_stroke));
+                }
+            }
+        }
+    }
+    pmap
+}
+
+#[cfg(test)]
+mod batch10_text_tests {
+    use super::*;
+
+    #[test]
+    fn text_create_defaults_to_auto_width_visible_and_explicit_newline_expands_height() {
+        let session = CoreSession::new();
+        let long_line = "DockMapper 工作台自动宽度单行文本测试不会自动换行";
+        session
+            .run_command(
+                "text.create",
+                &json!({
+                    "text": long_line,
+                    "x": 100.0,
+                    "y": 120.0,
+                    "select": true
+                })
+                .to_string(),
+            )
+            .expect("text.create should succeed");
+
+        let overview = session.document_overview().unwrap();
+        assert_eq!(overview.selection.len(), 1);
+        let id = overview.selection[0];
+
+        let insp = overview.inspector.expect("inspector snapshot must exist");
+        assert_eq!(insp.kind, "Text");
+        assert!(insp.fill_visible, "newly created Studio text must have visible fill");
+        assert_eq!(insp.fill_hex.as_deref(), Some("#111827"));
+        let txt = insp.text.expect("text inspector must exist");
+        assert_eq!(txt.auto_resize, "widthAndHeight");
+        assert_eq!(txt.font_family, "Microsoft YaHei UI");
+        assert!(
+            insp.width > 180.0,
+            "AutoWidth long single line must expand horizontally, got width={}",
+            insp.width
+        );
+        let single_line_h = insp.height;
+        assert!(single_line_h > 0.0);
+
+        let overlay = session.overlay_snapshot().unwrap();
+        let badge = overlay
+            .size_badge
+            .expect("selected text should show live size badge");
+        assert_eq!(badge.width.round() as i32, insp.width.round() as i32);
+        assert_eq!(badge.height.round() as i32, insp.height.round() as i32);
+
+        // Explicit Enter (`\n`) expands height without forcing narrow auto-wrap
+        session
+            .run_command(
+                "node.set",
+                &json!({
+                    "id": id,
+                    "props": {
+                        "characters": "第一行文本\n第二行文本\n第三行文本"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let insp2 = session
+            .document_overview()
+            .unwrap()
+            .inspector
+            .expect("inspector snapshot must exist");
+        assert_eq!(insp2.text.unwrap().auto_resize, "widthAndHeight");
+        assert!(
+            insp2.height > single_line_h * 1.8,
+            "explicit newlines must expand height: before={single_line_h}, after={}",
+            insp2.height
+        );
+    }
+
+    #[test]
+    fn text_hit_test_hide_while_editing_and_reedit_roundtrip() {
+        let session = CoreSession::new();
+        session
+            .run_command(
+                "text.create",
+                &json!({
+                    "text": "Hello DockMapper",
+                    "x": 200.0,
+                    "y": 150.0,
+                    "props": {
+                        "fill": "#EF4444",
+                        "fontSize": 22.0
+                    },
+                    "select": true
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        let id = session.document_overview().unwrap().selection[0];
+        let hit = session
+            .text_node_at_world([210.0, 160.0])
+            .unwrap()
+            .expect("should hit text node inside its bounds");
+        assert_eq!(hit.node_id, id);
+        assert_eq!(hit.characters, "Hello DockMapper");
+        assert_eq!(hit.color_hex, "#EF4444");
+        assert!((hit.font_size - 22.0).abs() < 0.01);
+        assert!((hit.world_pos[0] - 200.0).abs() < 0.01);
+        assert!((hit.world_pos[1] - 150.0).abs() < 0.01);
+
+        // Hide-while-editing skip list
+        session.set_editing_text_node(Some(id)).unwrap();
+        assert_eq!(session.skip_render_nodes().unwrap(), vec![NodeId(id)]);
+        session.set_editing_text_node(None).unwrap();
+        assert!(session.skip_render_nodes().unwrap().is_empty());
+
+        // Re-edit preserves original position, color, and fontSize
+        session
+            .run_command(
+                "node.set",
+                &json!({
+                    "id": id,
+                    "props": { "characters": "Updated\nSecond Line" }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let after = session.text_node_info(id).unwrap().unwrap();
+        assert_eq!(after.characters, "Updated\nSecond Line");
+        assert_eq!(after.color_hex, "#EF4444");
+        assert!((after.font_size - 22.0).abs() < 0.01);
+        assert!((after.world_pos[0] - 200.0).abs() < 0.01);
+        assert!((after.world_pos[1] - 150.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn fill_visibility_toggle_preserves_paint_color() {
+        let session = CoreSession::new();
+        session
+            .run_command(
+                "node.create",
+                &json!({
+                    "type": "rectangle",
+                    "x": 10.0,
+                    "y": 20.0,
+                    "width": 120.0,
+                    "height": 80.0,
+                    "props": { "fill": "#3B82F6" }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let id = session.document_overview().unwrap().selection[0];
+        let before = session
+            .document_overview()
+            .unwrap()
+            .inspector
+            .expect("inspector snapshot must exist");
+        assert!(before.fill_visible);
+        assert_eq!(before.fill_hex.as_deref(), Some("#3B82F6"));
+
+        session
+            .run_command(
+                "node.set",
+                &json!({"id": id, "props": {"fillVisible": false}}).to_string(),
+            )
+            .unwrap();
+        let hidden = session
+            .document_overview()
+            .unwrap()
+            .inspector
+            .expect("inspector snapshot must exist");
+        assert!(!hidden.fill_visible);
+        assert_eq!(hidden.fill_hex.as_deref(), Some("#3B82F6"));
+
+        session
+            .run_command(
+                "node.set",
+                &json!({"id": id, "props": {"fillVisible": true}}).to_string(),
+            )
+            .unwrap();
+        let restored = session
+            .document_overview()
+            .unwrap()
+            .inspector
+            .expect("inspector snapshot must exist");
+        assert!(restored.fill_visible);
+        assert_eq!(restored.fill_hex.as_deref(), Some("#3B82F6"));
+    }
 }

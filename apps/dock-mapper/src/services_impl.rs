@@ -753,6 +753,10 @@ impl LocalSettingsBridge {
             } else {
                 cfg.theme_name.clone()
             },
+            light_theme_name: app_ui::themes::resolve_light_theme_name(&cfg.light_theme_name)
+                .to_string(),
+            dark_theme_name: app_ui::themes::resolve_dark_theme_name(&cfg.dark_theme_name)
+                .to_string(),
             ui_font: if cfg.ui_font.trim().is_empty() {
                 "Microsoft YaHei UI".into()
             } else {
@@ -838,6 +842,10 @@ impl SettingsBridge for LocalSettingsBridge {
         } else {
             next_ui.theme_name.trim().to_string()
         };
+        next.light_theme_name =
+            app_ui::themes::resolve_light_theme_name(&next_ui.light_theme_name).to_string();
+        next.dark_theme_name =
+            app_ui::themes::resolve_dark_theme_name(&next_ui.dark_theme_name).to_string();
         next.ui_font = if next_ui.ui_font.trim().is_empty() {
             "Microsoft YaHei UI".into()
         } else {
@@ -894,7 +902,8 @@ impl SettingsBridge for LocalSettingsBridge {
     fn save_appearance(
         &self,
         theme: Option<String>,
-        theme_name: Option<String>,
+        light_theme_name: Option<String>,
+        dark_theme_name: Option<String>,
         font: Option<String>,
     ) -> Result<GeneralSettingsSnapshot, String> {
         let _guard = self.translation.lock_mutation()?;
@@ -907,12 +916,13 @@ impl SettingsBridge for LocalSettingsBridge {
         if let Some(theme) = theme {
             next.theme = theme;
         }
-        if let Some(theme_name) = theme_name {
-            next.theme_name = if theme_name.trim().is_empty() {
-                "Default".into()
-            } else {
-                theme_name.trim().to_string()
-            };
+        if let Some(light) = light_theme_name {
+            next.light_theme_name =
+                app_ui::themes::resolve_light_theme_name(&light).to_string();
+        }
+        if let Some(dark) = dark_theme_name {
+            next.dark_theme_name =
+                app_ui::themes::resolve_dark_theme_name(&dark).to_string();
         }
         if let Some(font) = font {
             next.ui_font = font;

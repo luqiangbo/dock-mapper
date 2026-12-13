@@ -49,55 +49,33 @@ impl Mp4HardwareSink {
                 dxgi_mgr.ok_or_else(|| RecordError::Capture("MFCreateDXGIDeviceManager 返回空".into()))?;
             dxgi_mgr.ResetDevice(d3d_device, reset_token)?;
 
-            let mut attrs: Option<IMFAttributes> = None;
-            MFCreateAttributes(&mut attrs, 4)?;
-            let attrs =
-                attrs.ok_or_else(|| RecordError::Capture("MFCreateAttributes 返回空".into()))?;
-            attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, &dxgi_mgr)?;
-            attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1)?;
-            attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
-            attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
-
             let url = HSTRING::from(output_path.as_os_str());
-            let writer = MFCreateSinkWriterFromURL(&url, None, &attrs)?;
-
-            let out_type = MFCreateMediaType()?;
-            out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
-            out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps.max(250_000))?;
-            out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
-            out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps.max(1), 1))?;
-            out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
-            let stream_index = writer.AddStream(&out_type)?;
-
-            let input_format = match try_set_input_media_type(
-                &writer,
-                stream_index,
-                &MFVideoFormat_RGB32,
+            let (writer, stream_index, input_format) = match build_sink_writer(
+                &url,
+                &dxgi_mgr,
                 width,
                 height,
                 fps.max(1),
+                bitrate_bps.max(250_000),
+                true,
             ) {
-                Ok(()) => Mp4InputFormat::Rgb32,
-                Err(rgb_err) => {
-                    tracing::info!(
-                        %rgb_err,
-                        "IMFSinkWriter 不接受 MFVideoFormat_RGB32，切换至 GPU ID3D11VideoProcessor -> MFVideoFormat_NV12 零拷贝路径"
+                Ok(ok) => ok,
+                Err(hw_err) => {
+                    tracing::warn!(
+                        %hw_err,
+                        "Media Foundation 硬件 H.264 编码器不可用，回退至系统内置 Media Foundation H.264 编码器"
                     );
-                    try_set_input_media_type(
-                        &writer,
-                        stream_index,
-                        &MFVideoFormat_NV12,
+                    build_sink_writer(
+                        &url,
+                        &dxgi_mgr,
                         width,
                         height,
                         fps.max(1),
-                    )?;
-                    Mp4InputFormat::Nv12
+                        bitrate_bps.max(250_000),
+                        false,
+                    )?
                 }
             };
-
-            writer.BeginWriting()?;
 
             Ok(Self {
                 writer,
@@ -155,6 +133,72 @@ impl Mp4HardwareSink {
             self.writer.Finalize()?;
             Ok(())
         }
+    }
+}
+
+unsafe fn build_sink_writer(
+    url: &HSTRING,
+    dxgi_mgr: &IMFDXGIDeviceManager,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_bps: u32,
+    enable_hardware_transforms: bool,
+) -> Result<(IMFSinkWriter, u32, Mp4InputFormat), RecordError> {
+    unsafe {
+        let mut attrs: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut attrs, 4)?;
+        let attrs =
+            attrs.ok_or_else(|| RecordError::Capture("MFCreateAttributes 返回空".into()))?;
+        attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, dxgi_mgr)?;
+        attrs.SetUINT32(
+            &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+            u32::from(enable_hardware_transforms),
+        )?;
+        attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
+        attrs.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)?;
+
+        let writer = MFCreateSinkWriterFromURL(url, None, &attrs)?;
+
+        let out_type = MFCreateMediaType()?;
+        out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)?;
+        out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
+        out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
+        out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
+        let stream_index = writer.AddStream(&out_type)?;
+
+        let input_format = match try_set_input_media_type(
+            &writer,
+            stream_index,
+            &MFVideoFormat_RGB32,
+            width,
+            height,
+            fps,
+        ) {
+            Ok(()) => Mp4InputFormat::Rgb32,
+            Err(rgb_err) => {
+                tracing::info!(
+                    %rgb_err,
+                    enable_hardware_transforms,
+                    "IMFSinkWriter 不接受 MFVideoFormat_RGB32，切换至 GPU ID3D11VideoProcessor -> MFVideoFormat_NV12 零拷贝路径"
+                );
+                try_set_input_media_type(
+                    &writer,
+                    stream_index,
+                    &MFVideoFormat_NV12,
+                    width,
+                    height,
+                    fps,
+                )?;
+                Mp4InputFormat::Nv12
+            }
+        };
+
+        writer.BeginWriting()?;
+        Ok((writer, stream_index, input_format))
     }
 }
 
