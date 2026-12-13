@@ -2,30 +2,34 @@ use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
 use crate::services::{AppServices, QrDecodedItem, format_bytes, timestamped_filename};
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
 use gpui_kit::component::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle};
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::separator::Separator;
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, Size, StyledExt as _,
-    VirtualListScrollHandle, WindowExt as _, h_flex, v_flex, v_virtual_list,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, StyledExt as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ObjectFit, ParentElement, Pixels, Render, ScrollStrategy,
-    StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Task, Window, div,
-    img, prelude::FluentBuilder as _, px, size,
+    IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render, StatefulInteractiveElement as _,
+    Styled, StyledImage as _, Subscription, Task, Window, div, img, prelude::FluentBuilder as _,
+    px,
 };
 use platform_win32::pin::pin_geometry::PinWindowGeometry;
 use platform_win32::pin::pin_runtime::PinOptions;
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use storage::history::ScreenshotHistorySummary;
@@ -40,7 +44,7 @@ pub enum HistoryTimeFilter {
 
 impl HistoryTimeFilter {
     const ALL: &'static [(Self, &'static str)] = &[
-        (Self::All, "全部时间"),
+        (Self::All, "全部"),
         (Self::Today, "近 24 小时"),
         (Self::Last7Days, "近 7 天"),
         (Self::Last30Days, "近 30 天"),
@@ -63,23 +67,71 @@ impl HistoryTimeFilter {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HistoryViewMode {
-    Grid,
-    List,
+/// 根据容器可用宽度与断点计算瀑布流列数（Compact 1–2 列、Medium 2–3 列、Expanded 3–4 列）。
+pub fn masonry_columns_for_width(available_width: f32, bp: Breakpoint) -> usize {
+    match bp {
+        Breakpoint::Compact => {
+            if available_width < 460.0 {
+                1
+            } else {
+                2
+            }
+        }
+        Breakpoint::Medium => {
+            if available_width < 760.0 {
+                2
+            } else {
+                3
+            }
+        }
+        Breakpoint::Expanded => {
+            if available_width < 1120.0 {
+                3
+            } else {
+                4
+            }
+        }
+    }
 }
 
-/// 根据可用列表宽度计算网格列数（纯函数，便于响应式布局与单测）。
+/// 兼容旧测试与调用：按宽度推导列数。
 pub fn grid_columns_for_width(available_width: f32) -> usize {
-    if available_width < 420.0 {
+    if available_width < 460.0 {
         1
-    } else if available_width < 680.0 {
+    } else if available_width < 760.0 {
         2
-    } else if available_width < 960.0 {
+    } else if available_width < 1120.0 {
         3
     } else {
         4
     }
+}
+
+/// 瀑布流最短列贪心分配：按预估高度依次放入当前总高度最短的一列。
+pub fn distribute_masonry_columns(estimated_heights: &[f32], columns: usize) -> Vec<Vec<usize>> {
+    let cols = columns.max(1);
+    let mut buckets = vec![Vec::new(); cols];
+    let mut totals = vec![0.0_f32; cols];
+    for (idx, &height) in estimated_heights.iter().enumerate() {
+        let mut best_col = 0usize;
+        let mut best_h = totals[0];
+        for (c, &tot) in totals.iter().enumerate().skip(1) {
+            if tot < best_h {
+                best_h = tot;
+                best_col = c;
+            }
+        }
+        buckets[best_col].push(idx);
+        totals[best_col] += height.max(48.0) + 12.0;
+    }
+    buckets
+}
+
+/// 根据截图真实宽高比估算卡片缩略图高度（避免极端长图撑爆单列）。
+pub fn estimate_history_thumb_height(width: u32, height: u32, col_width: f32) -> f32 {
+    let w = width.max(1) as f32;
+    let h = height.max(1) as f32;
+    (col_width.max(160.0) * (h / w)).clamp(108.0, 320.0)
 }
 
 /// 纯函数筛选截图历史：支持关键词（匹配 ID / OCR 文本 / 尺寸）、仅收藏与时间窗筛选。
@@ -144,25 +196,25 @@ fn format_time_ago(created_at_ms: u64, now_ms: u64) -> String {
     }
 }
 
-/// 截图历史页面：对接 `storage::history::HistoryStore`，支持搜索/收藏/时间筛选、
-/// 自适应网格与列表虚拟滚动、响应式主从分割（Compact 单栏下钻）、本地文件直读大图预览、
-/// 复制、另存、收藏、删除确认、清空未收藏、OCR/二维码解析、贴图与转入工作台。
+/// 截图历史页面（自适应多列瀑布流 + `Dialog`/`Sheet` 大图详情预览）。
 pub struct HistoryPage {
     services: AppServices,
     all_entries: Vec<ScreenshotHistorySummary>,
     filtered: Vec<ScreenshotHistorySummary>,
+    thumb_paths: HashMap<String, PathBuf>,
+    full_paths: HashMap<String, PathBuf>,
     selected_id: Option<String>,
     favorites_only: bool,
     time_filter: HistoryTimeFilter,
-    view_mode: HistoryViewMode,
-    compact_show_detail: bool,
     search_input: Entity<InputState>,
+    search_task: Option<Task<()>>,
     focus_handle: FocusHandle,
-    scroll_handle: VirtualListScrollHandle,
     ocr_busy: bool,
     ocr_preview_text: Option<String>,
     qr_results: Vec<QrDecodedItem>,
     last_history_rev: u64,
+    loading: bool,
+    load_task: Option<Task<()>>,
     load_error: Option<String>,
     _subs: Vec<Subscription>,
     _watch_task: Task<()>,
@@ -171,11 +223,25 @@ pub struct HistoryPage {
 impl HistoryPage {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索 OCR 文本、尺寸（如 1920x1080）或 ID...")
+            InputState::new(window, cx).placeholder("搜索 OCR 文本、尺寸或编号...")
         });
         let search_sub = cx.subscribe_in(&search_input, window, |this, _, ev, _, cx| {
-            if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                this.apply_filters(cx);
+            match ev {
+                InputEvent::PressEnter { .. } => {
+                    this.search_task = None;
+                    this.apply_filters(cx);
+                }
+                InputEvent::Change => {
+                    this.search_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(180))
+                            .await;
+                        if let Err(err) = this.update(cx, |view, cx| view.apply_filters(cx)) {
+                            tracing::debug!("截图搜索防抖回调时视图已关闭：{err}");
+                        }
+                    }));
+                }
+                _ => {}
             }
         });
 
@@ -203,18 +269,20 @@ impl HistoryPage {
             services,
             all_entries: Vec::new(),
             filtered: Vec::new(),
+            thumb_paths: HashMap::new(),
+            full_paths: HashMap::new(),
             selected_id: None,
             favorites_only: false,
             time_filter: HistoryTimeFilter::All,
-            view_mode: HistoryViewMode::Grid,
-            compact_show_detail: false,
             search_input,
+            search_task: None,
             focus_handle: cx.focus_handle(),
-            scroll_handle: VirtualListScrollHandle::new(),
             ocr_busy: false,
             ocr_preview_text: None,
             qr_results: Vec::new(),
             last_history_rev: initial_rev,
+            loading: true,
+            load_task: None,
             load_error: None,
             _subs: vec![search_sub],
             _watch_task: watch_task,
@@ -224,16 +292,47 @@ impl HistoryPage {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        match self.services.storage.history.list() {
-            Ok(entries) => {
-                self.load_error = None;
-                self.all_entries = entries;
+        let storage = self.services.storage.clone();
+        self.loading = self.all_entries.is_empty();
+        cx.notify();
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let entries = storage.history.list()?;
+                    let mut thumbs = HashMap::with_capacity(entries.len());
+                    let mut fulls = HashMap::with_capacity(entries.len());
+                    for entry in &entries {
+                        if let Ok(p) = storage.history.thumbnail_path(&entry.id) {
+                            thumbs.insert(entry.id.clone(), p);
+                        }
+                        if let Ok(p) = storage.history.image_path(&entry.id) {
+                            fulls.insert(entry.id.clone(), p);
+                        }
+                    }
+                    Ok::<(Vec<ScreenshotHistorySummary>, HashMap<String, PathBuf>, HashMap<String, PathBuf>), String>(
+                        (entries, thumbs, fulls),
+                    )
+                })
+                .await;
+            if let Err(err) = this.update(cx, |view, cx| {
+                view.loading = false;
+                match res {
+                    Ok((entries, thumbs, fulls)) => {
+                        view.load_error = None;
+                        view.all_entries = entries;
+                        view.thumb_paths = thumbs;
+                        view.full_paths = fulls;
+                    }
+                    Err(err) => {
+                        view.load_error = Some(format!("读取失败：{err}"));
+                    }
+                }
+                view.apply_filters(cx);
+            }) {
+                tracing::debug!("加载历史完成时视图已关闭：{err}");
             }
-            Err(err) => {
-                self.load_error = Some(format!("读取截图历史失败：{err}；点击刷新重试"));
-            }
-        }
-        self.apply_filters(cx);
+        }));
     }
 
     fn has_active_filters(&self, cx: &gpui_kit::gpui::App) -> bool {
@@ -266,13 +365,9 @@ impl HistoryPage {
                 self.selected_id = self.filtered.first().map(|e| e.id.clone());
                 self.ocr_preview_text = None;
                 self.qr_results.clear();
-                self.compact_show_detail = false;
             }
         } else {
             self.selected_id = self.filtered.first().map(|e| e.id.clone());
-        }
-        if self.filtered.is_empty() {
-            self.compact_show_detail = false;
         }
         cx.notify();
     }
@@ -287,22 +382,46 @@ impl HistoryPage {
         self.filtered.iter().position(|e| e.id == id)
     }
 
-    fn select_entry(&mut self, id: String, open_compact_detail: bool, cx: &mut Context<Self>) {
-        let changed = self.selected_id.as_deref() != Some(id.as_str());
-        if changed {
+    fn select_entry(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.selected_id.as_deref() != Some(id.as_str()) {
             self.selected_id = Some(id);
             self.ocr_preview_text = None;
             self.qr_results.clear();
-        }
-        if open_compact_detail {
-            self.compact_show_detail = true;
-        }
-        if changed || open_compact_detail {
             cx.notify();
         }
     }
 
-    fn step_selection(&mut self, delta: isize, grid_cols: usize, cx: &mut Context<Self>) {
+    fn open_preview(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_entry(id, cx);
+        let Some(entry) = self.selected_entry().cloned() else {
+            return;
+        };
+        let bp = Breakpoint::from_window(window);
+        let page = cx.entity().clone();
+        let title = format!("截图预览 · {} × {}", entry.width, entry.height);
+        if bp.is_compact() {
+            window.open_sheet(cx, move |sheet, _window, cx| {
+                let detail = page.update(cx, |this, cx| this.render_detail_content(cx));
+                sheet
+                    .title(title.clone())
+                    .size(px(420.0))
+                    .child(detail)
+            });
+        } else {
+            window.open_dialog(cx, move |dialog, _window, cx| {
+                let detail = page.update(cx, |this, cx| this.render_detail_content(cx));
+                dialog
+                    .title(title.clone())
+                    .width(px(820.0))
+                    .centered()
+                    .overlay_closable(true)
+                    .keyboard(true)
+                    .child(detail)
+            });
+        }
+    }
+
+    fn step_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         if self.filtered.is_empty() {
             return;
         }
@@ -314,13 +433,13 @@ impl HistoryPage {
             (cur + delta as usize).min(len - 1)
         };
         let id = self.filtered[next].id.clone();
-        self.select_entry(id, false, cx);
-        let row_ix = match self.view_mode {
-            HistoryViewMode::List => next,
-            HistoryViewMode::Grid => next / grid_cols.max(1),
-        };
-        self.scroll_handle
-            .scroll_to_item(row_ix, ScrollStrategy::Nearest);
+        self.select_entry(id, cx);
+    }
+
+    fn available_content_width(window: &Window, bp: Breakpoint) -> f32 {
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let sidebar_w = if bp.is_compact() { 64.0 } else { 208.0 };
+        (viewport_w - sidebar_w - 32.0).max(280.0)
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -333,36 +452,33 @@ impl HistoryPage {
             return;
         }
         let bp = Breakpoint::from_window(window);
-        let cols = self.effective_grid_cols(window, bp);
+        let cols = masonry_columns_for_width(Self::available_content_width(window, bp), bp);
         match ev.keystroke.key.as_str() {
-            "escape" if bp.is_compact() && self.compact_show_detail => {
+            "escape" if window.has_active_sheet(cx) => {
                 cx.stop_propagation();
-                self.compact_show_detail = false;
-                cx.notify();
+                window.close_sheet(cx);
             }
             "up" => {
                 cx.stop_propagation();
-                let step = match self.view_mode {
-                    HistoryViewMode::Grid => -(cols as isize),
-                    HistoryViewMode::List => -1,
-                };
-                self.step_selection(step, cols, cx);
+                self.step_selection(-(cols as isize), cx);
             }
             "down" => {
                 cx.stop_propagation();
-                let step = match self.view_mode {
-                    HistoryViewMode::Grid => cols as isize,
-                    HistoryViewMode::List => 1,
-                };
-                self.step_selection(step, cols, cx);
+                self.step_selection(cols as isize, cx);
             }
             "left" => {
                 cx.stop_propagation();
-                self.step_selection(-1, cols, cx);
+                self.step_selection(-1, cx);
             }
             "right" => {
                 cx.stop_propagation();
-                self.step_selection(1, cols, cx);
+                self.step_selection(1, cx);
+            }
+            "enter" => {
+                if let Some(id) = self.selected_id.clone() {
+                    cx.stop_propagation();
+                    self.open_preview(id, window, cx);
+                }
             }
             "c" if ev.keystroke.modifiers.control => {
                 if let Some(id) = self.selected_id.clone() {
@@ -380,19 +496,8 @@ impl HistoryPage {
         }
     }
 
-    fn effective_grid_cols(&self, window: &Window, bp: Breakpoint) -> usize {
-        let viewport_w: f32 = window.viewport_size().width.into();
-        let list_w = if bp.is_compact() {
-            (viewport_w - 84.0).max(260.0)
-        } else {
-            (viewport_w - 208.0 - 380.0 - 32.0).max(300.0)
-        };
-        grid_columns_for_width(list_w)
-    }
-
     fn copy_entry(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let services = self.services.clone();
-        window.push_notification(Notification::info("正在复制截图…"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -404,7 +509,7 @@ impl HistoryPage {
             if let Err(err) = this.update_in(cx, |_, window, cx| {
                 window.push_notification(
                     match result {
-                        Ok(()) => Notification::success("已复制截图到剪贴板"),
+                        Ok(()) => Notification::success("已复制截图"),
                         Err(err) => Notification::error(format!("复制失败：{err}")),
                     },
                     cx,
@@ -418,7 +523,6 @@ impl HistoryPage {
 
     fn save_entry_copy(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let services = self.services.clone();
-        window.push_notification(Notification::info("正在另存截图…"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -435,7 +539,7 @@ impl HistoryPage {
                 window.push_notification(
                     match result {
                         Ok(path) => Notification::success(format!(
-                            "已保存到：{}",
+                            "已保存：{}",
                             path.file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("截图文件")
@@ -462,16 +566,12 @@ impl HistoryPage {
             Ok(_) => {
                 self.reload(cx);
                 window.push_notification(
-                    Notification::info(if !current {
-                        "已加入收藏"
-                    } else {
-                        "已取消收藏"
-                    }),
+                    Notification::info(if !current { "已收藏" } else { "已取消收藏" }),
                     cx,
                 );
             }
             Err(err) => {
-                window.push_notification(Notification::error(format!("切换收藏失败：{err}")), cx)
+                window.push_notification(Notification::error(format!("操作失败：{err}")), cx)
             }
         }
     }
@@ -483,8 +583,8 @@ impl HistoryPage {
             let id = id.clone();
             alert
                 .confirm()
-                .title("删除截图历史")
-                .description("将删除此截图文件，无法恢复。确认继续吗？")
+                .title("删除截图")
+                .description("删除后无法恢复，确认继续？")
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |view, cx| view.delete_confirmed(id.clone(), window, cx));
@@ -497,7 +597,7 @@ impl HistoryPage {
         match self.services.storage.history.delete(&id) {
             Ok(_) => {
                 self.reload(cx);
-                window.push_notification(Notification::info("已删除该截图历史"), cx);
+                window.push_notification(Notification::info("已删除"), cx);
             }
             Err(err) => {
                 window.push_notification(Notification::error(format!("删除失败：{err}")), cx)
@@ -511,8 +611,8 @@ impl HistoryPage {
             let entity = entity.clone();
             alert
                 .confirm()
-                .title("清空未收藏的截图历史")
-                .description("将永久删除所有未收藏的历史截图文件，收藏项将被保留。确认继续吗？")
+                .title("清空未收藏截图")
+                .description("将永久删除所有未收藏截图，收藏项保留。确认继续？")
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| {
@@ -520,7 +620,7 @@ impl HistoryPage {
                             Ok(removed) => {
                                 this.reload(cx);
                                 window.push_notification(
-                                    Notification::success(format!("已清理 {removed} 条未收藏截图")),
+                                    Notification::success(format!("已清理 {removed} 条")),
                                     cx,
                                 );
                             }
@@ -539,14 +639,13 @@ impl HistoryPage {
 
     fn pin_entry(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let services = self.services.clone();
-        window.push_notification(Notification::info("正在生成贴图…"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let bytes = services.storage.history.image(&id)?;
                     let image = image::load_from_memory(&bytes)
-                        .map_err(|e| format!("解码截图失败：{e}"))?;
+                        .map_err(|e| format!("解码失败：{e}"))?;
                     let geom = PinWindowGeometry {
                         x: 160,
                         y: 120,
@@ -566,7 +665,7 @@ impl HistoryPage {
             if let Err(err) = this.update_in(cx, |_, window, cx| {
                 window.push_notification(
                     match result {
-                        Ok(()) => Notification::success("已置顶为原生贴图"),
+                        Ok(()) => Notification::success("已置顶贴图"),
                         Err(err) => Notification::error(format!("贴图失败：{err}")),
                     },
                     cx,
@@ -579,14 +678,14 @@ impl HistoryPage {
     }
 
     fn open_in_studio(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        match self.services.storage.history.image_path(&id) {
-            Ok(path) => {
+        match self.full_paths.get(&id).cloned() {
+            Some(path) => {
                 self.services
                     .router
-                    .open_image_in_studio(format!("历史 {id}"), path);
+                    .open_image_in_studio(format!("截图 {id}"), path);
             }
-            Err(err) => {
-                window.push_notification(Notification::error(format!("无法打开原图：{err}")), cx)
+            None => {
+                window.push_notification(Notification::error("原图文件不存在"), cx);
             }
         }
     }
@@ -624,7 +723,7 @@ impl HistoryPage {
                     Ok(text) if !text.trim().is_empty() => {
                         view.ocr_preview_text = Some(text);
                         view.reload(cx);
-                        window.push_notification(Notification::success("OCR 识别完成"), cx);
+                        window.push_notification(Notification::success("OCR 完成"), cx);
                     }
                     Ok(_) => {
                         view.ocr_preview_text = Some("（未识别到文字）".into());
@@ -646,7 +745,6 @@ impl HistoryPage {
     fn decode_qr_on_entry(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         let services = self.services.clone();
         let target_id = id.clone();
-        window.push_notification(Notification::info("正在解析二维码…"), cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -664,12 +762,12 @@ impl HistoryPage {
                         let count = items.len();
                         view.qr_results = items;
                         window.push_notification(
-                            Notification::info(format!("解析到 {count} 个二维码")),
+                            Notification::info(format!("识别到 {count} 个二维码")),
                             cx,
                         );
                     }
                     Err(err) => window.push_notification(
-                        Notification::error(format!("二维码解析失败：{err}")),
+                        Notification::error(format!("二维码识别失败：{err}")),
                         cx,
                     ),
                 }
@@ -681,32 +779,275 @@ impl HistoryPage {
         .detach();
     }
 
-    fn thumb_path_for(&self, id: &str) -> Option<PathBuf> {
-        self.services.storage.history.thumbnail_path(id).ok()
+    fn render_detail_content(&self, cx: &mut Context<Self>) -> gpui_kit::gpui::AnyElement {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return Empty::new()
+                .header(EmptyHeader::new().title(EmptyTitle::new().child("未选择截图")))
+                .into_any_element();
+        };
+
+        let now_ms = current_epoch_ms();
+        let id = entry.id.clone();
+        let fav = entry.favorite;
+        let full_path = self
+            .full_paths
+            .get(&id)
+            .cloned()
+            .or_else(|| self.thumb_paths.get(&id).cloned());
+        let ocr_text = self
+            .ocr_preview_text
+            .clone()
+            .filter(|t| !t.trim().is_empty())
+            .or_else(|| (!entry.ocr_text.trim().is_empty()).then(|| entry.ocr_text.clone()));
+
+        let id_copy = id.clone();
+        let id_save = id.clone();
+        let id_pin = id.clone();
+        let id_ocr = id.clone();
+        let id_qr = id.clone();
+        let id_studio = id.clone();
+        let id_fav = id.clone();
+        let id_del = id.clone();
+
+        v_flex()
+            .w_full()
+            .max_h(px(620.0))
+            .gap_3()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .w_full()
+                    .h(px(320.0))
+                    .rounded(cx.theme().radius_lg)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary)
+                    .overflow_hidden()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(full_path, |el, p| {
+                        el.child(img(p).size_full().object_fit(ObjectFit::Contain))
+                    }),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("hist-dlg-copy")
+                            .with_size(Size::Small)
+                            .primary()
+                            .icon(icon(ActionIcon::Copy))
+                            .label("复制")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.copy_entry(id_copy.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("hist-dlg-save")
+                            .with_size(Size::Small)
+                            .secondary()
+                            .icon(icon(ActionIcon::Save))
+                            .label("另存")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.save_entry_copy(id_save.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("hist-dlg-pin")
+                            .with_size(Size::Small)
+                            .secondary()
+                            .icon(icon(ActionIcon::Pin))
+                            .label("贴图")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.pin_entry(id_pin.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("hist-dlg-ocr")
+                            .with_size(Size::Small)
+                            .secondary()
+                            .icon(icon(ActionIcon::Ocr))
+                            .label(if self.ocr_busy { "识别中…" } else { "OCR" })
+                            .disabled(self.ocr_busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.run_ocr_on_entry(id_ocr.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("hist-dlg-qr")
+                            .with_size(Size::Small)
+                            .secondary()
+                            .icon(icon(ActionIcon::Qr))
+                            .label("二维码")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.decode_qr_on_entry(id_qr.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("hist-dlg-studio")
+                            .with_size(Size::Small)
+                            .outline()
+                            .icon(icon(ActionIcon::Studio))
+                            .label("工作台编辑")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_in_studio(id_studio.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("hist-dlg-fav")
+                            .with_size(Size::Small)
+                            .ghost()
+                            .icon(icon(if fav {
+                                ActionIcon::StarFill
+                            } else {
+                                ActionIcon::Star
+                            }))
+                            .label(if fav { "已收藏" } else { "收藏" })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_favorite(id_fav.clone(), fav, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("hist-dlg-del")
+                            .with_size(Size::Small)
+                            .ghost()
+                            .danger()
+                            .icon(icon(ActionIcon::Clear))
+                            .label("删除")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.delete_entry(id_del.clone(), window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                DescriptionList::horizontal()
+                    .columns(2)
+                    .bordered(true)
+                    .small()
+                    .children([
+                        DescriptionItem::new("分辨率")
+                            .value(format!("{} × {}", entry.width, entry.height)),
+                        DescriptionItem::new("大小").value(format_bytes(entry.total_bytes)),
+                        DescriptionItem::new("时间")
+                            .value(format_time_ago(entry.created_at_ms, now_ms)),
+                        DescriptionItem::new("编号").value(entry.id.clone()),
+                    ]),
+            )
+            .when_some(ocr_text, |el, text| {
+                let copy_text = text.clone();
+                el.child(
+                    GroupBox::new()
+                        .outline()
+                        .title(
+                            h_flex()
+                                .w_full()
+                                .items_center()
+                                .justify_between()
+                                .child("OCR 文本")
+                                .child(
+                                    Clipboard::new("hist-dlg-ocr-clip")
+                                        .with_size(Size::XSmall)
+                                        .label("复制")
+                                        .value(copy_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .max_h(px(140.0))
+                                .overflow_y_scrollbar()
+                                .child(text),
+                        ),
+                )
+            })
+            .when(!self.qr_results.is_empty(), |el| {
+                el.child(
+                    GroupBox::new().outline().title("二维码结果").child(
+                        v_flex().gap_1p5().children(
+                            self.qr_results.iter().enumerate().map(|(i, qr)| {
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_xs()
+                                            .truncate()
+                                            .child(qr.content.clone()),
+                                    )
+                                    .child(
+                                        Clipboard::new(("hist-dlg-qr-clip", i))
+                                            .with_size(Size::XSmall)
+                                            .label("复制")
+                                            .value(qr.content.clone()),
+                                    )
+                            }),
+                        ),
+                    ),
+                )
+            })
+            .into_any_element()
     }
 
-    fn full_path_for(&self, id: &str) -> Option<PathBuf> {
-        self.services.storage.history.image_path(id).ok()
-    }
-
-    fn render_list_area(
+    fn render_masonry(
         &self,
+        window: &Window,
         bp: Breakpoint,
-        grid_cols: usize,
         now_ms: u64,
         cx: &mut Context<Self>,
     ) -> gpui_kit::gpui::AnyElement {
+        if self.loading && self.all_entries.is_empty() {
+            let radius = cx.theme().radius;
+            let radius_lg = cx.theme().radius_lg;
+            let border = cx.theme().border;
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .p_4()
+                .child(
+                    h_flex().w_full().items_start().gap_3().children((0..3).map(|col| {
+                        v_flex().flex_1().gap_3().children((0..3).map(move |row| {
+                            let h = 130.0 + (((col * 3 + row) % 3) as f32) * 44.0;
+                            v_flex()
+                                .w_full()
+                                .rounded(radius_lg)
+                                .border_1()
+                                .border_color(border)
+                                .overflow_hidden()
+                                .child(Skeleton::new().w_full().h(px(h)))
+                                .child(
+                                    h_flex()
+                                        .p_2()
+                                        .justify_between()
+                                        .child(Skeleton::new().w(px(88.0)).h(px(12.0)).rounded(radius))
+                                        .child(
+                                            Skeleton::new()
+                                                .secondary()
+                                                .w(px(48.0))
+                                                .h(px(12.0))
+                                                .rounded(radius),
+                                        ),
+                                )
+                        }))
+                    })),
+                )
+                .into_any_element();
+        }
+
         if self.filtered.is_empty() {
             let is_filtered_empty = !self.all_entries.is_empty() && self.has_active_filters(cx);
             let empty = if is_filtered_empty {
                 Empty::new()
                     .header(
                         EmptyHeader::new()
-                            .title(EmptyTitle::new().child("当前筛选无匹配记录"))
-                            .description(
-                                EmptyDescription::new()
-                                    .child("尝试调整关键词、时间范围或取消“仅收藏”筛选。"),
-                            ),
+                            .title(EmptyTitle::new().child("无匹配截图"))
+                            .description(EmptyDescription::new().child("可重置筛选条件查看全部")),
                     )
                     .content(
                         EmptyContent::new().child(
@@ -721,27 +1062,11 @@ impl HistoryPage {
                         ),
                     )
             } else {
-                Empty::new()
-                    .header(
-                        EmptyHeader::new()
-                            .title(EmptyTitle::new().child("暂无截图历史"))
-                            .description(
-                                EmptyDescription::new()
-                                    .child("完成极速截图并保存或复制后，记录会自动归档在此处。"),
-                            ),
-                    )
-                    .content(
-                        EmptyContent::new().child(
-                            Button::new("hist-empty-shot")
-                                .with_size(Size::Small)
-                                .primary()
-                                .icon(icon(ActionIcon::Capture))
-                                .label("立即极速截图")
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.services.router.trigger_screenshot();
-                                })),
-                        ),
-                    )
+                Empty::new().header(
+                    EmptyHeader::new()
+                        .title(EmptyTitle::new().child("暂无截图记录"))
+                        .description(EmptyDescription::new().child("完成截图后将自动保存在此")),
+                )
             };
             return div()
                 .flex_1()
@@ -755,577 +1080,211 @@ impl HistoryPage {
                 .into_any_element();
         }
 
-        let cols = grid_cols.max(1);
-        let row_count = match self.view_mode {
-            HistoryViewMode::List => self.filtered.len(),
-            HistoryViewMode::Grid => self.filtered.len().div_ceil(cols),
-        };
-        let row_h = match self.view_mode {
-            HistoryViewMode::List => px(78.0),
-            HistoryViewMode::Grid => px(176.0),
-        };
-        let item_sizes = Rc::new(vec![size(px(100.0), row_h); row_count]);
-        let mode = self.view_mode;
-        let is_compact = bp.is_compact();
+        let avail_w = Self::available_content_width(window, bp);
+        let cols = masonry_columns_for_width(avail_w, bp);
+        let gap = 12.0;
+        let col_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0);
+
+        let thumb_heights: Vec<f32> = self
+            .filtered
+            .iter()
+            .map(|e| estimate_history_thumb_height(e.width, e.height, col_w))
+            .collect();
+        let card_heights: Vec<f32> = thumb_heights.iter().map(|h| h + 46.0).collect();
+        let column_buckets = distribute_masonry_columns(&card_heights, cols);
+
+        let border = cx.theme().border;
+        let card_bg = cx.theme().group_box;
+        let muted = cx.theme().muted_foreground;
+        let selected_border = cx.theme().list_active_border;
+        let hover_bg = cx.theme().list_hover;
+        let radius_lg = cx.theme().radius_lg;
+        let secondary_bg = cx.theme().secondary;
+        let page_entity = cx.entity().clone();
 
         div()
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_hidden()
-            .p_3()
+            .overflow_y_scrollbar()
+            .p_4()
             .child(
-                v_virtual_list(
-                    cx.entity(),
-                    "history-vlist",
-                    item_sizes,
-                    move |view, range, _window, cx| {
-                        let border = cx.theme().border;
-                        let muted = cx.theme().muted_foreground;
-                        let card_bg = cx.theme().group_box;
-                        let selected_bg = cx.theme().list_active;
-                        let selected_border = cx.theme().list_active_border;
-                        range
-                            .map(|row_ix| match mode {
-                                HistoryViewMode::List => {
-                                    let entry = &view.filtered[row_ix];
-                                    let id = entry.id.clone();
-                                    let selected =
-                                        view.selected_id.as_deref() == Some(entry.id.as_str());
-                                    let thumb = view.thumb_path_for(&entry.id);
-                                    let ago = format_time_ago(entry.created_at_ms, now_ms);
-                                    let snippet = if entry.ocr_text.trim().is_empty() {
-                                        "无 OCR 文本".to_string()
-                                    } else {
-                                        entry.ocr_text.chars().take(60).collect()
-                                    };
-                                    h_flex()
-                                        .id(("hist-row", row_ix))
-                                        .h(px(72.0))
-                                        .w_full()
-                                        .min_w_0()
-                                        .p_2()
-                                        .gap_3()
-                                        .items_center()
-                                        .rounded(px(8.0))
-                                        .border_1()
-                                        .border_color(if selected {
-                                            selected_border
-                                        } else {
-                                            border
-                                        })
-                                        .bg(if selected { selected_bg } else { card_bg })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.focus_handle.focus(window, cx);
-                                            this.select_entry(id.clone(), is_compact, cx);
-                                        }))
-                                        .child(
-                                            div()
-                                                .w(px(96.0))
-                                                .h(px(56.0))
-                                                .flex_shrink_0()
-                                                .rounded(px(4.0))
-                                                .overflow_hidden()
-                                                .bg(cx.theme().background)
-                                                .children(thumb.map(|p| {
+                h_flex()
+                    .w_full()
+                    .items_start()
+                    .gap(px(gap))
+                    .children(column_buckets.into_iter().map(|indices| {
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(gap))
+                            .children(indices.into_iter().map(|idx| {
+                                let entry = &self.filtered[idx];
+                                let thumb_h = thumb_heights[idx];
+                                let selected =
+                                    self.selected_id.as_deref() == Some(entry.id.as_str());
+                                let thumb_path = self.thumb_paths.get(&entry.id).cloned();
+                                let id_open = entry.id.clone();
+                                let id_copy = entry.id.clone();
+                                let id_fav = entry.id.clone();
+                                let id_ctx = entry.id.clone();
+                                let is_fav = entry.favorite;
+                                let has_ocr = !entry.ocr_text.trim().is_empty();
+                                let page_for_ctx = page_entity.clone();
+
+                                v_flex()
+                                    .id(("hist-masonry-card", idx))
+                                    .w_full()
+                                    .min_w_0()
+                                    .rounded(radius_lg)
+                                    .border_1()
+                                    .border_color(if selected { selected_border } else { border })
+                                    .bg(card_bg)
+                                    .overflow_hidden()
+                                    .cursor_pointer()
+                                    .hover(move |el| el.bg(hover_bg))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.focus_handle.focus(window, cx);
+                                        this.open_preview(id_open.clone(), window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .w_full()
+                                            .h(px(thumb_h))
+                                            .bg(secondary_bg)
+                                            .overflow_hidden()
+                                            .when_some(thumb_path, |el, p| {
+                                                el.child(
                                                     img(p)
                                                         .size_full()
-                                                        .object_fit(ObjectFit::Cover)
-                                                })),
-                                        )
-                                        .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .gap_1()
-                                                .child(
-                                                    h_flex()
-                                                        .gap_1p5()
-                                                        .items_center()
-                                                        .flex_wrap()
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_semibold()
-                                                                .child(format!(
-                                                                    "{} × {} · {}",
-                                                                    entry.width,
-                                                                    entry.height,
-                                                                    format_bytes(entry.total_bytes)
-                                                                )),
-                                                        )
-                                                        .when(entry.favorite, |el| {
-                                                            el.child(
-                                                                Tag::warning()
-                                                                    .small()
-                                                                    .child("收藏"),
-                                                            )
-                                                        })
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(muted)
-                                                                .child(ago),
-                                                        ),
+                                                        .object_fit(ObjectFit::Cover),
                                                 )
-                                                .child(
+                                            })
+                                            .when(has_ocr, |el| {
+                                                el.child(
                                                     div()
-                                                        .text_xs()
-                                                        .text_color(muted)
-                                                        .truncate()
-                                                        .child(snippet),
-                                                ),
-                                        )
-                                        .into_any_element()
-                                }
-                                HistoryViewMode::Grid => {
-                                    let mut row =
-                                        h_flex().w_full().min_w_0().h(px(168.0)).gap_3();
-                                    for col in 0..cols {
-                                        let idx = row_ix * cols + col;
-                                        if let Some(entry) = view.filtered.get(idx) {
-                                            let id = entry.id.clone();
-                                            let selected = view.selected_id.as_deref()
-                                                == Some(entry.id.as_str());
-                                            let thumb = view.thumb_path_for(&entry.id);
-                                            let ago = format_time_ago(entry.created_at_ms, now_ms);
-                                            row = row.child(
+                                                        .absolute()
+                                                        .top_1p5()
+                                                        .left_1p5()
+                                                        .child(Tag::success().small().child("OCR")),
+                                                )
+                                            }),
+                                    )
+                                    .child(Separator::horizontal())
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .px_2p5()
+                                            .py_1p5()
+                                            .gap_1()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
                                                 v_flex()
-                                                    .id(("hist-card", idx))
-                                                    .flex_1()
                                                     .min_w_0()
-                                                    .h(px(164.0))
-                                                    .p_2()
-                                                    .gap_1p5()
-                                                    .rounded(px(8.0))
-                                                    .border_1()
-                                                    .border_color(if selected {
-                                                        selected_border
-                                                    } else {
-                                                        border
-                                                    })
-                                                    .bg(if selected {
-                                                        selected_bg
-                                                    } else {
-                                                        card_bg
-                                                    })
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.focus_handle.focus(window, cx);
-                                                            this.select_entry(
-                                                                id.clone(),
-                                                                is_compact,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
+                                                    .flex_1()
                                                     .child(
                                                         div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .w_full()
-                                                            .rounded(px(4.0))
-                                                            .overflow_hidden()
-                                                            .bg(cx.theme().background)
-                                                            .children(thumb.map(|p| {
-                                                                img(p).size_full().object_fit(
-                                                                    ObjectFit::Contain,
-                                                                )
-                                                            })),
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "{} × {}",
+                                                                entry.width, entry.height
+                                                            )),
                                                     )
                                                     .child(
-                                                        h_flex()
-                                                            .min_w_0()
-                                                            .justify_between()
-                                                            .items_center()
-                                                            .gap_1()
-                                                            .child(
-                                                                h_flex()
-                                                                    .min_w_0()
-                                                                    .items_center()
-                                                                    .gap_1()
-                                                                    .child(
-                                                                        div()
-                                                                            .text_xs()
-                                                                            .font_medium()
-                                                                            .truncate()
-                                                                            .child(format!(
-                                                                                "{}×{}",
-                                                                                entry.width,
-                                                                                entry.height
-                                                                            )),
-                                                                    )
-                                                                    .when(entry.favorite, |el| {
-                                                                        el.child(
-                                                                            Tag::warning()
-                                                                                .small()
-                                                                                .child("收藏"),
-                                                                        )
-                                                                    }),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .flex_shrink_0()
-                                                                    .text_color(muted)
-                                                                    .child(ago),
-                                                            ),
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(muted)
+                                                            .truncate()
+                                                            .child(format!(
+                                                                "{} · {}",
+                                                                format_time_ago(
+                                                                    entry.created_at_ms,
+                                                                    now_ms
+                                                                ),
+                                                                format_bytes(entry.total_bytes)
+                                                            )),
                                                     ),
-                                            );
-                                        } else {
-                                            row = row.child(div().flex_1().min_w_0());
-                                        }
-                                    }
-                                    row.into_any_element()
-                                }
-                            })
-                            .collect()
-                    },
-                )
-                .track_scroll(&self.scroll_handle),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_0p5()
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        Button::new(("hist-card-copy", idx))
+                                                            .with_size(Size::XSmall)
+                                                            .ghost()
+                                                            .icon(icon(ActionIcon::Copy))
+                                                            .tooltip("复制")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.copy_entry(
+                                                                        id_copy.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new(("hist-card-fav", idx))
+                                                            .with_size(Size::XSmall)
+                                                            .ghost()
+                                                            .icon(icon(if is_fav {
+                                                                ActionIcon::StarFill
+                                                            } else {
+                                                                ActionIcon::Star
+                                                            }))
+                                                            .tooltip(if is_fav {
+                                                                "取消收藏"
+                                                            } else {
+                                                                "收藏"
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.toggle_favorite(
+                                                                        id_fav.clone(),
+                                                                        is_fav,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                    ),
+                                            ),
+                                    )
+                                    .context_menu(move |menu, _, _| {
+                                        build_history_context_menu(
+                                            menu,
+                                            page_for_ctx.clone(),
+                                            id_ctx.clone(),
+                                            is_fav,
+                                        )
+                                    })
+                            }))
+                    })),
             )
             .into_any_element()
-    }
-
-    fn render_detail_pane(
-        &self,
-        bp: Breakpoint,
-        cx: &mut Context<Self>,
-    ) -> gpui_kit::gpui::AnyElement {
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-
-        if let Some(entry) = self.selected_entry().cloned() {
-            let full_path = self.full_path_for(&entry.id);
-            let id_copy = entry.id.clone();
-            let id_save = entry.id.clone();
-            let id_fav = entry.id.clone();
-            let id_pin = entry.id.clone();
-            let id_studio = entry.id.clone();
-            let id_ocr = entry.id.clone();
-            let id_qr = entry.id.clone();
-            let id_del = entry.id.clone();
-            let is_fav = entry.favorite;
-            let ocr_text = self
-                .ocr_preview_text
-                .clone()
-                .or_else(|| (!entry.ocr_text.trim().is_empty()).then_some(entry.ocr_text.clone()));
-
-            v_flex()
-                .id("history-detail-scroll")
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .p_4()
-                .gap_3()
-                .overflow_y_scrollbar()
-                .when(bp.is_compact(), |el| {
-                    el.child(
-                        h_flex()
-                            .w_full()
-                            .min_w_0()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                Button::new("hist-compact-back")
-                                    .with_size(Size::Small)
-                                    .secondary()
-                                    .icon(icon(ActionIcon::Back))
-                                    .label("返回列表")
-                                    .tooltip("返回截图历史列表 (Esc)")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.compact_show_detail = false;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .truncate()
-                                    .child(format!("{} × {}", entry.width, entry.height)),
-                            ),
-                    )
-                    .child(Separator::horizontal())
-                })
-                .child(
-                    GroupBox::new()
-                        .fill()
-                        .title("大图预览")
-                        .child(
-                            v_flex()
-                                .min_w_0()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(236.0))
-                                        .rounded(px(6.0))
-                                        .border_1()
-                                        .border_color(border)
-                                        .bg(cx.theme().background)
-                                        .overflow_hidden()
-                                        .children(full_path.map(|p| {
-                                            img(p).size_full().object_fit(ObjectFit::Contain)
-                                        })),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .child(Tag::secondary().small().child(format!(
-                                            "{} × {} px",
-                                            entry.width, entry.height
-                                        )))
-                                        .child(
-                                            Tag::secondary()
-                                                .small()
-                                                .child(format_bytes(entry.total_bytes)),
-                                        )
-                                        .when(is_fav, |el| {
-                                            el.child(Tag::warning().small().child("已收藏"))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(muted)
-                                        .truncate()
-                                        .child(format!("记录 ID：{}", entry.id)),
-                                ),
-                        ),
-                )
-                .child(
-                    GroupBox::new().fill().title("快捷操作").child(
-                        h_flex()
-                            .min_w_0()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                Button::new("hist-act-copy")
-                                    .with_size(Size::Small)
-                                    .primary()
-                                    .icon(icon(ActionIcon::Copy))
-                                    .label("复制")
-                                    .tooltip("复制截图到剪贴板 (Ctrl+C)")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.copy_entry(id_copy.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("hist-act-save")
-                                    .with_size(Size::Small)
-                                    .secondary()
-                                    .icon(icon(ActionIcon::Save))
-                                    .label("保存")
-                                    .tooltip("另存 PNG 副本到默认截图目录")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.save_entry_copy(id_save.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("hist-act-pin")
-                                    .with_size(Size::Small)
-                                    .secondary()
-                                    .icon(icon(ActionIcon::Pin))
-                                    .label("贴图")
-                                    .tooltip("置顶为桌面原生贴图")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.pin_entry(id_pin.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("hist-act-ocr")
-                                    .with_size(Size::Small)
-                                    .outline()
-                                    .icon(icon(ActionIcon::Ocr))
-                                    .loading(self.ocr_busy)
-                                    .disabled(self.ocr_busy)
-                                    .label(if self.ocr_busy { "识别中" } else { "OCR" })
-                                    .tooltip("识别截图中的文字并写入记录")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.run_ocr_on_entry(id_ocr.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("hist-act-qr")
-                                    .with_size(Size::Small)
-                                    .outline()
-                                    .icon(icon(ActionIcon::Qr))
-                                    .label("二维码")
-                                    .tooltip("解码截图中的二维码内容")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.decode_qr_on_entry(id_qr.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("hist-act-studio")
-                                    .with_size(Size::Small)
-                                    .secondary()
-                                    .icon(icon(ActionIcon::Edit))
-                                    .label("去工作台")
-                                    .tooltip("在轻量 Figma 工作台中打开编辑")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_in_studio(id_studio.clone(), window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("hist-act-fav")
-                                    .with_size(Size::Small)
-                                    .outline()
-                                    .icon(icon(if is_fav {
-                                        ActionIcon::StarFill
-                                    } else {
-                                        ActionIcon::Star
-                                    }))
-                                    .label(if is_fav { "取消收藏" } else { "收藏" })
-                                    .tooltip(if is_fav {
-                                        "移出收藏列表"
-                                    } else {
-                                        "加入收藏，清空未收藏时将保留"
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.toggle_favorite(id_fav.clone(), is_fav, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("hist-act-del")
-                                    .with_size(Size::Small)
-                                    .danger()
-                                    .icon(icon(ActionIcon::Clear))
-                                    .label("删除")
-                                    .tooltip("删除此截图历史 (Delete)")
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.delete_entry(id_del.clone(), window, cx);
-                                    })),
-                            ),
-                    ),
-                )
-                .when_some(ocr_text, |el, text| {
-                    let copy_text = text.clone();
-                    el.child(
-                        GroupBox::new().fill().title("OCR 识别文本").child(
-                            v_flex()
-                                .min_w_0()
-                                .gap_2()
-                                .child(
-                                    h_flex()
-                                        .justify_end()
-                                        .child(
-                                            Button::new("hist-copy-ocr")
-                                                .with_size(Size::XSmall)
-                                                .ghost()
-                                                .icon(icon(ActionIcon::Copy))
-                                                .label("复制文字")
-                                                .tooltip("复制 OCR 识别结果到剪贴板")
-                                                .on_click(move |_, window, cx| {
-                                                    match platform_win32::capture::clipboard::write_text(
-                                                        copy_text.clone(),
-                                                    ) {
-                                                        Ok(()) => window.push_notification(
-                                                            Notification::success("已复制 OCR 文本"),
-                                                            cx,
-                                                        ),
-                                                        Err(err) => window.push_notification(
-                                                            Notification::error(format!(
-                                                                "复制失败：{err}"
-                                                            )),
-                                                            cx,
-                                                        ),
-                                                    }
-                                                }),
-                                        ),
-                                )
-                                .child(div().text_xs().min_w_0().child(text)),
-                        ),
-                    )
-                })
-                .when(!self.qr_results.is_empty(), |el| {
-                    el.child(
-                        GroupBox::new().fill().title("二维码解码结果").child(
-                            v_flex().min_w_0().gap_2().children(
-                                self.qr_results.iter().enumerate().map(|(i, qr)| {
-                                    let text = qr.content.clone();
-                                    h_flex()
-                                        .min_w_0()
-                                        .justify_between()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .text_xs()
-                                                .child(qr.content.clone()),
-                                        )
-                                        .child(
-                                            Button::new(("hist-qr-copy", i))
-                                                .with_size(Size::XSmall)
-                                                .ghost()
-                                                .icon(icon(ActionIcon::Copy))
-                                                .label("复制")
-                                                .tooltip("复制二维码内容到剪贴板")
-                                                .on_click(move |_, window, cx| {
-                                                    match platform_win32::capture::clipboard::write_text(
-                                                        text.clone(),
-                                                    ) {
-                                                        Ok(()) => window.push_notification(
-                                                            Notification::success("已复制二维码内容"),
-                                                            cx,
-                                                        ),
-                                                        Err(err) => window.push_notification(
-                                                            Notification::error(format!(
-                                                                "复制失败：{err}"
-                                                            )),
-                                                            cx,
-                                                        ),
-                                                    }
-                                                }),
-                                        )
-                                }),
-                            ),
-                        ),
-                    )
-                })
-                .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .child(
-                    Empty::new().header(
-                        EmptyHeader::new()
-                            .title(EmptyTitle::new().child("未选择截图"))
-                            .description(EmptyDescription::new().child("选择左侧截图查看预览与操作")),
-                    ),
-                )
-                .into_any_element()
-        }
     }
 }
 
 impl Render for HistoryPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bp = Breakpoint::from_window(window);
-        let grid_cols = self.effective_grid_cols(window, bp);
         let now_ms = current_epoch_ms();
         let border = cx.theme().border;
 
         let count_badge = Tag::secondary()
             .small()
             .child(if self.filtered.len() == self.all_entries.len() {
-                format!("共 {} 条", self.all_entries.len())
+                format!("{} 条", self.all_entries.len())
             } else {
-                format!("显示 {} / {} 条", self.filtered.len(), self.all_entries.len())
+                format!("{} / {} 条", self.filtered.len(), self.all_entries.len())
             })
             .into_any_element();
 
@@ -1339,7 +1298,6 @@ impl Render for HistoryPage {
                     .secondary()
                     .icon(icon(ActionIcon::Refresh))
                     .label("刷新")
-                    .tooltip("重新加载截图历史列表")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.reload(cx);
                     })),
@@ -1348,9 +1306,8 @@ impl Render for HistoryPage {
                 Button::new("hist-clear")
                     .with_size(Size::Small)
                     .danger()
-                    .icon(icon(ActionIcon::Clear))
+                    .icon(icon(ActionIcon::ClearAll))
                     .label("清空未收藏")
-                    .tooltip("永久删除所有未收藏的截图历史")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.confirm_clear_unfavorited(window, cx);
                     })),
@@ -1359,7 +1316,7 @@ impl Render for HistoryPage {
 
         let header = page_header(
             "截图历史",
-            Some("方向键切换 · Ctrl+C 复制 · Delete 删除 · Ctrl+F 搜索".into()),
+            None,
             Some(count_badge),
             None,
             Some(header_actions),
@@ -1381,7 +1338,16 @@ impl Render for HistoryPage {
                     .flex_1()
                     .min_w(px(200.0))
                     .max_w(px(320.0))
-                    .child(Input::new(&self.search_input).with_size(Size::Small)),
+                    .child(
+                        Input::new(&self.search_input)
+                            .with_size(Size::Small)
+                            .prefix(
+                                Icon::new(icon(ActionIcon::Search))
+                                    .small()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .cleanable(true),
+                    ),
             )
             .child(
                 TabBar::new("hist-fav-tabs")
@@ -1411,69 +1377,9 @@ impl Render for HistoryPage {
                             .iter()
                             .map(|(_, label)| Tab::new().label(*label)),
                     ),
-            )
-            .child(
-                TabBar::new("hist-view-tabs")
-                    .segmented()
-                    .with_size(Size::XSmall)
-                    .selected_index(usize::from(self.view_mode == HistoryViewMode::List))
-                    .on_click(cx.listener(|this, idx: &usize, _, cx| {
-                        this.view_mode = if *idx == 1 {
-                            HistoryViewMode::List
-                        } else {
-                            HistoryViewMode::Grid
-                        };
-                        cx.notify();
-                    }))
-                    .child(Tab::new().label("网格"))
-                    .child(Tab::new().label("列表")),
             );
 
-        let body = if bp.is_compact() {
-            if self.compact_show_detail && self.selected_entry().is_some() {
-                self.render_detail_pane(bp, cx)
-            } else {
-                self.render_list_area(bp, grid_cols, now_ms, cx)
-            }
-        } else {
-            let list_area = self.render_list_area(bp, grid_cols, now_ms, cx);
-            let detail_pane = self.render_detail_pane(bp, cx);
-            div()
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .overflow_hidden()
-                .child(
-                    h_resizable("history-split")
-                        .child(
-                            resizable_panel()
-                                .size_range(px(300.0)..Pixels::MAX)
-                                .child(
-                                    div()
-                                        .size_full()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .flex()
-                                        .child(list_area),
-                                ),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size(px(380.0))
-                                .size_range(px(280.0)..px(560.0))
-                                .fixed()
-                                .child(
-                                    div()
-                                        .size_full()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .flex()
-                                        .child(detail_pane),
-                                ),
-                        ),
-                )
-                .into_any_element()
-        };
+        let body = self.render_masonry(window, bp, now_ms, cx);
 
         v_flex()
             .size_full()
@@ -1488,13 +1394,15 @@ impl Render for HistoryPage {
                     .py_2()
                     .gap_2()
                     .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(div().text_xs().text_color(cx.theme().danger).child(err))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Alert::error("hist-load-err", err).title("读取失败")),
+                    )
                     .child(
                         Button::new("hist-err-retry")
-                            .with_size(Size::XSmall)
+                            .with_size(Size::Small)
                             .secondary()
                             .icon(icon(ActionIcon::Refresh))
                             .label("重试")
@@ -1504,6 +1412,90 @@ impl Render for HistoryPage {
             .child(filter_bar)
             .child(body)
     }
+}
+
+fn build_history_context_menu(
+    menu: gpui_kit::component::menu::PopupMenu,
+    page: Entity<HistoryPage>,
+    id: String,
+    is_fav: bool,
+) -> gpui_kit::component::menu::PopupMenu {
+    let p_open = page.clone();
+    let p_copy = page.clone();
+    let p_pin = page.clone();
+    let p_ocr = page.clone();
+    let p_studio = page.clone();
+    let p_fav = page.clone();
+    let p_del = page;
+    let id_open = id.clone();
+    let id_copy = id.clone();
+    let id_pin = id.clone();
+    let id_ocr = id.clone();
+    let id_studio = id.clone();
+    let id_fav = id.clone();
+    let id_del = id;
+
+    menu.item(
+        PopupMenuItem::new("大图预览")
+            .icon(icon(ActionIcon::Search))
+            .on_click(move |_, window, cx| {
+                p_open.update(cx, |this, cx| this.open_preview(id_open.clone(), window, cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("复制原图")
+            .icon(icon(ActionIcon::Copy))
+            .on_click(move |_, window, cx| {
+                p_copy.update(cx, |this, cx| this.copy_entry(id_copy.clone(), window, cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("置顶贴图")
+            .icon(icon(ActionIcon::Pin))
+            .on_click(move |_, window, cx| {
+                p_pin.update(cx, |this, cx| this.pin_entry(id_pin.clone(), window, cx));
+            }),
+    )
+    .item(
+        PopupMenuItem::new("OCR 识别")
+            .icon(icon(ActionIcon::Ocr))
+            .on_click(move |_, window, cx| {
+                p_ocr.update(cx, |this, cx| {
+                    this.run_ocr_on_entry(id_ocr.clone(), window, cx)
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new("在工作台打开")
+            .icon(icon(ActionIcon::Studio))
+            .on_click(move |_, window, cx| {
+                p_studio.update(cx, |this, cx| {
+                    this.open_in_studio(id_studio.clone(), window, cx)
+                });
+            }),
+    )
+    .item(
+        PopupMenuItem::new(if is_fav { "取消收藏" } else { "加入收藏" })
+            .icon(icon(if is_fav {
+                ActionIcon::StarFill
+            } else {
+                ActionIcon::Star
+            }))
+            .on_click(move |_, window, cx| {
+                p_fav.update(cx, |this, cx| {
+                    this.toggle_favorite(id_fav.clone(), is_fav, window, cx)
+                });
+            }),
+    )
+    .separator()
+    .item(
+        PopupMenuItem::new("删除")
+            .icon(icon(ActionIcon::Clear))
+            .danger()
+            .on_click(move |_, window, cx| {
+                p_del.update(cx, |this, cx| this.delete_entry(id_del.clone(), window, cx));
+            }),
+    )
 }
 
 #[cfg(test)]
@@ -1555,10 +1547,17 @@ mod tests {
     }
 
     #[test]
-    fn grid_columns_adapt_to_available_width() {
-        assert_eq!(grid_columns_for_width(320.0), 1);
-        assert_eq!(grid_columns_for_width(500.0), 2);
-        assert_eq!(grid_columns_for_width(780.0), 3);
-        assert_eq!(grid_columns_for_width(1020.0), 4);
+    fn masonry_columns_and_shortest_column_distribution() {
+        assert_eq!(masonry_columns_for_width(360.0, Breakpoint::Compact), 1);
+        assert_eq!(masonry_columns_for_width(520.0, Breakpoint::Compact), 2);
+        assert_eq!(masonry_columns_for_width(700.0, Breakpoint::Medium), 2);
+        assert_eq!(masonry_columns_for_width(840.0, Breakpoint::Medium), 3);
+        assert_eq!(masonry_columns_for_width(1020.0, Breakpoint::Expanded), 3);
+        assert_eq!(masonry_columns_for_width(1280.0, Breakpoint::Expanded), 4);
+
+        let cols = distribute_masonry_columns(&[300.0, 120.0, 140.0, 110.0], 2);
+        // idx 0 -> col 0 (312); idx 1 -> col 1 (132); idx 2 -> col 1 (284); idx 3 -> col 1 (406)
+        assert_eq!(cols[0], vec![0]);
+        assert_eq!(cols[1], vec![1, 2, 3]);
     }
 }

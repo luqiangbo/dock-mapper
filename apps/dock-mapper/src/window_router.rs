@@ -12,15 +12,15 @@ use app_ui::services::{
 use app_ui::tray_menu_popup::TrayMenuPopup;
 use core_session::CoreSession;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{
-    WindowExt as _,
+    TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     notification::Notification,
 };
 use gpui_kit::gpui::{
-    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Entity, TitlebarOptions, Window,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Entity, Window,
     WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use gpui_kit::gpui::{ParentElement as _, Styled as _};
@@ -32,7 +32,7 @@ use platform_win32::events::{AppEvent, EventBus, PinEvent};
 use platform_win32::pin::native_pin;
 use platform_win32::window_style::{
     apply_capture_overlay, bring_to_front, clamp_popup_rect, cursor_screen_pos, hide_window,
-    monitor_work_area_at, position_tool_window,
+    is_window_active_on_desktop, monitor_work_area_at, position_tool_window, set_window_icon,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
@@ -42,6 +42,7 @@ use storage::runtime_logs::{LogLevel, LogSource};
 
 pub enum RouterCommand {
     OpenStudio,
+    ToggleMainWindow,
     OpenNewStudioBoard,
     OpenSessionInStudio {
         title: String,
@@ -62,6 +63,7 @@ pub enum RouterCommand {
     },
     ApplyThemeAndFont {
         theme_mode: String,
+        theme_name: String,
         ui_font: String,
     },
     NotifyUser {
@@ -134,9 +136,10 @@ impl HostRouter for ChannelHostRouter {
         self.send(RouterCommand::TriggerCapture(CaptureIntent::RecordRegion));
     }
 
-    fn apply_theme_and_font(&self, theme_mode: String, ui_font: String) {
+    fn apply_theme_and_font(&self, theme_mode: String, theme_name: String, ui_font: String) {
         self.send(RouterCommand::ApplyThemeAndFont {
             theme_mode,
+            theme_name,
             ui_font,
         });
     }
@@ -153,20 +156,14 @@ impl HostRouter for ChannelHostRouter {
     }
 }
 
-/// 按配置字符串应用主题模式（light/dark/system）与 UI 字体到全局 `gpui-kit` 主题。
-pub fn apply_theme_and_font_to_app(theme_mode: &str, ui_font: &str, cx: &mut App) {
-    match theme_mode.trim().to_ascii_lowercase().as_str() {
-        "dark" => Theme::change(ThemeMode::Dark, None, cx),
-        "system" => Theme::sync_system_appearance(None, cx),
-        _ => Theme::change(ThemeMode::Light, None, cx),
-    }
-    let font = ui_font.trim();
-    if !font.is_empty() {
-        let font_owned = font.to_string();
-        Theme::update(cx, |theme| {
-            theme.font_family = font_owned.into();
-        });
-    }
+/// 按配置字符串应用主题模式（light/dark/system）与 UI 字体到全局 `gpui-kit` 默认浅/深主题。
+pub fn apply_theme_and_font_to_app(
+    theme_mode: &str,
+    _theme_name: &str,
+    ui_font: &str,
+    cx: &mut App,
+) {
+    app_ui::apply_default_theme_and_font(theme_mode, ui_font, cx);
 }
 
 /// 统一管理全应用 4 类窗口的创建、复用、前置唤醒、托盘隐藏与 Win32 样式补设。
@@ -208,6 +205,9 @@ impl WindowRouter {
             match cmd {
                 RouterCommand::OpenStudio => {
                     self.open_or_focus_studio(cx, None).await;
+                }
+                RouterCommand::ToggleMainWindow => {
+                    self.toggle_main_window(cx).await;
                 }
                 RouterCommand::OpenNewStudioBoard => {
                     self.open_or_focus_studio(
@@ -253,10 +253,11 @@ impl WindowRouter {
                 }
                 RouterCommand::ApplyThemeAndFont {
                     theme_mode,
+                    theme_name,
                     ui_font,
                 } => {
                     cx.update(|cx| {
-                        apply_theme_and_font_to_app(&theme_mode, &ui_font, cx);
+                        apply_theme_and_font_to_app(&theme_mode, &theme_name, &ui_font, cx);
                     });
                 }
                 RouterCommand::NotifyUser { level, message } => {
@@ -340,6 +341,34 @@ impl WindowRouter {
         });
     }
 
+    async fn toggle_main_window(&mut self, cx: &mut AsyncApp) {
+        if let Some((handle, _)) = self.main_window.clone() {
+            let should_hide = cx.update(|cx| {
+                handle
+                    .update(cx, |_, window, _| {
+                        let Some(hwnd) = extract_hwnd(window) else {
+                            return false;
+                        };
+                        if is_window_active_on_desktop(hwnd) {
+                            if let Err(err) = hide_window(hwnd) {
+                                tracing::warn!("托盘左键隐藏主窗口失败：{err}");
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false)
+            });
+            if should_hide {
+                return;
+            }
+        }
+        self.open_or_focus_studio(cx, None).await;
+    }
+
     async fn open_or_focus_studio(
         &mut self,
         cx: &mut AsyncApp,
@@ -383,16 +412,18 @@ impl WindowRouter {
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("DockMapper — Studio".into()),
-                    ..Default::default()
-                }),
+                window_min_size: Some(size(px(640.0), px(480.0))),
                 focus: true,
                 show: true,
                 kind: WindowKind::Normal,
-                ..Default::default()
+                ..TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
+                if let Some(hwnd) = extract_hwnd(window) {
+                    if let Err(err) = set_window_icon(hwnd, None) {
+                        tracing::warn!("设置主窗口 Win32 图标失败：{err}");
+                    }
+                }
                 let appearance_settings = services.settings.clone();
                 window
                     .observe_window_appearance(move |window, cx| {
@@ -871,6 +902,9 @@ pub fn spawn_event_bridge(
                             use_tray_origin: false,
                         },
                     );
+                }
+                Ok(AppEvent::TrayToggleMainWindow) => {
+                    send_router(&cmd_tx, RouterCommand::ToggleMainWindow);
                 }
                 Ok(AppEvent::TrayOpenStudio) => {
                     send_router(&cmd_tx, RouterCommand::OpenStudio);

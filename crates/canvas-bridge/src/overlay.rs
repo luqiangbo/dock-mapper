@@ -1,9 +1,9 @@
 use gpui_kit::gpui::{
-    BorderStyle, Bounds, Corners, Edges, Hsla, Pixels, Window, fill, point, px, quad, rgba, size,
-    transparent_black,
+    BorderStyle, Bounds, Corners, Edges, Hsla, PathBuilder, Pixels, Window, fill, point, px, quad,
+    rgba, size, transparent_black,
 };
 
-use crate::protocol::{OverlaySnapshot, RectF, ViewportState};
+use crate::protocol::{DraftPreview, OverlaySnapshot, RectF, ViewportState};
 
 const MASK_DIM_COLOR: u32 = 0x0000_008C; // 选区外暗色蒙版 (~55% alpha)
 const ACCENT_BLUE: u32 = 0x1677_FFFF; // 选中框 / 选区主色
@@ -79,6 +79,165 @@ pub fn paint_overlay(
             Bounds::new(point(px(min_x), px(min_y)), size(px(w), px(h))),
             rgba(SNAP_GUIDE_RED),
         ));
+    }
+
+    // 6. 交互期轻量几何预览（纯 GPU 路径/矩形，拖动期间 0 CPU 光栅化）
+    if let Some(preview) = &snapshot.draft_preview {
+        paint_draft_preview(window, canvas_bounds, viewport, preview);
+    }
+}
+
+fn paint_draft_preview(
+    window: &mut Window,
+    canvas_bounds: Bounds<Pixels>,
+    viewport: ViewportState,
+    preview: &DraftPreview,
+) {
+    match preview {
+        DraftPreview::Rect {
+            rect,
+            color_rgba,
+            stroke_width,
+            filled,
+        } => {
+            let b = world_rect_to_bounds(canvas_bounds, viewport, *rect);
+            if *filled {
+                window.paint_quad(quad(
+                    b,
+                    Corners::all(px(4.0)),
+                    rgba(*color_rgba),
+                    Edges::default(),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
+            } else {
+                window.paint_quad(quad(
+                    b,
+                    Corners::all(px(4.0)),
+                    transparent_black(),
+                    Edges::all(px(stroke_width.max(1.0))),
+                    rgba(*color_rgba),
+                    BorderStyle::Solid,
+                ));
+            }
+        }
+        DraftPreview::Ellipse {
+            rect,
+            color_rgba,
+            stroke_width,
+            filled,
+        } => {
+            let b = world_rect_to_bounds(canvas_bounds, viewport, *rect);
+            let r = f32::from(b.size.width).min(f32::from(b.size.height)) * 0.5;
+            if *filled {
+                window.paint_quad(quad(
+                    b,
+                    Corners::all(px(r.max(0.0))),
+                    rgba(*color_rgba),
+                    Edges::default(),
+                    transparent_black(),
+                    BorderStyle::Solid,
+                ));
+            } else {
+                window.paint_quad(quad(
+                    b,
+                    Corners::all(px(r.max(0.0))),
+                    transparent_black(),
+                    Edges::all(px(stroke_width.max(1.0))),
+                    rgba(*color_rgba),
+                    BorderStyle::Solid,
+                ));
+            }
+        }
+        DraftPreview::Line {
+            start,
+            end,
+            color_rgba,
+            stroke_width,
+        } => {
+            let p0 = point(
+                px(world_x_to_screen(canvas_bounds, viewport, start[0])),
+                px(world_y_to_screen(canvas_bounds, viewport, start[1])),
+            );
+            let p1 = point(
+                px(world_x_to_screen(canvas_bounds, viewport, end[0])),
+                px(world_y_to_screen(canvas_bounds, viewport, end[1])),
+            );
+            let mut pb = PathBuilder::stroke(px(stroke_width.max(1.5)));
+            pb.move_to(p0);
+            pb.line_to(p1);
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, rgba(*color_rgba));
+            }
+        }
+        DraftPreview::Arrow {
+            start,
+            end,
+            color_rgba,
+            stroke_width,
+        } => {
+            let x0 = world_x_to_screen(canvas_bounds, viewport, start[0]);
+            let y0 = world_y_to_screen(canvas_bounds, viewport, start[1]);
+            let x1 = world_x_to_screen(canvas_bounds, viewport, end[0]);
+            let y1 = world_y_to_screen(canvas_bounds, viewport, end[1]);
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let len = (dx * dx + dy * dy).sqrt();
+            let sw = stroke_width.max(2.0);
+            let mut pb = PathBuilder::stroke(px(sw));
+            pb.move_to(point(px(x0), px(y0)));
+            pb.line_to(point(px(x1), px(y1)));
+            if len >= 4.0 {
+                let ux = dx / len;
+                let uy = dy / len;
+                let head_len = (sw * 4.2).clamp(12.0, 26.0).min(len * 0.45);
+                let wing = head_len * 0.52;
+                let bx = x1 - ux * head_len;
+                let by = y1 - uy * head_len;
+                let left = point(px(bx - uy * wing), px(by + ux * wing));
+                let right = point(px(bx + uy * wing), px(by - ux * wing));
+                pb.move_to(left);
+                pb.line_to(point(px(x1), px(y1)));
+                pb.line_to(right);
+            }
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, rgba(*color_rgba));
+            }
+        }
+        DraftPreview::Freehand {
+            points,
+            color_rgba,
+            stroke_width,
+        } => {
+            if points.len() >= 2 {
+                let mut pb = PathBuilder::stroke(px(stroke_width.max(1.5)));
+                let p0 = point(
+                    px(world_x_to_screen(canvas_bounds, viewport, points[0][0])),
+                    px(world_y_to_screen(canvas_bounds, viewport, points[0][1])),
+                );
+                pb.move_to(p0);
+                for pt in &points[1..] {
+                    pb.line_to(point(
+                        px(world_x_to_screen(canvas_bounds, viewport, pt[0])),
+                        px(world_y_to_screen(canvas_bounds, viewport, pt[1])),
+                    ));
+                }
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, rgba(*color_rgba));
+                }
+            }
+        }
+        DraftPreview::Blur { rect } => {
+            let b = world_rect_to_bounds(canvas_bounds, viewport, *rect);
+            window.paint_quad(quad(
+                b,
+                Corners::all(px(4.0)),
+                rgba(0x1E29_3B66),
+                Edges::all(px(1.5)),
+                rgba(0x94A3_B8EE),
+                BorderStyle::Dashed,
+            ));
+        }
     }
 }
 

@@ -541,7 +541,7 @@ impl Render for RecordCapsuleView {
                 bar = bar
                     .child(
                         div()
-                            .size(px(9.0))
+                            .size(px(8.0))
                             .flex_shrink_0()
                             .rounded_full()
                             .bg(if is_paused {

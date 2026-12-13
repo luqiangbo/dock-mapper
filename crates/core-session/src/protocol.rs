@@ -181,6 +181,42 @@ pub struct OcrOverlayBlock {
     pub inline_translation: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum DraftPreview {
+    Rect {
+        rect: RectF,
+        color_rgba: u32,
+        stroke_width: f32,
+        filled: bool,
+    },
+    Ellipse {
+        rect: RectF,
+        color_rgba: u32,
+        stroke_width: f32,
+        filled: bool,
+    },
+    Line {
+        start: [f32; 2],
+        end: [f32; 2],
+        color_rgba: u32,
+        stroke_width: f32,
+    },
+    Arrow {
+        start: [f32; 2],
+        end: [f32; 2],
+        color_rgba: u32,
+        stroke_width: f32,
+    },
+    Freehand {
+        points: Vec<[f32; 2]>,
+        color_rgba: u32,
+        stroke_width: f32,
+    },
+    Blur {
+        rect: RectF,
+    },
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct OverlaySnapshot {
     /// 截图选区（画布局部逻辑坐标）
@@ -197,6 +233,8 @@ pub struct OverlaySnapshot {
     pub show_resize_handles: bool,
     /// 只读 OCR 文本高亮层（绝不污染 figcraft-doc）
     pub ocr_blocks: Vec<OcrOverlayBlock>,
+    /// 交互期轻量几何预览（拖动期间仅由 GPU 叠加层绘制，松手后再提交到 CoreSession）
+    pub draft_preview: Option<DraftPreview>,
 }
 
 #[derive(Debug, Clone)]

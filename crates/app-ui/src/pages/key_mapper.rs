@@ -2,6 +2,7 @@ use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
 use crate::services::{AppServices, ScancodeMapStatusInfo};
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -446,6 +447,7 @@ impl KeyMapperPage {
 impl Render for KeyMapperPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = Breakpoint::from_window(window).is_compact();
+        let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
 
         let state = if self.saving {
@@ -455,22 +457,83 @@ impl Render for KeyMapperPage {
         } else {
             Tag::secondary().child("已暂停")
         };
-        let header = page_header(
-            "按键映射与 Scancode Map",
-            Some("运行时映射即时生效；系统注册表映射在重新登录或重启后生效。".into()),
-            Some(state.into_any_element()),
-            None,
-            Some(
+        let header_actions = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .items_center()
+            .child(
                 Switch::new("key-map-global-switch")
                     .with_size(Size::Small)
                     .checked(self.global_enabled)
                     .disabled(self.elevated_busy || self.saving)
-                    .label("启用运行时映射")
+                    .label("运行时映射")
                     .on_change(cx.listener(|this, checked, window, cx| {
                         this.toggle_global(*checked, window, cx)
-                    }))
-                    .into_any_element(),
-            ),
+                    })),
+            )
+            .child(
+                Button::new("km-header-save")
+                    .loading(self.saving)
+                    .icon(icon(ActionIcon::Save))
+                    .tooltip("保存当前编辑规则并生效")
+                    .disabled(self.elevated_busy || self.saving)
+                    .with_size(Size::Small)
+                    .primary()
+                    .label(if self.editing_rule_id.is_some() {
+                        "保存修改"
+                    } else {
+                        "保存规则"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.add_or_update_rule(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("sc-refresh")
+                    .icon(icon(ActionIcon::Refresh))
+                    .tooltip("刷新系统注册表状态")
+                    .disabled(self.elevated_busy || self.saving)
+                    .with_size(Size::Small)
+                    .secondary()
+                    .label("刷新")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_scancode_status(cx);
+                    })),
+            )
+            .child(
+                Button::new("sc-apply")
+                    .loading(self.elevated_busy)
+                    .icon(icon(ActionIcon::Check))
+                    .tooltip("请求管理员授权并写入系统注册表（重启生效）")
+                    .disabled(self.elevated_busy || self.saving)
+                    .with_size(Size::Small)
+                    .outline()
+                    .label("应用到系统")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.confirm_apply_scancode(window, cx);
+                    })),
+            )
+            .child(
+                Button::new("sc-restore")
+                    .loading(self.elevated_busy)
+                    .icon(icon(ActionIcon::Reset))
+                    .tooltip("请求管理员授权并还原系统默认键位")
+                    .disabled(self.elevated_busy || self.saving)
+                    .with_size(Size::Small)
+                    .danger()
+                    .label("还原")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.confirm_restore_scancode(window, cx);
+                    })),
+            )
+            .into_any_element();
+
+        let header = page_header(
+            "按键映射",
+            None,
+            Some(state.into_any_element()),
+            None,
+            Some(header_actions),
             cx,
         );
 
@@ -479,7 +542,7 @@ impl Render for KeyMapperPage {
             .fill()
             .min_w_0()
             .when_some(self.rule_error.clone(), |e, error| {
-                e.child(Tag::warning().child(error))
+                e.child(Alert::warning("km-rule-conflict", error).title("规则冲突"))
             })
             .child(
                 div()
@@ -500,8 +563,8 @@ impl Render for KeyMapperPage {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("源按键（按下）"))
+                            .gap_1p5()
+                            .child(div().text_sm().font_medium().text_color(fg).child("源按键（按下）"))
                             .child(
                                 Select::new(&self.source_select)
                                     .disabled(self.elevated_busy || self.saving)
@@ -509,13 +572,13 @@ impl Render for KeyMapperPage {
                                     .placeholder("选择源按键"),
                             ),
                     )
-                    .child(div().pt_4().text_sm().text_color(muted).child("→"))
+                    .child(div().pt_5().text_sm().text_color(muted).child("→"))
                     .child(
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1()
-                            .child(div().text_xs().text_color(muted).child("目标按键（输出）"))
+                            .gap_1p5()
+                            .child(div().text_sm().font_medium().text_color(fg).child("目标按键（输出）"))
                             .child(
                                 Select::new(&self.target_select)
                                     .disabled(self.elevated_busy || self.saving)
@@ -703,72 +766,21 @@ impl Render for KeyMapperPage {
             .id("km-scancode_card")
             .fill()
             .min_w_0()
-            .child(
-                div()
-                    .text_sm()
-                    .font_semibold()
-                    .child("系统注册表 Scancode Map（驱动级映射）"),
-            )
-            .child(div().text_xs().text_color(muted).child(status_summary))
+            .title("系统键位映射（注册表）")
+            .child(div().text_sm().text_color(fg).child(status_summary))
             .when_some(self.scancode_status.as_ref(), |e, st| {
-                e.child(if st.pending_restart {
-                    Tag::warning().child("待重启生效")
-                } else if st.active_in_registry {
-                    Tag::success().child("系统映射已配置")
+                if st.pending_restart {
+                    e.child(
+                        Alert::warning("km-scancode-restart", "重新登录或重启后生效。")
+                            .title("待重启生效"),
+                    )
                 } else {
-                    Tag::secondary().child("未配置系统映射")
-                })
+                    e
+                }
             })
             .when_some(self.scancode_error.clone(), |e, err| {
-                e.child(Tag::danger().child(err))
-            })
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("sc-refresh")
-                            .icon(icon(ActionIcon::Refresh))
-                            .tooltip("重新读取注册表状态")
-                            .disabled(self.elevated_busy || self.saving)
-                            .with_size(Size::Small)
-                            .secondary()
-                            .label("刷新注册表状态")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_scancode_status(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("sc-apply")
-                            .loading(self.elevated_busy)
-                            .icon(icon(ActionIcon::Save))
-                            .tooltip("确认后请求管理员授权并写入注册表")
-                            .disabled(self.elevated_busy || self.saving)
-                            .with_size(Size::Small)
-                            .primary()
-                            .label(if self.elevated_busy || self.saving {
-                                "等待管理员授权..."
-                            } else {
-                                "管理员提权应用到注册表"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_apply_scancode(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("sc-restore")
-                            .loading(self.elevated_busy)
-                            .icon(icon(ActionIcon::Reset))
-                            .tooltip("确认后请求管理员授权并还原注册表")
-                            .disabled(self.elevated_busy || self.saving)
-                            .with_size(Size::Small)
-                            .danger()
-                            .label("管理员提权清除/还原")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.confirm_restore_scancode(window, cx);
-                            })),
-                    ),
-            );
+                e.child(Alert::error("km-scancode-err", err).title("操作失败"))
+            });
 
         let body = v_flex()
             .id("key-mapper-scroll")

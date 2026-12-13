@@ -32,13 +32,16 @@ impl CoreSession {
     }
 
     pub fn new_named(name: &str) -> Result<Self, String> {
-        let s = Self::new();
-        if !name.trim().is_empty() {
-            s.lock()?
-                .execute("file.rename", &json!({"name": name}))
-                .map_err(|e| format!("重命名文档失败：{e}"))?;
-        }
-        Ok(s)
+        let trimmed = name.trim();
+        let session = if trimmed.is_empty() {
+            Session::new()
+        } else {
+            Session::with_document(Document::new(trimmed))
+        };
+        Ok(Self {
+            session: Mutex::new(session),
+            overlay: Mutex::new(OverlaySnapshot::default()),
+        })
     }
 
     /// 打开本地 `.figcraft` / `.svg` / 图片等 FigCraft 支持的文件。
@@ -264,12 +267,16 @@ impl SessionPort for CoreSession {
                     return Err("美化目标必须是截图 Frame".into());
                 }
                 let preset = p["preset"].as_str().unwrap_or("soft");
-                let (radius, blur, background) = match preset {
+                let (radius, blur, default_bg) = match preset {
                     "soft" => (24, 32, "#E8EDF5"),
                     "dark" => (16, 40, "#171B24"),
                     "flat" => (0, 0, "#FFFFFF"),
                     _ => return Err("未知美化预设".into()),
                 };
+                let background = p["background"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(default_bg);
                 let effects = if preset == "flat" {
                     json!([])
                 } else {
@@ -285,39 +292,13 @@ impl SessionPort for CoreSession {
                 })
                 .map_err(|e| e.to_string())
             }
-            "capture.addBlur" => {
-                let x = p["x"].as_f64().ok_or("缺少 x")?;
-                let y = p["y"].as_f64().ok_or("缺少 y")?;
-                let width = p["width"].as_f64().ok_or("缺少 width")?;
-                let height = p["height"].as_f64().ok_or("缺少 height")?;
-                let radius = p["radius"].as_f64().unwrap_or(18.0).clamp(1.0, 128.0);
-                if !x.is_finite()
-                    || !y.is_finite()
-                    || !width.is_finite()
-                    || !height.is_finite()
-                    || width <= 0.0
-                    || height <= 0.0
-                {
-                    return Err("模糊区域尺寸无效".into());
-                }
-                s.execute(
-                    "shape.rectangle",
-                    &json!({
-                        "name": "BlurMask",
-                        "x": x,
-                        "y": y,
-                        "width": width,
-                        "height": height,
-                        "props": {
-                            "fill": {"r": 1.0, "g": 1.0, "b": 1.0, "a": 0.14},
-                            "cornerRadius": 6.0,
-                            "effects": [{"type": "backgroundBlur", "radius": radius}]
-                        }
-                    }),
-                )
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-            }
+            "capture.addRect" => capture_doc::add_shape_annotation(&mut s, &p, false),
+            "capture.addEllipse" => capture_doc::add_shape_annotation(&mut s, &p, true),
+            "capture.addArrow" => capture_doc::add_arrow_annotation(&mut s, &p),
+            "capture.addFreehand" => capture_doc::add_freehand_annotation(&mut s, &p),
+            "capture.addText" => capture_doc::add_text_annotation(&mut s, &p),
+            "capture.addMosaic" => capture_doc::add_mosaic_or_blur(&mut s, &p, false, false),
+            "capture.addBlur" => capture_doc::add_mosaic_or_blur(&mut s, &p, true, true),
             _ => s.execute(id, &p).map(|_| ()).map_err(|e| e.to_string()),
         }
     }

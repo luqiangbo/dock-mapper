@@ -223,6 +223,7 @@ pub struct GeneralSettingsSnapshot {
     pub minimize_to_tray: bool,
     pub autostart: bool,
     pub theme_mode: String,
+    pub theme_name: String,
     pub ui_font: String,
     pub clipboard_enabled: bool,
     pub clipboard_record_images: bool,
@@ -240,6 +241,7 @@ pub trait SettingsBridge: Send + Sync {
     fn save_appearance(
         &self,
         theme: Option<String>,
+        theme_name: Option<String>,
         font: Option<String>,
     ) -> Result<GeneralSettingsSnapshot, String>;
     fn reset_defaults(&self) -> Result<(GeneralSettingsSnapshot, Vec<String>), String>;
@@ -435,7 +437,7 @@ pub trait HostRouter: Send + Sync {
         self.trigger_quick_paste();
     }
     fn trigger_record_region(&self);
-    fn apply_theme_and_font(&self, theme_mode: String, ui_font: String);
+    fn apply_theme_and_font(&self, theme_mode: String, theme_name: String, ui_font: String);
     fn notify_user(&self, _level: UserNoticeLevel, _message: String) {}
     fn request_quit(&self);
     fn confirm_quit(&self);

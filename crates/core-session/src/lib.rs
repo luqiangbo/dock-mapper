@@ -2,6 +2,6 @@
 pub mod capture_doc;
 pub mod protocol;
 pub mod session;
-pub use figcraft_doc::color::Color as DocumentColor;
+pub use figcraft_doc::color::{Color as DocumentColor, ColorProfile};
 pub use protocol::*;
 pub use session::CoreSession;

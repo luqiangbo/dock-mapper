@@ -20,6 +20,7 @@ pub enum AppEvent {
         screen_x: i32,
         screen_y: i32,
     },
+    TrayToggleMainWindow,
     TrayOpenStudio,
     TrayQuit,
     ServiceError {

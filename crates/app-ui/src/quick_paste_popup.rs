@@ -1,5 +1,6 @@
 use crate::icons::{ActionIcon, icon};
 use crate::services::{AppServices, UserNoticeLevel};
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -324,7 +325,7 @@ impl Render for QuickPastePopup {
                     .text_xs()
                     .text_color(muted)
                     .child(Icon::new(icon(ActionIcon::DragHandle)).xsmall())
-                    .child(div().font_semibold().text_color(fg).child("Quick Paste")),
+                    .child(div().font_semibold().text_color(fg).child("快捷粘贴")),
             )
             .child(
                 h_flex()
@@ -351,7 +352,7 @@ impl Render for QuickPastePopup {
                     .description(EmptyDescription::new().child(if has_query {
                         "尝试修改关键词或清空搜索框"
                     } else {
-                        "复制文本或图片后即可通过 Quick Paste 快捷粘贴"
+                        "复制文本或图片后即可通过快捷粘贴快速回贴"
                     })),
             );
             div()
@@ -398,7 +399,7 @@ impl Render for QuickPastePopup {
                                         .px_2p5()
                                         .gap_2()
                                         .items_center()
-                                        .rounded(px(6.0))
+                                        .rounded(cx.theme().radius)
                                         .border_1()
                                         .border_color(if is_selected {
                                             selected_border
@@ -406,6 +407,7 @@ impl Render for QuickPastePopup {
                                             border
                                         })
                                         .bg(if is_selected { selected_bg } else { card_bg })
+                                        .hover(|e| e.bg(cx.theme().list_hover))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.paste_index(idx, window, cx);
@@ -433,7 +435,7 @@ impl Render for QuickPastePopup {
                                                 .gap_0p5()
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_sm()
                                                         .min_w_0()
                                                         .truncate()
                                                         .child(one_line),
@@ -469,16 +471,22 @@ impl Render for QuickPastePopup {
             .text_color(fg)
             .border_1()
             .border_color(border)
-            .rounded(px(10.0))
+            .rounded(cx.theme().radius_lg)
             .overflow_hidden()
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::on_key_down))
             .child(drag_header)
             .child(
-                div()
-                    .px_2()
-                    .pb_2()
-                    .child(Input::new(&self.search_input).with_size(Size::Small)),
+                div().px_2().pb_2().child(
+                    Input::new(&self.search_input)
+                        .with_size(Size::Small)
+                        .prefix(
+                            Icon::new(icon(ActionIcon::Search))
+                                .small()
+                                .text_color(muted),
+                        )
+                        .cleanable(true),
+                ),
             )
             .child(Separator::horizontal())
             .children(self.load_error.clone().map(|err| {
@@ -487,18 +495,7 @@ impl Render for QuickPastePopup {
                     .py_1p5()
                     .gap_2()
                     .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_xs()
-                            .text_color(cx.theme().danger)
-                            .truncate()
-                            .child(err),
-                    )
+                    .child(div().flex_1().min_w_0().child(Alert::error("qp-load-err", err).with_size(Size::Small)))
                     .child(
                         Button::new("qp-err-retry")
                             .with_size(Size::XSmall)

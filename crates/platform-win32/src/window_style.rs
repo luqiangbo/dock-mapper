@@ -1,8 +1,10 @@
 use std::os::windows::ffi::OsStrExt;
-use windows::Win32::Foundation::{HWND, POINT};
+use std::sync::OnceLock;
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
     RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
@@ -12,13 +14,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_F1,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
-    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateIconFromResourceEx, DestroyIcon, GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetClassNameW,
+    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, HICON, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON,
+    IsIconic, IsWindowVisible, LR_DEFAULTCOLOR, LR_DEFAULTSIZE, LR_LOADFROMFILE, LR_SHARED,
+    LoadImageW, LookupIconIdFromDirectoryEx, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_SETICON,
+    WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
+
+const EMBEDDED_APP_ICO: &[u8] = include_bytes!("../../../resources/icons/icon.ico");
 
 /// 某台显示器的工作区物理像素边界与 DPI 缩放比。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -172,6 +181,251 @@ pub fn bring_to_front(hwnd_raw: isize) -> Result<(), String> {
         };
         let _prev = ShowWindow(hwnd, cmd);
         let _activated = SetForegroundWindow(hwnd);
+    }
+    Ok(())
+}
+
+/// 判断主窗口当前是否“可见、未最小化且位于桌面业务窗口最前”。
+///
+/// 点击任务栏托盘图标时，Windows 往往会先将前台焦点短暂切到任务栏（`Shell_TrayWnd` 等），
+/// 因此在前台为任务栏/托盘溢出处时，额外沿 Z 序检查是否还有其他普通可见窗口遮挡主窗口。
+pub fn is_window_active_on_desktop(hwnd_raw: isize) -> bool {
+    let Ok(hwnd) = hwnd_from_raw(hwnd_raw) else {
+        return false;
+    };
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg == hwnd {
+            return true;
+        }
+        if !is_taskbar_or_tray_window(fg) {
+            return false;
+        }
+        let mut cursor = hwnd;
+        while let Ok(prev) = GetWindow(cursor, GW_HWNDPREV) {
+            if prev.0.is_null() {
+                break;
+            }
+            cursor = prev;
+            if !IsWindowVisible(prev).as_bool() || IsIconic(prev).as_bool() {
+                continue;
+            }
+            let ex = GetWindowLongPtrW(prev, GWL_EXSTYLE);
+            if (ex & (WS_EX_TOPMOST.0 as isize)) != 0 || (ex & (WS_EX_TOOLWINDOW.0 as isize)) != 0 {
+                continue;
+            }
+            if is_taskbar_or_tray_window(prev) {
+                continue;
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(prev, &mut rect).is_ok()
+                && (rect.right - rect.left) > 32
+                && (rect.bottom - rect.top) > 32
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn is_taskbar_or_tray_window(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let class_name = String::from_utf16_lossy(&buf[..len as usize]);
+    matches!(
+        class_name.as_str(),
+        "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Windows.UI.Core.CoreWindow"
+    )
+}
+
+/// 纯内存解析标准 `.ico` 字节，通过 `LookupIconIdFromDirectoryEx` + `CreateIconFromResourceEx`
+/// 生成指定像素尺寸的 Win32 `HICON`（调用方负责在不再需要时调用 `DestroyIcon`）。
+pub fn create_hicon_from_ico_bytes(
+    ico_bytes: &[u8],
+    desired_w: i32,
+    desired_h: i32,
+) -> Result<HICON, String> {
+    if ico_bytes.len() < 6 {
+        return Err("ICO 数据过短，缺少文件头".into());
+    }
+    let reserved = u16::from_le_bytes([ico_bytes[0], ico_bytes[1]]);
+    let res_type = u16::from_le_bytes([ico_bytes[2], ico_bytes[3]]);
+    let count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]) as usize;
+    if reserved != 0 || res_type != 1 || count == 0 {
+        return Err("ICO 文件头格式无效".into());
+    }
+    let dir_end = 6usize
+        .checked_add(count.saturating_mul(16))
+        .ok_or_else(|| "ICO 目录长度溢出".to_string())?;
+    if ico_bytes.len() < dir_end {
+        return Err("ICO 目录表不完整".into());
+    }
+
+    // LookupIconIdFromDirectoryEx 要求资源格式的 GRPICONDIR（每项 14 字节，末尾 2 字节为 1-based 资源 ID）。
+    let mut grp_dir = Vec::with_capacity(6 + count * 14);
+    grp_dir.extend_from_slice(&ico_bytes[0..6]);
+    for idx in 0..count {
+        let entry_offset = 6 + idx * 16;
+        grp_dir.extend_from_slice(&ico_bytes[entry_offset..entry_offset + 12]);
+        let res_id = (idx + 1) as u16;
+        grp_dir.extend_from_slice(&res_id.to_le_bytes());
+    }
+
+    let w = desired_w.max(16);
+    let h = desired_h.max(16);
+    let picked_id =
+        unsafe { LookupIconIdFromDirectoryEx(grp_dir.as_ptr(), true, w, h, LR_DEFAULTCOLOR) };
+    if picked_id <= 0 || (picked_id as usize) > count {
+        return Err(format!("LookupIconIdFromDirectoryEx 未匹配到有效图标项（id={picked_id}）"));
+    }
+
+    let entry_offset = 6 + (picked_id as usize - 1) * 16;
+    let bytes_in_res = u32::from_le_bytes([
+        ico_bytes[entry_offset + 8],
+        ico_bytes[entry_offset + 9],
+        ico_bytes[entry_offset + 10],
+        ico_bytes[entry_offset + 11],
+    ]) as usize;
+    let image_offset = u32::from_le_bytes([
+        ico_bytes[entry_offset + 12],
+        ico_bytes[entry_offset + 13],
+        ico_bytes[entry_offset + 14],
+        ico_bytes[entry_offset + 15],
+    ]) as usize;
+    let image_end = image_offset
+        .checked_add(bytes_in_res)
+        .ok_or_else(|| "ICO 图像偏移溢出".to_string())?;
+    if bytes_in_res == 0 || image_end > ico_bytes.len() {
+        return Err("ICO 图像数据越界".into());
+    }
+
+    let hicon = unsafe {
+        CreateIconFromResourceEx(
+            &ico_bytes[image_offset..image_end],
+            true,
+            0x0003_0000,
+            w,
+            h,
+            LR_DEFAULTCOLOR,
+        )
+    }
+    .map_err(|e| format!("CreateIconFromResourceEx 创建 HICON 失败：{e}"))?;
+
+    if hicon.is_invalid() {
+        return Err("CreateIconFromResourceEx 返回空 HICON".into());
+    }
+    Ok(hicon)
+}
+
+/// 从编译内嵌的 `resources/icons/icon.ico` 创建系统小图标尺寸（`SM_CXSMICON`×`SM_CYSMICON`）`HICON`。
+pub fn create_embedded_small_icon() -> Result<HICON, String> {
+    let w = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    let h = unsafe { GetSystemMetrics(SM_CYSMICON) }.max(16);
+    create_hicon_from_ico_bytes(EMBEDDED_APP_ICO, w, h)
+}
+
+/// 从编译内嵌的 `resources/icons/icon.ico` 创建系统大图标尺寸（`SM_CXICON`×`SM_CYICON`）`HICON`。
+pub fn create_embedded_big_icon() -> Result<HICON, String> {
+    let w = unsafe { GetSystemMetrics(SM_CXICON) }.max(32);
+    let h = unsafe { GetSystemMetrics(SM_CYICON) }.max(32);
+    create_hicon_from_ico_bytes(EMBEDDED_APP_ICO, w, h)
+}
+
+fn cached_window_icons() -> Option<(isize, isize)> {
+    static CACHED: OnceLock<Option<(isize, isize)>> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        let small = create_embedded_small_icon().ok()?;
+        let big = match create_embedded_big_icon() {
+            Ok(icon) => icon,
+            Err(_) => {
+                unsafe {
+                    let _ = DestroyIcon(small);
+                }
+                return None;
+            }
+        };
+        Some((small.0 as isize, big.0 as isize))
+    })
+}
+
+/// 为指定 Win32 窗口设置大小图标：优先使用编译内嵌的纯内存 `HICON`（零依赖 `rc.exe` 与工作目录），
+/// 失败时再回退 EXE 资源 ID=1 或本地 `icon.ico`。
+pub fn set_window_icon(hwnd_raw: isize, fallback_ico: Option<&std::path::Path>) -> Result<(), String> {
+    let hwnd = hwnd_from_raw(hwnd_raw)?;
+    unsafe {
+        if let Some((small_raw, big_raw)) = cached_window_icons() {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(small_raw)),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(big_raw)),
+            );
+            return Ok(());
+        }
+
+        let mut hicon = None;
+        if let Ok(hmod) = GetModuleHandleW(None) {
+            let res_id = PCWSTR(1usize as *const u16);
+            if let Ok(handle) = LoadImageW(
+                Some(hmod.into()),
+                res_id,
+                IMAGE_ICON,
+                0,
+                0,
+                LR_DEFAULTSIZE | LR_SHARED,
+            ) {
+                if !handle.is_invalid() {
+                    hicon = Some(handle);
+                }
+            }
+        }
+        if hicon.is_none() {
+            if let Some(path) = fallback_ico.filter(|p| p.is_file()) {
+                let wide: Vec<u16> = path
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                if let Ok(handle) = LoadImageW(
+                    None,
+                    PCWSTR(wide.as_ptr()),
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                ) {
+                    if !handle.is_invalid() {
+                        hicon = Some(handle);
+                    }
+                }
+            }
+        }
+        let Some(handle) = hicon else {
+            return Err("未找到可用的 Windows 窗口图标资源".into());
+        };
+        let lparam = LPARAM(handle.0 as isize);
+        let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(lparam));
+        let _ = SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(lparam));
     }
     Ok(())
 }
@@ -420,6 +674,8 @@ fn parse_virtual_key(token: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Gdi::DeleteObject;
+    use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, ICONINFO};
 
     #[test]
     fn oversized_popup_shrinks_to_work_area() {
@@ -492,5 +748,41 @@ mod tests {
         let (x3, y3, _, _) = clamp_popup_rect(-20, 1070, 240, 260, left_screen);
         assert!(x3 >= left_screen.left + 8 && x3 + 240 <= left_screen.right - 8);
         assert!(y3 >= left_screen.top + 8 && y3 + 260 <= left_screen.bottom - 8);
+    }
+
+    #[test]
+    fn embedded_ico_constructs_valid_small_and_big_hicons() {
+        let small = create_embedded_small_icon().expect("应能从内嵌 icon.ico 构造小图标 HICON");
+        let big = create_embedded_big_icon().expect("应能从内嵌 icon.ico 构造大图标 HICON");
+        assert!(!small.is_invalid());
+        assert!(!big.is_invalid());
+
+        unsafe {
+            let mut info = ICONINFO::default();
+            assert!(GetIconInfo(small, &mut info).is_ok());
+            assert!(info.fIcon.as_bool());
+            if !info.hbmMask.is_invalid() {
+                let _ = DeleteObject(info.hbmMask.into());
+            }
+            if !info.hbmColor.is_invalid() {
+                let _ = DeleteObject(info.hbmColor.into());
+            }
+
+            let mut info_big = ICONINFO::default();
+            assert!(GetIconInfo(big, &mut info_big).is_ok());
+            assert!(info_big.fIcon.as_bool());
+            if !info_big.hbmMask.is_invalid() {
+                let _ = DeleteObject(info_big.hbmMask.into());
+            }
+            if !info_big.hbmColor.is_invalid() {
+                let _ = DeleteObject(info_big.hbmColor.into());
+            }
+
+            assert!(DestroyIcon(small).is_ok());
+            assert!(DestroyIcon(big).is_ok());
+        }
+
+        assert!(create_hicon_from_ico_bytes(&[], 16, 16).is_err());
+        assert!(create_hicon_from_ico_bytes(&[0, 0, 2, 0, 1, 0], 16, 16).is_err());
     }
 }

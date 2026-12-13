@@ -1,3 +1,4 @@
+pub mod capture_settings;
 pub mod clipboard;
 pub mod dashboard;
 pub mod history;

@@ -7,26 +7,30 @@ use canvas_bridge::protocol::{
 use canvas_bridge::view::FigCanvasView;
 use core_session::CoreSession;
 use gpui_kit::component::Disableable as _;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::accordion::Accordion;
+use gpui_kit::component::alert::Alert;
+use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader};
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
+use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::separator::Separator;
-use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, Size, StyledExt as _, VirtualListScrollHandle, WindowExt as _,
-    h_flex, notification::Notification, v_flex, v_virtual_list,
+    ActiveTheme as _, Colorize as _, IndexPath, Selectable as _, Sizable as _, Size,
+    StyledExt as _, VirtualListScrollHandle, WindowExt as _, h_flex, notification::Notification,
+    v_flex, v_virtual_list,
 };
 use gpui_kit::gpui::{
-    App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement, PathPromptOptions, Pixels, Render, SharedString,
-    StatefulInteractiveElement as _, Styled, Subscription, Window, div, prelude::FluentBuilder as _,
-    px, rgb, rgba, size,
+    Anchor, App, AppContext as _, Context, Entity, Focusable as _, Hsla, InteractiveElement as _,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, Pixels, Render,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px, rgb, size,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -86,6 +90,42 @@ struct StudioTab {
     _canvas_sub: Subscription,
 }
 
+#[derive(Clone, Debug)]
+struct StudioFontItem {
+    family: String,
+    label: SharedString,
+}
+
+impl SelectItem for StudioFontItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.family
+    }
+}
+
+fn studio_font_items() -> Vec<StudioFontItem> {
+    [
+        ("Microsoft YaHei UI", "微软雅黑 (Microsoft YaHei UI)"),
+        ("Segoe UI", "Segoe UI"),
+        ("PingFang SC", "苹方简体 (PingFang SC)"),
+        ("Noto Sans SC", "思源黑体 (Noto Sans SC)"),
+        ("Sarasa UI SC", "更纱黑体 (Sarasa UI SC)"),
+        ("Inter", "Inter"),
+        ("Consolas", "Consolas 等宽"),
+    ]
+    .into_iter()
+    .map(|(family, label)| StudioFontItem {
+        family: family.to_string(),
+        label: label.into(),
+    })
+    .collect()
+}
+
 /// 右侧属性检查器输入框状态（纯输入缓冲，权威文档状态始终归 `CoreSession`）。
 struct InspectorInputs {
     synced_node: Option<u64>,
@@ -105,8 +145,12 @@ struct InspectorInputs {
     bg_blur: Entity<InputState>,
     text_chars: Entity<InputState>,
     font_family: Entity<InputState>,
+    font_select: Entity<SelectState<SearchableVec<StudioFontItem>>>,
     font_size: Entity<InputState>,
     page_bg: Entity<InputState>,
+    fill_picker: Entity<ColorPickerState>,
+    stroke_picker: Entity<ColorPickerState>,
+    page_bg_picker: Entity<ColorPickerState>,
     _subs: Vec<Subscription>,
 }
 
@@ -150,6 +194,7 @@ pub struct StudioShell {
     inspector_error: Option<String>,
     left_panel_override: Option<bool>,
     right_panel_override: Option<bool>,
+    inspector_open_sections: [bool; 5],
     layers_scroll: VirtualListScrollHandle,
     inputs: InspectorInputs,
 }
@@ -169,6 +214,7 @@ impl StudioShell {
             inspector_error: None,
             left_panel_override: None,
             right_panel_override: None,
+            inspector_open_sections: [true, true, true, false, true],
             layers_scroll: VirtualListScrollHandle::new(),
             inputs,
         };
@@ -232,10 +278,96 @@ impl StudioShell {
         let bg_blur = make("16", window, cx);
         let text_chars = make("文本内容", window, cx);
         let font_family = make("字体", window, cx);
+        let font_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(studio_font_items()),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
         let font_size = make("16", window, cx);
         let page_bg = make("#FFFFFF", window, cx);
+        let fill_picker = cx.new(|cx| ColorPickerState::new(window, cx));
+        let stroke_picker = cx.new(|cx| ColorPickerState::new(window, cx));
+        let page_bg_picker = cx.new(|cx| ColorPickerState::new(window, cx));
 
         let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &font_select,
+            window,
+            |this, _, ev: &SelectEvent<SearchableVec<StudioFontItem>>, window, cx| {
+                if let SelectEvent::Confirm(Some(family)) = ev {
+                    let family = family.clone();
+                    if let Some(node_id) = this
+                        .active_tab()
+                        .and_then(|t| t.overview.inspector.as_ref().map(|i| i.node_id))
+                    {
+                        this.run_active_command(
+                            "node.set",
+                            &json!({"id": node_id, "props": {"fontFamily": family}}).to_string(),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &fill_picker,
+            window,
+            |this, _, ev: &ColorPickerEvent, window, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = ev {
+                    let hex = color.to_hex();
+                    if let Some(node_id) = this
+                        .active_tab()
+                        .and_then(|t| t.overview.inspector.as_ref().map(|i| i.node_id))
+                    {
+                        this.run_active_command(
+                            "node.set",
+                            &json!({"id": node_id, "props": {"fill": hex}}).to_string(),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &stroke_picker,
+            window,
+            |this, _, ev: &ColorPickerEvent, window, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = ev {
+                    let hex = color.to_hex();
+                    if let Some(node_id) = this
+                        .active_tab()
+                        .and_then(|t| t.overview.inspector.as_ref().map(|i| i.node_id))
+                    {
+                        this.run_active_command(
+                            "node.set",
+                            &json!({"id": node_id, "props": {"stroke": hex}}).to_string(),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &page_bg_picker,
+            window,
+            |this, _, ev: &ColorPickerEvent, window, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = ev {
+                    let hex = color.to_hex();
+                    this.run_active_command(
+                        "page.setBackground",
+                        &json!({"color": hex}).to_string(),
+                        window,
+                        cx,
+                    );
+                }
+            },
+        ));
         let bind_commit = |subs: &mut Vec<Subscription>,
                            input: &Entity<InputState>,
                            field: &'static str,
@@ -287,8 +419,12 @@ impl StudioShell {
             bg_blur,
             text_chars,
             font_family,
+            font_select,
             font_size,
             page_bg,
+            fill_picker,
+            stroke_picker,
+            page_bg_picker,
             _subs: subs,
         }
     }
@@ -604,6 +740,7 @@ impl StudioShell {
         };
         let page_bg = tab.overview.page_background_hex.clone();
         set_input_if_unfocused(&self.inputs.page_bg, &page_bg, window, cx);
+        sync_color_picker_from_hex(&self.inputs.page_bg_picker, Some(&page_bg), window, cx);
 
         let Some(insp) = tab.overview.inspector.clone() else {
             self.inputs.synced_node = None;
@@ -650,15 +787,19 @@ impl StudioShell {
             window,
             cx,
         );
-        set_val(
-            &self.inputs.fill,
-            insp.fill_hex.unwrap_or_default(),
+        let fill_hex = insp.fill_hex.unwrap_or_default();
+        let stroke_hex = insp.stroke_hex.unwrap_or_default();
+        set_val(&self.inputs.fill, fill_hex.clone(), window, cx);
+        sync_color_picker_from_hex(
+            &self.inputs.fill_picker,
+            (!fill_hex.trim().is_empty()).then_some(fill_hex.as_str()),
             window,
             cx,
         );
-        set_val(
-            &self.inputs.stroke,
-            insp.stroke_hex.unwrap_or_default(),
+        set_val(&self.inputs.stroke, stroke_hex.clone(), window, cx);
+        sync_color_picker_from_hex(
+            &self.inputs.stroke_picker,
+            (!stroke_hex.trim().is_empty()).then_some(stroke_hex.as_str()),
             window,
             cx,
         );
@@ -694,7 +835,10 @@ impl StudioShell {
         );
         if let Some(text) = insp.text {
             set_val(&self.inputs.text_chars, text.characters, window, cx);
-            set_val(&self.inputs.font_family, text.font_family, window, cx);
+            set_val(&self.inputs.font_family, text.font_family.clone(), window, cx);
+            self.inputs.font_select.update(cx, |sel, cx| {
+                sel.set_selected_value(&text.font_family, window, cx);
+            });
             set_val(
                 &self.inputs.font_size,
                 format!("{:.1}", text.font_size),
@@ -1268,7 +1412,7 @@ impl StudioShell {
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_xs()
+                                        .text_sm()
                                         .child(layer.name.clone()),
                                 )
                                 .child(
@@ -1313,6 +1457,80 @@ impl StudioShell {
                                             );
                                         })),
                                 )
+                                .context_menu({
+                                    let shell_ctx = cx.entity().clone();
+                                    move |menu, _, _| {
+                                        let s_vis = shell_ctx.clone();
+                                        let s_lock = shell_ctx.clone();
+                                        let s_del = shell_ctx.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(if visible {
+                                                "隐藏图层"
+                                            } else {
+                                                "显示图层"
+                                            })
+                                            .icon(icon(if visible {
+                                                ActionIcon::EyeOff
+                                            } else {
+                                                ActionIcon::Eye
+                                            }))
+                                            .on_click(move |_, window, cx| {
+                                                s_vis.update(cx, |this, cx| {
+                                                    this.run_active_command(
+                                                        "node.set",
+                                                        &json!({"id": lid, "props": {"visible": !visible}}).to_string(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(if locked {
+                                                "解锁图层"
+                                            } else {
+                                                "锁定图层"
+                                            })
+                                            .icon(icon(if locked {
+                                                ActionIcon::Unlock
+                                            } else {
+                                                ActionIcon::Lock
+                                            }))
+                                            .on_click(move |_, window, cx| {
+                                                s_lock.update(cx, |this, cx| {
+                                                    this.run_active_command(
+                                                        "node.set",
+                                                        &json!({"id": lid, "props": {"locked": !locked}}).to_string(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .separator()
+                                        .item(
+                                            PopupMenuItem::new("删除图层")
+                                                .icon(icon(ActionIcon::Clear))
+                                                .danger()
+                                                .on_click(move |_, window, cx| {
+                                                    s_del.update(cx, |this, cx| {
+                                                        this.run_active_command(
+                                                            "select.set",
+                                                            &json!({"ids": [lid]}).to_string(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                        this.run_active_command(
+                                                            "edit.delete",
+                                                            "{}",
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    });
+                                                }),
+                                        )
+                                    }
+                                })
                         })
                         .collect()
                 },
@@ -1332,7 +1550,7 @@ impl StudioShell {
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(div().text_xs().font_semibold().child("页面"))
+                    .child(div().text_sm().font_semibold().child("页面"))
                     .child(
                         Button::new("studio-add-page")
                             .with_size(Size::XSmall)
@@ -1351,7 +1569,7 @@ impl StudioShell {
                 h_flex()
                     .justify_between()
                     .items_center()
-                    .child(div().text_xs().font_semibold().child("图层"))
+                    .child(div().text_sm().font_semibold().child("图层"))
                     .child(
                         div()
                             .text_xs()
@@ -1389,11 +1607,291 @@ impl StudioShell {
             .on_key_down(cx.listener(Self::on_inspector_key_down));
 
         if let Some(err) = &self.inspector_error {
-            panel = panel.child(Tag::danger().small().child(err.clone()));
+            panel = panel.child(
+                Alert::error("studio-insp-err", err.clone())
+                    .with_size(Size::Small)
+                    .title("属性输入无效"),
+            );
         }
 
         if let Some(insp) = &overview.inspector {
             let node_id = insp.node_id;
+            let has_text = insp.text.is_some();
+            let featured_node_colors = featured_node_palette();
+
+            let geometry_section = v_flex()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .min_w_0()
+                        .child(labeled_number_input("X", &self.inputs.x))
+                        .child(labeled_number_input("Y", &self.inputs.y)),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .min_w_0()
+                        .child(labeled_number_input("宽", &self.inputs.w))
+                        .child(labeled_number_input("高", &self.inputs.h)),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .min_w_0()
+                        .child(labeled_number_input("旋转°", &self.inputs.rotation))
+                        .child(labeled_number_input("透明%", &self.inputs.opacity)),
+                )
+                .child(labeled_number_input("圆角", &self.inputs.radius));
+
+            let fill_section = v_flex().gap_2().min_w_0().child(
+                h_flex()
+                    .gap_1p5()
+                    .min_w_0()
+                    .items_center()
+                    .child(
+                        ColorPicker::new(&self.inputs.fill_picker)
+                            .with_size(Size::Small)
+                            .anchor(Anchor::TopRight)
+                            .accessibility_label("选择填充色")
+                            .featured_colors(featured_node_colors.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.inputs.fill).with_size(Size::Small)),
+                    )
+                    .child(
+                        Button::new("insp-fill-clear")
+                            .with_size(Size::XSmall)
+                            .ghost()
+                            .compact()
+                            .icon(icon(ActionIcon::Close))
+                            .tooltip("清除填充")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.run_active_command(
+                                    "node.set",
+                                    &json!({"id": node_id, "props": {"fill": "none"}}).to_string(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
+            );
+
+            let stroke_section = v_flex().gap_2().min_w_0().child(
+                h_flex()
+                    .gap_1p5()
+                    .min_w_0()
+                    .items_center()
+                    .child(
+                        ColorPicker::new(&self.inputs.stroke_picker)
+                            .with_size(Size::Small)
+                            .anchor(Anchor::TopRight)
+                            .accessibility_label("选择描边色")
+                            .featured_colors(featured_node_colors),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.inputs.stroke).with_size(Size::Small)),
+                    )
+                    .child(
+                        div().w(px(58.0)).flex_shrink_0().child(
+                            NumberInput::new(&self.inputs.stroke_weight)
+                                .with_size(Size::Small)
+                                .stepper(false)
+                                .accessibility_label("描边粗细"),
+                        ),
+                    ),
+            );
+
+            let effects_section = v_flex()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .min_w_0()
+                        .items_center()
+                        .child(
+                            Button::new("insp-toggle-shadow")
+                                .with_size(Size::XSmall)
+                                .secondary()
+                                .toggled(insp.has_shadow)
+                                .label("投影")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_effect("shadow", window, cx);
+                                })),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.inputs.shadow_radius).with_size(Size::Small),
+                            ),
+                        )
+                        .child(
+                            div().w(px(54.0)).flex_shrink_0().child(
+                                Input::new(&self.inputs.shadow_offset_y).with_size(Size::Small),
+                            ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .min_w_0()
+                        .items_center()
+                        .child(
+                            Button::new("insp-toggle-lblur")
+                                .with_size(Size::XSmall)
+                                .secondary()
+                                .toggled(insp.has_layer_blur)
+                                .label("图层模糊")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_effect("layerBlur", window, cx);
+                                })),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.inputs.layer_blur).with_size(Size::Small),
+                            ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .min_w_0()
+                        .items_center()
+                        .child(
+                            Button::new("insp-toggle-bblur")
+                                .with_size(Size::XSmall)
+                                .secondary()
+                                .toggled(insp.has_background_blur)
+                                .label("背景模糊")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_effect("backgroundBlur", window, cx);
+                                })),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.inputs.bg_blur).with_size(Size::Small),
+                            ),
+                        ),
+                );
+
+            let mut acc = Accordion::new("studio-inspector-accordion")
+                .multiple(true)
+                .with_size(Size::Small)
+                .item(|item| {
+                    item.title("位置与尺寸")
+                        .open(self.inspector_open_sections[0])
+                        .child(geometry_section)
+                })
+                .item(|item| {
+                    item.title("填充")
+                        .open(self.inspector_open_sections[1])
+                        .child(fill_section)
+                })
+                .item(|item| {
+                    item.title("描边")
+                        .open(self.inspector_open_sections[2])
+                        .child(stroke_section)
+                })
+                .item(|item| {
+                    item.title("效果")
+                        .open(self.inspector_open_sections[3])
+                        .child(effects_section)
+                });
+
+            if let Some(text) = &insp.text {
+                let text_section = v_flex()
+                    .gap_2()
+                    .min_w_0()
+                    .child(labeled_input("内容", &self.inputs.text_chars))
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .min_w_0()
+                            .items_center()
+                            .child(div().w(px(34.0)).flex_shrink_0().text_xs().child("字体"))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Select::new(&self.inputs.font_select)
+                                        .with_size(Size::Small)
+                                        .placeholder("选择字体"),
+                                ),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .min_w_0()
+                            .items_center()
+                            .child(div().w(px(34.0)).flex_shrink_0().text_xs().child("字色"))
+                            .child(
+                                ColorPicker::new(&self.inputs.fill_picker)
+                                    .with_size(Size::Small)
+                                    .anchor(Anchor::TopRight)
+                                    .accessibility_label("选择文字颜色")
+                                    .featured_colors(featured_node_palette()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.inputs.fill).with_size(Size::Small)),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .items_center()
+                            .child(labeled_number_input("字号", &self.inputs.font_size))
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .child(self.align_btn(
+                                        "左",
+                                        "left",
+                                        &text.text_align,
+                                        node_id,
+                                        cx,
+                                    ))
+                                    .child(self.align_btn(
+                                        "中",
+                                        "center",
+                                        &text.text_align,
+                                        node_id,
+                                        cx,
+                                    ))
+                                    .child(self.align_btn(
+                                        "右",
+                                        "right",
+                                        &text.text_align,
+                                        node_id,
+                                        cx,
+                                    )),
+                            ),
+                    );
+                acc = acc.item(|item| {
+                    item.title("字体排版")
+                        .open(self.inspector_open_sections[4])
+                        .child(text_section)
+                });
+            }
+
+            acc = acc.on_toggle_click(cx.listener(move |this, open_indices: &[usize], _, cx| {
+                let count = if has_text { 5 } else { 4 };
+                for idx in 0..count {
+                    this.inspector_open_sections[idx] = open_indices.contains(&idx);
+                }
+                cx.notify();
+            }));
+
             panel = panel
                 .child(
                     h_flex()
@@ -1410,263 +1908,39 @@ impl StudioShell {
                                 .truncate()
                                 .child(insp.name.clone()),
                         )
-                        .child(Tag::secondary().small().child(insp.kind.clone())),
+                        .child(Tag::secondary().small().child(localize_node_kind(&insp.kind))),
                 )
-                // 位置与尺寸
-                .child(
-                    GroupBox::new()
-                        .outline()
-                        .title("位置与尺寸")
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .child(labeled_input("X", &self.inputs.x))
-                                        .child(labeled_input("Y", &self.inputs.y)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .child(labeled_input("W", &self.inputs.w))
-                                        .child(labeled_input("H", &self.inputs.h)),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .child(labeled_input("旋转°", &self.inputs.rotation))
-                                        .child(labeled_input("透明%", &self.inputs.opacity)),
-                                )
-                                .child(labeled_input("圆角", &self.inputs.radius)),
-                        ),
-                )
-                // Fill
-                .child(
-                    GroupBox::new()
-                        .outline()
-                        .title("填充 (Fill)")
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(Input::new(&self.inputs.fill).with_size(Size::Small)),
-                                        )
-                                        .child(
-                                            Button::new("insp-fill-clear")
-                                                .with_size(Size::XSmall)
-                                                .ghost()
-                                                .compact()
-                                                .icon(icon(ActionIcon::Close))
-                                                .tooltip("清除填充")
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.run_active_command(
-                                                        "node.set",
-                                                        &json!({"id": node_id, "props": {"fill": "none"}})
-                                                            .to_string(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        ),
-                                )
-                                .child(self.render_color_swatches("fill", node_id, cx)),
-                        ),
-                )
-                // Stroke
-                .child(
-                    GroupBox::new()
-                        .outline()
-                        .title("描边 (Stroke)")
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .child(Input::new(&self.inputs.stroke).with_size(Size::Small)),
-                                        )
-                                        .child(
-                                            div().w(px(64.0)).flex_shrink_0().child(
-                                                Input::new(&self.inputs.stroke_weight)
-                                                    .with_size(Size::Small),
-                                            ),
-                                        ),
-                                )
-                                .child(self.render_color_swatches("stroke", node_id, cx)),
-                        ),
-                )
-                // Effects: Shadow & Blur
-                .child(
-                    GroupBox::new()
-                        .outline()
-                        .title("效果 (阴影与模糊)")
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .min_w_0()
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .child(
-                                            Button::new("insp-toggle-shadow")
-                                                .with_size(Size::XSmall)
-                                                .secondary()
-                                                .toggled(insp.has_shadow)
-                                                .label("投影")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.toggle_effect("shadow", window, cx);
-                                                })),
-                                        )
-                                        .child(div().flex_1().min_w_0().child(
-                                            Input::new(&self.inputs.shadow_radius)
-                                                .with_size(Size::Small),
-                                        ))
-                                        .child(div().w(px(54.0)).flex_shrink_0().child(
-                                            Input::new(&self.inputs.shadow_offset_y)
-                                                .with_size(Size::Small),
-                                        )),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .child(
-                                            Button::new("insp-toggle-lblur")
-                                                .with_size(Size::XSmall)
-                                                .secondary()
-                                                .toggled(insp.has_layer_blur)
-                                                .label("图层模糊")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.toggle_effect("layerBlur", window, cx);
-                                                })),
-                                        )
-                                        .child(div().flex_1().min_w_0().child(
-                                            Input::new(&self.inputs.layer_blur)
-                                                .with_size(Size::Small),
-                                        )),
-                                )
-                                .child(
-                                    h_flex()
-                                        .gap_1()
-                                        .min_w_0()
-                                        .items_center()
-                                        .child(
-                                            Button::new("insp-toggle-bblur")
-                                                .with_size(Size::XSmall)
-                                                .secondary()
-                                                .toggled(insp.has_background_blur)
-                                                .label("背景模糊")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.toggle_effect(
-                                                        "backgroundBlur",
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(div().flex_1().min_w_0().child(
-                                            Input::new(&self.inputs.bg_blur).with_size(Size::Small),
-                                        )),
-                                ),
-                        ),
-                );
-
-            if let Some(text) = &insp.text {
-                panel = panel.child(
-                    GroupBox::new()
-                        .outline()
-                        .title("字体排版")
-                        .child(
-                            v_flex()
-                                .gap_2()
-                                .min_w_0()
-                                .child(labeled_input("内容", &self.inputs.text_chars))
-                                .child(labeled_input("字体", &self.inputs.font_family))
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .items_center()
-                                        .child(labeled_input("字号", &self.inputs.font_size))
-                                        .child(
-                                            h_flex()
-                                                .gap_1()
-                                                .flex_shrink_0()
-                                                .child(self.align_btn(
-                                                    "左",
-                                                    "left",
-                                                    &text.text_align,
-                                                    node_id,
-                                                    cx,
-                                                ))
-                                                .child(self.align_btn(
-                                                    "中",
-                                                    "center",
-                                                    &text.text_align,
-                                                    node_id,
-                                                    cx,
-                                                ))
-                                                .child(self.align_btn(
-                                                    "右",
-                                                    "right",
-                                                    &text.text_align,
-                                                    node_id,
-                                                    cx,
-                                                )),
-                                        ),
-                                ),
-                        ),
-                );
-            }
+                .child(acc);
         } else {
             panel = panel
                 .child(
                     GroupBox::new()
                         .outline()
-                        .title("页面画布背景")
+                        .title("画布背景")
                         .child(
-                            v_flex()
-                                .gap_2()
+                            h_flex()
+                                .gap_1p5()
                                 .min_w_0()
+                                .items_center()
                                 .child(
-                                    h_flex().gap_1().min_w_0().items_center().child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&self.inputs.page_bg).with_size(Size::Small),
-                                        ),
-                                    ),
+                                    ColorPicker::new(&self.inputs.page_bg_picker)
+                                        .with_size(Size::Small)
+                                        .anchor(Anchor::TopRight)
+                                        .accessibility_label("选择画布背景色")
+                                        .featured_colors(featured_page_bg_palette()),
                                 )
-                                .child(self.render_page_bg_swatches(cx)),
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&self.inputs.page_bg).with_size(Size::Small),
+                                    ),
+                                ),
                         ),
                 )
                 .child(
                     div()
                         .text_xs()
                         .text_color(muted)
-                        .child("未选中图层：在画布或左侧图层树选择节点可编辑属性"),
+                        .child("选择画布或图层节点以编辑属性"),
                 );
         }
 
@@ -1748,71 +2022,28 @@ impl StudioShell {
         panel
     }
 
-    fn render_color_swatches(
-        &self,
-        prop_key: &'static str,
-        node_id: u64,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        // 文档内容色板：显式色值，不随 UI 主题替换。
-        const SWATCHES: &[(&str, u32)] = &[
-            ("#3B82F6", 0x3B82F6),
-            ("#EF4444", 0xEF4444),
-            ("#10B981", 0x10B981),
-            ("#F59E0B", 0xF59E0B),
-            ("#111827", 0x111827),
-            ("#FFFFFF", 0xFFFFFF),
-        ];
-        let mut row = h_flex().gap_1().items_center().flex_wrap();
-        for (idx, &(hex, rgb_val)) in SWATCHES.iter().enumerate() {
-            row = row.child(
-                div()
-                    .id((prop_key, idx))
-                    .size(px(18.0))
-                    .rounded(px(4.0))
-                    .bg(rgb(rgb_val))
-                    .border_1()
-                    .border_color(rgba(0x9CA3AF88))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.run_active_command(
-                            "node.set",
-                            &json!({"id": node_id, "props": {prop_key: hex}}).to_string(),
-                            window,
-                            cx,
-                        );
-                    })),
-            );
-        }
-        row
-    }
-
-    fn render_page_bg_swatches(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        // 画布背景内容预设：显式色值，不随 UI 主题替换。
-        const BG_SWATCHES: &[(&str, &str, u32)] = &[
-            ("白", "#FFFFFF", 0xFFFFFF),
-            ("柔灰", "#E8EDF5", 0xE8EDF5),
-            ("暗夜", "#171B24", 0x171B24),
-            ("浅画布", "#F3F4F6", 0xF3F4F6),
-        ];
-        let mut row = h_flex().gap_1().items_center().flex_wrap();
-        for &(label, hex, rgb_val) in BG_SWATCHES {
-            row = row.child(
-                Button::new(("page-bg-preset", rgb_val as usize))
-                    .with_size(Size::XSmall)
-                    .outline()
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.run_active_command(
-                            "page.setBackground",
-                            &json!({"color": hex}).to_string(),
-                            window,
-                            cx,
-                        );
-                    })),
-            );
-        }
-        row
+    fn insert_blur_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (x, y) = self
+            .active_tab()
+            .map(|t| {
+                let vp = t.canvas.read(cx).viewport();
+                (vp.origin_world[0] + 120.0, vp.origin_world[1] + 120.0)
+            })
+            .unwrap_or((120.0, 120.0));
+        self.run_active_command(
+            "capture.addMosaic",
+            &json!({
+                "x": x,
+                "y": y,
+                "width": 180.0,
+                "height": 110.0,
+                "mode": "blur",
+                "radius": 18.0
+            })
+            .to_string(),
+            window,
+            cx,
+        );
     }
 
     fn align_btn(
@@ -1857,11 +2088,10 @@ impl StudioShell {
 impl Render for StudioShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
+        let popover_bg = cx.theme().popover;
         let bp = Breakpoint::from_window(window);
         let vis = resolve_panel_visibility(bp, self.left_panel_override, self.right_panel_override);
         let is_busy = self.busy_op.is_some();
-        let show_labels = bp == Breakpoint::Expanded;
 
         let tab_bar = TabBar::new("studio-doc-tabs")
             .underline()
@@ -1902,20 +2132,48 @@ impl Render for StudioShell {
             .unwrap_or(100.0);
 
         let entity_for_menu = cx.entity();
-        let file_more_btn = Button::new("studio-file-more")
+        let file_menu_btn = Button::new("studio-file-menu")
             .with_size(Size::XSmall)
             .ghost()
             .compact()
             .disabled(is_busy)
             .icon(icon(ActionIcon::More))
-            .tooltip("更多文件与导出操作")
+            .accessibility_label("文件与导出菜单")
+            .tooltip("文件操作（新建 / 打开 / 保存 / 导入 / 导出）")
             .dropdown_menu(move |menu, _, _| {
+                let e_new = entity_for_menu.clone();
+                let e_open = entity_for_menu.clone();
+                let e_save = entity_for_menu.clone();
                 let e_imp = entity_for_menu.clone();
                 let e_png = entity_for_menu.clone();
                 let e_webp = entity_for_menu.clone();
                 let e_svg = entity_for_menu.clone();
                 let e_pdf = entity_for_menu.clone();
                 menu.item(
+                    PopupMenuItem::new("新建空白画板")
+                        .icon(icon(ActionIcon::NewFile))
+                        .disabled(is_busy)
+                        .on_click(move |_, window, cx| {
+                            e_new.update(cx, |shell, cx| shell.open_new_blank_tab(window, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("打开文件 (.figcraft / SVG / 图片)")
+                        .icon(icon(ActionIcon::FolderOpen))
+                        .disabled(is_busy)
+                        .on_click(move |_, window, cx| {
+                            e_open.update(cx, |shell, cx| shell.prompt_open_file(window, cx));
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("保存画板")
+                        .icon(icon(ActionIcon::Save))
+                        .disabled(is_busy)
+                        .on_click(move |_, window, cx| {
+                            e_save.update(cx, |shell, cx| shell.prompt_save_figcraft(window, cx));
+                        }),
+                )
+                .item(
                     PopupMenuItem::new("导入 SVG / 图片")
                         .icon(icon(ActionIcon::Import))
                         .disabled(is_busy)
@@ -1966,104 +2224,19 @@ impl Render for StudioShell {
                 )
             });
 
-        let mut file_group = ToolbarGroup::new("studio-file-group")
-            .label("文件操作")
-            .child(
-                Button::new("studio-new-tab")
-                    .secondary()
-                    .icon(icon(ActionIcon::NewFile))
-                    .when(show_labels, |b| b.label("新建"))
-                    .tooltip("新建空白画板")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_new_blank_tab(window, cx);
-                    })),
-            )
-            .child(
-                Button::new("studio-open")
-                    .ghost()
-                    .icon(icon(ActionIcon::FolderOpen))
-                    .when(show_labels, |b| b.label("打开"))
-                    .tooltip("打开 .figcraft / .svg / 图片")
-                    .loading(self.busy_op == Some(StudioBusyOp::Open))
-                    .disabled(is_busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.prompt_open_file(window, cx);
-                    })),
-            )
-            .child(
-                Button::new("studio-save")
-                    .ghost()
-                    .icon(icon(ActionIcon::Save))
-                    .when(show_labels, |b| b.label("保存"))
-                    .tooltip("保存当前文档")
-                    .loading(self.busy_op == Some(StudioBusyOp::Save))
-                    .disabled(is_busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.prompt_save_figcraft(window, cx);
-                    })),
-            );
-        if show_labels {
-            file_group = file_group.child(
-                Button::new("studio-import-svg")
-                    .ghost()
-                    .icon(icon(ActionIcon::Import))
-                    .label("导入")
-                    .tooltip("导入可编辑 SVG 或图片")
-                    .loading(self.busy_op == Some(StudioBusyOp::Import))
-                    .disabled(is_busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.prompt_import_svg(window, cx);
-                    })),
-            );
-        }
-
+        // 极简顶栏：左侧面板开关 + 文档标签栏 + 新建/文件菜单/右侧面板开关，最大化画布空间
         let top_tab_header = h_flex()
             .w_full()
             .min_w_0()
-            .h(px(38.0))
+            .h(px(36.0))
             .px_2()
-            .gap_2()
+            .gap_1p5()
             .items_center()
             .border_b_1()
             .border_color(border)
-            .child(div().flex_1().min_w_0().overflow_hidden().child(tab_bar))
-            .child(
-                Toolbar::new("studio-file-toolbar")
-                    .with_size(Size::XSmall)
-                    .child(file_group)
-                    .content(file_more_btn),
-            );
-
-        let tools: &[(&str, ActionIcon, &str, &str)] = &[
-            ("选择", ActionIcon::ToolSelect, "move", "tool.move"),
-            ("画板", ActionIcon::ToolFrame, "frame", "tool.frame"),
-            ("矩形", ActionIcon::ToolRect, "rectangle", "tool.rectangle"),
-            ("椭圆", ActionIcon::ToolEllipse, "ellipse", "tool.ellipse"),
-            ("直线", ActionIcon::ToolLine, "line", "tool.line"),
-            ("箭头", ActionIcon::ToolArrow, "arrow", "tool.arrow"),
-            ("文字", ActionIcon::ToolText, "text", "tool.text"),
-        ];
-
-        let mut tools_group = ToolbarGroup::new("studio-tools-group").label("绘图工具");
-        for (idx, &(label, ic, tool_id, cmd)) in tools.iter().enumerate() {
-            let active = active_overview.active_tool == tool_id;
-            tools_group = tools_group.child(
-                Button::new(("studio-tool", idx))
-                    .ghost()
-                    .toggled(active)
-                    .icon(icon(ic))
-                    .when(show_labels, |b| b.label(label))
-                    .tooltip(label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.run_active_command(cmd, "{}", window, cx);
-                    })),
-            );
-        }
-
-        let panel_toggle_group = ToolbarGroup::new("studio-panels-group")
-            .label("面板切换")
             .child(
                 Button::new("studio-toggle-left")
+                    .with_size(Size::XSmall)
                     .ghost()
                     .compact()
                     .toggled(vis.left)
@@ -2072,6 +2245,7 @@ impl Render for StudioShell {
                     } else {
                         ActionIcon::PanelLeftOpen
                     }))
+                    .accessibility_label("切换左侧图层栏")
                     .tooltip(if vis.left {
                         "收起左侧图层栏"
                     } else {
@@ -2081,8 +2255,23 @@ impl Render for StudioShell {
                         this.toggle_left_panel(bp, cx);
                     })),
             )
+            .child(div().flex_1().min_w_0().overflow_hidden().child(tab_bar))
+            .child(
+                Button::new("studio-new-tab")
+                    .with_size(Size::XSmall)
+                    .ghost()
+                    .compact()
+                    .icon(icon(ActionIcon::Add))
+                    .accessibility_label("新建空白画板")
+                    .tooltip("新建空白画板")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_new_blank_tab(window, cx);
+                    })),
+            )
+            .child(file_menu_btn)
             .child(
                 Button::new("studio-toggle-right")
+                    .with_size(Size::XSmall)
                     .ghost()
                     .compact()
                     .toggled(vis.right)
@@ -2091,6 +2280,7 @@ impl Render for StudioShell {
                     } else {
                         ActionIcon::PanelRightOpen
                     }))
+                    .accessibility_label("切换右侧属性检查器")
                     .tooltip(if vis.right {
                         "收起右侧属性检查器"
                     } else {
@@ -2101,13 +2291,56 @@ impl Render for StudioShell {
                     })),
             );
 
-        let history_group = ToolbarGroup::new("studio-history-group")
-            .label("编辑历史")
+        // 画布下部居中悬浮纯图标胶囊栏：绘图工具 + 模糊 + 撤销重做 + 缩放控制
+        let tools: &[(&str, ActionIcon, &str, &str)] = &[
+            ("选择 (V)", ActionIcon::ToolSelect, "move", "tool.move"),
+            ("画框 (F)", ActionIcon::ToolFrame, "frame", "tool.frame"),
+            ("矩形 (R)", ActionIcon::ToolRect, "rectangle", "tool.rectangle"),
+            ("椭圆 (O)", ActionIcon::ToolEllipse, "ellipse", "tool.ellipse"),
+            ("直线 (L)", ActionIcon::ToolLine, "line", "tool.line"),
+            ("箭头 (Shift+L)", ActionIcon::ToolArrow, "arrow", "tool.arrow"),
+            ("文字 (T)", ActionIcon::ToolText, "text", "tool.text"),
+        ];
+
+        let mut tools_btn_group = ButtonGroup::new("studio-floating-tools")
+            .ghost()
+            .compact()
+            .with_size(Size::XSmall);
+        for (idx, &(tip, ic, tool_id, cmd)) in tools.iter().enumerate() {
+            let active = active_overview.active_tool == tool_id;
+            tools_btn_group = tools_btn_group.child(
+                Button::new(("studio-tool", idx))
+                    .ghost()
+                    .compact()
+                    .selected(active)
+                    .icon(icon(ic))
+                    .accessibility_label(tip)
+                    .tooltip(tip)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_active_command(cmd, "{}", window, cx);
+                    })),
+            );
+        }
+        tools_btn_group = tools_btn_group.child(
+            Button::new("studio-tool-blur")
+                .ghost()
+                .compact()
+                .icon(icon(ActionIcon::ToolBlur))
+                .accessibility_label("插入模糊块")
+                .tooltip("插入模糊遮罩块")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.insert_blur_block(window, cx);
+                })),
+        );
+
+        let history_group = ToolbarGroup::new("studio-floating-history")
+            .label("撤销重做")
             .child(
                 Button::new("studio-undo")
                     .ghost()
                     .compact()
                     .icon(icon(ActionIcon::Undo))
+                    .accessibility_label("撤销")
                     .tooltip("撤销 (Ctrl+Z)")
                     .disabled(!active_overview.can_undo || is_busy)
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -2119,51 +2352,119 @@ impl Render for StudioShell {
                     .ghost()
                     .compact()
                     .icon(icon(ActionIcon::Redo))
-                    .tooltip("重做 (Ctrl+Y / Ctrl+Shift+Z)")
+                    .accessibility_label("重做")
+                    .tooltip("重做 (Ctrl+Y)")
                     .disabled(!active_overview.can_redo || is_busy)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.run_active_command("edit.redo", "{}", window, cx);
                     })),
-            )
+            );
+
+        let zoom_group = ToolbarGroup::new("studio-floating-zoom")
+            .label("视口缩放")
             .child(
-                Button::new("studio-del")
+                Button::new("studio-zoom-out")
                     .ghost()
                     .compact()
-                    .icon(icon(ActionIcon::Clear))
-                    .tooltip("删除选中图层 (Delete / Backspace)")
-                    .disabled(active_overview.selection.is_empty() || is_busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.run_active_command("edit.delete", "{}", window, cx);
+                    .icon(icon(ActionIcon::ZoomOut))
+                    .accessibility_label("缩小")
+                    .tooltip("缩小 (Ctrl+滚轮)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(tab) = this.active_tab() {
+                            tab.canvas.update(cx, |c, cx| c.zoom_by(0.8, cx));
+                        }
+                    })),
+            )
+            .child(
+                Button::new("studio-zoom-100")
+                    .ghost()
+                    .compact()
+                    .font_family("Consolas")
+                    .label(format!("{zoom_pct:>3.0}%"))
+                    .accessibility_label("重置缩放到 100%")
+                    .tooltip("重置缩放到 100%")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(tab) = this.active_tab() {
+                            tab.canvas.update(cx, |c, cx| {
+                                let vp = c.viewport();
+                                c.set_viewport(vp.origin_world, 1.0, cx);
+                            });
+                        }
+                    })),
+            )
+            .child(
+                Button::new("studio-zoom-in")
+                    .ghost()
+                    .compact()
+                    .icon(icon(ActionIcon::ZoomIn))
+                    .accessibility_label("放大")
+                    .tooltip("放大 (Ctrl+滚轮)")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(tab) = this.active_tab() {
+                            tab.canvas.update(cx, |c, cx| c.zoom_by(1.25, cx));
+                        }
+                    })),
+            )
+            .child(
+                Button::new("studio-zoom-fit")
+                    .ghost()
+                    .compact()
+                    .icon(icon(ActionIcon::ZoomFit))
+                    .accessibility_label("适应视口")
+                    .tooltip("适应视口")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(tab) = this.active_tab() {
+                            if let Some(bounds) = tab.overview.content_bounds {
+                                tab.canvas.update(cx, |c, cx| c.fit_rect(bounds, 48.0, cx));
+                            } else {
+                                tab.canvas
+                                    .update(cx, |c, cx| c.set_viewport([-60.0, -60.0], 1.0, cx));
+                            }
+                        }
                     })),
             );
 
-        let toolbar_row = h_flex()
-            .w_full()
-            .min_w_0()
-            .min_h(px(38.0))
-            .px_2()
-            .py_1()
-            .gap_1()
-            .flex_wrap()
+        let floating_dock = h_flex()
+            .id("studio-bottom-dock")
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
+            .px_1p5()
+            .py_0p5()
             .items_center()
-            .border_b_1()
+            .rounded(px(12.0))
+            .bg(popover_bg)
+            .border_1()
             .border_color(border)
+            .shadow_md()
             .child(
-                Toolbar::new("studio-canvas-toolbar")
+                Toolbar::new("studio-floating-toolbar")
                     .with_size(Size::XSmall)
-                    .child(panel_toggle_group)
+                    .content(tools_btn_group)
                     .content(Separator::vertical().h(px(16.0)))
-                    .child(tools_group)
+                    .child(history_group)
                     .content(Separator::vertical().h(px(16.0)))
-                    .child(history_group),
+                    .child(zoom_group),
             );
 
         let canvas_pane = div()
+            .relative()
             .size_full()
             .min_w_0()
             .overflow_hidden()
             .flex()
-            .children(active_canvas);
+            .children(active_canvas)
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(14.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(floating_dock),
+            );
 
         let body = if vis.left || vis.right {
             let split_key: u64 = (vis.left as u64) * 2 + (vis.right as u64);
@@ -2210,117 +2511,66 @@ impl Render for StudioShell {
                 .into_any_element()
         };
 
-        let selection_summary = if let Some(insp) = &active_overview.inspector {
-            format!(
-                "{} · {:.0} × {:.0}",
-                insp.name,
-                insp.width.round(),
-                insp.height.round()
-            )
-        } else if let Some(bounds) = active_overview.content_bounds {
-            format!(
-                "{} 图层 · 画布 {:.0} × {:.0}",
-                active_overview.layers.len(),
-                bounds.w.round(),
-                bounds.h.round()
-            )
-        } else {
-            format!("{} 个图层", active_overview.layers.len())
-        };
-
-        let status_bar = StatusBar::new()
-            .left(
-                h_flex()
-                    .min_w_0()
-                    .gap_2()
-                    .items_center()
-                    .child(div().flex_shrink_0().child(selection_summary))
-                    .when_some(self.status_message.clone(), |this, msg| {
-                        this.child(Separator::vertical().h(px(12.0))).child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(muted)
-                                .child(msg),
-                        )
-                    }),
-            )
-            .right(
-                h_flex()
-                    .gap_1()
-                    .items_center()
-                    .child(
-                        Button::new("studio-zoom-out")
-                            .with_size(Size::XSmall)
-                            .ghost()
-                            .compact()
-                            .icon(icon(ActionIcon::ZoomOut))
-                            .tooltip("缩小 (Ctrl+滚轮)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(tab) = this.active_tab() {
-                                    tab.canvas.update(cx, |c, cx| c.zoom_by(0.8, cx));
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("studio-zoom-100")
-                            .with_size(Size::XSmall)
-                            .ghost()
-                            .compact()
-                            .font_family("Consolas")
-                            .label(format!("{zoom_pct:>4.0}%"))
-                            .tooltip("重置缩放到 100%")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(tab) = this.active_tab() {
-                                    tab.canvas.update(cx, |c, cx| {
-                                        let vp = c.viewport();
-                                        c.set_viewport(vp.origin_world, 1.0, cx);
-                                    });
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("studio-zoom-in")
-                            .with_size(Size::XSmall)
-                            .ghost()
-                            .compact()
-                            .icon(icon(ActionIcon::ZoomIn))
-                            .tooltip("放大 (Ctrl+滚轮)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(tab) = this.active_tab() {
-                                    tab.canvas.update(cx, |c, cx| c.zoom_by(1.25, cx));
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("studio-zoom-fit")
-                            .with_size(Size::XSmall)
-                            .ghost()
-                            .compact()
-                            .icon(icon(ActionIcon::ZoomFit))
-                            .tooltip("适应视口")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(tab) = this.active_tab() {
-                                    if let Some(bounds) = tab.overview.content_bounds {
-                                        tab.canvas.update(cx, |c, cx| c.fit_rect(bounds, 48.0, cx));
-                                    } else {
-                                        tab.canvas
-                                            .update(cx, |c, cx| c.set_viewport([-60.0, -60.0], 1.0, cx));
-                                    }
-                                }
-                            })),
-                    ),
-            );
-
         v_flex()
             .size_full()
             .min_w_0()
             .overflow_hidden()
             .child(top_tab_header)
-            .child(toolbar_row)
             .child(body)
-            .child(status_bar)
     }
+}
+
+fn localize_node_kind(kind: &str) -> &'static str {
+    match kind {
+        "Frame" => "画框",
+        "Group" => "编组",
+        "Rectangle" => "矩形",
+        "Ellipse" => "椭圆",
+        "Text" => "文字",
+        "Line" => "线条",
+        "Arrow" => "箭头",
+        "Vector" => "矢量",
+        "Polygon" => "多边形",
+        "Star" => "星形",
+        "Section" => "分区",
+        _ => "图层",
+    }
+}
+
+fn featured_node_palette() -> Vec<Hsla> {
+    [
+        0x3B82F6, 0xEF4444, 0x10B981, 0xF59E0B, 0x8B5CF6, 0x06B6D4, 0x111827, 0xFFFFFF,
+    ]
+    .into_iter()
+    .map(|hex| rgb(hex).into())
+    .collect()
+}
+
+fn featured_page_bg_palette() -> Vec<Hsla> {
+    [0xFFFFFF, 0xF3F4F6, 0xE8EDF5, 0xFAF8F5, 0x1E293B, 0x171B24]
+        .into_iter()
+        .map(|hex| rgb(hex).into())
+        .collect()
+}
+
+fn sync_color_picker_from_hex(
+    picker: &Entity<ColorPickerState>,
+    hex: Option<&str>,
+    window: &mut Window,
+    cx: &mut Context<StudioShell>,
+) {
+    let parsed = hex
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+        .and_then(|s| Hsla::parse_hex(s).ok());
+    picker.update(cx, |state, cx| {
+        if state.value() != parsed {
+            match parsed {
+                Some(color) => state.set_value(color, window, cx),
+                None => state.clear_value(window, cx),
+            }
+        }
+    });
 }
 
 fn set_input_if_unfocused(
@@ -2350,6 +2600,23 @@ fn labeled_input(label: &'static str, state: &Entity<InputState>) -> impl IntoEl
                 .flex_1()
                 .min_w_0()
                 .child(Input::new(state).with_size(Size::Small)),
+        )
+}
+
+fn labeled_number_input(label: &'static str, state: &Entity<InputState>) -> impl IntoElement {
+    h_flex()
+        .flex_1()
+        .min_w_0()
+        .gap_1()
+        .items_center()
+        .child(div().w(px(34.0)).flex_shrink_0().text_xs().child(label))
+        .child(
+            div().flex_1().min_w_0().child(
+                NumberInput::new(state)
+                    .with_size(Size::Small)
+                    .stepper(false)
+                    .accessibility_label(label),
+            ),
         )
 }
 

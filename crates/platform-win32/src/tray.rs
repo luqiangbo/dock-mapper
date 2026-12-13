@@ -61,7 +61,7 @@ unsafe extern "system" fn window_proc(
         EVENTS.with(|slot| {
             if let Some(events) = slot.borrow().as_ref() {
                 match lparam.0 as u32 {
-                    WM_LBUTTONDBLCLK => events.send(AppEvent::TrayOpenStudio),
+                    WM_LBUTTONUP => events.send(AppEvent::TrayToggleMainWindow),
                     WM_RBUTTONUP => {
                         let mut point = POINT::default();
                         match unsafe { GetCursorPos(&mut point) } {
@@ -87,7 +87,7 @@ impl TrayService {
             .name("dockmapper-tray".into())
             .spawn(move || unsafe {
                 EVENTS.with(|slot| *slot.borrow_mut() = Some(events.clone()));
-                let result = (|| -> Result<(HWND, NOTIFYICONDATAW), String> {
+                let result = (|| -> Result<(HWND, NOTIFYICONDATAW, bool), String> {
                     let instance = GetModuleHandleW(None).map_err(|e| e.to_string())?;
                     let class = WNDCLASSW {
                         hInstance: instance.into(),
@@ -124,13 +124,19 @@ impl TrayService {
                         uCallbackMessage: TRAY_MESSAGE,
                         ..Default::default()
                     };
-                    let icon = match LoadIconW(None, IDI_APPLICATION) {
-                        Ok(icon) => icon,
-                        Err(e) => {
-                            if let Err(e) = DestroyWindow(hwnd) {
-                                events.report("tray", e.to_string());
+                    let (icon, owns_icon) = match crate::window_style::create_embedded_small_icon() {
+                        Ok(icon) => (icon, true),
+                        Err(err) => {
+                            tracing::warn!("从内嵌 ICO 构造托盘图标失败，回退系统默认图标：{err}");
+                            match LoadIconW(None, IDI_APPLICATION) {
+                                Ok(icon) => (icon, false),
+                                Err(e) => {
+                                    if let Err(e) = DestroyWindow(hwnd) {
+                                        events.report("tray", e.to_string());
+                                    }
+                                    return Err(e.to_string());
+                                }
                             }
-                            return Err(e.to_string());
                         }
                     };
                     data.hIcon = icon;
@@ -138,15 +144,18 @@ impl TrayService {
                         *target = ch;
                     }
                     if !Shell_NotifyIconW(NIM_ADD, &data).as_bool() {
+                        if owns_icon {
+                            let _ = DestroyIcon(icon);
+                        }
                         if let Err(e) = DestroyWindow(hwnd) {
                             events.report("tray", e.to_string());
                         }
                         return Err("创建系统托盘图标失败".into());
                     }
                     TRAY_HWND.store(hwnd.0 as isize, Ordering::Release);
-                    Ok((hwnd, data))
+                    Ok((hwnd, data, owns_icon))
                 })();
-                let (hwnd, data) = match result {
+                let (hwnd, data, owns_icon) = match result {
                     Ok(value) => value,
                     Err(error) => {
                         // 启动方退出时允许回复通道断开。
@@ -174,6 +183,9 @@ impl TrayService {
                 TRAY_HWND.store(0, Ordering::Release);
                 if !Shell_NotifyIconW(NIM_DELETE, &data).as_bool() {
                     events.report("tray", "移除系统托盘图标失败");
+                }
+                if owns_icon && !data.hIcon.is_invalid() {
+                    let _ = DestroyIcon(data.hIcon);
                 }
                 if let Err(e) = DestroyWindow(hwnd) {
                     events.report("tray", e.to_string());

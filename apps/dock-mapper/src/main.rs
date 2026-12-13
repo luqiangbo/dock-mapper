@@ -14,8 +14,31 @@ use services_impl::{
     LocalCaptureBridge, LocalKeyMapperBridge, LocalSettingsBridge, LocalTranslationBridge,
     StoragePinRepository, build_and_start_hotkeys, build_clipboard_sink, record_log,
 };
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex};
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../resources/icons/64x64.png");
+
+/// 应用资产源：优先提供嵌入式应用 PNG 图标，其余图标统一委托给 `gpui_kit::assets::AllAssets`。
+struct DockMapperAssets;
+
+impl gpui_kit::gpui::AssetSource for DockMapperAssets {
+    fn load(&self, path: &str) -> gpui_kit::gpui::Result<Option<Cow<'static, [u8]>>> {
+        if path == "app-icon.png" {
+            return Ok(Some(Cow::Borrowed(APP_ICON_PNG)));
+        }
+        gpui_kit::assets::AllAssets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::gpui::Result<Vec<gpui_kit::gpui::SharedString>> {
+        let mut items = gpui_kit::assets::AllAssets.list(path)?;
+        if "app-icon.png".starts_with(path) {
+            items.push("app-icon.png".into());
+        }
+        Ok(items)
+    }
+}
 use storage::runtime_logs::{LogLevel, LogSource};
 use storage::settings::LocalStorage;
 use window_router::{
@@ -267,10 +290,10 @@ fn main() {
     let initial_font = app_config.ui_font.clone();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(DockMapperAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            apply_theme_and_font_to_app(&initial_theme, &initial_font, cx);
+            apply_theme_and_font_to_app(&initial_theme, "", &initial_font, cx);
             let router = WindowRouter::new(services, minimize_to_tray);
             cx.spawn(async move |cx| {
                 router.run_loop(cmd_rx, cx).await;

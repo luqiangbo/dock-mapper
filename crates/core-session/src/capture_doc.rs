@@ -1,8 +1,504 @@
-use figcraft_doc::{NodeId, color::ImageScaleMode, color::Paint};
+use figcraft_doc::{Document, NodeId, NodeKind, color::ImageScaleMode, color::Paint};
 use figcraft_engine::{EngineError, Session};
 use image::RgbaImage;
 use serde::Deserialize;
 use serde_json::{Value, json};
+
+pub const DEFAULT_ANNOTATION_COLOR: &str = "#EF4444";
+const MOSAIC_LAYER_PREFIX: &str = "CaptureMosaic";
+
+/// 判断是否为截图马赛克/模糊层（始终固定置于底图之上、全部矢量标注之下）。
+pub fn is_capture_mosaic_node(node: &figcraft_doc::Node) -> bool {
+    node.name.starts_with(MOSAIC_LAYER_PREFIX) || node.name.starts_with("BlurMask")
+}
+
+/// 计算马赛克/模糊层在当前页面中的插入索引：
+/// 严格保证顺序为 `[底层截屏原图] -> [全部马赛克/模糊层] -> [全部矢量标注]`。
+pub fn mosaic_insert_index(doc: &Document, page: NodeId) -> usize {
+    let Some(page_node) = doc.node(page) else {
+        return 0;
+    };
+    let children = &page_node.children;
+    let screenshot_idx = children
+        .iter()
+        .position(|&id| {
+            doc.node(id).is_some_and(|n| {
+                matches!(n.kind, NodeKind::Frame) && n.name == "Screenshot"
+            })
+        })
+        .or_else(|| {
+            children.iter().position(|&id| {
+                doc.node(id)
+                    .is_some_and(|n| matches!(n.kind, NodeKind::Frame))
+            })
+        });
+
+    let Some(base_idx) = screenshot_idx else {
+        // 非截图文档（如 Studio 画板无底图 Frame）时置于顶层，确保模糊层能覆盖下方图形。
+        return children.len();
+    };
+
+    let mut idx = base_idx + 1;
+    while idx < children.len() {
+        if doc
+            .node(children[idx])
+            .is_some_and(is_capture_mosaic_node)
+        {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    idx
+}
+
+/// 对手绘指针轨迹执行点距抽稀，消除抖动噪点，同时始终保留首尾端点。
+pub fn smooth_freehand_points(raw: &[[f32; 2]], min_dist: f32) -> Vec<[f32; 2]> {
+    if raw.len() <= 2 {
+        return raw.to_vec();
+    }
+    let min_sq = (min_dist.max(0.5)) * (min_dist.max(0.5));
+    let mut out = Vec::with_capacity(raw.len());
+    out.push(raw[0]);
+    for &pt in &raw[1..raw.len() - 1] {
+        let last = *out.last().unwrap();
+        let dx = pt[0] - last[0];
+        let dy = pt[1] - last[1];
+        if dx * dx + dy * dy >= min_sq {
+            out.push(pt);
+        }
+    }
+    let end = *raw.last().unwrap();
+    let last = *out.last().unwrap();
+    if (end[0] - last[0]).hypot(end[1] - last[1]) > 0.25 || out.len() == 1 {
+        out.push(end);
+    }
+    out
+}
+
+/// 将抽稀后的手绘轨迹转为中点二次贝塞尔 SVG 路径（自然顺滑，无生硬折角）。
+pub fn build_smooth_svg_path(points: &[[f32; 2]]) -> Option<String> {
+    if points.len() < 2 {
+        return None;
+    }
+    use std::fmt::Write as _;
+    let mut d = String::with_capacity(points.len() * 24);
+    let _ = write!(&mut d, "M {:.2} {:.2}", points[0][0], points[0][1]);
+    if points.len() == 2 {
+        let _ = write!(&mut d, " L {:.2} {:.2}", points[1][0], points[1][1]);
+        return Some(d);
+    }
+    for i in 1..points.len() - 1 {
+        let mid_x = (points[i][0] + points[i + 1][0]) * 0.5;
+        let mid_y = (points[i][1] + points[i + 1][1]) * 0.5;
+        let _ = write!(
+            &mut d,
+            " Q {:.2} {:.2} {:.2} {:.2}",
+            points[i][0], points[i][1], mid_x, mid_y
+        );
+    }
+    let last = points[points.len() - 1];
+    let _ = write!(&mut d, " L {:.2} {:.2}", last[0], last[1]);
+    Some(d)
+}
+
+/// 构造比例自然、圆角端帽的矢量箭头 SVG 路径。
+pub fn build_arrow_svg_path(start: [f32; 2], end: [f32; 2], stroke_width: f32) -> Option<String> {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len < 1.5 {
+        return None;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let head_len = (stroke_width * 4.2).clamp(12.0, 26.0).min(len * 0.45);
+    let wing = head_len * 0.52;
+    let bx = end[0] - ux * head_len;
+    let by = end[1] - uy * head_len;
+    let lx = bx - uy * wing;
+    let ly = by + ux * wing;
+    let rx = bx + uy * wing;
+    let ry = by - ux * wing;
+    Some(format!(
+        "M {:.2} {:.2} L {:.2} {:.2} M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
+        start[0], start[1], end[0], end[1], lx, ly, end[0], end[1], rx, ry
+    ))
+}
+
+/// 在当前页顶层添加矩形或椭圆标注（永远位于马赛克层之上）。
+pub fn add_shape_annotation(s: &mut Session, p: &Value, is_ellipse: bool) -> Result<(), String> {
+    let x = p["x"].as_f64().ok_or("缺少 x")?;
+    let y = p["y"].as_f64().ok_or("缺少 y")?;
+    let width = p["width"].as_f64().ok_or("缺少 width")?;
+    let height = p["height"].as_f64().ok_or("缺少 height")?;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.5
+        || height <= 0.5
+    {
+        return Err("标注尺寸无效".into());
+    }
+    let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
+    let stroke_width = p["strokeWidth"].as_f64().unwrap_or(3.0).clamp(1.0, 32.0);
+    let filled = p["filled"].as_bool().unwrap_or(false);
+    let corner_radius = p["cornerRadius"].as_f64().unwrap_or(4.0).clamp(0.0, 64.0);
+    let page = s.page().map_err(|e| e.to_string())?;
+
+    let mut props = if filled {
+        json!({
+            "fill": color,
+            "strokes": []
+        })
+    } else {
+        json!({
+            "fills": [],
+            "stroke": color,
+            "strokeWeight": stroke_width,
+            "strokeJoin": "round"
+        })
+    };
+    if !is_ellipse {
+        if let Some(obj) = props.as_object_mut() {
+            obj.insert("cornerRadius".into(), json!(corner_radius));
+        }
+    }
+
+    let cmd = if is_ellipse {
+        "shape.ellipse"
+    } else {
+        "shape.rectangle"
+    };
+    let name = if is_ellipse { "EllipseAnnotation" } else { "RectAnnotation" };
+    s.execute(
+        cmd,
+        &json!({
+            "name": name,
+            "parent": page,
+            "x": x,
+            "y": y,
+            "width": width,
+            "height": height,
+            "props": props,
+            "select": false
+        }),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// 在当前页顶层添加矢量箭头标注（圆帽圆角、自然比例箭头头部）。
+pub fn add_arrow_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
+    let start_arr = p["start"].as_array().ok_or("缺少 start")?;
+    let end_arr = p["end"].as_array().ok_or("缺少 end")?;
+    if start_arr.len() != 2 || end_arr.len() != 2 {
+        return Err("箭头端点坐标无效".into());
+    }
+    let start = [
+        start_arr[0].as_f64().ok_or("start.x 无效")? as f32,
+        start_arr[1].as_f64().ok_or("start.y 无效")? as f32,
+    ];
+    let end = [
+        end_arr[0].as_f64().ok_or("end.x 无效")? as f32,
+        end_arr[1].as_f64().ok_or("end.y 无效")? as f32,
+    ];
+    let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
+    let stroke_width = p["strokeWidth"].as_f64().unwrap_or(3.0).clamp(1.0, 32.0);
+    let path = build_arrow_svg_path(start, end, stroke_width as f32).ok_or("箭头过短")?;
+    let page = s.page().map_err(|e| e.to_string())?;
+
+    s.execute(
+        "vector.create",
+        &json!({
+            "name": "ArrowAnnotation",
+            "parent": page,
+            "path": path,
+            "closed": false,
+            "x": 0.0,
+            "y": 0.0,
+            "props": {
+                "fills": [],
+                "stroke": color,
+                "strokeWeight": stroke_width,
+                "strokeCap": "round",
+                "strokeJoin": "round"
+            },
+            "select": false
+        }),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// 在当前页顶层添加平滑自由手绘笔迹（点距抽稀 + 中点二次贝塞尔 + round cap/join）。
+pub fn add_freehand_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
+    let raw_pts = p["points"].as_array().ok_or("缺少 points")?;
+    let mut pts = Vec::with_capacity(raw_pts.len());
+    for item in raw_pts {
+        let pair = item.as_array().ok_or("轨迹点格式无效")?;
+        if pair.len() != 2 {
+            return Err("轨迹点必须为 [x, y]".into());
+        }
+        let x = pair[0].as_f64().ok_or("轨迹点 x 无效")? as f32;
+        let y = pair[1].as_f64().ok_or("轨迹点 y 无效")? as f32;
+        if x.is_finite() && y.is_finite() {
+            pts.push([x, y]);
+        }
+    }
+    if pts.len() < 2 {
+        return Err("手绘笔迹点数不足".into());
+    }
+    let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
+    let stroke_width = p["strokeWidth"].as_f64().unwrap_or(3.0).clamp(1.0, 32.0);
+    let smoothed = smooth_freehand_points(&pts, (stroke_width as f32 * 0.7).clamp(1.8, 4.5));
+    let path = build_smooth_svg_path(&smoothed).ok_or("无法构造平滑路径")?;
+    let page = s.page().map_err(|e| e.to_string())?;
+
+    s.execute(
+        "vector.create",
+        &json!({
+            "name": "FreehandAnnotation",
+            "parent": page,
+            "path": path,
+            "closed": false,
+            "x": 0.0,
+            "y": 0.0,
+            "props": {
+                "fills": [],
+                "stroke": color,
+                "strokeWeight": stroke_width,
+                "strokeCap": "round",
+                "strokeJoin": "round"
+            },
+            "select": false
+        }),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// 在当前页顶层添加文字标注。
+pub fn add_text_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
+    let x = p["x"].as_f64().ok_or("缺少 x")?;
+    let y = p["y"].as_f64().ok_or("缺少 y")?;
+    let text = p["text"].as_str().unwrap_or("").trim();
+    if !x.is_finite() || !y.is_finite() || text.is_empty() {
+        return Err("文字标注坐标或内容无效".into());
+    }
+    let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
+    let font_size = p["fontSize"].as_f64().unwrap_or(18.0).clamp(10.0, 96.0);
+    let page = s.page().map_err(|e| e.to_string())?;
+
+    s.execute(
+        "text.create",
+        &json!({
+            "name": "TextAnnotation",
+            "parent": page,
+            "text": text,
+            "x": x,
+            "y": y,
+            "props": {
+                "fill": color,
+                "fontSize": font_size,
+                "fontFamily": "Microsoft YaHei UI"
+            },
+            "select": false
+        }),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// 添加马赛克或高斯模糊层，并**强制插入到底图正上方、所有矢量标注最下方**。
+pub fn add_mosaic_or_blur(
+    s: &mut Session,
+    p: &Value,
+    default_blur: bool,
+    select_created: bool,
+) -> Result<(), String> {
+    let x = p["x"].as_f64().ok_or("缺少 x")?;
+    let y = p["y"].as_f64().ok_or("缺少 y")?;
+    let width = p["width"].as_f64().ok_or("缺少 width")?;
+    let height = p["height"].as_f64().ok_or("缺少 height")?;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.5
+        || height <= 0.5
+    {
+        return Err("马赛克/模糊区域尺寸无效".into());
+    }
+    let mode = p["mode"]
+        .as_str()
+        .unwrap_or(if default_blur { "blur" } else { "mosaic" });
+    let block_size = p["blockSize"].as_f64().unwrap_or(12.0).clamp(4.0, 48.0);
+    let radius = p["radius"]
+        .as_f64()
+        .unwrap_or(block_size * 1.35)
+        .clamp(2.0, 96.0);
+
+    let page = s.page().map_err(|e| e.to_string())?;
+    let insert_idx = {
+        let doc = s.doc().map_err(|e| e.to_string())?;
+        mosaic_insert_index(doc, page)
+    };
+
+    if mode != "blur" {
+        if let Some(mosaic_png) = build_pixelated_mosaic_png(s, page, x, y, width, height, block_size)? {
+            return s
+                .grouped("Add mosaic", |s| {
+                    let made = s.execute(
+                        "shape.rectangle",
+                        &json!({
+                            "name": MOSAIC_LAYER_PREFIX,
+                            "parent": page,
+                            "index": insert_idx,
+                            "x": x,
+                            "y": y,
+                            "width": width,
+                            "height": height,
+                            "props": {
+                                "fills": [],
+                                "strokes": []
+                            },
+                            "select": select_created
+                        }),
+                    )?;
+                    let id: NodeId = serde_json::from_value(made["id"].clone())
+                        .map_err(|e| EngineError::Other(e.to_string()))?;
+                    let doc = s.doc_mut()?;
+                    let (hash, _, _) =
+                        figcraft_engine::cmd::create::add_readable_image(doc, mosaic_png)
+                            .map_err(EngineError::Other)?;
+                    doc.get_mut(id)?.fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
+                    Ok(())
+                })
+                .map_err(|e| e.to_string());
+        }
+    }
+
+    let blur_name = if default_blur {
+        "BlurMask".to_string()
+    } else {
+        format!("{MOSAIC_LAYER_PREFIX}Blur")
+    };
+    s.execute(
+        "shape.rectangle",
+        &json!({
+            "name": blur_name,
+            "parent": page,
+            "index": insert_idx,
+            "x": x,
+            "y": y,
+            "width": width,
+            "height": height,
+            "props": {
+                "fills": [],
+                "strokes": [],
+                "effects": [{"type": "backgroundBlur", "radius": radius}]
+            },
+            "select": select_created
+        }),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// 从底图 Screenshot Frame 采样指定逻辑区域并按 `block_size` 生成真马赛克 PNG 贴图。
+fn build_pixelated_mosaic_png(
+    s: &Session,
+    page: NodeId,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    block_size_logical: f64,
+) -> Result<Option<Vec<u8>>, String> {
+    let doc = s.doc().map_err(|e| e.to_string())?;
+    let Some(page_node) = doc.node(page) else {
+        return Ok(None);
+    };
+    let Some(frame_id) = page_node.children.iter().copied().find(|&id| {
+        doc.node(id)
+            .is_some_and(|n| matches!(n.kind, NodeKind::Frame))
+    }) else {
+        return Ok(None);
+    };
+    let Some(frame_node) = doc.node(frame_id) else {
+        return Ok(None);
+    };
+    let Some(bounds) = doc.world_bounds(frame_id) else {
+        return Ok(None);
+    };
+    let Some(bytes) = frame_node.fills.iter().find_map(|f| match &f.kind {
+        figcraft_doc::color::PaintKind::Image(i) => doc.images.get(&i.image).and_then(|img| img.bytes()),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let source = image::load_from_memory(&bytes)
+        .map_err(|e| format!("解码底图失败：{e}"))?
+        .to_rgba8();
+    if source.width() == 0 || source.height() == 0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return Ok(None);
+    }
+
+    let sx = source.width() as f64 / bounds.width();
+    let sy = source.height() as f64 / bounds.height();
+    let px_x0 = ((x - bounds.x0) * sx).floor().clamp(0.0, (source.width() - 1) as f64) as u32;
+    let px_y0 = ((y - bounds.y0) * sy).floor().clamp(0.0, (source.height() - 1) as f64) as u32;
+    let px_x1 = ((x + width - bounds.x0) * sx)
+        .ceil()
+        .clamp((px_x0 + 1) as f64, source.width() as f64) as u32;
+    let px_y1 = ((y + height - bounds.y0) * sy)
+        .ceil()
+        .clamp((px_y0 + 1) as f64, source.height() as f64) as u32;
+    let out_w = px_x1.saturating_sub(px_x0).max(1);
+    let out_h = px_y1.saturating_sub(px_y0).max(1);
+    let cell = (block_size_logical * sx.max(sy)).round().clamp(4.0, 96.0) as u32;
+
+    let mut out = RgbaImage::new(out_w, out_h);
+    let mut cy = 0u32;
+    while cy < out_h {
+        let h_cell = cell.min(out_h - cy);
+        let mut cx = 0u32;
+        while cx < out_w {
+            let w_cell = cell.min(out_w - cx);
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
+            for dy in 0..h_cell {
+                for dx in 0..w_cell {
+                    let p = source.get_pixel(px_x0 + cx + dx, px_y0 + cy + dy);
+                    for c in 0..4 {
+                        sum[c] += u64::from(p[c]);
+                    }
+                    count += 1;
+                }
+            }
+            let avg = image::Rgba([
+                (sum[0] / count) as u8,
+                (sum[1] / count) as u8,
+                (sum[2] / count) as u8,
+                (sum[3] / count) as u8,
+            ]);
+            for dy in 0..h_cell {
+                for dx in 0..w_cell {
+                    out.put_pixel(cx + dx, cy + dy, avg);
+                }
+            }
+            cx += w_cell;
+        }
+        cy += h_cell;
+    }
+
+    let mut buf = std::io::Cursor::new(Vec::new());
+    out.write_to(&mut buf, image::ImageFormat::Png)
+        .map_err(|e| format!("编码马赛克块失败：{e}"))?;
+    Ok(Some(buf.into_inner()))
+}
 
 /// OCR 坐标相对截图左上角，Frame 原点为文档逻辑坐标。
 pub fn ocr_physical_px_to_world_rect(
@@ -187,6 +683,9 @@ fn sample_surrounding(image: &RgbaImage, r: [f32; 4]) -> [u8; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CoreSession;
+    use crate::protocol::SessionPort;
+
     #[test]
     fn dpi_and_frame_origin() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
@@ -202,5 +701,113 @@ mod tests {
                 [120.0, -20.0, 80.0, 40.0]
             );
         }
+    }
+
+    #[test]
+    fn mosaic_always_stays_below_vector_annotations_in_both_orders() {
+        // Order A: draw arrow & rect first, then add mosaic -> mosaic must slip underneath annotations.
+        let s_a = CoreSession::new();
+        let img = image::RgbaImage::from_pixel(120, 80, image::Rgba([40, 80, 120, 255]));
+        s_a.inject_screenshot(&img, 1.0, [0.0, 0.0]).unwrap();
+        s_a.run_command(
+            "capture.addArrow",
+            &json!({"start": [10.0, 10.0], "end": [90.0, 60.0], "color": "#EF4444", "strokeWidth": 4.0}).to_string(),
+        )
+        .unwrap();
+        s_a.run_command(
+            "capture.addRect",
+            &json!({"x": 15.0, "y": 15.0, "width": 50.0, "height": 30.0, "color": "#EF4444", "strokeWidth": 3.0, "filled": false}).to_string(),
+        )
+        .unwrap();
+        s_a.run_command(
+            "capture.addMosaic",
+            &json!({"x": 20.0, "y": 20.0, "width": 40.0, "height": 30.0, "blockSize": 8.0, "mode": "mosaic"}).to_string(),
+        )
+        .unwrap();
+
+        let (_, doc_a, page_a) = s_a.current_render_input().unwrap();
+        let names_a: Vec<&str> = doc_a
+            .node(page_a)
+            .unwrap()
+            .children
+            .iter()
+            .map(|id| doc_a.node(*id).unwrap().name.as_str())
+            .collect();
+        assert_eq!(
+            names_a,
+            vec!["Screenshot", "CaptureMosaic", "ArrowAnnotation", "RectAnnotation"]
+        );
+
+        // Order B: add mosaic first, then draw freehand & arrow & blur -> all mosaics stay grouped right above Screenshot.
+        let s_b = CoreSession::new();
+        s_b.inject_screenshot(&img, 1.0, [0.0, 0.0]).unwrap();
+        s_b.run_command(
+            "capture.addMosaic",
+            &json!({"x": 10.0, "y": 10.0, "width": 40.0, "height": 30.0, "blockSize": 10.0, "mode": "mosaic"}).to_string(),
+        )
+        .unwrap();
+        s_b.run_command(
+            "capture.addFreehand",
+            &json!({"points": [[5.0, 5.0], [15.0, 18.0], [32.0, 26.0], [55.0, 40.0]], "color": "#EF4444", "strokeWidth": 4.0}).to_string(),
+        )
+        .unwrap();
+        s_b.run_command(
+            "capture.addMosaic",
+            &json!({"x": 50.0, "y": 30.0, "width": 30.0, "height": 20.0, "mode": "blur", "radius": 14.0}).to_string(),
+        )
+        .unwrap();
+        s_b.run_command(
+            "capture.addText",
+            &json!({"x": 12.0, "y": 48.0, "text": "重点标注", "color": "#EF4444", "fontSize": 18.0}).to_string(),
+        )
+        .unwrap();
+
+        let (_, doc_b, page_b) = s_b.current_render_input().unwrap();
+        let names_b: Vec<&str> = doc_b
+            .node(page_b)
+            .unwrap()
+            .children
+            .iter()
+            .map(|id| doc_b.node(*id).unwrap().name.as_str())
+            .collect();
+        assert_eq!(
+            names_b,
+            vec![
+                "Screenshot",
+                "CaptureMosaic",
+                "CaptureMosaicBlur",
+                "FreehandAnnotation",
+                "TextAnnotation"
+            ]
+        );
+    }
+
+    #[test]
+    fn new_named_blank_board_starts_clean_not_dirty() {
+        let s = CoreSession::new_named("画板 1").unwrap();
+        let ov = s.document_overview().unwrap();
+        assert_eq!(ov.title, "画板 1");
+        assert!(!ov.dirty, "新建空白画板初始不应被判为 dirty");
+        assert!(!ov.can_undo);
+    }
+
+    #[test]
+    fn freehand_smoothing_decimates_jitter_and_builds_quadratic_path() {
+        let raw = [
+            [0.0, 0.0],
+            [0.3, 0.2],
+            [5.0, 4.0],
+            [5.2, 4.1],
+            [12.0, 10.0],
+            [20.0, 14.0],
+        ];
+        let smoothed = smooth_freehand_points(&raw, 2.5);
+        assert_eq!(smoothed.len(), 4);
+        assert_eq!(smoothed[0], [0.0, 0.0]);
+        assert_eq!(*smoothed.last().unwrap(), [20.0, 14.0]);
+        let path = build_smooth_svg_path(&smoothed).unwrap();
+        assert!(path.starts_with("M "));
+        assert!(path.contains(" Q "));
+        assert!(path.contains(" L "));
     }
 }

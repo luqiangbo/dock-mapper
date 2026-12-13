@@ -695,6 +695,11 @@ impl LocalSettingsBridge {
             } else {
                 cfg.theme.clone()
             },
+            theme_name: if cfg.theme_name.trim().is_empty() {
+                "Default".into()
+            } else {
+                cfg.theme_name.clone()
+            },
             ui_font: if cfg.ui_font.trim().is_empty() {
                 "Microsoft YaHei UI".into()
             } else {
@@ -775,6 +780,11 @@ impl SettingsBridge for LocalSettingsBridge {
         next.minimize_to_tray = next_ui.minimize_to_tray;
         next.autostart = next_ui.autostart;
         next.theme = next_ui.theme_mode.clone();
+        next.theme_name = if next_ui.theme_name.trim().is_empty() {
+            "Default".into()
+        } else {
+            next_ui.theme_name.trim().to_string()
+        };
         next.ui_font = if next_ui.ui_font.trim().is_empty() {
             "Microsoft YaHei UI".into()
         } else {
@@ -831,6 +841,7 @@ impl SettingsBridge for LocalSettingsBridge {
     fn save_appearance(
         &self,
         theme: Option<String>,
+        theme_name: Option<String>,
         font: Option<String>,
     ) -> Result<GeneralSettingsSnapshot, String> {
         let _guard = self.translation.lock_mutation()?;
@@ -842,6 +853,13 @@ impl SettingsBridge for LocalSettingsBridge {
         let mut next = config.clone();
         if let Some(theme) = theme {
             next.theme = theme;
+        }
+        if let Some(theme_name) = theme_name {
+            next.theme_name = if theme_name.trim().is_empty() {
+                "Default".into()
+            } else {
+                theme_name.trim().to_string()
+            };
         }
         if let Some(font) = font {
             next.ui_font = font;

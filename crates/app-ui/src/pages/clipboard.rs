@@ -1,24 +1,31 @@
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
+use crate::layout::Breakpoint;
+use crate::pages::history::{distribute_masonry_columns, masonry_columns_for_width};
 use crate::services::{AppServices, format_bytes};
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::empty::{Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyTitle};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, Size, VirtualListScrollHandle, WindowExt as _, h_flex, v_flex,
-    v_virtual_list,
+    ActiveTheme as _, Icon, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex, v_flex,
 };
 use gpui_kit::gpui::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable as _, InteractiveElement as _,
-    IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render, ScrollStrategy,
+    AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable as _,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render,
     StatefulInteractiveElement as _, Styled, StyledImage as _, Subscription, Task, Window, div,
-    img, prelude::FluentBuilder as _, px, size,
+    img, prelude::FluentBuilder as _, px, rgb,
 };
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::time::Duration;
 use storage::clipboard::store::{self, ClipboardItem};
 
@@ -54,6 +61,81 @@ impl ClipboardFilter {
 
     fn index(self) -> usize {
         Self::ALL.iter().position(|(f, _)| *f == self).unwrap_or(0)
+    }
+}
+
+/// 瀑布流视觉展示类型（在底层存储类型之上细分链接与颜色卡片）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardCardKind {
+    Image,
+    Code,
+    Link,
+    Color(u32),
+    Ocr,
+    Text,
+}
+
+/// 解析 `#RGB` / `#RRGGBB` / `#RRGGBBAA` 为 24-bit `0xRRGGBB`。
+pub fn parse_hex_color(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    let hex = s.strip_prefix('#')?;
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some(((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+        }
+        6 | 8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+        }
+        _ => None,
+    }
+}
+
+pub fn classify_clipboard_card(item: &ClipboardItem) -> ClipboardCardKind {
+    if item.kind == "image" || item.has_image {
+        return ClipboardCardKind::Image;
+    }
+    if item.kind == "code" {
+        return ClipboardCardKind::Code;
+    }
+    if item.kind == "ocr" {
+        return ClipboardCardKind::Ocr;
+    }
+    let trimmed = item.content.trim();
+    if let Some(hex_rgb) = parse_hex_color(trimmed) {
+        return ClipboardCardKind::Color(hex_rgb);
+    }
+    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+        && !trimmed.contains(char::is_whitespace)
+    {
+        return ClipboardCardKind::Link;
+    }
+    ClipboardCardKind::Text
+}
+
+/// 按类型、图片宽高比或文本行数估算瀑布流卡片高度（纯函数，便于单测）。
+pub fn estimate_clipboard_card_height(item: &ClipboardItem, col_width: f32) -> f32 {
+    let kind = classify_clipboard_card(item);
+    match kind {
+        ClipboardCardKind::Image => {
+            let w = item.width.unwrap_or(16).max(1) as f32;
+            let h = item.height.unwrap_or(9).max(1) as f32;
+            let media_h = (col_width.max(160.0) * (h / w)).clamp(100.0, 260.0);
+            media_h + 62.0
+        }
+        ClipboardCardKind::Color(_) => 136.0,
+        ClipboardCardKind::Link => 112.0,
+        ClipboardCardKind::Code | ClipboardCardKind::Ocr | ClipboardCardKind::Text => {
+            let lines = item.content.lines().count().clamp(1, 8);
+            let char_rows = (item.content.chars().count() / 28).clamp(1, 7);
+            let visual_rows = lines.max(char_rows).min(8) as f32;
+            (72.0 + visual_rows * 19.0).clamp(96.0, 236.0)
+        }
     }
 }
 
@@ -100,28 +182,60 @@ pub fn filter_clipboard_items(
         .collect()
 }
 
-fn kind_tag(kind: &str) -> Tag {
+fn card_kind_tag(kind: ClipboardCardKind) -> Tag {
     match kind {
-        "image" => Tag::info().small().child("图片"),
-        "code" => Tag::primary().small().child("代码"),
-        "ocr" => Tag::success().small().child("OCR"),
-        _ => Tag::secondary().small().child("文本"),
+        ClipboardCardKind::Image => Tag::info().small().child("图片"),
+        ClipboardCardKind::Code => Tag::primary().small().child("代码"),
+        ClipboardCardKind::Link => Tag::info().small().child("链接"),
+        ClipboardCardKind::Color(_) => Tag::warning().small().child("颜色"),
+        ClipboardCardKind::Ocr => Tag::success().small().child("OCR"),
+        ClipboardCardKind::Text => Tag::secondary().small().child("文本"),
     }
 }
 
-/// 剪贴板历史页面：分类筛选、防抖搜索、收藏、单击/回车复制、删除确认与清空未收藏，
-/// 实时响应后台 `ClipboardCaptured` 事件刷新。
+fn preview_excerpt(content: &str, max_lines: usize, max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut line_count = 0usize;
+    let mut truncated = false;
+    for line in content.lines() {
+        if line_count >= max_lines {
+            truncated = true;
+            break;
+        }
+        if line_count > 0 {
+            out.push('\n');
+        }
+        let rem = max_chars.saturating_sub(out.chars().count());
+        if rem == 0 {
+            truncated = true;
+            break;
+        }
+        let taken: String = line.chars().take(rem).collect();
+        if taken.len() < line.len() {
+            truncated = true;
+        }
+        out.push_str(&taken);
+        line_count += 1;
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+/// 剪贴板历史页面（自适应多列瀑布流 + `Clipboard` 一键复制 + `Dialog` 长内容查看）。
 pub struct ClipboardPage {
     services: AppServices,
     items: Vec<ClipboardItem>,
     selected_id: Option<String>,
+    loading: bool,
+    load_task: Option<Task<()>>,
     load_error: Option<String>,
-    image_paths: std::collections::HashMap<String, PathBuf>,
+    image_paths: HashMap<String, PathBuf>,
     search_task: Option<Task<()>>,
     filter: ClipboardFilter,
     search_input: Entity<InputState>,
     focus_handle: FocusHandle,
-    scroll_handle: VirtualListScrollHandle,
     last_clipboard_rev: u64,
     _subs: Vec<Subscription>,
     _watch_task: Task<()>,
@@ -129,18 +243,25 @@ pub struct ClipboardPage {
 
 impl ClipboardPage {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder("搜索剪贴板文本、代码或来源应用..."));
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索文本、代码或来源应用..."));
         let search_sub = cx.subscribe_in(&search_input, window, |this, _, ev, _, cx| {
-            if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                this.search_task = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(180))
-                        .await;
-                    if let Err(err) = this.update(cx, |view, cx| view.reload(cx)) {
-                        tracing::debug!("剪贴板搜索窗口已关闭：{err}");
-                    }
-                }));
+            match ev {
+                InputEvent::PressEnter { .. } => {
+                    this.search_task = None;
+                    this.reload(cx);
+                }
+                InputEvent::Change => {
+                    this.search_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(180))
+                            .await;
+                        if let Err(err) = this.update(cx, |view, cx| view.reload(cx)) {
+                            tracing::debug!("剪贴板搜索窗口已关闭：{err}");
+                        }
+                    }));
+                }
+                _ => {}
             }
         });
 
@@ -168,13 +289,14 @@ impl ClipboardPage {
             services,
             items: Vec::new(),
             selected_id: None,
+            loading: true,
+            load_task: None,
             load_error: None,
-            image_paths: Default::default(),
+            image_paths: HashMap::new(),
             search_task: None,
             filter: ClipboardFilter::All,
             search_input,
             focus_handle: cx.focus_handle(),
-            scroll_handle: VirtualListScrollHandle::new(),
             last_clipboard_rev: init_rev,
             _subs: vec![search_sub],
             _watch_task: watch_task,
@@ -185,52 +307,67 @@ impl ClipboardPage {
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let query = self.search_input.read(cx).value().to_string();
-        let query_opt = (!query.trim().is_empty()).then_some(query.as_str());
-        // 文本分类包含 text 与 ocr，底层按 all 拉取再用统一筛选保持一致
-        let store_filter = match self.filter {
-            ClipboardFilter::Text => "all",
-            other => other.as_store_filter(),
-        };
-        match store::list_items(
-            &self.services.storage.database,
-            store_filter,
-            query_opt,
-            CLIPBOARD_PAGE_LIMIT as u32,
-        ) {
-            Ok(mut rows) => {
-                self.load_error = None;
-                if self.filter == ClipboardFilter::Text {
-                    rows.retain(|item| item.kind == "text" || item.kind == "ocr");
-                }
-                let media_dir = self.media_dir();
-                self.image_paths = rows
-                    .iter()
-                    .filter(|row| row.has_image)
-                    .filter_map(|row| {
-                        store::image_file_path(
-                            &self.services.storage.database,
-                            &media_dir,
-                            &row.id,
-                            true,
-                        )
-                        .ok()
-                        .map(|p| (row.id.clone(), p))
-                    })
-                    .collect();
-                self.items = rows;
-                if let Some(sel) = &self.selected_id {
-                    if !self.items.iter().any(|it| &it.id == sel) {
-                        self.selected_id = self.items.first().map(|it| it.id.clone());
-                    }
-                } else {
-                    self.selected_id = self.items.first().map(|it| it.id.clone());
-                }
-            }
-            Err(err) => {
-                self.load_error = Some(format!("读取剪贴板历史失败：{err}；可点击刷新重试"));
-            }
-        }
+        let filter = self.filter;
+        let db = self.services.storage.database.clone();
+        let media_dir = self.media_dir();
+        self.loading = self.items.is_empty();
         cx.notify();
+
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let query_opt = (!query.trim().is_empty()).then_some(query.as_str());
+                    let store_filter = match filter {
+                        ClipboardFilter::Text => "all",
+                        other => other.as_store_filter(),
+                    };
+                    let mut rows = store::list_items(
+                        &db,
+                        store_filter,
+                        query_opt,
+                        CLIPBOARD_PAGE_LIMIT as u32,
+                    )?;
+                    if filter == ClipboardFilter::Text {
+                        rows.retain(|item| item.kind == "text" || item.kind == "ocr");
+                    }
+                    let paths: HashMap<String, PathBuf> = rows
+                        .iter()
+                        .filter(|row| row.has_image)
+                        .filter_map(|row| {
+                            store::image_file_path(&db, &media_dir, &row.id, true)
+                                .ok()
+                                .map(|p| (row.id.clone(), p))
+                        })
+                        .collect();
+                    Ok::<(Vec<ClipboardItem>, HashMap<String, PathBuf>), String>((rows, paths))
+                })
+                .await;
+
+            if let Err(err) = this.update(cx, |view, cx| {
+                view.loading = false;
+                match res {
+                    Ok((rows, paths)) => {
+                        view.load_error = None;
+                        view.image_paths = paths;
+                        view.items = rows;
+                        if let Some(sel) = &view.selected_id {
+                            if !view.items.iter().any(|it| &it.id == sel) {
+                                view.selected_id = view.items.first().map(|it| it.id.clone());
+                            }
+                        } else {
+                            view.selected_id = view.items.first().map(|it| it.id.clone());
+                        }
+                    }
+                    Err(err) => {
+                        view.load_error = Some(format!("读取失败：{err}"));
+                    }
+                }
+                cx.notify();
+            }) {
+                tracing::debug!("加载剪贴板完成时视图已关闭：{err}");
+            }
+        }));
     }
 
     fn has_active_filters(&self, cx: &gpui_kit::gpui::App) -> bool {
@@ -267,9 +404,145 @@ impl ClipboardPage {
             (cur + delta as usize).min(len - 1)
         };
         self.selected_id = Some(self.items[next].id.clone());
-        self.scroll_handle
-            .scroll_to_item(next, ScrollStrategy::Nearest);
         cx.notify();
+    }
+
+    fn available_content_width(window: &Window, bp: Breakpoint) -> f32 {
+        let viewport_w: f32 = window.viewport_size().width.into();
+        let sidebar_w = if bp.is_compact() { 64.0 } else { 208.0 };
+        (viewport_w - sidebar_w - 32.0).max(280.0)
+    }
+
+    fn open_detail_dialog(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
+        self.selected_id = Some(item.id.clone());
+        let kind = classify_clipboard_card(&item);
+        let img_path = self.image_paths.get(&item.id).cloned();
+        let page = cx.entity().clone();
+        let item_id = item.id.clone();
+        let content_for_copy = item.content.clone();
+        let title = match kind {
+            ClipboardCardKind::Image => format!(
+                "图片详情 · {} × {}",
+                item.width.unwrap_or(0),
+                item.height.unwrap_or(0)
+            ),
+            ClipboardCardKind::Code => "代码详情".to_string(),
+            ClipboardCardKind::Link => "链接详情".to_string(),
+            ClipboardCardKind::Color(_) => format!("颜色详情 · {}", item.content.trim()),
+            ClipboardCardKind::Ocr => "OCR 文本详情".to_string(),
+            ClipboardCardKind::Text => "文本详情".to_string(),
+        };
+
+        let viewer_state = (!matches!(kind, ClipboardCardKind::Image)).then(|| {
+            let content = item.content.clone();
+            cx.new(|cx| TextareaState::new(window, cx).default_value(content))
+        });
+
+        window.open_dialog(cx, move |dialog, _window, cx| {
+            let border = cx.theme().border;
+            let radius = cx.theme().radius_lg;
+            let secondary = cx.theme().secondary;
+            let muted = cx.theme().muted_foreground;
+            let page_copy = page.clone();
+            let id_copy = item_id.clone();
+
+            let body = v_flex()
+                .w_full()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .items_center()
+                                .child(card_kind_tag(kind))
+                                .when_some(item.language.clone(), |el, lang| {
+                                    el.child(Tag::secondary().small().child(lang))
+                                })
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format_bytes(item.byte_size)),
+                                )
+                                .when_some(item.source_app.clone(), |el, app| {
+                                    el.child(div().text_xs().text_color(muted).child(app))
+                                }),
+                        )
+                        .child(if matches!(kind, ClipboardCardKind::Image) {
+                            Button::new("clip-dlg-copy-img")
+                                .with_size(Size::XSmall)
+                                .primary()
+                                .icon(icon(ActionIcon::Copy))
+                                .label("复制图片")
+                                .on_click(move |_, window, cx| {
+                                    page_copy.update(cx, |this, cx| {
+                                        this.copy_item(id_copy.clone(), window, cx)
+                                    });
+                                })
+                                .into_any_element()
+                        } else {
+                            Clipboard::new("clip-dlg-copy-text")
+                                .with_size(Size::XSmall)
+                                .label("复制全文")
+                                .value(content_for_copy.clone())
+                                .into_any_element()
+                        }),
+                )
+                .when_some(img_path.clone(), |el, p| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .h(px(340.0))
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(border)
+                            .bg(secondary)
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(img(p).size_full().object_fit(ObjectFit::Contain)),
+                    )
+                })
+                .when_some(
+                    match kind {
+                        ClipboardCardKind::Color(c) => Some(c),
+                        _ => None,
+                    },
+                    |el, hex_rgb| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .h(px(72.0))
+                                .rounded(radius)
+                                .border_1()
+                                .border_color(border)
+                                .bg(rgb(hex_rgb)),
+                        )
+                    },
+                )
+                .when_some(viewer_state.clone(), |el, state| {
+                    el.child(
+                        Textarea::new(&state)
+                            .h(px(300.0))
+                            .readonly(true)
+                            .appearance(true),
+                    )
+                });
+
+            dialog
+                .title(title.clone())
+                .width(px(680.0))
+                .centered()
+                .overlay_closable(true)
+                .keyboard(true)
+                .child(body)
+        });
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -281,12 +554,22 @@ impl ClipboardPage {
         if self.search_input.focus_handle(cx).is_focused(window) {
             return;
         }
+        let bp = Breakpoint::from_window(window);
+        let cols = masonry_columns_for_width(Self::available_content_width(window, bp), bp);
         match ev.keystroke.key.as_str() {
             "up" => {
                 cx.stop_propagation();
-                self.step_selection(-1, cx);
+                self.step_selection(-(cols as isize), cx);
             }
             "down" => {
+                cx.stop_propagation();
+                self.step_selection(cols as isize, cx);
+            }
+            "left" => {
+                cx.stop_propagation();
+                self.step_selection(-1, cx);
+            }
+            "right" => {
                 cx.stop_propagation();
                 self.step_selection(1, cx);
             }
@@ -314,7 +597,7 @@ impl ClipboardPage {
 
     fn copy_item(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         match self.services.settings.copy_clipboard_item(&id) {
-            Ok(()) => window.push_notification(Notification::success("已写回系统剪贴板"), cx),
+            Ok(()) => window.push_notification(Notification::success("已复制到剪贴板"), cx),
             Err(err) => {
                 window.push_notification(Notification::error(format!("复制失败：{err}")), cx)
             }
@@ -326,16 +609,12 @@ impl ClipboardPage {
             Ok(fav) => {
                 self.reload(cx);
                 window.push_notification(
-                    Notification::info(if fav {
-                        "已收藏条目"
-                    } else {
-                        "已取消收藏"
-                    }),
+                    Notification::info(if fav { "已收藏" } else { "已取消收藏" }),
                     cx,
                 );
             }
             Err(err) => {
-                window.push_notification(Notification::error(format!("收藏操作失败：{err}")), cx)
+                window.push_notification(Notification::error(format!("操作失败：{err}")), cx)
             }
         }
     }
@@ -347,8 +626,8 @@ impl ClipboardPage {
             let id = id.clone();
             alert
                 .confirm()
-                .title("删除剪贴板条目")
-                .description("将永久删除此剪贴板记录及关联图片，无法恢复。确认继续吗？")
+                .title("删除条目")
+                .description("删除后无法恢复，确认继续？")
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| {
@@ -364,7 +643,7 @@ impl ClipboardPage {
         match store::delete_item(&self.services.storage.database, &dir, &id) {
             Ok(()) => {
                 self.reload(cx);
-                window.push_notification(Notification::info("已删除剪贴板条目"), cx);
+                window.push_notification(Notification::info("已删除"), cx);
             }
             Err(err) => {
                 window.push_notification(Notification::error(format!("删除失败：{err}")), cx)
@@ -378,10 +657,8 @@ impl ClipboardPage {
             let entity = entity.clone();
             alert
                 .confirm()
-                .title("清空未收藏剪贴板记录")
-                .description(
-                    "将清理所有未收藏的剪贴板文本与图片记录，收藏记录不受影响。确认继续吗？",
-                )
+                .title("清空未收藏记录")
+                .description("将清理所有未收藏的文本与图片，收藏项保留。确认继续？")
                 .show_cancel(true)
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| {
@@ -390,7 +667,7 @@ impl ClipboardPage {
                             Ok(removed) => {
                                 this.reload(cx);
                                 window.push_notification(
-                                    Notification::success(format!("已清理 {removed} 条未收藏记录")),
+                                    Notification::success(format!("已清理 {removed} 条")),
                                     cx,
                                 );
                             }
@@ -409,7 +686,8 @@ impl ClipboardPage {
 }
 
 impl Render for ClipboardPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bp = Breakpoint::from_window(window);
         let border = cx.theme().border;
         let hit_limit = self.items.len() >= CLIPBOARD_PAGE_LIMIT;
 
@@ -417,9 +695,9 @@ impl Render for ClipboardPage {
             .gap_1p5()
             .flex_wrap()
             .items_center()
-            .child(Tag::secondary().small().child(format!("共 {} 条", self.items.len())))
+            .child(Tag::secondary().small().child(format!("{} 条", self.items.len())))
             .when(hit_limit, |el| {
-                el.child(Tag::warning().small().child("仅显示最近 300 条"))
+                el.child(Tag::warning().small().child("最近 300 条"))
             })
             .into_any_element();
 
@@ -432,8 +710,8 @@ impl Render for ClipboardPage {
                     .with_size(Size::Small)
                     .outline()
                     .icon(icon(ActionIcon::Clipboard))
-                    .label("Quick Paste")
-                    .tooltip("唤起快捷粘贴浮窗")
+                    .label("快捷粘贴")
+                    .tooltip("打开快捷粘贴浮窗")
                     .on_click(cx.listener(|this, _, _, _| {
                         this.services.router.trigger_quick_paste();
                     })),
@@ -444,7 +722,6 @@ impl Render for ClipboardPage {
                     .secondary()
                     .icon(icon(ActionIcon::Refresh))
                     .label("刷新")
-                    .tooltip("重新加载剪贴板历史")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.reload(cx);
                     })),
@@ -453,9 +730,8 @@ impl Render for ClipboardPage {
                 Button::new("clip-clear")
                     .with_size(Size::Small)
                     .danger()
-                    .icon(icon(ActionIcon::Clear))
+                    .icon(icon(ActionIcon::ClearAll))
                     .label("清空未收藏")
-                    .tooltip("删除所有未收藏的剪贴板记录")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.confirm_clear_unfavorited(window, cx);
                     })),
@@ -464,7 +740,7 @@ impl Render for ClipboardPage {
 
         let header = page_header(
             "剪贴板历史",
-            Some("↑/↓ 选择 · Enter / Ctrl+C 复制 · Delete 删除 · Ctrl+F 搜索".into()),
+            None,
             Some(badges),
             None,
             Some(header_actions),
@@ -486,7 +762,16 @@ impl Render for ClipboardPage {
                     .flex_1()
                     .min_w(px(200.0))
                     .max_w(px(340.0))
-                    .child(Input::new(&self.search_input).with_size(Size::Small)),
+                    .child(
+                        Input::new(&self.search_input)
+                            .with_size(Size::Small)
+                            .prefix(
+                                Icon::new(icon(ActionIcon::Search))
+                                    .small()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .cleanable(true),
+                    ),
             )
             .child(
                 TabBar::new("clip-cat-tabs")
@@ -506,16 +791,44 @@ impl Render for ClipboardPage {
                     ),
             );
 
-        let body = if self.items.is_empty() {
+        let body = if self.loading && self.items.is_empty() {
+            let radius = cx.theme().radius;
+            let radius_lg = cx.theme().radius_lg;
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .p_4()
+                .child(
+                    h_flex().w_full().items_start().gap_3().children((0..3).map(|col| {
+                        v_flex().flex_1().gap_3().children((0..3).map(move |row| {
+                            let h = 92.0 + (((col + row) % 3) as f32) * 38.0;
+                            v_flex()
+                                .w_full()
+                                .p_3()
+                                .gap_2()
+                                .rounded(radius_lg)
+                                .border_1()
+                                .border_color(border)
+                                .child(Skeleton::new().w(px(90.0)).h(px(14.0)).rounded(radius))
+                                .child(
+                                    Skeleton::new()
+                                        .secondary()
+                                        .w_full()
+                                        .h(px(h - 36.0))
+                                        .rounded(radius),
+                                )
+                        }))
+                    })),
+                )
+                .into_any_element()
+        } else if self.items.is_empty() {
             let empty = if self.has_active_filters(cx) {
                 Empty::new()
                     .header(
                         EmptyHeader::new()
-                            .title(EmptyTitle::new().child("当前筛选无匹配记录"))
-                            .description(
-                                EmptyDescription::new()
-                                    .child("尝试清空搜索关键词或切换到“全部”分类。"),
-                            ),
+                            .title(EmptyTitle::new().child("无匹配记录"))
+                            .description(EmptyDescription::new().child("可重置筛选条件查看全部")),
                     )
                     .content(
                         EmptyContent::new().child(
@@ -533,9 +846,7 @@ impl Render for ClipboardPage {
                 Empty::new().header(
                     EmptyHeader::new()
                         .title(EmptyTitle::new().child("剪贴板历史为空"))
-                        .description(
-                            EmptyDescription::new().child("复制任意文本、代码或图片后将自动出现在此处。"),
-                        ),
+                        .description(EmptyDescription::new().child("复制文本、代码或图片后将自动记录")),
                 )
             };
             div()
@@ -549,49 +860,138 @@ impl Render for ClipboardPage {
                 .child(empty)
                 .into_any_element()
         } else {
-            let item_sizes = Rc::new(vec![size(px(100.0), px(82.0)); self.items.len()]);
+            let avail_w = Self::available_content_width(window, bp);
+            let cols = masonry_columns_for_width(avail_w, bp);
+            let gap = 12.0;
+            let col_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0);
+
+            let est_heights: Vec<f32> = self
+                .items
+                .iter()
+                .map(|it| estimate_clipboard_card_height(it, col_w))
+                .collect();
+            let column_buckets = distribute_masonry_columns(&est_heights, cols);
+
+            let muted = cx.theme().muted_foreground;
+            let card_bg = cx.theme().group_box;
+            let selected_bg = cx.theme().list_active;
+            let hover_bg = cx.theme().list_hover;
+            let selected_border = cx.theme().list_active_border;
+            let secondary_bg = cx.theme().secondary;
+            let link_color = cx.theme().primary;
+            let radius = cx.theme().radius;
+            let radius_lg = cx.theme().radius_lg;
+            let page_entity = cx.entity().clone();
+
             div()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .overflow_hidden()
-                .p_3()
+                .overflow_y_scrollbar()
+                .p_4()
                 .child(
-                    v_virtual_list(
-                        cx.entity(),
-                        "clipboard-vlist",
-                        item_sizes,
-                        |view, range, _window, cx| {
-                            let border = cx.theme().border;
-                            let muted = cx.theme().muted_foreground;
-                            let card_bg = cx.theme().group_box;
-                            let selected_bg = cx.theme().list_active;
-                            let selected_border = cx.theme().list_active_border;
-
-                            range
-                                .map(|idx| {
-                                    let item = &view.items[idx];
+                    h_flex()
+                        .w_full()
+                        .items_start()
+                        .gap(px(gap))
+                        .children(column_buckets.into_iter().map(|indices| {
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(gap))
+                                .children(indices.into_iter().map(|idx| {
+                                    let item = &self.items[idx];
+                                    let kind = classify_clipboard_card(item);
                                     let selected =
-                                        view.selected_id.as_deref() == Some(item.id.as_str());
+                                        self.selected_id.as_deref() == Some(item.id.as_str());
+                                    let thumb_path = self.image_paths.get(&item.id).cloned();
+                                    let item_for_dlg = item.clone();
+                                    let item_for_ctx_dlg = item.clone();
                                     let id_sel = item.id.clone();
-                                    let id_copy = item.id.clone();
-                                    let id_copy_btn = item.id.clone();
+                                    let id_copy_img = item.id.clone();
                                     let id_fav = item.id.clone();
-                                    let id_del = item.id.clone();
-                                    let thumb_path = view.image_paths.get(&item.id).cloned();
-                                    let preview_line: String =
-                                        item.preview.replace(['\r', '\n'], " ");
+                                    let ctx_id = item.id.clone();
+                                    let is_fav = item.favorite;
+                                    let page_for_ctx = page_entity.clone();
+                                    let copy_content = item.content.clone();
 
-                                    h_flex()
-                                        .id(("clip-row", idx))
-                                        .h(px(74.0))
+                                    let media_h = if matches!(kind, ClipboardCardKind::Image) {
+                                        let w = item.width.unwrap_or(16).max(1) as f32;
+                                        let h = item.height.unwrap_or(9).max(1) as f32;
+                                        (col_w * (h / w)).clamp(96.0, 240.0)
+                                    } else {
+                                        0.0
+                                    };
+
+                                    let body_preview = match kind {
+                                        ClipboardCardKind::Image => div()
+                                            .w_full()
+                                            .h(px(media_h))
+                                            .rounded(radius)
+                                            .bg(secondary_bg)
+                                            .overflow_hidden()
+                                            .when_some(thumb_path, |el, p| {
+                                                el.child(
+                                                    img(p)
+                                                        .size_full()
+                                                        .object_fit(ObjectFit::Cover),
+                                                )
+                                            })
+                                            .into_any_element(),
+                                        ClipboardCardKind::Color(hex_rgb) => h_flex()
+                                            .w_full()
+                                            .gap_2p5()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .w(px(36.0))
+                                                    .h(px(36.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(radius)
+                                                    .border_1()
+                                                    .border_color(border)
+                                                    .bg(rgb(hex_rgb)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .child(item.content.trim().to_string()),
+                                            )
+                                            .into_any_element(),
+                                        ClipboardCardKind::Code => div()
+                                            .w_full()
+                                            .p_2()
+                                            .rounded(radius)
+                                            .bg(secondary_bg)
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_xs()
+                                            .overflow_hidden()
+                                            .child(preview_excerpt(&item.content, 7, 260))
+                                            .into_any_element(),
+                                        ClipboardCardKind::Link => div()
+                                            .w_full()
+                                            .text_xs()
+                                            .text_color(link_color)
+                                            .overflow_hidden()
+                                            .child(preview_excerpt(&item.content, 3, 180))
+                                            .into_any_element(),
+                                        ClipboardCardKind::Ocr | ClipboardCardKind::Text => div()
+                                            .w_full()
+                                            .text_xs()
+                                            .overflow_hidden()
+                                            .child(preview_excerpt(&item.content, 7, 260))
+                                            .into_any_element(),
+                                    };
+
+                                    v_flex()
+                                        .id(("clip-masonry-card", idx))
                                         .w_full()
                                         .min_w_0()
-                                        .px_3()
-                                        .py_2()
-                                        .gap_3()
-                                        .items_center()
-                                        .rounded(px(8.0))
+                                        .p_2p5()
+                                        .gap_2()
+                                        .rounded(radius_lg)
                                         .border_1()
                                         .border_color(if selected {
                                             selected_border
@@ -599,40 +999,34 @@ impl Render for ClipboardPage {
                                             border
                                         })
                                         .bg(if selected { selected_bg } else { card_bg })
+                                        .hover(move |e| e.bg(hover_bg))
                                         .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.focus_handle.focus(window, cx);
-                                            this.selected_id = Some(id_sel.clone());
-                                            this.copy_item(id_copy.clone(), window, cx);
-                                            cx.notify();
-                                        }))
-                                        .when_some(thumb_path, |el, p| {
-                                            el.child(
-                                                div()
-                                                    .w(px(76.0))
-                                                    .h(px(54.0))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(4.0))
-                                                    .overflow_hidden()
-                                                    .bg(cx.theme().background)
-                                                    .child(
-                                                        img(p)
-                                                            .size_full()
-                                                            .object_fit(ObjectFit::Cover),
-                                                    ),
-                                            )
-                                        })
+                                        .on_click(cx.listener(
+                                            move |this, ev: &ClickEvent, window, cx| {
+                                                this.focus_handle.focus(window, cx);
+                                                this.selected_id = Some(id_sel.clone());
+                                                if ev.click_count() >= 2 {
+                                                    this.open_detail_dialog(
+                                                        item_for_dlg.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                                cx.notify();
+                                            },
+                                        ))
                                         .child(
-                                            v_flex()
-                                                .flex_1()
-                                                .min_w_0()
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
                                                 .gap_1()
                                                 .child(
                                                     h_flex()
                                                         .min_w_0()
-                                                        .gap_1p5()
+                                                        .gap_1()
                                                         .items_center()
-                                                        .child(kind_tag(&item.kind))
+                                                        .child(card_kind_tag(kind))
                                                         .when_some(
                                                             item.language.clone(),
                                                             |el, lang| {
@@ -642,115 +1036,175 @@ impl Render for ClipboardPage {
                                                                         .child(lang),
                                                                 )
                                                             },
-                                                        )
-                                                        .child(
+                                                        ),
+                                                )
+                                                .child(
+                                                    h_flex()
+                                                        .gap_0p5()
+                                                        .flex_shrink_0()
+                                                        .child(if matches!(
+                                                            kind,
+                                                            ClipboardCardKind::Image
+                                                        ) {
+                                                            Button::new(("clip-card-copy-img", idx))
+                                                                .with_size(Size::XSmall)
+                                                                .ghost()
+                                                                .icon(icon(ActionIcon::Copy))
+                                                                .tooltip("复制图片")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.copy_item(
+                                                                            id_copy_img.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .into_any_element()
+                                                        } else {
                                                             div()
-                                                                .text_xs()
-                                                                .flex_shrink_0()
-                                                                .text_color(muted)
-                                                                .child(format_bytes(
-                                                                    item.byte_size,
-                                                                )),
-                                                        )
-                                                        .when_some(
-                                                            item.source_app.clone(),
-                                                            |el, app| {
-                                                                el.child(
-                                                                    div()
-                                                                        .text_xs()
-                                                                        .text_color(muted)
-                                                                        .truncate()
-                                                                        .child(app),
+                                                                .on_mouse_down(
+                                                                    gpui_kit::gpui::MouseButton::Left,
+                                                                    |_, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                    },
                                                                 )
-                                                            },
-                                                        )
-                                                        .when(item.favorite, |el| {
-                                                            el.child(
-                                                                Tag::warning()
-                                                                    .small()
-                                                                    .child("收藏"),
-                                                            )
-                                                        }),
+                                                                .child(
+                                                                    Clipboard::new((
+                                                                        "clip-card-copy",
+                                                                        idx,
+                                                                    ))
+                                                                    .with_size(Size::XSmall)
+                                                                    .tooltip("复制")
+                                                                    .value(copy_content),
+                                                                )
+                                                                .into_any_element()
+                                                        })
+                                                        .child(
+                                                            Button::new(("clip-card-fav", idx))
+                                                                .with_size(Size::XSmall)
+                                                                .ghost()
+                                                                .icon(icon(if is_fav {
+                                                                    ActionIcon::StarFill
+                                                                } else {
+                                                                    ActionIcon::Star
+                                                                }))
+                                                                .tooltip(if is_fav {
+                                                                    "取消收藏"
+                                                                } else {
+                                                                    "收藏"
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.toggle_favorite(
+                                                                            id_fav.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(body_preview)
+                                        .child(Separator::horizontal())
+                                        .child(
+                                            h_flex()
+                                                .w_full()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_1()
+                                                .text_xs()
+                                                .text_color(muted)
+                                                .child(
+                                                    div().truncate().child(
+                                                        item.source_app
+                                                            .clone()
+                                                            .unwrap_or_else(|| "剪贴板".into()),
+                                                    ),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_sm()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .child(preview_line),
+                                                        .flex_shrink_0()
+                                                        .child(format_bytes(item.byte_size)),
                                                 ),
                                         )
-                                        .child(
-                                            h_flex()
-                                                .gap_1()
-                                                .flex_shrink_0()
-                                                .child(
-                                                    Button::new(("clip-copy-btn", idx))
-                                                        .with_size(Size::XSmall)
-                                                        .ghost()
-                                                        .icon(icon(ActionIcon::Copy))
-                                                        .tooltip("复制到系统剪贴板")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                cx.stop_propagation();
-                                                                this.copy_item(
-                                                                    id_copy_btn.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new(("clip-fav-btn", idx))
-                                                        .with_size(Size::XSmall)
-                                                        .ghost()
-                                                        .icon(icon(if item.favorite {
-                                                            ActionIcon::StarFill
-                                                        } else {
-                                                            ActionIcon::Star
-                                                        }))
-                                                        .tooltip(if item.favorite {
-                                                            "取消收藏"
-                                                        } else {
-                                                            "加入收藏"
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                cx.stop_propagation();
-                                                                this.toggle_favorite(
-                                                                    id_fav.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new(("clip-del-btn", idx))
-                                                        .with_size(Size::XSmall)
-                                                        .ghost()
-                                                        .danger()
-                                                        .icon(icon(ActionIcon::Clear))
-                                                        .tooltip("删除条目 (Delete)")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                cx.stop_propagation();
-                                                                this.confirm_delete_item(
-                                                                    id_del.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                ),
-                                        )
-                                        .into_any_element()
-                                })
-                                .collect()
-                        },
-                    )
-                    .track_scroll(&self.scroll_handle),
+                                        .context_menu(move |menu, _, _| {
+                                            let p_view = page_for_ctx.clone();
+                                            let p_copy = page_for_ctx.clone();
+                                            let p_fav = page_for_ctx.clone();
+                                            let p_del = page_for_ctx.clone();
+                                            let dlg_item = item_for_ctx_dlg.clone();
+                                            let id_c = ctx_id.clone();
+                                            let id_f = ctx_id.clone();
+                                            let id_d = ctx_id.clone();
+                                            menu.item(
+                                                PopupMenuItem::new("查看全文")
+                                                    .icon(icon(ActionIcon::Search))
+                                                    .on_click(move |_, window, cx| {
+                                                        p_view.update(cx, |this, cx| {
+                                                            this.open_detail_dialog(
+                                                                dlg_item.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new("复制到剪贴板")
+                                                    .icon(icon(ActionIcon::Copy))
+                                                    .on_click(move |_, window, cx| {
+                                                        p_copy.update(cx, |this, cx| {
+                                                            this.copy_item(
+                                                                id_c.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    }),
+                                            )
+                                            .item(
+                                                PopupMenuItem::new(if is_fav {
+                                                    "取消收藏"
+                                                } else {
+                                                    "加入收藏"
+                                                })
+                                                .icon(icon(if is_fav {
+                                                    ActionIcon::StarFill
+                                                } else {
+                                                    ActionIcon::Star
+                                                }))
+                                                .on_click(move |_, window, cx| {
+                                                    p_fav.update(cx, |this, cx| {
+                                                        this.toggle_favorite(
+                                                            id_f.clone(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    });
+                                                }),
+                                            )
+                                            .separator()
+                                            .item(
+                                                PopupMenuItem::new("删除")
+                                                    .icon(icon(ActionIcon::Clear))
+                                                    .danger()
+                                                    .on_click(move |_, window, cx| {
+                                                        p_del.update(cx, |this, cx| {
+                                                            this.confirm_delete_item(
+                                                                id_d.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        });
+                                                    }),
+                                            )
+                                        })
+                                }))
+                        })),
                 )
                 .into_any_element()
         };
@@ -768,13 +1222,15 @@ impl Render for ClipboardPage {
                     .py_2()
                     .gap_2()
                     .items_center()
-                    .justify_between()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(div().text_xs().text_color(cx.theme().danger).child(err))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Alert::error("clip-load-err", err).title("读取失败")),
+                    )
                     .child(
                         Button::new("clip-err-retry")
-                            .with_size(Size::XSmall)
+                            .with_size(Size::Small)
                             .secondary()
                             .icon(icon(ActionIcon::Refresh))
                             .label("重试")
@@ -842,5 +1298,22 @@ mod tests {
         let matched = filter_clipboard_items(&items, ClipboardFilter::All, "dockmapper 世界");
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].id, "1");
+    }
+
+    #[test]
+    fn clipboard_card_classification_and_masonry_height() {
+        let color = mk_clip("c", "text", "#EF4444", false);
+        assert_eq!(classify_clipboard_card(&color), ClipboardCardKind::Color(0xEF4444));
+
+        let link = mk_clip("l", "text", "https://example.com/docs", false);
+        assert_eq!(classify_clipboard_card(&link), ClipboardCardKind::Link);
+
+        let img = mk_clip("i", "image", "", false);
+        assert_eq!(classify_clipboard_card(&img), ClipboardCardKind::Image);
+
+        let long_text = mk_clip("t", "text", "第一行\n第二行\n第三行\n第四行\n第五行\n第六行", false);
+        let h_short = estimate_clipboard_card_height(&link, 260.0);
+        let h_long = estimate_clipboard_card_height(&long_text, 260.0);
+        assert!(h_long > h_short);
     }
 }

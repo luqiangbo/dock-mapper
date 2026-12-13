@@ -247,7 +247,7 @@ impl Render for TrayMenuPopup {
                     .gap_2()
                     .items_center()
                     .justify_between()
-                    .rounded(px(6.0))
+                    .rounded(cx.theme().radius)
                     .border_1()
                     .border_color(if selected {
                         active_border
@@ -294,7 +294,7 @@ impl Render for TrayMenuPopup {
             .text_color(fg)
             .border_1()
             .border_color(border)
-            .rounded(px(8.0))
+            .rounded(cx.theme().radius_lg)
             .p_1p5()
             .gap_1()
             .overflow_hidden()

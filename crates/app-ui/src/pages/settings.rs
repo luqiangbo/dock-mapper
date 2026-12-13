@@ -1,16 +1,18 @@
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
-use crate::services::{AppServices, GeneralSettingsSnapshot, RecordOutputFormat};
+use crate::services::{AppServices, GeneralSettingsSnapshot};
+use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Sizable as _, Size, VirtualListScrollHandle, WindowExt as _, h_flex, v_flex,
-    v_virtual_list,
+    ActiveTheme as _, Icon, IndexPath, Sizable as _, Size, StyledExt as _,
+    VirtualListScrollHandle, WindowExt as _, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::component::{
     Disableable as _,
@@ -21,11 +23,10 @@ use gpui_kit::component::{
     tag::Tag,
 };
 use gpui_kit::gpui::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
-    PathPromptOptions, Render, Styled, Subscription, Task, Window, div, px, size,
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Task, Window, div,
+    prelude::FluentBuilder as _, px, size,
 };
-use gpui_kit::gpui::{ClipboardItem, StatefulInteractiveElement as _, prelude::FluentBuilder as _};
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 use storage::runtime_logs::{LogLevel, LogLine};
@@ -47,9 +48,9 @@ pub enum LogLevelFilter {
 impl LogLevelFilter {
     const ALL: &'static [(Self, &'static str)] = &[
         (Self::All, "全部"),
-        (Self::Info, "INFO"),
-        (Self::Warn, "WARN"),
-        (Self::Error, "ERROR"),
+        (Self::Info, "信息"),
+        (Self::Warn, "警告"),
+        (Self::Error, "错误"),
     ];
 }
 
@@ -82,10 +83,64 @@ fn selected_log_after_filter(selected: Option<&LogLine>, lines: &[LogLine]) -> O
     selected.and_then(|selected| lines.iter().find(|line| line.id == selected.id).cloned())
 }
 
-const PRESET_FONTS: &[&str] = &["Microsoft YaHei UI", "Segoe UI", "Consolas", "Sarasa UI SC"];
+const CUSTOM_FONT_VALUE: &str = "__custom__";
 
-/// 常规设置与运行日志页：全局快捷键、开机自启、最小化到托盘、截图保存目录、
-/// 录屏格式/帧率/质量、主题与 UI 字体、重置默认设置，以及实时运行日志查看/筛选/清空/导出。
+const UI_FONT_PRESETS: &[(&str, &str)] = &[
+    ("Microsoft YaHei UI", "微软雅黑 (Microsoft YaHei UI)"),
+    ("Segoe UI", "Segoe UI"),
+    ("PingFang SC", "苹方简体 (PingFang SC)"),
+    ("Noto Sans SC", "思源黑体 (Noto Sans SC)"),
+    ("Sarasa UI SC", "更纱黑体 (Sarasa UI SC)"),
+    ("Consolas", "Consolas 等宽"),
+    (CUSTOM_FONT_VALUE, "自定义字体…"),
+];
+
+#[derive(Clone, Debug)]
+struct FontSelectItem {
+    value: String,
+    label: SharedString,
+}
+
+impl SelectItem for FontSelectItem {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.value
+    }
+}
+
+fn build_font_select_items() -> Vec<FontSelectItem> {
+    UI_FONT_PRESETS
+        .iter()
+        .map(|&(value, label)| FontSelectItem {
+            value: value.to_string(),
+            label: label.into(),
+        })
+        .collect()
+}
+
+fn font_preset_selection_value(font: &str) -> String {
+    let trimmed = font.trim();
+    if UI_FONT_PRESETS
+        .iter()
+        .any(|&(v, _)| v != CUSTOM_FONT_VALUE && v.eq_ignore_ascii_case(trimmed))
+    {
+        UI_FONT_PRESETS
+            .iter()
+            .find(|&&(v, _)| v.eq_ignore_ascii_case(trimmed))
+            .map(|&(v, _)| v.to_string())
+            .unwrap_or_else(|| CUSTOM_FONT_VALUE.to_string())
+    } else {
+        CUSTOM_FONT_VALUE.to_string()
+    }
+}
+
+/// 常规设置与运行日志页：快捷粘贴热键、开机自启、关闭到托盘、剪贴板监听、
+/// 默认浅/深外观与 UI 字体，以及实时运行日志查看/筛选/清空/导出。
 pub struct SettingsAndLogsPage {
     services: AppServices,
     active_tab: SettingsTab,
@@ -94,15 +149,10 @@ pub struct SettingsAndLogsPage {
     selected_log: Option<LogLine>,
 
     // General inputs
-    shot_hotkey: Entity<InputState>,
-    ocr_hotkey: Entity<InputState>,
     paste_hotkey: Entity<InputState>,
-    rec_hotkey: Entity<InputState>,
-    save_dir_input: Entity<InputState>,
-    prefix_input: Entity<InputState>,
+    font_select: Entity<SelectState<SearchableVec<FontSelectItem>>>,
     font_input: Entity<InputState>,
-    fps_slider: Entity<SliderState>,
-    quality_slider: Entity<SliderState>,
+    using_custom_font: bool,
 
     // Runtime logs
     log_lines: Vec<LogLine>,
@@ -113,6 +163,7 @@ pub struct SettingsAndLogsPage {
     last_log_rev: u64,
     active: bool,
     log_error: Option<String>,
+    hotkey_warnings: Vec<String>,
 
     _subs: Vec<Subscription>,
     _log_watch: Task<()>,
@@ -122,92 +173,54 @@ impl SettingsAndLogsPage {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft = services.settings.load_settings();
 
-        let shot_hotkey = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如 Control+1")
-                .default_value(draft.screenshot_shortcut.clone())
-        });
-        let ocr_hotkey = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如 Ctrl+Alt+O")
-                .default_value(draft.quick_ocr_shortcut.clone())
-        });
         let paste_hotkey = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("例如 Control+Shift+V")
                 .default_value(draft.quick_paste_shortcut.clone())
         });
-        let rec_hotkey = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("例如 Ctrl+Alt+R")
-                .default_value(draft.record_region_shortcut.clone())
-        });
-        let save_dir_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("截图与录屏默认输出目录")
-                .default_value(draft.save_directory.to_string_lossy().to_string())
-        });
-        let prefix_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("DockMapper")
-                .default_value(draft.filename_prefix.clone())
+        let font_items = build_font_select_items();
+        let initial_font_val = font_preset_selection_value(&draft.ui_font);
+        let using_custom_font = initial_font_val == CUSTOM_FONT_VALUE;
+        let initial_font_idx = font_items
+            .iter()
+            .position(|it| it.value == initial_font_val)
+            .map(IndexPath::new);
+        let font_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(font_items),
+                initial_font_idx,
+                window,
+                cx,
+            )
         });
         let font_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Microsoft YaHei UI")
+                .placeholder("输入系统已安装字体名")
                 .default_value(draft.ui_font.clone())
         });
 
-        let fps_slider = cx.new(|_| {
-            SliderState::new()
-                .min(15.0)
-                .max(60.0)
-                .step(5.0)
-                .default_value(draft.record_fps.clamp(15, 60) as f32)
-        });
-        let quality_slider = cx.new(|_| {
-            SliderState::new()
-                .min(40.0)
-                .max(100.0)
-                .step(5.0)
-                .default_value(draft.record_quality.clamp(40.0, 100.0))
-        });
-
         let log_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("按关键词或模块筛选运行日志..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("按关键词或模块筛选日志…"));
 
         let mut subs = Vec::new();
-        subs.push(cx.subscribe(&fps_slider, |this, _, ev: &SliderEvent, cx| {
-            let val = match ev {
-                SliderEvent::Change(v) | SliderEvent::Release(v) => v.end().round() as u32,
-            };
-            this.draft.record_fps = val.clamp(15, 60);
-            cx.notify();
+        subs.push(cx.subscribe_in(&font_select, window, |this, _, ev, window, cx| {
+            if let SelectEvent::Confirm(Some(val)) = ev {
+                if val == CUSTOM_FONT_VALUE {
+                    this.using_custom_font = true;
+                    cx.notify();
+                } else {
+                    this.using_custom_font = false;
+                    this.persist_appearance(None, Some(val.clone()), window, cx);
+                }
+            }
         }));
-        subs.push(
-            cx.subscribe(&quality_slider, |this, _, ev: &SliderEvent, cx| {
-                let val = match ev {
-                    SliderEvent::Change(v) | SliderEvent::Release(v) => v.end(),
-                };
-                this.draft.record_quality = val.clamp(40.0, 100.0);
-                cx.notify();
-            }),
-        );
         subs.push(cx.subscribe_in(&log_search, window, |this, _, ev, _, cx| {
             if matches!(ev, InputEvent::Change | InputEvent::PressEnter { .. }) {
                 this.apply_log_filter(cx);
             }
         }));
 
-        for input in [
-            &shot_hotkey,
-            &ocr_hotkey,
-            &paste_hotkey,
-            &rec_hotkey,
-            &save_dir_input,
-            &prefix_input,
-            &font_input,
-        ] {
+        for input in [&paste_hotkey, &font_input] {
             subs.push(cx.subscribe(input, |_, _, ev, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
@@ -246,15 +259,10 @@ impl SettingsAndLogsPage {
             saved_snapshot: draft.clone(),
             selected_log: None,
             draft,
-            shot_hotkey,
-            ocr_hotkey,
             paste_hotkey,
-            rec_hotkey,
-            save_dir_input,
-            prefix_input,
+            font_select,
             font_input,
-            fps_slider,
-            quality_slider,
+            using_custom_font,
             log_lines: Vec::new(),
             filtered_logs: Vec::new(),
             log_level_filter: LogLevelFilter::All,
@@ -263,6 +271,7 @@ impl SettingsAndLogsPage {
             last_log_rev: init_log_rev,
             active: true,
             log_error: None,
+            hotkey_warnings: Vec::new(),
             _subs: subs,
             _log_watch: log_watch,
         };
@@ -283,7 +292,7 @@ impl SettingsAndLogsPage {
         cx: &mut Context<Self>,
     ) {
         let change_font = font.is_some();
-        match self.services.settings.save_appearance(theme, font) {
+        match self.services.settings.save_appearance(theme, None, font) {
             Ok(saved) => {
                 self.sync_saved_appearance(saved.clone(), window, cx);
                 if change_font {
@@ -292,7 +301,7 @@ impl SettingsAndLogsPage {
                 }
                 self.services
                     .router
-                    .apply_theme_and_font(saved.theme_mode, saved.ui_font);
+                    .apply_theme_and_font(saved.theme_mode, String::new(), saved.ui_font);
             }
             Err(err) => window
                 .push_notification(Notification::error(format!("保存外观偏好失败：{err}")), cx),
@@ -300,7 +309,7 @@ impl SettingsAndLogsPage {
         cx.notify();
     }
 
-    // A sidebar theme change must never commit or discard custom-font/form drafts.
+    // A titlebar theme change must never commit or discard custom-font/form drafts.
     pub fn sync_saved_appearance(
         &mut self,
         saved: GeneralSettingsSnapshot,
@@ -313,23 +322,29 @@ impl SettingsAndLogsPage {
         self.saved_snapshot.theme_mode = saved.theme_mode;
         self.saved_snapshot.ui_font = saved.ui_font.clone();
         if font_was_clean {
+            let sel_val = font_preset_selection_value(&saved.ui_font);
+            self.using_custom_font = sel_val == CUSTOM_FONT_VALUE;
+            self.font_select
+                .update(cx, |s, cx| s.set_selected_value(&sel_val, window, cx));
             self.font_input
                 .update(cx, |i, cx| i.set_value(saved.ui_font, window, cx));
         }
         cx.notify();
     }
 
-    fn collect_draft(&self, cx: &Context<Self>) -> GeneralSettingsSnapshot {
-        let mut next = self.draft.clone();
-        next.screenshot_shortcut = self.shot_hotkey.read(cx).value().trim().to_string();
-        next.quick_ocr_shortcut = self.ocr_hotkey.read(cx).value().trim().to_string();
+    fn collect_general_fields(
+        &self,
+        base: &GeneralSettingsSnapshot,
+        cx: &Context<Self>,
+    ) -> GeneralSettingsSnapshot {
+        let mut next = base.clone();
         next.quick_paste_shortcut = self.paste_hotkey.read(cx).value().trim().to_string();
-        next.record_region_shortcut = self.rec_hotkey.read(cx).value().trim().to_string();
-        let dir_text = self.save_dir_input.read(cx).value().trim().to_string();
-        if !dir_text.is_empty() {
-            next.save_directory = PathBuf::from(dir_text);
-        }
-        next.filename_prefix = self.prefix_input.read(cx).value().trim().to_string();
+        next.autostart = self.draft.autostart;
+        next.minimize_to_tray = self.draft.minimize_to_tray;
+        next.clipboard_enabled = self.draft.clipboard_enabled;
+        next.clipboard_record_images = self.draft.clipboard_record_images;
+        next.theme_mode = self.draft.theme_mode.clone();
+        next.theme_name = self.draft.theme_name.clone();
         let font_text = self.font_input.read(cx).value().trim().to_string();
         if !font_text.is_empty() {
             next.ui_font = font_text;
@@ -343,46 +358,32 @@ impl SettingsAndLogsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.shot_hotkey.update(cx, |i, cx| {
-            i.set_value(snap.screenshot_shortcut.clone(), window, cx)
-        });
-        self.ocr_hotkey.update(cx, |i, cx| {
-            i.set_value(snap.quick_ocr_shortcut.clone(), window, cx)
-        });
         self.paste_hotkey.update(cx, |i, cx| {
             i.set_value(snap.quick_paste_shortcut.clone(), window, cx)
         });
-        self.rec_hotkey.update(cx, |i, cx| {
-            i.set_value(snap.record_region_shortcut.clone(), window, cx)
-        });
-        self.save_dir_input.update(cx, |i, cx| {
-            i.set_value(
-                snap.save_directory.to_string_lossy().to_string(),
-                window,
-                cx,
-            )
-        });
-        self.prefix_input.update(cx, |i, cx| {
-            i.set_value(snap.filename_prefix.clone(), window, cx)
-        });
+        let sel_val = font_preset_selection_value(&snap.ui_font);
+        self.using_custom_font = sel_val == CUSTOM_FONT_VALUE;
+        self.font_select
+            .update(cx, |s, cx| s.set_selected_value(&sel_val, window, cx));
         self.font_input
             .update(cx, |i, cx| i.set_value(snap.ui_font.clone(), window, cx));
-        self.fps_slider
-            .update(cx, |s, cx| s.set_value(snap.record_fps as f32, window, cx));
-        self.quality_slider
-            .update(cx, |s, cx| s.set_value(snap.record_quality, window, cx));
         self.saved_snapshot = snap.clone();
         self.draft = snap;
         cx.notify();
     }
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = self.collect_draft(cx);
+        // 先读取最新持久化配置，只覆写常规设置字段，避免覆盖「截图设置」页的更改。
+        let latest = self.services.settings.load_settings();
+        let next = self.collect_general_fields(&latest, cx);
         match self.services.settings.save_settings(next) {
             Ok((saved, warnings)) => {
-                self.services
-                    .router
-                    .apply_theme_and_font(saved.theme_mode.clone(), saved.ui_font.clone());
+                self.hotkey_warnings = warnings.clone();
+                self.services.router.apply_theme_and_font(
+                    saved.theme_mode.clone(),
+                    saved.theme_name.clone(),
+                    saved.ui_font.clone(),
+                );
                 self.sync_inputs_from_draft(saved, window, cx);
                 if warnings.is_empty() {
                     window.push_notification(Notification::success("常规设置已保存并立即生效"), cx);
@@ -414,10 +415,13 @@ impl SettingsAndLogsPage {
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| match this.services.settings.reset_defaults() {
                         Ok((saved, warnings)) => {
+                            this.hotkey_warnings = warnings.clone();
                             if !warnings.is_empty() { window.push_notification(Notification::warning(warnings.join("；")), cx); }
-                            this.services
-                                .router
-                                .apply_theme_and_font(saved.theme_mode.clone(), saved.ui_font.clone());
+                            this.services.router.apply_theme_and_font(
+                                saved.theme_mode.clone(),
+                                saved.theme_name.clone(),
+                                saved.ui_font.clone(),
+                            );
                             this.sync_inputs_from_draft(saved, window, cx);
                             window.push_notification(Notification::success("已恢复默认设置"), cx);
                         }
@@ -431,31 +435,6 @@ impl SettingsAndLogsPage {
                     true
                 })
         });
-    }
-
-    fn pick_save_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择截图与录屏默认保存目录".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                if let Some(dir) = paths.into_iter().next() {
-                    if let Err(err) = this.update_in(cx, |view, window, cx| {
-                        view.draft.save_directory = dir.clone();
-                        view.save_dir_input.update(cx, |i, cx| {
-                            i.set_value(dir.to_string_lossy().to_string(), window, cx);
-                        });
-                        cx.notify();
-                    }) {
-                        tracing::debug!("目录选择回写时视图已释放：{err}");
-                    }
-                }
-            }
-        })
-        .detach();
     }
 
     fn reload_logs(&mut self, cx: &mut Context<Self>) {
@@ -537,60 +516,36 @@ impl SettingsAndLogsPage {
 
     fn render_general_tab(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let compact = Breakpoint::from_window(window).is_compact();
-        let muted = cx.theme().muted_foreground;
-        let dirty = self.collect_draft(cx) != self.saved_snapshot;
+        let fg = cx.theme().foreground;
+        let dirty = self.collect_general_fields(&self.saved_snapshot, cx) != self.saved_snapshot;
         let field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
                 .flex_1()
                 .min_w_0()
-                .gap_1()
-                .child(div().text_xs().text_color(muted).child(label))
+                .gap_1p5()
+                .child(div().text_sm().font_medium().text_color(fg).child(label))
                 .child(Input::new(input).with_size(Size::Small))
         };
         let hotkeys = GroupBox::new()
             .id("settings-hotkeys")
             .fill()
-            .title("全局快捷键")
-            .child(
-                h_flex()
-                    .gap_3()
-                    .when(compact, |e| e.flex_col().items_stretch())
-                    .child(field("极速截图", &self.shot_hotkey))
-                    .child(field("快速 OCR", &self.ocr_hotkey)),
-            )
-            .child(
-                h_flex()
-                    .gap_3()
-                    .when(compact, |e| e.flex_col().items_stretch())
-                    .child(field("快捷粘贴（Quick Paste）", &self.paste_hotkey))
-                    .child(field("区域录屏", &self.rec_hotkey)),
-            );
-        let mut behavior = v_flex().gap_3();
-        for (idx, (title, description, checked)) in [
-            (
-                "开机自动启动",
-                "登录 Windows 后启动 DockMapper",
-                self.draft.autostart,
-            ),
-            (
-                "关闭到托盘",
-                "关闭主窗口时保留后台服务",
-                self.draft.minimize_to_tray,
-            ),
-            (
-                "剪贴板历史",
-                "监听并保存剪贴板内容供快速粘贴",
-                self.draft.clipboard_enabled,
-            ),
-            (
-                "记录剪贴板图片",
-                "在历史监听开启时保存图片记录",
-                self.draft.clipboard_record_images,
-            ),
+            .title("快捷键")
+            .when(!self.hotkey_warnings.is_empty(), |box_el| {
+                box_el.child(
+                    Alert::warning("settings-hotkey-warn", self.hotkey_warnings.join("；"))
+                        .title("热键注册冲突"),
+                )
+            })
+            .child(field("快捷粘贴", &self.paste_hotkey));
+        let mut behavior = v_flex().gap_2p5();
+        for (idx, (title, tip, checked)) in [
+            ("开机自动启动", "登录 Windows 后自动启动", self.draft.autostart),
+            ("关闭到托盘", "关闭主窗口时保持后台常驻", self.draft.minimize_to_tray),
+            ("剪贴板历史", "自动监听并记录剪贴板内容", self.draft.clipboard_enabled),
+            ("记录剪贴板图片", "开启监听时同时保存图片", self.draft.clipboard_record_images),
         ]
         .into_iter()
         .enumerate()
@@ -602,18 +557,12 @@ impl SettingsAndLogsPage {
                 h_flex()
                     .gap_3()
                     .items_center()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_1()
-                            .child(div().text_sm().child(title))
-                            .child(div().text_xs().text_color(muted).child(description)),
-                    )
+                    .justify_between()
+                    .child(div().text_sm().text_color(fg).child(title))
                     .child(
                         Switch::new(("settings-behavior", idx))
                             .accessibility_label(title)
-                            .tooltip(description)
+                            .tooltip(tip)
                             .with_size(Size::Small)
                             .checked(checked)
                             .on_change(cx.listener(move |this, value, _, cx| {
@@ -631,163 +580,60 @@ impl SettingsAndLogsPage {
         let behavior = GroupBox::new()
             .id("settings-behavior-group")
             .fill()
-            .title("常驻与剪贴板行为")
+            .title("常驻与剪贴板")
             .child(behavior);
-        let webp = self.draft.record_format == RecordOutputFormat::AnimatedWebp;
-        let storage = GroupBox::new()
-            .id("settings-storage")
-            .fill()
-            .title("存储目录与录屏参数")
-            .child(
-                h_flex()
-                    .gap_2()
-                    .min_w_0()
-                    .items_end()
-                    .child(field("截图 / 录屏保存目录", &self.save_dir_input))
-                    .child(
-                        Button::new("set-pick-dir")
-                            .with_size(Size::Small)
-                            .icon(icon(ActionIcon::Folder))
-                            .tooltip("选择保存目录")
-                            .accessibility_label("选择保存目录")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.pick_save_directory(window, cx)
-                            })),
-                    ),
-            )
-            .child(field("文件名前缀", &self.prefix_input))
-            .child(
-                h_flex()
-                    .gap_3()
-                    .flex_wrap()
-                    .items_center()
-                    .child(
-                        TabBar::new("set-rec-format")
-                            .segmented()
-                            .with_size(Size::Small)
-                            .children(["MP4 H.264", "WebP 动图"])
-                            .selected_index(usize::from(webp))
-                            .on_click(cx.listener(|this, index: &usize, _, cx| {
-                                this.draft.record_format = if *index == 0 {
-                                    RecordOutputFormat::Mp4H264
-                                } else {
-                                    RecordOutputFormat::AnimatedWebp
-                                };
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Switch::new("set-rec-cursor")
-                            .with_size(Size::Small)
-                            .checked(self.draft.record_include_cursor)
-                            .label("录制鼠标指针")
-                            .on_change(cx.listener(|this, value, _, cx| {
-                                this.draft.record_include_cursor = *value;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .gap_4()
-                    .when(compact, |e| e.flex_col().items_stretch())
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .child(format!("录屏帧率：{} FPS", self.draft.record_fps))
-                            .child(
-                                Slider::new(&self.fps_slider).accessibility_label("默认录屏帧率"),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_2()
-                            .when(!webp, |e| e.opacity(0.5))
-                            .child(format!(
-                                "WebP 动图编码质量：{:.0}",
-                                self.draft.record_quality
-                            ))
-                            .child(
-                                Slider::new(&self.quality_slider)
-                                    .accessibility_label("WebP 动图编码质量")
-                                    .disabled(!webp),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child("仅 WebP 动图模式生效"),
-                            ),
-                    ),
-            );
         let theme_index = match self.draft.theme_mode.as_str() {
             "light" => 0,
             "dark" => 1,
             _ => 2,
         };
+
         let appearance = GroupBox::new()
             .id("settings-appearance")
             .fill()
             .title("外观与字体")
             .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("主题与预设字体：点击即保存生效"),
-            )
-            .child(
-                TabBar::new("settings-theme")
-                    .segmented()
-                    .with_size(Size::Small)
-                    .selected_index(theme_index)
-                    .children(
-                        [
-                            (ActionIcon::Sun, "浅色"),
-                            (ActionIcon::Moon, "深色"),
-                            (ActionIcon::System, "跟随系统"),
-                        ]
-                        .into_iter()
-                        .map(|(i, label)| Tab::new().icon(icon(i)).label(label)),
-                    )
-                    .on_click(cx.listener(|this, index: &usize, window, cx| {
-                        this.persist_appearance(
-                            Some(["light", "dark", "system"][*index].into()),
-                            None,
-                            window,
-                            cx,
-                        );
-                    })),
-            )
-            .child(
-                h_flex()
+                v_flex()
                     .gap_2()
-                    .flex_wrap()
-                    .children(PRESET_FONTS.iter().enumerate().map(|(i, &font)| {
-                        Button::new(("set-font-preset", i))
-                            .with_size(Size::XSmall)
-                            .ghost()
-                            .toggled(self.saved_snapshot.ui_font == font)
-                            .label(font)
-                            .tooltip("点击即保存此预设字体")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.persist_appearance(None, Some(font.into()), window, cx)
-                            }))
-                    })),
+                    .child(div().text_sm().font_medium().text_color(fg).child("外观模式"))
+                    .child(
+                        TabBar::new("settings-theme")
+                            .segmented()
+                            .with_size(Size::Small)
+                            .selected_index(theme_index)
+                            .children(
+                                [
+                                    (ActionIcon::Sun, "浅色"),
+                                    (ActionIcon::Moon, "深色"),
+                                    (ActionIcon::System, "跟随系统"),
+                                ]
+                                .into_iter()
+                                .map(|(i, label)| Tab::new().icon(icon(i)).label(label)),
+                            )
+                            .on_click(cx.listener(|this, index: &usize, window, cx| {
+                                this.persist_appearance(
+                                    Some(["light", "dark", "system"][*index].into()),
+                                    None,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
             )
-            .child(field(
-                "自定义字体（随底部「保存设置」保存）",
-                &self.font_input,
-            ))
+            .child(Separator::horizontal())
             .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("请填写已安装的字体名称；无法确认字体存在时，系统可能使用回退字体。"),
-            );
+                v_flex()
+                    .gap_2()
+                    .child(div().text_sm().font_medium().text_color(fg).child("界面字体"))
+                    .child(
+                        Select::new(&self.font_select)
+                            .with_size(Size::Small)
+                            .placeholder("选择界面字体"),
+                    ),
+            )
+            .when(self.using_custom_font, |el| {
+                el.child(field("自定义字体名", &self.font_input))
+            });
         let footer = h_flex()
             .flex_shrink_0()
             .px_4()
@@ -852,7 +698,6 @@ impl SettingsAndLogsPage {
                             .gap_4()
                             .child(hotkeys)
                             .child(behavior)
-                            .child(storage)
                             .child(appearance),
                     ),
             )
@@ -872,7 +717,16 @@ impl SettingsAndLogsPage {
                 div()
                     .flex_1()
                     .min_w(px(150.0))
-                    .child(Input::new(&self.log_search).with_size(Size::Small)),
+                    .child(
+                        Input::new(&self.log_search)
+                            .with_size(Size::Small)
+                            .prefix(
+                                Icon::new(icon(ActionIcon::Search))
+                                    .small()
+                                    .text_color(cx.theme().muted_foreground),
+                            )
+                            .cleanable(true),
+                    ),
             )
             .child(
                 TabBar::new("log-level")
@@ -914,7 +768,7 @@ impl SettingsAndLogsPage {
                     .with_size(Size::Small)
                     .ghost()
                     .danger()
-                    .icon(icon(ActionIcon::Clear))
+                    .icon(icon(ActionIcon::ClearAll))
                     .label("清空")
                     .tooltip("确认后清空运行日志")
                     .on_click(
@@ -924,8 +778,10 @@ impl SettingsAndLogsPage {
         let list = if let Some(err) = &self.log_error {
             div()
                 .p_4()
-                .text_color(cx.theme().danger)
-                .child(format!("{err} · 请点击刷新重试"))
+                .child(
+                    Alert::error("settings-log-error", format!("{err} · 请点击刷新重试"))
+                        .title("读取日志失败"),
+                )
                 .into_any_element()
         } else if self.filtered_logs.is_empty() {
             Empty::new()
@@ -976,13 +832,15 @@ impl SettingsAndLogsPage {
                                         .gap_2()
                                         .items_center()
                                         .px_2()
-                                        .text_xs()
+                                        .rounded(cx.theme().radius)
+                                        .text_sm()
                                         .when(
                                             view.selected_log
                                                 .as_ref()
                                                 .is_some_and(|l| l.id == row.id),
-                                            |e| e.bg(cx.theme().accent),
+                                            |e| e.bg(cx.theme().list_active),
                                         )
+                                        .hover(|e| e.bg(cx.theme().list_hover))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.selected_log =
@@ -1061,20 +919,11 @@ impl SettingsAndLogsPage {
                                         )),
                                 )
                                 .child(
-                                    Button::new("log-copy")
+                                    Clipboard::new("log-copy")
                                         .with_size(Size::XSmall)
-                                        .icon(icon(ActionIcon::Copy))
                                         .label("复制")
-                                        .tooltip("复制完整日志消息")
-                                        .on_click(cx.listener(move |_, _, window, cx| {
-                                            cx.write_to_clipboard(ClipboardItem::new_string(
-                                                row.message.clone(),
-                                            ));
-                                            window.push_notification(
-                                                Notification::success("已复制日志消息"),
-                                                cx,
-                                            );
-                                        })),
+                                        .tooltip("复制完整日志")
+                                        .value(row.message.clone()),
                                 ),
                         )
                         .children(self.selected_log.as_ref().map(|selected| {

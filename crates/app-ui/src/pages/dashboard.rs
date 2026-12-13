@@ -4,7 +4,10 @@ use crate::layout::Breakpoint;
 use crate::services::{AppServices, TelemetryEntry, format_rate};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::chart::{AreaChart, LineChart};
+use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
+use gpui_kit::component::progress::{Progress, ProgressCircle};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::skeleton::Skeleton;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
 use gpui_kit::component::{
     Icon,
@@ -124,18 +127,35 @@ impl DashboardPage {
         cx.notify();
     }
 
+    fn threshold_color(percent: f32, base: gpui_kit::gpui::Hsla, cx: &Context<Self>) -> gpui_kit::gpui::Hsla {
+        if percent >= 85.0 {
+            cx.theme().danger
+        } else if percent >= 65.0 {
+            cx.theme().warning
+        } else {
+            base
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_metric_card(
         &self,
+        id: &'static str,
         title: &'static str,
         action: ActionIcon,
         value: String,
         subtitle: String,
+        percent: Option<f32>,
         accent: gpui_kit::gpui::Hsla,
+        loading: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
+        let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
+        let mono = cx.theme().mono_font_family.clone();
+        let semantic_color = percent.map_or(accent, |p| Self::threshold_color(p, accent, cx));
 
-        GroupBox::new()
+        let mut card = GroupBox::new()
             .id(title)
             .fill()
             .flex_1()
@@ -146,26 +166,69 @@ impl DashboardPage {
                     .justify_between()
                     .child(
                         h_flex()
+                            .items_center()
                             .gap_2()
-                            .child(Icon::new(icon(action)).small())
-                            .child(div().text_xs().text_color(muted).child(title)),
+                            .child(Icon::new(icon(action)).small().text_color(semantic_color))
+                            .child(div().text_sm().font_medium().text_color(fg).child(title)),
                     )
-                    .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(accent)),
-            )
-            .child(
+                    .child(match (loading, percent) {
+                        (true, _) => Skeleton::new()
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .rounded_full()
+                            .into_any_element(),
+                        (false, Some(p)) => ProgressCircle::new((id, 0usize))
+                            .with_size(Size::Large)
+                            .value(p)
+                            .color(semantic_color)
+                            .accessibility_label(format!("{title} {p:.0}%"))
+                            .into_any_element(),
+                        (false, None) => div()
+                            .w(px(8.0))
+                            .h(px(8.0))
+                            .rounded_full()
+                            .bg(semantic_color)
+                            .into_any_element(),
+                    }),
+            );
+
+        if loading {
+            card = card
+                .child(Skeleton::new().w(px(96.0)).h(px(24.0)).rounded(cx.theme().radius))
+                .child(Skeleton::new().w_full().h(px(8.0)).rounded_full())
+                .child(
+                    Skeleton::new()
+                        .secondary()
+                        .w(px(120.0))
+                        .h(px(14.0))
+                        .rounded(cx.theme().radius),
+                );
+        } else {
+            card = card.child(
                 div()
                     .text_xl()
                     .font_semibold()
-                    .font_family("Consolas")
+                    .font_family(mono.clone())
                     .child(value),
-            )
-            .child(
+            );
+            if let Some(p) = percent {
+                card = card.child(
+                    Progress::new((id, 1usize))
+                        .with_size(Size::Small)
+                        .value(p)
+                        .color(semantic_color)
+                        .accessibility_label(format!("{title} 负载进度")),
+                );
+            }
+            card = card.child(
                 div()
                     .text_xs()
-                    .font_family("Consolas")
+                    .font_family(mono)
                     .text_color(muted)
                     .child(subtitle),
-            )
+            );
+        }
+        card
     }
 }
 
@@ -199,67 +262,13 @@ impl Render for DashboardPage {
             .child(
                 v_flex()
                     .gap_0p5()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_semibold()
-                            .child("系统监控与快捷工作台"),
-                    )
+                    .child(div().text_lg().font_semibold().child("系统监控"))
                     .child(div().text_xs().text_color(muted).child(format!(
-                        "实时遥测环形缓冲：{} / {} 采样点 · 周期 {}s",
+                        "{} / {} 点 · {}s",
                         self.samples.len(),
                         self.capacity,
                         self.interval_secs
                     ))),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        Button::new("dash-shot")
-                            .icon(icon(ActionIcon::Capture))
-                            .tooltip("打开对应工具")
-                            .with_size(Size::Small)
-                            .primary()
-                            .label("极速截图")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.services.router.trigger_screenshot();
-                            })),
-                    )
-                    .child(
-                        Button::new("dash-ocr")
-                            .icon(icon(ActionIcon::Ocr))
-                            .tooltip("打开对应工具")
-                            .with_size(Size::Small)
-                            .secondary()
-                            .label("快速 OCR")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.services.router.trigger_quick_ocr();
-                            })),
-                    )
-                    .child(
-                        Button::new("dash-rec")
-                            .icon(icon(ActionIcon::Record))
-                            .tooltip("打开对应工具")
-                            .with_size(Size::Small)
-                            .secondary()
-                            .label("区域录屏")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.services.router.trigger_record_region();
-                            })),
-                    )
-                    .child(
-                        Button::new("dash-board")
-                            .icon(icon(ActionIcon::Add))
-                            .tooltip("打开对应工具")
-                            .with_size(Size::Small)
-                            .outline()
-                            .label("新建画板")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.services.router.open_new_studio_board();
-                            })),
-                    ),
             );
 
         let breakpoint = Breakpoint::from_window(window);
@@ -311,6 +320,7 @@ impl Render for DashboardPage {
                     .child(Tag::info().child("实时采样")),
             );
 
+        let loading = self.samples.is_empty();
         let kpi_row = div()
             .grid()
             .gap_3()
@@ -321,14 +331,18 @@ impl Render for DashboardPage {
                 Breakpoint::Expanded => 4,
             })
             .child(self.render_metric_card(
+                "kpi-cpu",
                 "CPU 使用率",
                 ActionIcon::Cpu,
                 format!("{cpu_val:.1}%"),
                 "全局处理器负载".into(),
+                Some(cpu_val),
                 c_cpu,
+                loading,
                 cx,
             ))
             .child(self.render_metric_card(
+                "kpi-mem",
                 "内存占用",
                 ActionIcon::Memory,
                 format!("{mem_pct:.1}%"),
@@ -337,29 +351,84 @@ impl Render for DashboardPage {
                     mem_used_mb as f64 / 1024.0,
                     mem_total_mb as f64 / 1024.0
                 ),
+                Some(mem_pct as f32),
                 c_mem,
+                loading,
                 cx,
             ))
             .child(self.render_metric_card(
+                "kpi-gpu",
                 "GPU 使用率",
-                ActionIcon::Cpu,
-                gpu_val.map_or_else(|| "N/A".into(), |g| format!("{g:.1}%")),
+                ActionIcon::Gpu,
+                gpu_val.map_or_else(|| "不可用".into(), |g| format!("{g:.1}%")),
                 if gpu_val.is_some() {
-                    "3D 引擎活跃负载".into()
+                    "3D 引擎负载".into()
                 } else {
-                    "当前未检测到 GPU 计数器".into()
+                    "未检测到计数器".into()
                 },
+                gpu_val,
                 c_gpu,
+                loading,
                 cx,
             ))
             .child(self.render_metric_card(
+                "kpi-net",
                 "网络吞吐",
                 ActionIcon::Network,
                 format!("↓ {}", format_rate(rx_bps)),
                 format!("↑ {}", format_rate(tx_bps)),
+                None,
                 c_rx,
+                loading,
                 cx,
             ));
+
+        let hw_overview = GroupBox::new()
+            .id("dash-hw-overview")
+            .fill()
+            .title("系统与采样概览")
+            .child(
+                DescriptionList::horizontal()
+                    .with_size(Size::Small)
+                    .columns(match breakpoint {
+                        Breakpoint::Compact => 1,
+                        Breakpoint::Medium => 2,
+                        Breakpoint::Expanded => 3,
+                    })
+                    .label_width(px(88.0))
+                    .child(
+                        DescriptionItem::new("运行平台")
+                            .value(format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)),
+                    )
+                    .child(DescriptionItem::new("物理内存").value(if mem_total_mb > 0 {
+                        format!(
+                            "{:.1} / {:.1} GB",
+                            mem_used_mb as f64 / 1024.0,
+                            mem_total_mb as f64 / 1024.0
+                        )
+                    } else {
+                        "采集中…".into()
+                    }))
+                    .child(DescriptionItem::new("GPU 计数器").value(if gpu_val.is_some() {
+                        "已就绪（D3D / PDH）"
+                    } else if loading {
+                        "探测中…"
+                    } else {
+                        "未检测到"
+                    }))
+                    .child(
+                        DescriptionItem::new("采样周期")
+                            .value(format!("每 {} 秒", self.interval_secs)),
+                    )
+                    .child(
+                        DescriptionItem::new("环形缓冲")
+                            .value(format!("{} / {} 采样点", self.samples.len(), self.capacity)),
+                    )
+                    .child(
+                        DescriptionItem::new("实时网络")
+                            .value(format!("↓ {} · ↑ {}", format_rate(rx_bps), format_rate(tx_bps))),
+                    ),
+            );
 
         let chart_data = &self.chart_samples;
         let cap = self.capacity;
@@ -378,6 +447,7 @@ impl Render for DashboardPage {
                     .child(
                         div().text_sm().font_semibold().child(
                             h_flex()
+                                .items_center()
                                 .gap_2()
                                 .child(Icon::new(icon(ActionIcon::Cpu)).small())
                                 .child("CPU & GPU 实时负载 (%)"),
@@ -393,19 +463,23 @@ impl Render for DashboardPage {
                             .child(format!("CPU {cpu_val:.1}%"))
                             .child(format!(
                                 "GPU {}",
-                                gpu_val.map_or_else(|| "N/A".into(), |g| format!("{g:.1}%"))
+                                gpu_val.map_or_else(|| "不可用".into(), |g| format!("{g:.1}%"))
                             )),
                     ),
             )
             .child(if chart_data.len() < 2 {
-                div()
+                v_flex()
                     .h(px(200.0))
-                    .flex()
-                    .items_center()
                     .justify_center()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("正在采集系统遥测样本...")
+                    .gap_2p5()
+                    .px_2()
+                    .child(Skeleton::new().w_full().h(px(120.0)).rounded(cx.theme().radius))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("正在采集系统遥测样本…"),
+                    )
                     .into_any_element()
             } else {
                 div()
@@ -450,6 +524,7 @@ impl Render for DashboardPage {
                     .child(
                         div().text_sm().font_semibold().child(
                             h_flex()
+                                .items_center()
                                 .gap_2()
                                 .child(Icon::new(icon(ActionIcon::Memory)).small())
                                 .child("内存占用趋势 (%)"),
@@ -463,14 +538,13 @@ impl Render for DashboardPage {
                     ),
             )
             .child(if chart_data.len() < 2 {
-                div()
+                v_flex()
                     .h(px(200.0))
-                    .flex()
-                    .items_center()
                     .justify_center()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("正在采集内存样本...")
+                    .gap_2p5()
+                    .px_2()
+                    .child(Skeleton::new().w_full().h(px(120.0)).rounded(cx.theme().radius))
+                    .child(div().text_xs().text_color(muted).child("正在采集内存样本…"))
                     .into_any_element()
             } else {
                 div()
@@ -509,6 +583,7 @@ impl Render for DashboardPage {
                     .child(
                         div().text_sm().font_semibold().child(
                             h_flex()
+                                .items_center()
                                 .gap_2()
                                 .child(Icon::new(icon(ActionIcon::Network)).small())
                                 .child("网络上下行速率 (KB/s)"),
@@ -526,14 +601,18 @@ impl Render for DashboardPage {
                     ),
             )
             .child(if chart_data.len() < 2 {
-                div()
+                v_flex()
                     .h(px(190.0))
-                    .flex()
-                    .items_center()
                     .justify_center()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("正在采集网络流量样本...")
+                    .gap_2p5()
+                    .px_2()
+                    .child(Skeleton::new().w_full().h(px(110.0)).rounded(cx.theme().radius))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("正在采集网络流量样本…"),
+                    )
                     .into_any_element()
             } else {
                 div()
@@ -580,6 +659,7 @@ impl Render for DashboardPage {
             .child(quick_actions)
             .child(interval_bar)
             .child(kpi_row)
+            .child(hw_overview)
             .child(
                 div()
                     .grid()

@@ -10,6 +10,7 @@ struct State {
     pending: Option<RenderJob>,
     ready: Option<Result<RenderedFrame, String>>,
     requested: u64,
+    coalesced_drops: u64,
     shutdown: bool,
 }
 struct Slot {
@@ -96,9 +97,18 @@ impl RenderWorkerHandle {
             return Err("渲染代际必须递增".into());
         }
         s.requested = job.generation;
-        s.pending = Some(job);
+        if s.pending.replace(job).is_some() {
+            s.coalesced_drops = s.coalesced_drops.saturating_add(1);
+        }
         self.slot.wake.notify_one();
         Ok(())
+    }
+    pub fn coalesced_drop_count(&self) -> u64 {
+        self.slot
+            .state
+            .lock()
+            .map(|s| s.coalesced_drops)
+            .unwrap_or(0)
     }
     pub fn take_ready_frame(&self) -> Result<Option<Result<RenderedFrame, String>>, String> {
         Ok(self
@@ -137,18 +147,27 @@ fn render(
     let (actual, pix, _) = retained
         .render(doc, *page, &view, &opts)
         .ok_or("FigCraft 无法分配画布帧")?;
-    // render 返回借用；保留 Retained 缓存，独立副本负责色彩转换与通道交换。
-    let mut pix = pix.clone();
-    figcraft_render::to_srgb(&mut pix, doc.color_profile);
-    let mut bytes = match job.alpha {
-        AlphaMode::Premultiplied => pix.data().to_vec(),
-        AlphaMode::Straight => figcraft_render::to_rgba8(&pix),
+    // sRGB 文档下 `to_srgb` 为无操作：跳过整帧 Pixmap 深拷贝（4K 下每帧省去 ~33MB 拷贝）。
+    let (width, height, mut bytes) = if doc.color_profile == core_session::ColorProfile::Srgb {
+        let bytes = match job.alpha {
+            AlphaMode::Premultiplied => pix.data().to_vec(),
+            AlphaMode::Straight => figcraft_render::to_rgba8(pix),
+        };
+        (pix.width(), pix.height(), bytes)
+    } else {
+        let mut owned = pix.clone();
+        figcraft_render::to_srgb(&mut owned, doc.color_profile);
+        let bytes = match job.alpha {
+            AlphaMode::Premultiplied => owned.data().to_vec(),
+            AlphaMode::Straight => figcraft_render::to_rgba8(&owned),
+        };
+        (owned.width(), owned.height(), bytes)
     };
     rgba_to_bgra(&mut bytes);
     Ok(RenderedFrame {
         generation: job.generation,
         actual_view: actual,
-        image: bgra_to_render_image(pix.width(), pix.height(), bytes)?,
+        image: bgra_to_render_image(width, height, bytes)?,
     })
 }
 impl Drop for RenderWorkerHandle {
@@ -244,6 +263,11 @@ mod tests {
                 .unwrap()
                 .generation,
             25
+        );
+        assert_eq!(
+            worker.coalesced_drop_count(),
+            23,
+            "单槽 latest-wins 应丢弃 23 个过期渲染请求"
         );
         gate_tx.send(()).unwrap();
         rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
