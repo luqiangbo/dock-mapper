@@ -51,6 +51,8 @@ fn scene() -> Result<Arc<CoreSession>, String> {
         snap_guides: vec![GuideLine {
             start: [480.0, 160.0],
             end: [480.0, 2200.0],
+            label: None,
+            dashed: false,
         }],
         ocr_blocks: vec![OcrOverlayBlock {
             id: 1,

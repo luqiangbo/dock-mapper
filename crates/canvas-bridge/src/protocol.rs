@@ -14,6 +14,8 @@ pub struct RenderJob {
     pub generation: u64,
     pub input: core_session::session::RenderInput,
     pub viewport: ViewportState,
+    /// 可选局部光栅化世界坐标区域（分层截图模式下仅渲染选区标注层，避免整屏 4K 重绘）
+    pub region_world: Option<RectF>,
     pub quality: RenderQuality,
     pub alpha: AlphaMode,
     pub background: RenderBackground,
@@ -46,5 +48,10 @@ pub enum CanvasViewEvent {
     Pointer {
         event: CanvasPointerEvent,
         viewport: ViewportState,
+    },
+    /// Studio 画布右键单击（未拖动平移）请求打开上下文菜单
+    ContextMenuRequested {
+        screen_pos: [f32; 2],
+        world_pos: [f32; 2],
     },
 }

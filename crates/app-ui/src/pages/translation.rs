@@ -22,6 +22,7 @@ use gpui_kit::component::{
 use gpui_kit::component::{
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     group_box::{GroupBox, GroupBoxVariants as _},
+    separator::Separator,
     tab::{Tab, TabBar},
     tag::Tag,
 };
@@ -1104,7 +1105,7 @@ impl Render for TranslationSettingsPage {
                         .title(EmptyTitle::new().child("暂无自定义术语"))
                         .description(
                             EmptyDescription::new().child(
-                                "添加专有名词对照后点击底部保存，块级翻译将优先遵循术语表。",
+                                "添加专有名词对照后点击顶部「保存设置」，块级翻译将优先遵循术语表。",
                             ),
                         ),
                 )
@@ -1208,7 +1209,7 @@ impl Render for TranslationSettingsPage {
                     .child(
                         Button::new("gl-add-btn")
                             .icon(icon(ActionIcon::Add))
-                            .tooltip("添加或更新术语草稿；底部保存后落盘")
+                            .tooltip("添加或更新术语草稿；点击顶部「保存设置」后落盘")
                             .disabled(self.testing)
                             .with_size(Size::Small)
                             .primary()
@@ -1243,20 +1244,11 @@ impl Render for TranslationSettingsPage {
             )
             .child(glossary_table);
 
-        let footer = h_flex()
-            .px_4()
-            .py_3()
+        let header_actions = h_flex()
             .gap_2()
             .flex_wrap()
             .items_center()
-            .flex_shrink_0()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .child(if dirty {
-                Tag::warning().child("配置与术语表有未保存更改")
-            } else {
-                Tag::secondary().child("已保存")
-            })
+            .when(dirty, |e| e.child(Tag::warning().small().child("未保存")))
             .child(
                 Button::new("tr-discard")
                     .with_size(Size::Small)
@@ -1281,6 +1273,7 @@ impl Render for TranslationSettingsPage {
                     .tooltip("保存配置及全部术语草稿")
                     .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
             )
+            .child(Separator::vertical().h(px(18.0)))
             .child(
                 Button::new("tr-reset-btn")
                     .with_size(Size::Small)
@@ -1291,12 +1284,20 @@ impl Render for TranslationSettingsPage {
                     .label("恢复默认")
                     .tooltip("确认后清空已保存的密钥与术语表")
                     .on_click(cx.listener(|this, _, window, cx| this.confirm_reset(window, cx))),
-            );
+            )
+            .into_any_element();
         v_flex()
             .size_full()
             .min_w_0()
             .overflow_hidden()
-            .child(page_header("翻译设置", None, None, None, None, cx))
+            .child(page_header(
+                "翻译设置",
+                None,
+                None,
+                None,
+                Some(header_actions),
+                cx,
+            ))
             .child(
                 div()
                     .id("translation-page-scroll")
@@ -1316,7 +1317,6 @@ impl Render for TranslationSettingsPage {
                             .child(glossary_card),
                     ),
             )
-            .child(footer)
     }
 }
 

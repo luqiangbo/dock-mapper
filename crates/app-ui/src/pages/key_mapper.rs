@@ -17,19 +17,21 @@ use gpui_kit::component::{
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     group_box::{GroupBox, GroupBoxVariants as _},
     kbd::Kbd,
+    separator::Separator,
     tag::Tag,
 };
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window, div, prelude::FluentBuilder as _,
+    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use platform_win32::input::key_types::{KeyCode, KeyMapping, supported_keys};
+use platform_win32::input::scancode_mapper;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Debug)]
-struct KeySelectItem {
-    code: KeyCode,
-    label: SharedString,
+pub(crate) struct KeySelectItem {
+    pub(crate) code: KeyCode,
+    pub(crate) label: SharedString,
 }
 
 impl SelectItem for KeySelectItem {
@@ -42,33 +44,33 @@ impl SelectItem for KeySelectItem {
     fn value(&self) -> &Self::Value {
         &self.code
     }
+
+    fn matches(&self, query: &str) -> bool {
+        self.code.matches_query(query)
+    }
 }
 
-fn key_display_label(code: KeyCode) -> String {
-    supported_keys()
-        .into_iter()
-        .find(|k| k.code == code)
-        .map(|k| format!("{} ({})", k.label, k.code.code()))
-        .unwrap_or_else(|| code.code().to_string())
+pub(crate) fn key_display_label(code: KeyCode) -> String {
+    code.short_label().to_string()
 }
 
-fn source_key_items() -> Vec<KeySelectItem> {
+pub(crate) fn source_key_items() -> Vec<KeySelectItem> {
     supported_keys()
         .into_iter()
         .filter(|k| k.code != KeyCode::Disabled)
         .map(|k| KeySelectItem {
             code: k.code,
-            label: format!("[{}] {} ({})", k.group, k.label, k.code.code()).into(),
+            label: k.code.short_label().into(),
         })
         .collect()
 }
 
-fn target_key_items() -> Vec<KeySelectItem> {
+pub(crate) fn target_key_items() -> Vec<KeySelectItem> {
     supported_keys()
         .into_iter()
         .map(|k| KeySelectItem {
             code: k.code,
-            label: format!("[{}] {} ({})", k.group, k.label, k.code.code()).into(),
+            label: k.code.short_label().into(),
         })
         .collect()
 }
@@ -111,12 +113,15 @@ impl KeyMapperPage {
             SelectState::new(SearchableVec::new(dst_items), esc_idx, window, cx).searchable(true)
         });
 
-        let (scancode_status, scancode_error) = match services.key_mapper.scancode_status() {
-            Ok(st) => (Some(st), None),
-            Err(err) => (None, Some(err)),
-        };
+        // 优先直接读取启动时后台线程缓存的系统注册表状态；若仍在检查则后台异步补读。
+        let (scancode_status, scancode_error, needs_async_fetch) =
+            match services.key_mapper.cached_scancode_status() {
+                Some(Ok(st)) => (Some(st), None, false),
+                Some(Err(err)) => (None, Some(err), false),
+                None => (None, None, true),
+            };
 
-        Self {
+        let page = Self {
             services,
             rules,
             global_enabled,
@@ -128,7 +133,33 @@ impl KeyMapperPage {
             elevated_busy: false,
             saving: false,
             rule_error: None,
+        };
+        if needs_async_fetch {
+            let bridge = page.services.key_mapper.clone();
+            cx.spawn_in(window, async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { bridge.scancode_status() })
+                    .await;
+                if let Err(err) = this.update_in(cx, |view, _, cx| {
+                    match res {
+                        Ok(st) => {
+                            view.scancode_status = Some(st);
+                            view.scancode_error = None;
+                        }
+                        Err(err) => {
+                            view.scancode_status = None;
+                            view.scancode_error = Some(err);
+                        }
+                    }
+                    cx.notify();
+                }) {
+                    tracing::debug!("启动注册表状态回写时视图已释放：{err}");
+                }
+            })
+            .detach();
         }
+        page
     }
 
     fn persist_and_apply(
@@ -488,6 +519,7 @@ impl Render for KeyMapperPage {
                         this.add_or_update_rule(window, cx);
                     })),
             )
+            .child(Separator::vertical().h(px(18.0)))
             .child(
                 Button::new("sc-refresh")
                     .icon(icon(ActionIcon::Refresh))
@@ -762,12 +794,80 @@ impl Render for KeyMapperPage {
             "未知状态".into()
         };
 
+        let enabled_local_count = self.rules.iter().filter(|r| r.enabled).count();
+        let registry_sync_tag = match &self.scancode_status {
+            Some(st) => {
+                let matches = scancode_mapper::registry_matches_local(
+                    st.registry_raw.as_deref(),
+                    &self.rules,
+                );
+                if st.active_in_registry && matches {
+                    Some(Tag::success().small().child("系统已同步"))
+                } else if st.active_in_registry && !matches {
+                    Some(Tag::warning().small().child("系统映射与本地不一致"))
+                } else if enabled_local_count > 0 {
+                    Some(Tag::info().small().child("本地规则未写入系统"))
+                } else {
+                    Some(Tag::secondary().small().child("系统未配置"))
+                }
+            }
+            None if self.scancode_error.is_some() => {
+                Some(Tag::danger().small().child("注册表检查失败"))
+            }
+            None => Some(Tag::secondary().small().child("正在检查系统注册表…")),
+        };
+
+        let registry_diff_alert = self.scancode_status.as_ref().and_then(|st| {
+            let matches =
+                scancode_mapper::registry_matches_local(st.registry_raw.as_deref(), &self.rules);
+            if st.active_in_registry && !matches {
+                let reg_desc = if st.registry_summary.is_empty() {
+                    format!("共 {} 字节原始映射", st.registry_bytes)
+                } else {
+                    st.registry_summary.join("、")
+                };
+                Some(
+                    Alert::warning(
+                        "km-scancode-diff",
+                        format!(
+                            "当前 Windows 注册表已存在映射（{reg_desc}），与本地已启用的 {} 条规则不一致；可点击顶部「应用到系统」覆盖或「还原」清除。",
+                            enabled_local_count
+                        ),
+                    )
+                    .title("检测到系统注册表映射差异"),
+                )
+            } else if st.active_in_registry {
+                let reg_desc = if st.registry_summary.is_empty() {
+                    format!("{} 字节", st.registry_bytes)
+                } else {
+                    st.registry_summary.join("、")
+                };
+                Some(
+                    Alert::info(
+                        "km-scancode-active",
+                        format!("系统注册表当前映射：{reg_desc}（与本地已启用规则一致）。"),
+                    )
+                    .title("系统级键位映射已配置"),
+                )
+            } else {
+                None
+            }
+        });
+
         let scancode_card = GroupBox::new()
             .id("km-scancode_card")
             .fill()
             .min_w_0()
-            .title("系统键位映射（注册表）")
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().font_semibold().child("系统键位映射（注册表）"))
+                    .children(registry_sync_tag),
+            )
             .child(div().text_sm().text_color(fg).child(status_summary))
+            .children(registry_diff_alert)
             .when_some(self.scancode_status.as_ref(), |e, st| {
                 if st.pending_restart {
                     e.child(
@@ -799,5 +899,45 @@ impl Render for KeyMapperPage {
             .overflow_hidden()
             .child(header)
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_select_items_use_short_labels_and_match_aliases() {
+        let items = source_key_items();
+        let esc = items
+            .iter()
+            .find(|i| i.code == KeyCode::Escape)
+            .expect("Escape must exist");
+        assert_eq!(esc.title().as_ref(), "Esc");
+        assert!(esc.matches("esc"));
+        assert!(esc.matches("escape"));
+        assert!(!esc.title().contains("0x"));
+
+        let g = items
+            .iter()
+            .find(|i| i.code == KeyCode::KeyG)
+            .expect("G must exist");
+        assert_eq!(g.title().as_ref(), "G");
+        assert!(g.matches("g"));
+
+        let lctrl = items
+            .iter()
+            .find(|i| i.code == KeyCode::ControlLeft)
+            .expect("LCtrl must exist");
+        assert_eq!(lctrl.title().as_ref(), "LCtrl");
+        assert!(lctrl.matches("ctrl"));
+        assert!(lctrl.matches("control"));
+
+        let caps = items
+            .iter()
+            .find(|i| i.code == KeyCode::CapsLock)
+            .expect("CapsLock must exist");
+        assert_eq!(caps.title().as_ref(), "CapsLock");
+        assert!(caps.matches("caps"));
     }
 }

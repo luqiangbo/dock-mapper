@@ -2,6 +2,14 @@ use figcraft_doc::{Document, NodeId};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// 只读零拷贝截屏 BGRA8 像素源（由 `canvas-bridge` 用已上传 GPU 的 `RenderImage` 共享提供，避免克隆 4K 帧与首帧 PNG 编码）。
+pub trait CaptureBgraSource: Send + Sync {
+    fn width(&self) -> u32;
+    fn height(&self) -> u32;
+    fn scale_factor(&self) -> f32;
+    fn bgra_bytes(&self) -> Option<&[u8]>;
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanvasMode {
     /// 极速截图模式：允许先用 RawCapture 零延迟拉框，确认或开始标注后切入 EngineFrame
@@ -19,6 +27,58 @@ pub enum RenderBackground {
     Transparent,
     /// 强制指定 sRGB RGBA8 实色背景
     SolidRgba8([u8; 4]),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportScope {
+    Page,
+    Selection,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ExportConfig {
+    pub format: ExportKind,
+    pub scale: f64,
+    pub webp_quality: u8,
+    pub transparent_background: bool,
+    pub scope: ExportScope,
+}
+
+impl Default for ExportConfig {
+    fn default() -> Self {
+        Self {
+            format: ExportKind::Png,
+            scale: 2.0,
+            webp_quality: 90,
+            transparent_background: false,
+            scope: ExportScope::Page,
+        }
+    }
+}
+
+impl ExportConfig {
+    pub fn supports_scale(&self) -> bool {
+        matches!(self.format, ExportKind::Png | ExportKind::Webp)
+    }
+
+    pub fn supports_quality(&self) -> bool {
+        self.format == ExportKind::Webp
+    }
+
+    pub fn supports_transparent_bg(&self) -> bool {
+        matches!(self.format, ExportKind::Png | ExportKind::Webp)
+    }
+
+    pub fn output_pixel_size(&self, base_w: f32, base_h: f32) -> (u32, u32) {
+        let factor = if self.supports_scale() {
+            self.scale.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        let w = ((base_w.max(1.0) as f64) * factor).round().clamp(1.0, 16384.0) as u32;
+        let h = ((base_h.max(1.0) as f64) * factor).round().clamp(1.0, 16384.0) as u32;
+        (w, h)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +120,7 @@ pub struct PageSummary {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerItem {
     pub id: u64,
+    pub parent_id: Option<u64>,
     pub name: String,
     pub kind: String,
     pub depth: usize,
@@ -67,6 +128,28 @@ pub struct LayerItem {
     pub locked: bool,
     pub selected: bool,
     pub has_children: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AutoLayoutSnapshot {
+    pub direction: String,
+    pub gap: f64,
+    pub padding: [f64; 4],
+    pub main_align: String,
+    pub cross_align: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EffectItemSnapshot {
+    pub index: usize,
+    pub kind: String,
+    pub visible: bool,
+    pub radius: f64,
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub spread: f64,
+    pub color_hex: Option<String>,
+    pub color_alpha: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -95,6 +178,12 @@ pub struct InspectorSnapshot {
     pub stroke_hex: Option<String>,
     pub stroke_weight: f64,
     pub corner_radius: f64,
+    pub corner_radii: [f64; 4],
+    pub supports_corners: bool,
+    pub is_frame: bool,
+    pub has_parent_frame: bool,
+    pub auto_layout: Option<AutoLayoutSnapshot>,
+    pub effects: Vec<EffectItemSnapshot>,
     pub has_shadow: bool,
     pub shadow_radius: f64,
     pub shadow_offset_y: f64,
@@ -119,8 +208,11 @@ pub struct DocumentOverview {
     pub inspector: Option<InspectorSnapshot>,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub can_boolean_ops: bool,
+    pub can_ungroup: bool,
     pub primary_frame_id: Option<u64>,
     pub content_bounds: Option<RectF>,
+    pub selection_bounds: Option<RectF>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -165,10 +257,29 @@ pub struct RectF {
     pub h: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GuideLine {
     pub start: [f32; 2],
     pub end: [f32; 2],
+    pub label: Option<String>,
+    pub dashed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CanvasCursorHint {
+    #[default]
+    Default,
+    Crosshair,
+    Move,
+    ResizeH,
+    ResizeV,
+    ResizeNwSe,
+    ResizeNeSw,
+    Rotate,
+    Grab,
+    Grabbing,
+    Text,
+    Copy,
 }
 
 #[derive(Debug, Clone)]
@@ -188,6 +299,7 @@ pub enum DraftPreview {
         color_rgba: u32,
         stroke_width: f32,
         filled: bool,
+        corner_radius: f32,
     },
     Ellipse {
         rect: RectF,
@@ -227,10 +339,16 @@ pub struct OverlaySnapshot {
     pub selection_bounds: Option<RectF>,
     /// 悬停节点包围盒（文档世界坐标）
     pub hover_bounds: Option<RectF>,
-    /// 对齐吸附辅助线（文档世界坐标）
+    /// 引擎框选矩形（文档世界坐标）
+    pub marquee_rect: Option<RectF>,
+    /// 按住 Alt 测距时的目标节点轮廓框（文档世界坐标）
+    pub measure_box: Option<RectF>,
+    /// 对齐吸附辅助线与 Alt 测距红线（文档世界坐标）
     pub snap_guides: Vec<GuideLine>,
     /// 是否绘制 8 向缩放手柄
     pub show_resize_handles: bool,
+    /// 引擎推荐光标形态
+    pub cursor_hint: CanvasCursorHint,
     /// 只读 OCR 文本高亮层（绝不污染 figcraft-doc）
     pub ocr_blocks: Vec<OcrOverlayBlock>,
     /// 交互期轻量几何预览（拖动期间仅由 GPU 叠加层绘制，松手后再提交到 CoreSession）
@@ -243,27 +361,38 @@ pub enum CanvasPointerEvent {
         world_pos: [f32; 2],
         screen_pos: [f32; 2],
         shift: bool,
+        alt: bool,
+        ctrl: bool,
     },
     DoubleClick {
         world_pos: [f32; 2],
         screen_pos: [f32; 2],
         shift: bool,
+        alt: bool,
+        ctrl: bool,
     },
     Down {
         world_pos: [f32; 2],
         screen_pos: [f32; 2],
         button: u8,
         shift: bool,
+        alt: bool,
+        ctrl: bool,
     },
     Move {
         world_pos: [f32; 2],
         screen_pos: [f32; 2],
         shift: bool,
+        alt: bool,
+        ctrl: bool,
     },
     Up {
         world_pos: [f32; 2],
         screen_pos: [f32; 2],
         button: u8,
+        shift: bool,
+        alt: bool,
+        ctrl: bool,
     },
 }
 
@@ -278,4 +407,9 @@ pub trait SessionPort: Send + Sync {
     fn current_render_input(&self) -> Result<(u64, Arc<Document>, NodeId), String>;
     fn overlay_snapshot(&self) -> Result<OverlaySnapshot, String>;
     fn document_overview(&self) -> Result<DocumentOverview, String>;
+
+    /// 右键打开画布菜单前，如点击点命中了未选中的节点，则自动将其选中（类似 Figma 右键体验）。
+    fn hit_select_at_world(&self, _world_pos: [f32; 2]) -> Result<bool, String> {
+        Ok(false)
+    }
 }

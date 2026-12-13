@@ -324,6 +324,30 @@ pub fn capture_active_screen_bgra(
     manager: &mut dxgi_capture::CaptureManager,
     generation: u64,
 ) -> Result<RawScreenCapture, String> {
+    let mut raw = capture_active_screen_bgra_fast(manager, generation)?;
+    let t_cand = std::time::Instant::now();
+    raw.window_candidates = window_candidates::candidates_for_monitor(
+        raw.screen.physical_origin_x,
+        raw.screen.physical_origin_y,
+        raw.frame.width,
+        raw.frame.height,
+        raw.scale_factor,
+    );
+    tracing::debug!(
+        target: "dock_mapper::capture_perf",
+        candidates = raw.window_candidates.len(),
+        elapsed_ms = t_cand.elapsed().as_secs_f64() * 1000.0,
+        "window_candidates 扫描完成"
+    );
+    Ok(raw)
+}
+
+/// 极速首帧抓屏：仅执行 DXGI/GDI 像素回读，不阻塞扫描窗口候选与 UIA，供全屏覆盖层先上屏后再异步补齐窗口候选。
+pub fn capture_active_screen_bgra_fast(
+    manager: &mut dxgi_capture::CaptureManager,
+    generation: u64,
+) -> Result<RawScreenCapture, String> {
+    let t0 = std::time::Instant::now();
     let screen = active_screen()?;
     let rect = dxgi_capture::MonitorRect {
         x: screen.physical_origin_x,
@@ -342,18 +366,19 @@ pub fn capture_active_screen_bgra(
         capture_gdi_bgra(&screen)
     })?;
     let scale_factor = frame.width as f64 / screen.bounds.width.max(1.0);
-    let window_candidates = window_candidates::candidates_for_monitor(
-        screen.physical_origin_x,
-        screen.physical_origin_y,
-        frame.width,
-        frame.height,
-        scale_factor,
+    tracing::debug!(
+        target: "dock_mapper::capture_perf",
+        backend,
+        width = frame.width,
+        height = frame.height,
+        elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
+        "capture_active_screen_bgra_fast 完成"
     );
     Ok(RawScreenCapture {
         frame,
         screen,
         scale_factor,
-        window_candidates,
+        window_candidates: Vec::new(),
         generation,
         backend,
     })

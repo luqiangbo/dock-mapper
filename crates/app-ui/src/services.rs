@@ -193,6 +193,8 @@ pub trait TranslationBridge: Send + Sync {
 pub struct ScancodeMapStatusInfo {
     pub active_in_registry: bool,
     pub registry_bytes: usize,
+    pub registry_raw: Option<Vec<u8>>,
+    pub registry_summary: Vec<String>,
     pub backup_available: bool,
     pub pending_restart: bool,
     pub is_elevated: bool,
@@ -202,6 +204,10 @@ pub struct ScancodeMapStatusInfo {
 pub trait KeyMapperBridge: Send + Sync {
     fn load_rules(&self) -> (Vec<KeyMapping>, bool);
     fn save_and_apply(&self, mappings: Vec<KeyMapping>, enabled: bool) -> Result<(), String>;
+    /// 读取启动时后台线程或上次刷新已缓存的注册表状态（零阻塞）。
+    fn cached_scancode_status(&self) -> Option<Result<ScancodeMapStatusInfo, String>> {
+        None
+    }
     fn scancode_status(&self) -> Result<ScancodeMapStatusInfo, String>;
     fn apply_scancode_map(&self, mappings: &[KeyMapping]) -> Result<ScancodeMapStatusInfo, String>;
     fn restore_scancode_map(&self) -> Result<ScancodeMapStatusInfo, String>;

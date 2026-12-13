@@ -489,6 +489,7 @@ pub struct LocalKeyMapperBridge {
     storage: Arc<LocalStorage>,
     live: Arc<LiveStateHub>,
     pending_restart: AtomicBool,
+    cached_scancode: Arc<std::sync::RwLock<Option<Result<ScancodeMapStatusInfo, String>>>>,
 }
 
 impl LocalKeyMapperBridge {
@@ -506,6 +507,43 @@ impl LocalKeyMapperBridge {
             storage,
             live,
             pending_restart: AtomicBool::new(false),
+            cached_scancode: Arc::new(std::sync::RwLock::new(None)),
+        }
+    }
+
+    /// 启动阶段在后台线程主动读取当前 Windows `Scancode Map` 注册表状态并缓存。
+    pub fn spawn_startup_registry_check(self: &Arc<Self>) {
+        let bridge = Arc::clone(self);
+        if let Err(err) = std::thread::Builder::new()
+            .name("scancode-startup-check".into())
+            .spawn(move || {
+                let res = bridge.scancode_status();
+                match &res {
+                    Ok(st) if st.active_in_registry => {
+                        let summary = if st.registry_summary.is_empty() {
+                            format!("{} 字节", st.registry_bytes)
+                        } else {
+                            st.registry_summary.join("、")
+                        };
+                        tracing::info!("启动检测：系统注册表存在 Scancode Map（{summary}）");
+                        record_log(
+                            &bridge.storage,
+                            &bridge.live,
+                            LogLevel::Info,
+                            LogSource::KeyMapping,
+                            &format!("启动检测到系统注册表已有键位映射：{summary}"),
+                        );
+                    }
+                    Ok(_) => {
+                        tracing::debug!("启动检测：系统注册表未配置 Scancode Map");
+                    }
+                    Err(err) => {
+                        tracing::warn!("启动检测 Scancode Map 失败：{err}");
+                    }
+                }
+            })
+        {
+            tracing::warn!("启动 Scancode Map 检查线程失败：{err}");
         }
     }
 }
@@ -565,16 +603,31 @@ impl KeyMapperBridge for LocalKeyMapperBridge {
         Ok(())
     }
 
+    fn cached_scancode_status(&self) -> Option<Result<ScancodeMapStatusInfo, String>> {
+        self.cached_scancode.read().ok().and_then(|g| g.clone())
+    }
+
     fn scancode_status(&self) -> Result<ScancodeMapStatusInfo, String> {
         let recovery_dir = self.storage.root.join("keyboard-recovery");
-        let (raw, backup_available) = scancode_mapper::inspect_status(&recovery_dir)?;
-        Ok(ScancodeMapStatusInfo {
-            active_in_registry: raw.is_some(),
-            registry_bytes: raw.as_ref().map_or(0, Vec::len),
-            backup_available,
-            pending_restart: self.pending_restart.load(Ordering::Acquire),
-            is_elevated: admin::is_elevated(),
-        })
+        let res = scancode_mapper::inspect_status(&recovery_dir).map(|(raw, backup_available)| {
+            let registry_summary = raw
+                .as_deref()
+                .map(scancode_mapper::decode_summary)
+                .unwrap_or_default();
+            ScancodeMapStatusInfo {
+                active_in_registry: raw.is_some(),
+                registry_bytes: raw.as_ref().map_or(0, Vec::len),
+                registry_raw: raw,
+                registry_summary,
+                backup_available,
+                pending_restart: self.pending_restart.load(Ordering::Acquire),
+                is_elevated: admin::is_elevated(),
+            }
+        });
+        if let Ok(mut guard) = self.cached_scancode.write() {
+            *guard = Some(res.clone());
+        }
+        res
     }
 
     fn apply_scancode_map(&self, mappings: &[KeyMapping]) -> Result<ScancodeMapStatusInfo, String> {

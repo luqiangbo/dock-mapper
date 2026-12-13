@@ -1,4 +1,7 @@
-use core_session::{CanvasPointerEvent, CoreSession, SessionPort, ViewportState};
+use core_session::{
+    CanvasPointerEvent, CoreSession, ExportConfig, ExportKind, ExportScope, RectF, SessionPort,
+    ViewportState,
+};
 use serde_json::json;
 
 #[test]
@@ -82,7 +85,9 @@ fn overlay_and_invalid_json_do_not_change_document() {
                 world_pos: [0.0, 0.0],
                 screen_pos: [0.0, 0.0],
                 button: 1,
-                shift: false
+                shift: false,
+                alt: false,
+                ctrl: false,
             },
             vp
         )
@@ -95,6 +100,8 @@ fn overlay_and_invalid_json_do_not_change_document() {
                 world_pos: [5.0, 5.0],
                 screen_pos: [5.0, 5.0],
                 shift: false,
+                alt: false,
+                ctrl: false,
             },
             vp,
         )
@@ -256,4 +263,399 @@ fn overview_inspector_figcraft_svg_and_exports_work() {
     assert!(px[0] > 220 && px[1] > 230 && px[2] > 235);
 
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn batch8_capture_rect_corner_radius_line_arrow_geometry_and_layered_export() {
+    use core_session::capture_doc::{compute_arrow_polygon, snap_endpoint_angle};
+    use core_session::CaptureBgraSource;
+    use std::sync::Arc;
+
+    // 1. Shift angle snap (0° / 45° / 90°)
+    let unsnapped = snap_endpoint_angle([10.0, 10.0], [110.0, 22.0], false);
+    assert_eq!(unsnapped, [110.0, 22.0]);
+    let snapped_h = snap_endpoint_angle([10.0, 10.0], [110.0, 22.0], true);
+    assert!((snapped_h[1] - 10.0).abs() < 1e-3);
+    assert!(snapped_h[0] > 100.0);
+    let snapped_45 = snap_endpoint_angle([0.0, 0.0], [100.0, 92.0], true);
+    assert!((snapped_45[0] - snapped_45[1]).abs() < 1e-3);
+    let snapped_v = snap_endpoint_angle([50.0, 50.0], [58.0, 150.0], true);
+    assert!((snapped_v[0] - 50.0).abs() < 1e-3);
+
+    // 2. Streamlined 7-vertex swallowtail arrow polygon
+    let poly = compute_arrow_polygon([0.0, 0.0], [100.0, 0.0], 4.0).expect("valid arrow polygon");
+    assert_eq!(poly.len(), 7);
+    // Tip must be at endpoint [100.0, 0.0]
+    assert!((poly[3][0] - 100.0).abs() < 1e-3);
+    assert!(poly[3][1].abs() < 1e-3);
+    // Concave notch sits strictly behind tip and ahead of shaft start
+    assert!(poly[2][0] < poly[3][0] && poly[2][0] > 0.0);
+
+    // 3. Zero-copy BGRA layered capture session + rect corner_radius + line + arrow
+    struct VecBgra {
+        w: u32,
+        h: u32,
+        data: Vec<u8>,
+    }
+    impl CaptureBgraSource for VecBgra {
+        fn width(&self) -> u32 {
+            self.w
+        }
+        fn height(&self) -> u32 {
+            self.h
+        }
+        fn scale_factor(&self) -> f32 {
+            1.0
+        }
+        fn bgra_bytes(&self) -> Option<&[u8]> {
+            Some(&self.data)
+        }
+    }
+    let mut bgra = vec![0u8; 64 * 64 * 4];
+    for px in bgra.chunks_exact_mut(4) {
+        px.copy_from_slice(&[240, 200, 180, 255]); // B, G, R, A
+    }
+    let src: Arc<dyn CaptureBgraSource> = Arc::new(VecBgra {
+        w: 64,
+        h: 64,
+        data: bgra,
+    });
+    let session = CoreSession::new();
+    session.set_capture_source(src).unwrap();
+
+    // Add rounded rect, line, and arrow
+    session
+        .run_command(
+            "capture.addRect",
+            &json!({
+                "x": 4.0, "y": 4.0, "width": 24.0, "height": 18.0,
+                "color": "#EF4444", "strokeWidth": 3.0, "filled": false, "cornerRadius": 8.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let ov_after_rect = session.document_overview().unwrap();
+    assert_eq!(ov_after_rect.layers.len(), 1);
+    let rect_id = ov_after_rect.layers[0].id;
+    session
+        .run_command("select.set", &json!({"ids": [rect_id]}).to_string())
+        .unwrap();
+    let insp = session
+        .document_overview()
+        .unwrap()
+        .inspector
+        .expect("rect inspector should be available");
+    assert!((insp.corner_radius - 8.0).abs() < 1e-3);
+
+    session
+        .run_command(
+            "capture.addLine",
+            &json!({
+                "start": [4.0, 32.0], "end": [56.0, 32.0],
+                "color": "#EF4444", "strokeWidth": 3.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+    session
+        .run_command(
+            "capture.addArrow",
+            &json!({
+                "start": [6.0, 48.0], "end": [56.0, 48.0],
+                "color": "#EF4444", "strokeWidth": 3.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    let exported = session
+        .export_crop_rgba(
+            RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 64.0,
+                h: 64.0,
+            },
+            1.0,
+        )
+        .unwrap();
+    assert_eq!(exported.dimensions(), (64, 64));
+    // Unannotated corner (62, 2) retains BGRA->RGBA base pixel (R=180, G=200, B=240)
+    assert_eq!(exported.get_pixel(62, 2).0, [180, 200, 240, 255]);
+    // Annotated horizontal line at y=32, x=30 shows red #EF4444
+    let line_px = exported.get_pixel(30, 32).0;
+    assert!(line_px[0] > 210 && line_px[1] < 100 && line_px[2] < 100);
+}
+
+#[test]
+fn batch8_studio_export_config_scaling_linkage_and_formats() {
+    let mut cfg = ExportConfig::default();
+    assert!(cfg.supports_scale());
+    assert!(!cfg.supports_quality());
+    assert!(cfg.supports_transparent_bg());
+    assert_eq!(cfg.output_pixel_size(960.0, 540.0), (1920, 1080));
+
+    cfg.scale = 3.0;
+    assert_eq!(cfg.output_pixel_size(960.0, 540.0), (2880, 1620));
+
+    cfg.format = ExportKind::Webp;
+    assert!(cfg.supports_scale());
+    assert!(cfg.supports_quality());
+    assert!(cfg.supports_transparent_bg());
+
+    cfg.format = ExportKind::Svg;
+    assert!(!cfg.supports_scale());
+    assert!(!cfg.supports_quality());
+    assert!(!cfg.supports_transparent_bg());
+    assert_eq!(cfg.output_pixel_size(960.0, 540.0), (960, 540));
+
+    cfg.format = ExportKind::Pdf;
+    assert!(!cfg.supports_scale());
+    assert!(!cfg.supports_quality());
+
+    let session = CoreSession::new_named("ExportTest").unwrap();
+    session
+        .run_command(
+            "node.create",
+            &json!({"type": "rectangle", "x": 10.0, "y": 10.0, "width": 80.0, "height": 60.0, "props": {"fill": "#3B82F6"}})
+                .to_string(),
+        )
+        .unwrap();
+
+    let dir = std::env::temp_dir().join(format!(
+        "dock_mapper_batch8_export_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (fmt, ext, scope) in [
+        (ExportKind::Png, "png", ExportScope::Page),
+        (ExportKind::Png, "sel.png", ExportScope::Selection),
+        (ExportKind::Webp, "webp", ExportScope::Page),
+        (ExportKind::Svg, "svg", ExportScope::Page),
+        (ExportKind::Pdf, "pdf", ExportScope::Page),
+    ] {
+        let out = dir.join(format!("out.{ext}"));
+        let c = ExportConfig {
+            format: fmt,
+            scale: 2.0,
+            webp_quality: 85,
+            transparent_background: fmt == ExportKind::Png,
+            scope,
+        };
+        session.export_with_config(&c, &out).unwrap();
+        let meta = std::fs::metadata(&out).unwrap();
+        assert!(meta.len() > 16, "exported {ext} should be non-empty");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn batch8_studio_engine_group_zorder_align_autolayout_corners_effects_booleans_and_pages() {
+    let session = CoreSession::new_named("StudioBatch8").unwrap();
+
+    // 1. Frame + Auto Layout + 4-corner radii
+    session
+        .run_command(
+            "frame.create",
+            &json!({"x": 0.0, "y": 0.0, "width": 300.0, "height": 200.0, "name": "Card"}).to_string(),
+        )
+        .unwrap();
+    let frame_id = session.document_overview().unwrap().selection[0];
+    session
+        .run_command(
+            "layout.add",
+            &json!({"ids": [frame_id], "direction": "vertical"}).to_string(),
+        )
+        .unwrap();
+    session
+        .run_command(
+            "node.set",
+            &json!({
+                "id": frame_id,
+                "props": {
+                    "layout": "horizontal",
+                    "gap": 12.0,
+                    "padding": 16.0,
+                    "mainAlign": "spaceBetween",
+                    "crossAlign": "center",
+                    "cornerRadius": [4.0, 8.0, 12.0, 16.0]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let insp = session.document_overview().unwrap().inspector.unwrap();
+    assert!(insp.is_frame);
+    assert_eq!(insp.corner_radii, [4.0, 8.0, 12.0, 16.0]);
+    let al = insp.auto_layout.expect("auto layout must be present");
+    assert_eq!(al.direction, "horizontal");
+    assert!((al.gap - 12.0).abs() < 1e-3);
+    assert!((al.padding[0] - 16.0).abs() < 1e-3);
+    assert_eq!(al.main_align, "spaceBetween");
+    assert_eq!(al.cross_align, "center");
+
+    session
+        .run_command("layout.remove", &json!({"ids": [frame_id]}).to_string())
+        .unwrap();
+    assert!(
+        session
+            .document_overview()
+            .unwrap()
+            .inspector
+            .unwrap()
+            .auto_layout
+            .is_none()
+    );
+
+    // 2. Effects stack: add, set, remove
+    session
+        .run_command(
+            "effect.add",
+            &json!({"ids": [frame_id], "type": "dropShadow"}).to_string(),
+        )
+        .unwrap();
+    session
+        .run_command(
+            "effect.add",
+            &json!({"ids": [frame_id], "type": "layerBlur"}).to_string(),
+        )
+        .unwrap();
+    session
+        .run_command(
+            "effect.set",
+            &json!({
+                "ids": [frame_id],
+                "index": 0,
+                "effect": {
+                    "type": "dropShadow",
+                    "visible": true,
+                    "color": {"r": 0.0, "g": 0.0, "b": 0.0, "a": 0.3},
+                    "offset": [2.0, 6.0],
+                    "radius": 14.0,
+                    "spread": 0.0
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let effs = session.document_overview().unwrap().inspector.unwrap().effects;
+    assert_eq!(effs.len(), 2);
+    assert_eq!(effs[0].kind, "dropShadow");
+    assert!((effs[0].offset_x - 2.0).abs() < 1e-3);
+    assert!((effs[0].offset_y - 6.0).abs() < 1e-3);
+    assert!((effs[0].radius - 14.0).abs() < 1e-3);
+    session
+        .run_command(
+            "effect.remove",
+            &json!({"ids": [frame_id], "index": 1}).to_string(),
+        )
+        .unwrap();
+    assert_eq!(
+        session.document_overview().unwrap().inspector.unwrap().effects.len(),
+        1
+    );
+
+    // 3. Create 3 rectangles: align, distribute, duplicate (Ctrl+D), arrow nudge, z-order, group/ungroup
+    session
+        .run_command(
+            "node.create",
+            &json!({"type": "rectangle", "x": 10.0, "y": 40.0, "width": 50.0, "height": 50.0}).to_string(),
+        )
+        .unwrap();
+    let r1 = session.document_overview().unwrap().selection[0];
+    session
+        .run_command(
+            "node.create",
+            &json!({"type": "rectangle", "x": 90.0, "y": 70.0, "width": 50.0, "height": 50.0}).to_string(),
+        )
+        .unwrap();
+    let r2 = session.document_overview().unwrap().selection[0];
+    session
+        .run_command(
+            "node.create",
+            &json!({"type": "rectangle", "x": 210.0, "y": 90.0, "width": 50.0, "height": 50.0}).to_string(),
+        )
+        .unwrap();
+    let r3 = session.document_overview().unwrap().selection[0];
+
+    // Arrow key nudge (1px & Shift 10px)
+    let x_before = session.document_overview().unwrap().inspector.unwrap().x;
+    session
+        .run_command("transform.move", &json!({"dx": 1.0, "dy": 0.0}).to_string())
+        .unwrap();
+    session
+        .run_command("transform.move", &json!({"dx": 10.0, "dy": -10.0}).to_string())
+        .unwrap();
+    let insp_moved = session.document_overview().unwrap().inspector.unwrap();
+    assert!((insp_moved.x - (x_before + 11.0)).abs() < 1e-3);
+
+    // Ctrl+D duplicate
+    let count_before_dup = session.document_overview().unwrap().layers.len();
+    session.run_command("edit.duplicate", "{}").unwrap();
+    assert_eq!(
+        session.document_overview().unwrap().layers.len(),
+        count_before_dup + 1
+    );
+    session.run_command("edit.delete", "{}").unwrap();
+
+    // Align top & distribute horizontal
+    session
+        .run_command("select.set", &json!({"ids": [r1, r2, r3]}).to_string())
+        .unwrap();
+    assert!(session.document_overview().unwrap().can_boolean_ops);
+    session.run_command("align.top", "{}").unwrap();
+    session.run_command("distribute.horizontal", "{}").unwrap();
+
+    // Z-order move
+    session
+        .run_command("arrange.back", &json!({"ids": [r3]}).to_string())
+        .unwrap();
+    session
+        .run_command("arrange.front", &json!({"ids": [r3]}).to_string())
+        .unwrap();
+
+    // Group & Ungroup
+    session
+        .run_command("select.set", &json!({"ids": [r1, r2]}).to_string())
+        .unwrap();
+    session.run_command("object.group", "{}").unwrap();
+    let ov_grp = session.document_overview().unwrap();
+    assert!(ov_grp.can_ungroup);
+    assert_eq!(ov_grp.selection.len(), 1);
+    session.run_command("object.ungroup", "{}").unwrap();
+    assert_eq!(session.document_overview().unwrap().selection.len(), 2);
+
+    // Boolean union
+    session
+        .run_command("select.set", &json!({"ids": [r1, r2]}).to_string())
+        .unwrap();
+    session.run_command("bool.union", "{}").unwrap();
+    let ov_bool = session.document_overview().unwrap();
+    assert_eq!(ov_bool.selection.len(), 1);
+
+    // Multi-page: add, rename, select, delete
+    assert_eq!(ov_bool.pages.len(), 1);
+    session
+        .run_command("page.add", &json!({"name": "第二页"}).to_string())
+        .unwrap();
+    let ov_p2 = session.document_overview().unwrap();
+    assert_eq!(ov_p2.pages.len(), 2);
+    let p2_id = ov_p2.pages[1].id;
+    session
+        .run_command(
+            "page.rename",
+            &json!({"id": p2_id, "name": "组件草稿"}).to_string(),
+        )
+        .unwrap();
+    assert_eq!(
+        session.document_overview().unwrap().pages[1].name,
+        "组件草稿"
+    );
+    session
+        .run_command("page.delete", &json!({"id": p2_id}).to_string())
+        .unwrap();
+    assert_eq!(session.document_overview().unwrap().pages.len(), 1);
 }

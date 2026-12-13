@@ -52,8 +52,13 @@ fn main() {
 
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                // 静默上游无害噪音：gpui-kit 启动时的占位字体探测（gpui-kit-font-that-is-not-installed）
+                // 及 Lucide SVG 图标水平/垂直线段经 resvg/tiny-skia 渲染时的填充告警；真实 ERROR 仍完整保留。
+                tracing_subscriber::EnvFilter::new(
+                    "info,tiny_skia::painter=error,gpui::text_system=error",
+                )
+            }),
         )
         .init();
 
@@ -232,6 +237,8 @@ fn main() {
         local_storage.clone(),
         live.clone(),
     ));
+    // 启动阶段后台检查系统注册表 Scancode Map 状态并缓存，打开按键映射页即可直接呈现。
+    key_mapper_bridge.spawn_startup_registry_check();
     let settings_bridge = Arc::new(LocalSettingsBridge::new(
         translation_service,
         local_storage.clone(),

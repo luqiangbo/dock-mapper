@@ -7,8 +7,9 @@ use crate::protocol::{DraftPreview, OverlaySnapshot, RectF, ViewportState};
 
 const MASK_DIM_COLOR: u32 = 0x0000_008C; // 选区外暗色蒙版 (~55% alpha)
 const ACCENT_BLUE: u32 = 0x1677_FFFF; // 选中框 / 选区主色
+const MARQUEE_FILL: u32 = 0x1677_FF22; // 框选多选半透明填充
 const HOVER_BLUE: u32 = 0x1677_FFAA; // 悬停探测高亮
-const SNAP_GUIDE_RED: u32 = 0xFF4D_4FFF; // 对齐吸附参考线
+const SNAP_GUIDE_RED: u32 = 0xFF4D_4FFF; // 对齐吸附与测距参考线
 const OCR_FILL_IDLE: u32 = 0x1677_FF1A; // OCR 静默浅蓝底
 const OCR_FILL_HOVER: u32 = 0x1677_FF40; // OCR 悬停底色
 const OCR_FILL_SELECTED: u32 = 0x1677_FF66; // OCR 选中底色
@@ -54,6 +55,12 @@ pub fn paint_overlay(
         paint_box_outline(window, b, rgba(HOVER_BLUE).into(), 1.0);
     }
 
+    // 3.5. Alt 测距目标轮廓框
+    if let Some(measure) = snapshot.measure_box {
+        let b = world_rect_to_bounds(canvas_bounds, viewport, measure);
+        paint_box_outline(window, b, rgba(SNAP_GUIDE_RED).into(), 1.0);
+    }
+
     // 4. 当前选中节点包围盒 + 8 向手柄
     if let Some(sel) = snapshot.selection_bounds {
         let b = world_rect_to_bounds(canvas_bounds, viewport, sel);
@@ -63,27 +70,93 @@ pub fn paint_overlay(
         }
     }
 
-    // 5. 对齐吸附参考线
+    // 4.5. Studio 框选多选矩形
+    if let Some(marquee) = snapshot.marquee_rect {
+        let b = world_rect_to_bounds(canvas_bounds, viewport, marquee);
+        window.paint_quad(quad(
+            b,
+            Corners::default(),
+            rgba(MARQUEE_FILL),
+            Edges::all(px(1.0)),
+            rgba(ACCENT_BLUE),
+            BorderStyle::Solid,
+        ));
+    }
+
+    // 5. 智能对齐辅助线与 Alt 间距测距红线
     for guide in &snapshot.snap_guides {
         let x1 = world_x_to_screen(canvas_bounds, viewport, guide.start[0]);
         let y1 = world_y_to_screen(canvas_bounds, viewport, guide.start[1]);
         let x2 = world_x_to_screen(canvas_bounds, viewport, guide.end[0]);
         let y2 = world_y_to_screen(canvas_bounds, viewport, guide.end[1]);
 
-        let min_x = x1.min(x2);
-        let min_y = y1.min(y2);
-        let w = (x2 - x1).abs().max(1.0);
-        let h = (y2 - y1).abs().max(1.0);
-
-        window.paint_quad(fill(
-            Bounds::new(point(px(min_x), px(min_y)), size(px(w), px(h))),
-            rgba(SNAP_GUIDE_RED),
-        ));
+        if guide.dashed {
+            paint_dashed_guide(window, x1, y1, x2, y2, rgba(SNAP_GUIDE_RED));
+        } else {
+            let min_x = x1.min(x2);
+            let min_y = y1.min(y2);
+            let w = (x2 - x1).abs();
+            let h = (y2 - y1).abs();
+            if w <= 1.5 || h <= 1.5 {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(px(min_x), px(min_y)),
+                        size(px(w.max(1.0)), px(h.max(1.0))),
+                    ),
+                    rgba(SNAP_GUIDE_RED),
+                ));
+            } else {
+                let mut pb = PathBuilder::stroke(px(1.0));
+                pb.move_to(point(px(x1), px(y1)));
+                pb.line_to(point(px(x2), px(y2)));
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, rgba(SNAP_GUIDE_RED));
+                }
+            }
+        }
     }
 
     // 6. 交互期轻量几何预览（纯 GPU 路径/矩形，拖动期间 0 CPU 光栅化）
     if let Some(preview) = &snapshot.draft_preview {
         paint_draft_preview(window, canvas_bounds, viewport, preview);
+    }
+}
+
+fn paint_dashed_guide(
+    window: &mut Window,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    color: gpui_kit::gpui::Rgba,
+) {
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let len = dx.hypot(dy);
+    if len < 1.0 {
+        return;
+    }
+    let ux = dx / len;
+    let uy = dy / len;
+    let dash = 4.0_f32;
+    let gap = 3.0_f32;
+    let mut t = 0.0_f32;
+    while t < len {
+        let end_t = (t + dash).min(len);
+        let ax = x1 + ux * t;
+        let ay = y1 + uy * t;
+        let bx = x1 + ux * end_t;
+        let by = y1 + uy * end_t;
+        let min_x = ax.min(bx);
+        let min_y = ay.min(by);
+        window.paint_quad(fill(
+            Bounds::new(
+                point(px(min_x), px(min_y)),
+                size(px((bx - ax).abs().max(1.0)), px((by - ay).abs().max(1.0))),
+            ),
+            color,
+        ));
+        t += dash + gap;
     }
 }
 
@@ -99,12 +172,15 @@ fn paint_draft_preview(
             color_rgba,
             stroke_width,
             filled,
+            corner_radius,
         } => {
             let b = world_rect_to_bounds(canvas_bounds, viewport, *rect);
+            let max_r = f32::from(b.size.width).min(f32::from(b.size.height)) * 0.5;
+            let r = (corner_radius.max(0.0) * viewport.zoom).min(max_r.max(0.0));
             if *filled {
                 window.paint_quad(quad(
                     b,
-                    Corners::all(px(4.0)),
+                    Corners::all(px(r)),
                     rgba(*color_rgba),
                     Edges::default(),
                     transparent_black(),
@@ -113,7 +189,7 @@ fn paint_draft_preview(
             } else {
                 window.paint_quad(quad(
                     b,
-                    Corners::all(px(4.0)),
+                    Corners::all(px(r)),
                     transparent_black(),
                     Edges::all(px(stroke_width.max(1.0))),
                     rgba(*color_rgba),
@@ -176,32 +252,26 @@ fn paint_draft_preview(
             color_rgba,
             stroke_width,
         } => {
-            let x0 = world_x_to_screen(canvas_bounds, viewport, start[0]);
-            let y0 = world_y_to_screen(canvas_bounds, viewport, start[1]);
-            let x1 = world_x_to_screen(canvas_bounds, viewport, end[0]);
-            let y1 = world_y_to_screen(canvas_bounds, viewport, end[1]);
-            let dx = x1 - x0;
-            let dy = y1 - y0;
-            let len = (dx * dx + dy * dy).sqrt();
-            let sw = stroke_width.max(2.0);
-            let mut pb = PathBuilder::stroke(px(sw));
-            pb.move_to(point(px(x0), px(y0)));
-            pb.line_to(point(px(x1), px(y1)));
-            if len >= 4.0 {
-                let ux = dx / len;
-                let uy = dy / len;
-                let head_len = (sw * 4.2).clamp(12.0, 26.0).min(len * 0.45);
-                let wing = head_len * 0.52;
-                let bx = x1 - ux * head_len;
-                let by = y1 - uy * head_len;
-                let left = point(px(bx - uy * wing), px(by + ux * wing));
-                let right = point(px(bx + uy * wing), px(by - ux * wing));
-                pb.move_to(left);
-                pb.line_to(point(px(x1), px(y1)));
-                pb.line_to(right);
-            }
-            if let Ok(path) = pb.build() {
-                window.paint_path(path, rgba(*color_rgba));
+            let s0 = [
+                world_x_to_screen(canvas_bounds, viewport, start[0]),
+                world_y_to_screen(canvas_bounds, viewport, start[1]),
+            ];
+            let s1 = [
+                world_x_to_screen(canvas_bounds, viewport, end[0]),
+                world_y_to_screen(canvas_bounds, viewport, end[1]),
+            ];
+            if let Some(poly) =
+                core_session::capture_doc::compute_arrow_polygon(s0, s1, stroke_width * viewport.zoom)
+            {
+                let mut pb = PathBuilder::fill();
+                pb.move_to(point(px(poly[0][0]), px(poly[0][1])));
+                for pt in &poly[1..] {
+                    pb.line_to(point(px(pt[0]), px(pt[1])));
+                }
+                pb.close();
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, rgba(*color_rgba));
+                }
             }
         }
         DraftPreview::Freehand {

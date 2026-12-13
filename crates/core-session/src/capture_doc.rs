@@ -1,3 +1,4 @@
+use crate::protocol::CaptureBgraSource;
 use figcraft_doc::{Document, NodeId, NodeKind, color::ImageScaleMode, color::Paint};
 use figcraft_engine::{EngineError, Session};
 use image::RgbaImage;
@@ -15,6 +16,12 @@ pub fn is_capture_mosaic_node(node: &figcraft_doc::Node) -> bool {
 /// 计算马赛克/模糊层在当前页面中的插入索引：
 /// 严格保证顺序为 `[底层截屏原图] -> [全部马赛克/模糊层] -> [全部矢量标注]`。
 pub fn mosaic_insert_index(doc: &Document, page: NodeId) -> usize {
+    mosaic_insert_index_scoped(doc, page, false)
+}
+
+/// 分层截图模式（`layered_capture == true`）下底图常驻 GPU 尚未写入 `figcraft-doc`：
+/// 此时马赛克层固定置于 `0..mosaic_count`（全部矢量标注下方），待底图延迟注入索引 0 后仍保持严格 Z-Order。
+pub fn mosaic_insert_index_scoped(doc: &Document, page: NodeId, layered_capture: bool) -> usize {
     let Some(page_node) = doc.node(page) else {
         return 0;
     };
@@ -33,12 +40,13 @@ pub fn mosaic_insert_index(doc: &Document, page: NodeId) -> usize {
             })
         });
 
-    let Some(base_idx) = screenshot_idx else {
+    let mut idx = match screenshot_idx {
+        Some(base_idx) => base_idx + 1,
+        None if layered_capture => 0,
         // 非截图文档（如 Studio 画板无底图 Frame）时置于顶层，确保模糊层能覆盖下方图形。
-        return children.len();
+        None => return children.len(),
     };
 
-    let mut idx = base_idx + 1;
     while idx < children.len() {
         if doc
             .node(children[idx])
@@ -102,27 +110,82 @@ pub fn build_smooth_svg_path(points: &[[f32; 2]]) -> Option<String> {
     Some(d)
 }
 
-/// 构造比例自然、圆角端帽的矢量箭头 SVG 路径。
-pub fn build_arrow_svg_path(start: [f32; 2], end: [f32; 2], stroke_width: f32) -> Option<String> {
+/// 按住 `Shift` 时将直线/箭头终点吸附至最近的 45° 整数倍角度（0° / 45° / 90° / 135° / 180°…）。
+pub fn snap_endpoint_angle(start: [f32; 2], end: [f32; 2], shift: bool) -> [f32; 2] {
+    if !shift {
+        return end;
+    }
     let dx = end[0] - start[0];
     let dy = end[1] - start[1];
     let len = dx.hypot(dy);
-    if !len.is_finite() || len < 1.5 {
+    if !len.is_finite() || len < 1e-4 {
+        return end;
+    }
+    let step = std::f32::consts::FRAC_PI_4;
+    let snapped = (dy.atan2(dx) / step).round() * step;
+    [start[0] + len * snapped.cos(), start[1] + len * snapped.sin()]
+}
+
+/// 构造流线型实心燕尾箭头轮廓多边形（7 顶点闭合，预览与落盘共享完全一致的几何形态）：
+/// 细窄尾部柔和渐变到箭头颈部，双翼略微内凹收口，衔接处无突兀方角。
+pub fn compute_arrow_polygon(
+    start: [f32; 2],
+    end: [f32; 2],
+    stroke_width: f32,
+) -> Option<[[f32; 2]; 7]> {
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    let len = dx.hypot(dy);
+    if !len.is_finite() || len < 2.0 {
         return None;
     }
     let ux = dx / len;
     let uy = dy / len;
-    let head_len = (stroke_width * 4.2).clamp(12.0, 26.0).min(len * 0.45);
-    let wing = head_len * 0.52;
-    let bx = end[0] - ux * head_len;
-    let by = end[1] - uy * head_len;
-    let lx = bx - uy * wing;
-    let ly = by + ux * wing;
-    let rx = bx + uy * wing;
-    let ry = by - ux * wing;
+    let px = -uy;
+    let py = ux;
+
+    let sw = stroke_width.clamp(1.0, 24.0);
+    let head_len = (sw * 4.2 + 4.0).clamp(13.0, 34.0).min(len * 0.48);
+    let wing_half = head_len * 0.44;
+    let notch_len = head_len * 0.78;
+    let tail_half = (sw * 0.36).clamp(0.9, 6.0);
+    let neck_half = (sw * 0.58).clamp(1.4, 9.0).min(wing_half * 0.52);
+
+    let notch_x = end[0] - ux * notch_len;
+    let notch_y = end[1] - uy * notch_len;
+    let wing_base_x = end[0] - ux * head_len;
+    let wing_base_y = end[1] - uy * head_len;
+
+    Some([
+        [start[0] + px * tail_half, start[1] + py * tail_half],
+        [notch_x + px * neck_half, notch_y + py * neck_half],
+        [wing_base_x + px * wing_half, wing_base_y + py * wing_half],
+        end,
+        [wing_base_x - px * wing_half, wing_base_y - py * wing_half],
+        [notch_x - px * neck_half, notch_y - py * neck_half],
+        [start[0] - px * tail_half, start[1] - py * tail_half],
+    ])
+}
+
+/// 将实心流线型燕尾箭头轮廓转为闭合 SVG 路径。
+pub fn build_arrow_svg_path(start: [f32; 2], end: [f32; 2], stroke_width: f32) -> Option<String> {
+    let pts = compute_arrow_polygon(start, end, stroke_width)?;
     Some(format!(
-        "M {:.2} {:.2} L {:.2} {:.2} M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2}",
-        start[0], start[1], end[0], end[1], lx, ly, end[0], end[1], rx, ry
+        "M {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} L {:.2} {:.2} Z",
+        pts[0][0],
+        pts[0][1],
+        pts[1][0],
+        pts[1][1],
+        pts[2][0],
+        pts[2][1],
+        pts[3][0],
+        pts[3][1],
+        pts[4][0],
+        pts[4][1],
+        pts[5][0],
+        pts[5][1],
+        pts[6][0],
+        pts[6][1],
     ))
 }
 
@@ -189,7 +252,54 @@ pub fn add_shape_annotation(s: &mut Session, p: &Value, is_ellipse: bool) -> Res
     .map_err(|e| e.to_string())
 }
 
-/// 在当前页顶层添加矢量箭头标注（圆帽圆角、自然比例箭头头部）。
+/// 在当前页顶层添加独立直线/线段标注（圆角端帽）。
+pub fn add_line_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
+    let start_arr = p["start"].as_array().ok_or("缺少 start")?;
+    let end_arr = p["end"].as_array().ok_or("缺少 end")?;
+    if start_arr.len() != 2 || end_arr.len() != 2 {
+        return Err("直线端点坐标无效".into());
+    }
+    let start = [
+        start_arr[0].as_f64().ok_or("start.x 无效")? as f32,
+        start_arr[1].as_f64().ok_or("start.y 无效")? as f32,
+    ];
+    let end = [
+        end_arr[0].as_f64().ok_or("end.x 无效")? as f32,
+        end_arr[1].as_f64().ok_or("end.y 无效")? as f32,
+    ];
+    let len = (end[0] - start[0]).hypot(end[1] - start[1]);
+    if !len.is_finite() || len < 1.5 {
+        return Err("直线过短".into());
+    }
+    let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
+    let stroke_width = p["strokeWidth"].as_f64().unwrap_or(3.0).clamp(1.0, 32.0);
+    let path = format!("M {:.2} {:.2} L {:.2} {:.2}", start[0], start[1], end[0], end[1]);
+    let page = s.page().map_err(|e| e.to_string())?;
+
+    s.execute(
+        "vector.create",
+        &json!({
+            "name": "LineAnnotation",
+            "parent": page,
+            "path": path,
+            "closed": false,
+            "x": 0.0,
+            "y": 0.0,
+            "props": {
+                "fills": [],
+                "stroke": color,
+                "strokeWeight": stroke_width,
+                "strokeCap": "round",
+                "strokeJoin": "round"
+            },
+            "select": false
+        }),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
+/// 在当前页顶层添加实心流线型燕尾矢量箭头标注（线身与箭头一体化无接缝）。
 pub fn add_arrow_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
     let start_arr = p["start"].as_array().ok_or("缺少 start")?;
     let end_arr = p["end"].as_array().ok_or("缺少 end")?;
@@ -215,15 +325,12 @@ pub fn add_arrow_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
             "name": "ArrowAnnotation",
             "parent": page,
             "path": path,
-            "closed": false,
+            "closed": true,
             "x": 0.0,
             "y": 0.0,
             "props": {
-                "fills": [],
-                "stroke": color,
-                "strokeWeight": stroke_width,
-                "strokeCap": "round",
-                "strokeJoin": "round"
+                "fill": color,
+                "strokes": []
             },
             "select": false
         }),
@@ -317,6 +424,7 @@ pub fn add_mosaic_or_blur(
     p: &Value,
     default_blur: bool,
     select_created: bool,
+    bgra_source: Option<&dyn CaptureBgraSource>,
 ) -> Result<(), String> {
     let x = p["x"].as_f64().ok_or("缺少 x")?;
     let y = p["y"].as_f64().ok_or("缺少 y")?;
@@ -341,13 +449,61 @@ pub fn add_mosaic_or_blur(
         .clamp(2.0, 96.0);
 
     let page = s.page().map_err(|e| e.to_string())?;
+    let layered_capture = !default_blur && bgra_source.is_some();
     let insert_idx = {
         let doc = s.doc().map_err(|e| e.to_string())?;
-        mosaic_insert_index(doc, page)
+        mosaic_insert_index_scoped(doc, page, layered_capture)
     };
 
+    // 优先直接从内存 BGRA 源局部采样（零 4K PNG 解码，耗时 < 2ms），像素马赛克与高斯模糊均直出贴片，完美兼容透明分层叠加。
+    if let Some(src) = bgra_source {
+        let tile_png = if mode == "blur" {
+            build_blurred_tile_from_bgra(src, x, y, width, height, radius)?
+        } else {
+            build_pixelated_mosaic_from_bgra(src, x, y, width, height, block_size)?
+        };
+        if let Some(png_bytes) = tile_png {
+            let layer_name = if mode == "blur" {
+                format!("{MOSAIC_LAYER_PREFIX}Blur")
+            } else {
+                MOSAIC_LAYER_PREFIX.to_string()
+            };
+            return s
+                .grouped("Add mosaic", |s| {
+                    let made = s.execute(
+                        "shape.rectangle",
+                        &json!({
+                            "name": layer_name,
+                            "parent": page,
+                            "index": insert_idx,
+                            "x": x,
+                            "y": y,
+                            "width": width,
+                            "height": height,
+                            "props": {
+                                "fills": [],
+                                "strokes": []
+                            },
+                            "select": select_created
+                        }),
+                    )?;
+                    let id: NodeId = serde_json::from_value(made["id"].clone())
+                        .map_err(|e| EngineError::Other(e.to_string()))?;
+                    let doc = s.doc_mut()?;
+                    let (hash, _, _) =
+                        figcraft_engine::cmd::create::add_readable_image(doc, png_bytes)
+                            .map_err(EngineError::Other)?;
+                    doc.get_mut(id)?.fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
+                    Ok(())
+                })
+                .map_err(|e| e.to_string());
+        }
+    }
+
     if mode != "blur" {
-        if let Some(mosaic_png) = build_pixelated_mosaic_png(s, page, x, y, width, height, block_size)? {
+        if let Some(mosaic_png) =
+            build_pixelated_mosaic_png(s, page, x, y, width, height, block_size)?
+        {
             return s
                 .grouped("Add mosaic", |s| {
                     let made = s.execute(
@@ -405,6 +561,124 @@ pub fn add_mosaic_or_blur(
     )
     .map(|_| ())
     .map_err(|e| e.to_string())
+}
+
+/// 从内存 BGRA 截屏源局部裁剪为 straight RGBA8（零整屏解码、零整屏克隆）。
+pub fn crop_rgba_from_bgra_source(
+    src: &dyn CaptureBgraSource,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Option<RgbaImage> {
+    let bgra = src.bgra_bytes()?;
+    let src_w = src.width();
+    let src_h = src.height();
+    let scale = src.scale_factor().max(0.5) as f64;
+    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
+        return None;
+    }
+    let px_x0 = (x * scale).floor().clamp(0.0, (src_w - 1) as f64) as u32;
+    let px_y0 = (y * scale).floor().clamp(0.0, (src_h - 1) as f64) as u32;
+    let px_x1 = ((x + width) * scale)
+        .ceil()
+        .clamp((px_x0 + 1) as f64, src_w as f64) as u32;
+    let px_y1 = ((y + height) * scale)
+        .ceil()
+        .clamp((px_y0 + 1) as f64, src_h as f64) as u32;
+    let out_w = px_x1.saturating_sub(px_x0).max(1);
+    let out_h = px_y1.saturating_sub(px_y0).max(1);
+    let mut out = vec![0u8; out_w as usize * out_h as usize * 4];
+    let src_stride = src_w as usize * 4;
+    let dst_stride = out_w as usize * 4;
+    for row in 0..out_h as usize {
+        let src_row_start = (px_y0 as usize + row) * src_stride + px_x0 as usize * 4;
+        let dst_row_start = row * dst_stride;
+        let src_slice = &bgra[src_row_start..src_row_start + dst_stride];
+        let dst_slice = &mut out[dst_row_start..dst_row_start + dst_stride];
+        for (dst_px, src_px) in dst_slice.chunks_exact_mut(4).zip(src_slice.chunks_exact(4)) {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = 255;
+        }
+    }
+    RgbaImage::from_raw(out_w, out_h, out)
+}
+
+fn build_pixelated_mosaic_from_bgra(
+    src: &dyn CaptureBgraSource,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    block_size_logical: f64,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(crop) = crop_rgba_from_bgra_source(src, x, y, width, height) else {
+        return Ok(None);
+    };
+    let out_w = crop.width();
+    let out_h = crop.height();
+    let cell = (block_size_logical * src.scale_factor().max(0.5) as f64)
+        .round()
+        .clamp(4.0, 96.0) as u32;
+    let mut out = RgbaImage::new(out_w, out_h);
+    let mut cy = 0u32;
+    while cy < out_h {
+        let h_cell = cell.min(out_h - cy);
+        let mut cx = 0u32;
+        while cx < out_w {
+            let w_cell = cell.min(out_w - cx);
+            let mut sum = [0u64; 4];
+            let mut count = 0u64;
+            for dy in 0..h_cell {
+                for dx in 0..w_cell {
+                    let p = crop.get_pixel(cx + dx, cy + dy);
+                    for c in 0..4 {
+                        sum[c] += u64::from(p[c]);
+                    }
+                    count += 1;
+                }
+            }
+            let avg = image::Rgba([
+                (sum[0] / count) as u8,
+                (sum[1] / count) as u8,
+                (sum[2] / count) as u8,
+                (sum[3] / count) as u8,
+            ]);
+            for dy in 0..h_cell {
+                for dx in 0..w_cell {
+                    out.put_pixel(cx + dx, cy + dy, avg);
+                }
+            }
+            cx += w_cell;
+        }
+        cy += h_cell;
+    }
+    let mut buf = std::io::Cursor::new(Vec::new());
+    out.write_to(&mut buf, image::ImageFormat::Png)
+        .map_err(|e| format!("编码马赛克块失败：{e}"))?;
+    Ok(Some(buf.into_inner()))
+}
+
+fn build_blurred_tile_from_bgra(
+    src: &dyn CaptureBgraSource,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    radius_logical: f64,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(crop) = crop_rgba_from_bgra_source(src, x, y, width, height) else {
+        return Ok(None);
+    };
+    let sigma = ((radius_logical * src.scale_factor().max(0.5) as f64) * 0.45).clamp(1.5, 24.0) as f32;
+    let blurred = image::imageops::blur(&crop, sigma);
+    let mut buf = std::io::Cursor::new(Vec::new());
+    blurred
+        .write_to(&mut buf, image::ImageFormat::Png)
+        .map_err(|e| format!("编码模糊块失败：{e}"))?;
+    Ok(Some(buf.into_inner()))
 }
 
 /// 从底图 Screenshot Frame 采样指定逻辑区域并按 `block_size` 生成真马赛克 PNG 贴图。
@@ -513,7 +787,7 @@ pub fn ocr_physical_px_to_world_rect(
     [origin[0] + x * inv, origin[1] + y * inv, w * inv, h * inv]
 }
 
-pub fn inject(
+pub fn inject_at_bottom(
     s: &mut Session,
     image: &RgbaImage,
     scale: f32,
@@ -531,14 +805,40 @@ pub fn inject(
     image
         .write_to(&mut png, image::ImageFormat::Png)
         .map_err(|e| e.to_string())?;
+    let page = s.page().map_err(|e| e.to_string())?;
     s.grouped("Insert screenshot", |s| {
-        let made = s.execute("frame.create", &json!({"name":"Screenshot", "x":origin[0],"y":origin[1],"width":image.width() as f32 / scale,"height":image.height() as f32 / scale,"props":{"clip":true}}))?;
-        let id: NodeId = serde_json::from_value(made["id"].clone()).map_err(|e| EngineError::Other(e.to_string()))?;
+        let made = s.execute(
+            "frame.create",
+            &json!({
+                "name": "Screenshot",
+                "parent": page,
+                "index": 0,
+                "x": origin[0],
+                "y": origin[1],
+                "width": image.width() as f32 / scale,
+                "height": image.height() as f32 / scale,
+                "props": {"clip": true},
+                "select": false
+            }),
+        )?;
+        let id: NodeId = serde_json::from_value(made["id"].clone())
+            .map_err(|e| EngineError::Other(e.to_string()))?;
         let doc = s.doc_mut()?;
-        let (hash, _, _) = figcraft_engine::cmd::create::add_readable_image(doc, png.into_inner()).map_err(EngineError::Other)?;
+        let (hash, _, _) = figcraft_engine::cmd::create::add_readable_image(doc, png.into_inner())
+            .map_err(EngineError::Other)?;
         doc.get_mut(id)?.fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
         Ok(id)
-    }).map_err(|e| e.to_string())
+    })
+    .map_err(|e| e.to_string())
+}
+
+pub fn inject(
+    s: &mut Session,
+    image: &RgbaImage,
+    scale: f32,
+    origin: [f32; 2],
+) -> Result<NodeId, String> {
+    inject_at_bottom(s, image, scale, origin)
 }
 
 /// 包含固定宽度文本与采样底色遮罩；整个列表一个撤销步骤。

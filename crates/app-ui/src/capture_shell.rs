@@ -3,16 +3,18 @@ use crate::icons::{ActionIcon, icon};
 use crate::services::{AppServices, OcrRecognizedBlock, RecordLaunchRequest, timestamped_filename};
 use canvas_bridge::protocol::{
     CanvasMode, CanvasPointerEvent, CanvasViewEvent, DraftPreview, FrameSource, OcrOverlayBlock,
-    RectF, RenderBackground, SessionPort, ViewportState,
+    RectF, SessionPort, ViewportState,
 };
 use canvas_bridge::view::FigCanvasView;
 use core_session::CoreSession;
-use core_session::capture_doc::{DEFAULT_ANNOTATION_COLOR, ocr_physical_px_to_world_rect};
+use core_session::capture_doc::{
+    DEFAULT_ANNOTATION_COLOR, ocr_physical_px_to_world_rect, snap_endpoint_angle,
+};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
@@ -22,10 +24,12 @@ use gpui_kit::component::{
 use gpui_kit::gpui::{
     Anchor, AppContext as _, Context, CursorStyle, Div, Entity, FocusHandle, Focusable as _, Hsla,
     InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    Styled, Subscription, Window, div, prelude::FluentBuilder as _, px, rgb,
+    Styled, Subscription, Window, div, prelude::FluentBuilder as _, px, rgb, rgba,
+    transparent_black,
 };
 use platform_win32::capture::capture::ActiveScreen;
 use platform_win32::capture::element_detection::{ElementDetectMeta, query_elements_meta_blocking};
+use platform_win32::capture::window_candidates;
 use platform_win32::pin::pin_geometry::PinWindowGeometry;
 use platform_win32::pin::pin_runtime::PinOptions;
 use recorder::{CropRect, MonitorRect};
@@ -50,9 +54,34 @@ enum CaptureTool {
     Brush,
     Rectangle,
     Ellipse,
+    Line,
     Arrow,
     Text,
     Mosaic,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineTextKeyAction {
+    PassToIme,
+    Commit,
+    Cancel,
+    NewlineOrEdit,
+}
+
+/// PS 式原位文字输入按键状态机（中文 IME 组合态优先放行，防止拼写选词时误提交/误取消）。
+pub(crate) fn decide_inline_text_key_action(
+    key: &str,
+    ctrl: bool,
+    is_composing: bool,
+) -> InlineTextKeyAction {
+    if is_composing {
+        return InlineTextKeyAction::PassToIme;
+    }
+    match key {
+        "escape" => InlineTextKeyAction::Cancel,
+        "enter" if ctrl => InlineTextKeyAction::Commit,
+        _ => InlineTextKeyAction::NewlineOrEdit,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,11 +172,12 @@ const HUD_SEP_W: f32 = 9.0;
 const HUD_PAD_X: f32 = 16.0;
 const HUD_SINGLE_ROW_H: f32 = 38.0;
 const HUD_TWO_ROW_H: f32 = 72.0;
-const CAPTURE_TOOLBAR_BUTTONS: usize = 19;
+const CAPTURE_TOOLBAR_BUTTONS: usize = 20;
 const CAPTURE_TOOLBAR_SEPARATORS: usize = 3;
 const HANDLE_HIT_RADIUS: f32 = 10.0;
 
 const STROKE_WIDTH_PRESETS: &[(f32, &str)] = &[(2.0, "细"), (4.0, "中"), (7.0, "粗")];
+const RECT_RADIUS_PRESETS: &[(f32, &str)] = &[(0.0, "0"), (4.0, "4"), (8.0, "8"), (16.0, "16")];
 const FONT_SIZE_PRESETS: &[(f32, &str)] = &[(14.0, "小"), (20.0, "中"), (28.0, "大")];
 const MOSAIC_SIZE_PRESETS: &[(f32, &str)] = &[(8.0, "细"), (14.0, "中"), (22.0, "粗")];
 
@@ -469,6 +499,7 @@ pub struct CaptureShell {
     active_tool: CaptureTool,
     annotation_color: String,
     stroke_width: f32,
+    rect_corner_radius: f32,
     shape_filled: bool,
     text_font_size: f32,
     mosaic_mode: MosaicMode,
@@ -480,7 +511,7 @@ pub struct CaptureShell {
 
     color_picker: Entity<ColorPickerState>,
     beautify_bg_picker: Entity<ColorPickerState>,
-    text_input: Entity<InputState>,
+    text_input: Entity<TextareaState>,
     pending_text: Option<PendingTextAnchor>,
 
     crop_rect: Option<RectF>,
@@ -533,7 +564,6 @@ impl CaptureShell {
                 window,
                 cx,
             )
-            .with_background(RenderBackground::PageDefault)
         });
 
         let color_picker = cx.new(|cx| {
@@ -543,8 +573,12 @@ impl CaptureShell {
         let beautify_bg_picker = cx.new(|cx| {
             ColorPickerState::new(window, cx).default_value(parse_hex_to_hsla("#E8EDF5"))
         });
-        let text_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入标注文字，回车确认"));
+        let text_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 12)
+                .submit_on_enter(false)
+                .soft_wrap(true)
+        });
 
         let mut subs = Vec::new();
         subs.push(
@@ -580,12 +614,44 @@ impl CaptureShell {
             },
         ));
         subs.push(
-            cx.subscribe_in(&text_input, window, |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.commit_pending_text(window, cx);
+            cx.subscribe_in(&text_input, window, |this, state, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { secondary: true, .. } = ev {
+                    if !state.read(cx).is_composing() {
+                        this.commit_pending_text(window, cx);
+                    }
                 }
             }),
         );
+
+        // 首帧已可见后再后台异步扫描窗口候选，不拖慢点击截图到上屏的首帧延迟。
+        if detect_meta.window_candidates.is_empty() {
+            let origin_x = screen.physical_origin_x;
+            let origin_y = screen.physical_origin_y;
+            let phys_w = screen.physical_width;
+            let phys_h = screen.physical_height;
+            let scale_f64 = scale_factor.max(0.5) as f64;
+            cx.spawn(async move |this, cx| {
+                let t0 = std::time::Instant::now();
+                let candidates = cx
+                    .background_executor()
+                    .spawn(async move {
+                        window_candidates::candidates_for_monitor(
+                            origin_x, origin_y, phys_w, phys_h, scale_f64,
+                        )
+                    })
+                    .await;
+                tracing::debug!(
+                    target: "dock_mapper::capture_perf",
+                    candidates = candidates.len(),
+                    elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
+                    "首帧上屏后异步窗口候选扫描完成"
+                );
+                let _ = this.update(cx, |view, _| {
+                    view.detect_meta.window_candidates = candidates;
+                });
+            })
+            .detach();
+        }
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -607,6 +673,7 @@ impl CaptureShell {
             active_tool: CaptureTool::Crop,
             annotation_color: DEFAULT_ANNOTATION_COLOR.to_string(),
             stroke_width: 4.0,
+            rect_corner_radius: 4.0,
             shape_filled: false,
             text_font_size: 20.0,
             mosaic_mode: MosaicMode::Pixelate,
@@ -717,16 +784,23 @@ impl CaptureShell {
         cx.notify();
     }
 
-    fn commit_active_annotation_drag(&mut self, end_world: [f32; 2], cx: &mut Context<Self>) {
+    fn commit_active_annotation_drag(
+        &mut self,
+        end_world: [f32; 2],
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(drag) = self.annotation_drag.take() else {
             return;
         };
+        let t0 = std::time::Instant::now();
         if let Err(err) = self.session.update_overlay(|o| o.draft_preview = None) {
             tracing::warn!("清除交互预览失败：{err}");
         }
 
         let color = self.annotation_color.clone();
         let sw = self.stroke_width;
+        let corner_radius = self.rect_corner_radius;
         let filled = self.shape_filled;
 
         let res = match drag {
@@ -756,8 +830,13 @@ impl CaptureShell {
             AnnotationDrag::Shape {
                 tool, start_world, ..
             } => {
-                let dx = (end_world[0] - start_world[0]).abs();
-                let dy = (end_world[1] - start_world[1]).abs();
+                let effective_end = if matches!(tool, CaptureTool::Line | CaptureTool::Arrow) {
+                    snap_endpoint_angle(start_world, end_world, shift)
+                } else {
+                    end_world
+                };
+                let dx = (effective_end[0] - start_world[0]).abs();
+                let dy = (effective_end[1] - start_world[1]).abs();
                 if tool != CaptureTool::Mosaic && dx < 2.0 && dy < 2.0 {
                     self.canvas.update(cx, |_, cx| cx.notify());
                     return;
@@ -773,22 +852,33 @@ impl CaptureShell {
                         self.session.run_command(
                             cmd,
                             &json!({
-                                "x": start_world[0].min(end_world[0]),
-                                "y": start_world[1].min(end_world[1]),
+                                "x": start_world[0].min(effective_end[0]),
+                                "y": start_world[1].min(effective_end[1]),
                                 "width": dx.max(2.0),
                                 "height": dy.max(2.0),
                                 "color": color,
                                 "strokeWidth": sw,
                                 "filled": filled,
+                                "cornerRadius": corner_radius,
                             })
                             .to_string(),
                         )
                     }
+                    CaptureTool::Line => self.session.run_command(
+                        "capture.addLine",
+                        &json!({
+                            "start": start_world,
+                            "end": effective_end,
+                            "color": color,
+                            "strokeWidth": sw,
+                        })
+                        .to_string(),
+                    ),
                     CaptureTool::Arrow => self.session.run_command(
                         "capture.addArrow",
                         &json!({
                             "start": start_world,
-                            "end": end_world,
+                            "end": effective_end,
                             "color": color,
                             "strokeWidth": sw,
                         })
@@ -797,8 +887,8 @@ impl CaptureShell {
                     CaptureTool::Mosaic => {
                         let (bx, by, bw, bh) = if dx >= 6.0 && dy >= 6.0 {
                             (
-                                start_world[0].min(end_world[0]),
-                                start_world[1].min(end_world[1]),
+                                start_world[0].min(effective_end[0]),
+                                start_world[1].min(effective_end[1]),
                                 dx,
                                 dy,
                             )
@@ -807,8 +897,8 @@ impl CaptureShell {
                             let bw = (crop.w * 0.3).clamp(48.0, 220.0);
                             let bh = (crop.h * 0.16).clamp(28.0, 100.0);
                             (
-                                end_world[0] - bw * 0.5,
-                                end_world[1] - bh * 0.5,
+                                effective_end[0] - bw * 0.5,
+                                effective_end[1] - bh * 0.5,
                                 bw,
                                 bh,
                             )
@@ -836,6 +926,12 @@ impl CaptureShell {
             }
         };
 
+        tracing::debug!(
+            target: "dock_mapper::capture_perf",
+            elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
+            ok = res.is_ok(),
+            "松手提交标注命令耗时"
+        );
         match res {
             Ok(()) => {
                 self.canvas
@@ -869,7 +965,15 @@ impl CaptureShell {
                     ..
                 } => {
                     if self.pending_text.is_some() {
-                        self.commit_pending_text(window, cx);
+                        if self.text_input.read(cx).is_composing() {
+                            return;
+                        }
+                        let has_text = !self.text_input.read(cx).value().trim().is_empty();
+                        if has_text {
+                            // PS 习惯：点击画布他处无缝提交当前文字并退出编辑态
+                            self.commit_pending_text(window, cx);
+                            return;
+                        }
                     }
                     self.pending_text = Some(PendingTextAnchor {
                         screen_pos,
@@ -882,9 +986,11 @@ impl CaptureShell {
                     cx.notify();
                 }
                 CanvasPointerEvent::Down { button: 1, .. } => {
-                    self.pending_text = None;
-                    window.focus(&self.focus_handle, cx);
-                    cx.notify();
+                    if self.pending_text.is_some() && !self.text_input.read(cx).is_composing() {
+                        self.pending_text = None;
+                        window.focus(&self.focus_handle, cx);
+                        cx.notify();
+                    }
                 }
                 _ => {}
             }
@@ -924,6 +1030,7 @@ impl CaptureShell {
                         color_rgba,
                         self.stroke_width,
                         self.shape_filled,
+                        self.rect_corner_radius,
                     );
                     if let Err(err) = self.session.update_overlay(|o| o.draft_preview = preview) {
                         tracing::warn!("更新交互预览失败：{err}");
@@ -931,10 +1038,13 @@ impl CaptureShell {
                 }
                 self.canvas.update(cx, |_, cx| cx.notify());
             }
-            CanvasPointerEvent::Move { world_pos, .. } => {
+            CanvasPointerEvent::Move {
+                world_pos, shift, ..
+            } => {
                 let color_rgba = self.annotation_rgba_u32();
                 let sw = self.stroke_width;
                 let filled = self.shape_filled;
+                let corner_radius = self.rect_corner_radius;
                 let preview = match self.annotation_drag.as_mut() {
                     Some(AnnotationDrag::Freehand { points }) => {
                         let should_push = points.last().is_none_or(|last| {
@@ -954,8 +1064,22 @@ impl CaptureShell {
                         start_world,
                         last_world,
                     }) => {
-                        *last_world = world_pos;
-                        build_draft_preview(*drag_tool, *start_world, world_pos, color_rgba, sw, filled)
+                        let effective_end =
+                            if matches!(*drag_tool, CaptureTool::Line | CaptureTool::Arrow) {
+                                snap_endpoint_angle(*start_world, world_pos, shift)
+                            } else {
+                                world_pos
+                            };
+                        *last_world = effective_end;
+                        build_draft_preview(
+                            *drag_tool,
+                            *start_world,
+                            effective_end,
+                            color_rgba,
+                            sw,
+                            filled,
+                            corner_radius,
+                        )
                     }
                     None => return,
                 };
@@ -967,9 +1091,10 @@ impl CaptureShell {
             CanvasPointerEvent::Up {
                 world_pos,
                 button: 0,
+                shift,
                 ..
             } => {
-                self.commit_active_annotation_drag(world_pos, cx);
+                self.commit_active_annotation_drag(world_pos, shift, cx);
             }
             CanvasPointerEvent::Down { button: 1, .. } => {
                 if self.annotation_drag.is_some() {
@@ -1243,7 +1368,10 @@ impl CaptureShell {
         }) {
             self.status_message = Some(err);
         }
-        self.canvas.update(cx, |_, cx| cx.notify());
+        self.canvas.update(cx, |c, cx| {
+            c.set_render_crop_world(crop);
+            cx.notify();
+        });
         cx.notify();
     }
 
@@ -1375,8 +1503,9 @@ impl CaptureShell {
                 CaptureTool::Brush => "画笔模式".into(),
                 CaptureTool::Rectangle => "矩形标注".into(),
                 CaptureTool::Ellipse => "椭圆标注".into(),
-                CaptureTool::Arrow => "箭头标注".into(),
-                CaptureTool::Text => "点击画面输入文字".into(),
+                CaptureTool::Line => "直线标注（按住 Shift 吸附角度）".into(),
+                CaptureTool::Arrow => "箭头标注（按住 Shift 吸附角度）".into(),
+                CaptureTool::Text => "点击画面直接输入文字（Ctrl+Enter 提交）".into(),
                 CaptureTool::Mosaic => "拖动涂抹马赛克".into(),
                 _ => "绘制标注".into(),
             });
@@ -1416,12 +1545,18 @@ impl CaptureShell {
         if self.export_busy {
             return;
         }
-        self.enter_engine_if_needed(cx);
-        let Ok(Some(frame_id)) = self.session.primary_frame_id() else {
-            self.status_message = Some("未找到截图底图".into());
-            cx.notify();
-            return;
+        let frame_id = match self.session.ensure_screenshot_injected() {
+            Ok(id) => id,
+            Err(err) => {
+                self.status_message = Some(format!("加载底图失败：{err}"));
+                cx.notify();
+                return;
+            }
         };
+        // 截图美化需要整体页面背景色与圆角阴影，切换为完整引擎帧渲染。
+        self.engine_active = true;
+        self.canvas
+            .update(cx, |c, cx| c.set_layered_capture_mode(false, cx));
         let preset_name = match preset {
             BeautifyPreset::Soft => "soft",
             BeautifyPreset::Dark => "dark",
@@ -1515,11 +1650,6 @@ impl CaptureShell {
             return;
         }
         self.enter_engine_if_needed(cx);
-        let Ok(Some(frame_id)) = self.session.primary_frame_id() else {
-            self.status_message = Some("未找到截图底图".into());
-            cx.notify();
-            return;
-        };
         self.request_generation.advance();
         let generation = self.request_generation.0;
         let crop = self.effective_crop_logical();
@@ -1538,6 +1668,7 @@ impl CaptureShell {
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    let frame_id = session.ensure_screenshot_injected()?;
                     let (blocks, origin_world) = if existing_blocks.is_empty() {
                         let png = session.export_crop_png_bytes(crop, scale as f64)?;
                         (ocr.recognize_png(png)?.blocks, [crop.x, crop.y])
@@ -1819,21 +1950,41 @@ impl CaptureShell {
             self.commit_pending_text(window, cx);
         }
         self.invalidate_results();
-        if let Err(err) = self.session.update_overlay(|o| {
-            o.capture_crop = None;
-            o.detected_window_rect = None;
-            o.show_resize_handles = true;
-            o.ocr_blocks.clear();
-            o.draft_preview = None;
-        }) {
-            self.status_message = Some(err);
-            cx.notify();
-            return;
-        }
-        self.services
-            .router
-            .open_session_in_studio("截图编辑".into(), self.session.clone());
-        window.remove_window();
+        self.export_busy = true;
+        self.status_message = Some("正在转入工作台…".into());
+        let session = self.session.clone();
+        let router = self.services.router.clone();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    session.ensure_screenshot_injected()?;
+                    session.update_overlay(|o| {
+                        o.capture_crop = None;
+                        o.detected_window_rect = None;
+                        o.show_resize_handles = true;
+                        o.ocr_blocks.clear();
+                        o.draft_preview = None;
+                    })?;
+                    Ok::<Arc<CoreSession>, String>(session)
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.export_busy = false;
+                match res {
+                    Ok(session) => {
+                        router.open_session_in_studio("截图编辑".into(), session);
+                        window.remove_window();
+                    }
+                    Err(err) => {
+                        view.status_message = Some(format!("转入工作台失败：{err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn switch_to_region_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1888,6 +2039,30 @@ impl CaptureShell {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_text.is_some() && self.text_input.focus_handle(cx).is_focused(window) {
+            let composing = self.text_input.read(cx).is_composing();
+            match decide_inline_text_key_action(
+                event.keystroke.key.as_str(),
+                event.keystroke.modifiers.control,
+                composing,
+            ) {
+                InlineTextKeyAction::PassToIme | InlineTextKeyAction::NewlineOrEdit => return,
+                InlineTextKeyAction::Commit => {
+                    cx.stop_propagation();
+                    self.commit_pending_text(window, cx);
+                    return;
+                }
+                InlineTextKeyAction::Cancel => {
+                    cx.stop_propagation();
+                    self.pending_text = None;
+                    self.text_input
+                        .update(cx, |i, cx| i.set_value("", window, cx));
+                    window.focus(&self.focus_handle, cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         if event.keystroke.key == "escape" {
             cx.stop_propagation();
             if self.export_busy {
@@ -1955,6 +2130,7 @@ impl CaptureShell {
             CaptureTool::Brush
             | CaptureTool::Rectangle
             | CaptureTool::Ellipse
+            | CaptureTool::Line
             | CaptureTool::Arrow
             | CaptureTool::Mosaic => CursorStyle::Crosshair,
         }
@@ -1967,6 +2143,7 @@ impl CaptureShell {
                 CaptureTool::Brush
                     | CaptureTool::Rectangle
                     | CaptureTool::Ellipse
+                    | CaptureTool::Line
                     | CaptureTool::Arrow
                     | CaptureTool::Text
                     | CaptureTool::Mosaic
@@ -1996,8 +2173,9 @@ impl CaptureShell {
             (256.0_f32, 36.0_f32)
         } else {
             match self.active_tool {
-                CaptureTool::Rectangle | CaptureTool::Ellipse => (256.0, 36.0),
-                CaptureTool::Brush | CaptureTool::Arrow => (214.0, 36.0),
+                CaptureTool::Rectangle => (376.0, 36.0),
+                CaptureTool::Ellipse => (256.0, 36.0),
+                CaptureTool::Brush | CaptureTool::Line | CaptureTool::Arrow => (214.0, 36.0),
                 CaptureTool::Text => (206.0, 36.0),
                 CaptureTool::Mosaic => (224.0, 36.0),
                 _ => (220.0, 36.0),
@@ -2063,6 +2241,7 @@ impl CaptureShell {
             CaptureTool::Brush
             | CaptureTool::Rectangle
             | CaptureTool::Ellipse
+            | CaptureTool::Line
             | CaptureTool::Arrow => {
                 bar = bar
                     .child(
@@ -2120,6 +2299,33 @@ impl CaptureShell {
                                 cx.notify();
                             })),
                     );
+                }
+
+                if self.active_tool == CaptureTool::Rectangle {
+                    bar = bar
+                        .child(make_sep())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(hud_theme::secondary_text())
+                                .child("圆角"),
+                        );
+                    for (idx, &(r, name)) in RECT_RADIUS_PRESETS.iter().enumerate() {
+                        let active = (self.rect_corner_radius - r).abs() < 0.5;
+                        bar = bar.child(
+                            Button::new(("cap-radius", idx))
+                                .with_size(Size::XSmall)
+                                .compact()
+                                .custom(if active { hud_active } else { hud_btn })
+                                .selected(active)
+                                .label(name)
+                                .tooltip(format!("矩形圆角：{r:.0}px"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.rect_corner_radius = r;
+                                    cx.notify();
+                                })),
+                        );
+                    }
                 }
             }
             CaptureTool::Text => {
@@ -2274,7 +2480,7 @@ impl Render for CaptureShell {
                         let vp = this.canvas.read(cx).viewport();
                         let wx = vp.origin_world[0] + sx / vp.zoom;
                         let wy = vp.origin_world[1] + sy / vp.zoom;
-                        this.commit_active_annotation_drag([wx, wy], cx);
+                        this.commit_active_annotation_drag([wx, wy], ev.modifiers.shift, cx);
                     } else if let Some(inter) = this.crop_interaction.take() {
                         let vp_sz = window.viewport_size();
                         let next = apply_crop_interaction(
@@ -2378,45 +2584,38 @@ impl Render for CaptureShell {
             root = root.child(status_pill);
         }
 
-        // 行内文字标注输入框（点击画面直接原地输入中文/英文，回车提交）
+        // PS 式无边框原位文字直输（透明无框底，即时按选中色与字号渲染，Enter 换行、Ctrl+Enter 或点画布他处提交、Esc 取消）
         if let Some(anchor) = self.pending_text {
-            let box_w = 240.0_f32;
-            let box_h = 36.0_f32;
-            let left = anchor.screen_pos[0]
-                .clamp(HUD_MARGIN, (win_w - box_w - HUD_MARGIN).max(HUD_MARGIN));
-            let top = anchor.screen_pos[1]
-                .clamp(HUD_MARGIN, (win_h - box_h - HUD_MARGIN).max(HUD_MARGIN));
+            let max_w = (win_w - anchor.screen_pos[0] - HUD_MARGIN).clamp(160.0, 560.0);
+            // 补偿 XSmall Textarea 的 4px 水平内边距 + 1px 极轻参考虚线，确保提交落盘零跳变。
+            let left = (anchor.screen_pos[0] - 5.0)
+                .clamp(HUD_MARGIN, (win_w - 160.0 - HUD_MARGIN).max(HUD_MARGIN));
+            let top = (anchor.screen_pos[1] - 1.0)
+                .clamp(HUD_MARGIN, (win_h - self.text_font_size - 16.0).max(HUD_MARGIN));
+            let text_color = parse_hex_to_hsla(&self.annotation_color);
             root = root.child(
                 isolate_hud_events(
-                    h_flex()
+                    div()
                         .absolute()
                         .left(px(left))
                         .top(px(top))
-                        .w(px(box_w))
-                        .p_1()
-                        .gap_1()
-                        .items_center()
-                        .rounded(px(8.0))
-                        .bg(hud_surface)
+                        .min_w(px(120.0))
+                        .max_w(px(max_w))
+                        .bg(transparent_black())
                         .border_1()
-                        .border_color(hud_theme::accent_border()),
+                        .border_dashed()
+                        .border_color(rgba(0xFFFF_FF55))
+                        .rounded(px(2.0)),
                 )
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&self.text_input).with_size(Size::XSmall)),
-                )
-                .child(
-                    Button::new("cap-text-ok")
+                    Textarea::new(&self.text_input)
+                        .appearance(false)
+                        .bordered(false)
                         .with_size(Size::XSmall)
-                        .compact()
-                        .custom(hud_active)
-                        .icon(icon(ActionIcon::Check))
-                        .tooltip("确认添加文字 (Enter)")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.commit_pending_text(window, cx);
-                        })),
+                        .bg(transparent_black())
+                        .text_color(text_color)
+                        .text_size(px(self.text_font_size))
+                        .font_family("Microsoft YaHei UI"),
                 ),
             );
         }
@@ -2587,9 +2786,21 @@ impl Render for CaptureShell {
             )
             .child(
                 make_tool_btn(
+                    "cap-tool-line",
+                    ActionIcon::ToolLine,
+                    "直线标注 (按住 Shift 吸附角度)",
+                    self.active_tool == CaptureTool::Line,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_tool(CaptureTool::Line, window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
                     "cap-tool-arrow",
                     ActionIcon::ToolArrow,
-                    "箭头标注",
+                    "箭头标注 (按住 Shift 吸附角度)",
                     self.active_tool == CaptureTool::Arrow,
                     false,
                 )
@@ -2772,6 +2983,7 @@ fn uses_lightweight_draft_preview(tool: CaptureTool) -> bool {
         CaptureTool::Brush
             | CaptureTool::Rectangle
             | CaptureTool::Ellipse
+            | CaptureTool::Line
             | CaptureTool::Arrow
             | CaptureTool::Mosaic
     )
@@ -2788,6 +3000,7 @@ fn build_draft_preview(
     color_rgba: u32,
     stroke_width: f32,
     filled: bool,
+    corner_radius: f32,
 ) -> Option<DraftPreview> {
     let rect = RectF {
         x: start[0].min(end[0]),
@@ -2801,12 +3014,19 @@ fn build_draft_preview(
             color_rgba,
             stroke_width,
             filled,
+            corner_radius,
         }),
         CaptureTool::Ellipse => Some(DraftPreview::Ellipse {
             rect,
             color_rgba,
             stroke_width,
             filled,
+        }),
+        CaptureTool::Line => Some(DraftPreview::Line {
+            start,
+            end,
+            color_rgba,
+            stroke_width,
         }),
         CaptureTool::Arrow => Some(DraftPreview::Arrow {
             start,
@@ -2960,6 +3180,7 @@ mod tests {
         assert!(uses_lightweight_draft_preview(CaptureTool::Brush));
         assert!(uses_lightweight_draft_preview(CaptureTool::Rectangle));
         assert!(uses_lightweight_draft_preview(CaptureTool::Ellipse));
+        assert!(uses_lightweight_draft_preview(CaptureTool::Line));
         assert!(uses_lightweight_draft_preview(CaptureTool::Arrow));
         assert!(uses_lightweight_draft_preview(CaptureTool::Mosaic));
         assert!(!uses_lightweight_draft_preview(CaptureTool::Crop));
@@ -2973,7 +3194,8 @@ mod tests {
                 [40.0, 30.0],
                 0xEF44_44FF,
                 4.0,
-                false
+                false,
+                16.0
             ),
             Some(DraftPreview::Rect {
                 rect: RectF {
@@ -2985,6 +3207,7 @@ mod tests {
                 color_rgba: 0xEF44_44FF,
                 stroke_width: 4.0,
                 filled: false,
+                corner_radius: 16.0,
             })
         );
 
@@ -3013,5 +3236,96 @@ mod tests {
         assert_eq!(moved.y, 130.0);
         assert_eq!(moved.w, 200.0);
         assert_eq!(moved.h, 150.0);
+    }
+
+    #[test]
+    fn batch8_default_red_line_arrow_corner_radius_and_ime_text_state_machine() {
+        assert_eq!(DEFAULT_ANNOTATION_COLOR, "#EF4444");
+        let red = parse_hex_u32_rgba(DEFAULT_ANNOTATION_COLOR);
+        assert_eq!(red, 0xEF44_44FF);
+
+        // Line & Arrow preview preserve default red color and endpoints
+        assert_eq!(
+            build_draft_preview(
+                CaptureTool::Line,
+                [10.0, 20.0],
+                [110.0, 20.0],
+                red,
+                3.0,
+                false,
+                0.0
+            ),
+            Some(DraftPreview::Line {
+                start: [10.0, 20.0],
+                end: [110.0, 20.0],
+                color_rgba: red,
+                stroke_width: 3.0,
+            })
+        );
+        assert_eq!(
+            build_draft_preview(
+                CaptureTool::Arrow,
+                [10.0, 20.0],
+                [110.0, 120.0],
+                red,
+                3.0,
+                false,
+                0.0
+            ),
+            Some(DraftPreview::Arrow {
+                start: [10.0, 20.0],
+                end: [110.0, 120.0],
+                color_rgba: red,
+                stroke_width: 3.0,
+            })
+        );
+        assert_eq!(
+            build_draft_preview(
+                CaptureTool::Ellipse,
+                [0.0, 0.0],
+                [80.0, 40.0],
+                red,
+                3.0,
+                false,
+                0.0
+            ),
+            Some(DraftPreview::Ellipse {
+                rect: RectF {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 80.0,
+                    h: 40.0,
+                },
+                color_rgba: red,
+                stroke_width: 3.0,
+                filled: false,
+            })
+        );
+
+        // PS-style inline text key state machine + IME composition guard
+        assert_eq!(
+            decide_inline_text_key_action("enter", false, true),
+            InlineTextKeyAction::PassToIme
+        );
+        assert_eq!(
+            decide_inline_text_key_action("enter", true, true),
+            InlineTextKeyAction::PassToIme
+        );
+        assert_eq!(
+            decide_inline_text_key_action("escape", false, true),
+            InlineTextKeyAction::PassToIme
+        );
+        assert_eq!(
+            decide_inline_text_key_action("enter", false, false),
+            InlineTextKeyAction::NewlineOrEdit
+        );
+        assert_eq!(
+            decide_inline_text_key_action("enter", true, false),
+            InlineTextKeyAction::Commit
+        );
+        assert_eq!(
+            decide_inline_text_key_action("escape", false, false),
+            InlineTextKeyAction::Cancel
+        );
     }
 }

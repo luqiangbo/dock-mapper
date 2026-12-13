@@ -520,7 +520,6 @@ impl SettingsAndLogsPage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let fg = cx.theme().foreground;
-        let dirty = self.collect_general_fields(&self.saved_snapshot, cx) != self.saved_snapshot;
         let field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
                 .flex_1()
@@ -634,51 +633,6 @@ impl SettingsAndLogsPage {
             .when(self.using_custom_font, |el| {
                 el.child(field("自定义字体名", &self.font_input))
             });
-        let footer = h_flex()
-            .flex_shrink_0()
-            .px_4()
-            .py_3()
-            .gap_2()
-            .flex_wrap()
-            .items_center()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .when(dirty, |e| e.child(Tag::warning().child("有未保存更改")))
-            .child(
-                Button::new("set-discard")
-                    .with_size(Size::Small)
-                    .ghost()
-                    .disabled(!dirty)
-                    .icon(icon(ActionIcon::Reset))
-                    .label("放弃更改")
-                    .tooltip("恢复已保存的表单值")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        let saved = this.services.settings.load_settings();
-                        this.sync_inputs_from_draft(saved, window, cx);
-                    })),
-            )
-            .child(
-                Button::new("set-save-all")
-                    .with_size(Size::Small)
-                    .primary()
-                    .disabled(!dirty)
-                    .icon(icon(ActionIcon::Save))
-                    .label("保存设置")
-                    .tooltip("保存当前表单设置")
-                    .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
-            )
-            .child(
-                Button::new("set-reset-all")
-                    .with_size(Size::Small)
-                    .ghost()
-                    .danger()
-                    .icon(icon(ActionIcon::Reset))
-                    .label("恢复默认")
-                    .tooltip("确认后恢复默认设置")
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.confirm_reset_defaults(window, cx)),
-                    ),
-            );
         v_flex()
             .flex_1()
             .min_h_0()
@@ -701,7 +655,6 @@ impl SettingsAndLogsPage {
                             .child(appearance),
                     ),
             )
-            .child(footer)
     }
 
     fn render_logs_tab(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -954,12 +907,57 @@ impl Render for SettingsAndLogsPage {
                 }
                 cx.notify();
             }));
+        let dirty = self.collect_general_fields(&self.saved_snapshot, cx) != self.saved_snapshot;
+        let header_actions = (self.active_tab == SettingsTab::General).then(|| {
+            h_flex()
+                .gap_2()
+                .flex_wrap()
+                .items_center()
+                .when(dirty, |e| e.child(Tag::warning().small().child("未保存")))
+                .child(
+                    Button::new("set-discard")
+                        .with_size(Size::Small)
+                        .ghost()
+                        .disabled(!dirty)
+                        .icon(icon(ActionIcon::Reset))
+                        .label("放弃更改")
+                        .tooltip("恢复已保存的表单值")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let saved = this.services.settings.load_settings();
+                            this.sync_inputs_from_draft(saved, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("set-save-all")
+                        .with_size(Size::Small)
+                        .primary()
+                        .disabled(!dirty)
+                        .icon(icon(ActionIcon::Save))
+                        .label("保存设置")
+                        .tooltip("保存当前表单设置")
+                        .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
+                )
+                .child(Separator::vertical().h(px(18.0)))
+                .child(
+                    Button::new("set-reset-all")
+                        .with_size(Size::Small)
+                        .ghost()
+                        .danger()
+                        .icon(icon(ActionIcon::Reset))
+                        .label("恢复默认")
+                        .tooltip("确认后恢复默认设置")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_reset_defaults(window, cx)
+                        })),
+                )
+                .into_any_element()
+        });
         let header = page_header(
             "设置与日志",
             None,
             None,
             Some(tabs.into_any_element()),
-            None,
+            header_actions,
             cx,
         );
         let body = match self.active_tab {

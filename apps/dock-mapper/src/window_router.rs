@@ -24,7 +24,7 @@ use gpui_kit::gpui::{
     WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use gpui_kit::gpui::{ParentElement as _, Styled as _};
-use platform_win32::capture::capture::capture_active_screen_bgra;
+use platform_win32::capture::capture::capture_active_screen_bgra_fast;
 use platform_win32::capture::dxgi_capture::CaptureManager;
 use platform_win32::capture::element_detection::ElementDetectMeta;
 use platform_win32::clipboard::quick_paste::QuickPaste;
@@ -201,6 +201,22 @@ impl WindowRouter {
     }
 
     pub async fn run_loop(mut self, rx: async_channel::Receiver<RouterCommand>, cx: &mut AsyncApp) {
+        // 启动后异步预热 DXGI 桌面复制管线，避免首次触发截图时现建 D3D11 设备。
+        let prewarm_mgr = self.capture_manager.clone();
+        cx.background_executor()
+            .spawn(async move {
+                let t0 = std::time::Instant::now();
+                if let Ok(mut guard) = prewarm_mgr.lock() {
+                    guard.prewarm();
+                    tracing::debug!(
+                        target: "dock_mapper::capture_perf",
+                        elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
+                        "DXGI CaptureManager 后台预热完成"
+                    );
+                }
+            })
+            .detach();
+
         while let Ok(cmd) = rx.recv().await {
             match cmd {
                 RouterCommand::OpenStudio => {
@@ -343,27 +359,22 @@ impl WindowRouter {
 
     async fn toggle_main_window(&mut self, cx: &mut AsyncApp) {
         if let Some((handle, _)) = self.main_window.clone() {
-            let should_hide = cx.update(|cx| {
+            // 先在 cx.update 内只读提取 HWND，释放 App 可变借用后再调用 Win32 ShowWindow，
+            // 避免同步触发 WM_ACTIVATE / WM_MOUSELEAVE 重入 GPUI 造成 RefCell already borrowed。
+            let hwnd = cx.update(|cx| {
                 handle
-                    .update(cx, |_, window, _| {
-                        let Some(hwnd) = extract_hwnd(window) else {
-                            return false;
-                        };
-                        if is_window_active_on_desktop(hwnd) {
-                            if let Err(err) = hide_window(hwnd) {
-                                tracing::warn!("托盘左键隐藏主窗口失败：{err}");
-                                false
-                            } else {
-                                true
-                            }
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false)
+                    .update(cx, |_, window, _| extract_hwnd(window))
+                    .ok()
+                    .flatten()
             });
-            if should_hide {
-                return;
+            if let Some(hwnd) = hwnd {
+                if is_window_active_on_desktop(hwnd) {
+                    if let Err(err) = hide_window(hwnd) {
+                        tracing::warn!("托盘左键隐藏主窗口失败：{err}");
+                    } else {
+                        return;
+                    }
+                }
             }
         }
         self.open_or_focus_studio(cx, None).await;
@@ -381,24 +392,32 @@ impl WindowRouter {
     ) {
         let mut action = action;
         if let Some((handle, entity)) = self.main_window.clone() {
-            let alive = cx.update(|cx| {
+            let existing_hwnd = cx.update(|cx| {
                 handle
-                    .update(cx, |_, window, cx| {
-                        if let Some(hwnd) = extract_hwnd(window) {
-                            if let Err(err) = bring_to_front(hwnd) {
-                                tracing::debug!("前置唤醒主窗口忽略：{err}");
-                            }
-                        }
-                        window.activate_window();
-                        if let Some(f) = action.take() {
-                            entity.update(cx, |shell, cx| f(shell, window, cx));
-                        }
-                    })
-                    .is_ok()
+                    .update(cx, |_, window, _| extract_hwnd(window))
+                    .ok()
             });
-            if alive {
-                cx.update(|cx| cx.activate(true));
-                return;
+            if let Some(hwnd_opt) = existing_hwnd {
+                // 在 App 借用之外执行 Win32 ShowWindow / SetForegroundWindow，杜绝同步 WndProc 重入。
+                if let Some(hwnd) = hwnd_opt {
+                    if let Err(err) = bring_to_front(hwnd) {
+                        tracing::debug!("前置唤醒主窗口忽略：{err}");
+                    }
+                }
+                let alive = cx.update(|cx| {
+                    handle
+                        .update(cx, |_, window, cx| {
+                            window.activate_window();
+                            if let Some(f) = action.take() {
+                                entity.update(cx, |shell, cx| f(shell, window, cx));
+                            }
+                        })
+                        .is_ok()
+                });
+                if alive {
+                    cx.update(|cx| cx.activate(true));
+                    return;
+                }
             }
             self.main_window = None;
         }
@@ -407,6 +426,8 @@ impl WindowRouter {
         let minimize_flag = self.minimize_to_tray.clone();
         let quitting_flag = self.quitting.clone();
         let router_for_close = self.services.router.clone();
+        let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
+        let opened_hwnd_slot = opened_hwnd.clone();
 
         let open_task = cx.update(|cx| {
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
@@ -420,8 +441,8 @@ impl WindowRouter {
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
                 if let Some(hwnd) = extract_hwnd(window) {
-                    if let Err(err) = set_window_icon(hwnd, None) {
-                        tracing::warn!("设置主窗口 Win32 图标失败：{err}");
+                    if let Ok(mut guard) = opened_hwnd_slot.lock() {
+                        *guard = Some(hwnd);
                     }
                 }
                 let appearance_settings = services.settings.clone();
@@ -436,15 +457,20 @@ impl WindowRouter {
                 let min_flag = minimize_flag.clone();
                 let quit_flag = quitting_flag.clone();
                 let router_close = router_for_close.clone();
-                window.on_window_should_close(cx, move |window, _cx| {
+                window.on_window_should_close(cx, move |window, cx| {
                     if !quit_flag.load(Ordering::Acquire) && min_flag.load(Ordering::Acquire) {
                         if let Some(hwnd) = extract_hwnd(window) {
-                            if let Err(err) = hide_window(hwnd) {
-                                tracing::warn!("最小化主窗口到托盘失败：{err}");
-                            } else {
-                                tracing::info!("主窗口已隐藏到系统托盘，后台服务继续运行");
-                                return false;
-                            }
+                            // 延后到下一个 UI tick（App 借用已释放）执行 ShowWindow(SW_HIDE)，防止同步 WndProc 重入。
+                            cx.foreground_executor()
+                                .spawn(async move {
+                                    if let Err(err) = hide_window(hwnd) {
+                                        tracing::warn!("最小化主窗口到托盘失败：{err}");
+                                    } else {
+                                        tracing::info!("主窗口已隐藏到系统托盘，后台服务继续运行");
+                                    }
+                                })
+                                .detach();
+                            return false;
                         }
                     }
                     if !quit_flag.load(Ordering::Acquire) {
@@ -467,6 +493,11 @@ impl WindowRouter {
         match open_task.await {
             Ok((handle, entity)) => {
                 self.main_window = Some((handle, entity));
+                if let Some(hwnd) = opened_hwnd.lock().ok().and_then(|g| *g) {
+                    if let Err(err) = set_window_icon(hwnd, None) {
+                        tracing::warn!("设置主窗口 Win32 图标失败：{err}");
+                    }
+                }
                 cx.update(|cx| cx.activate(true));
             }
             Err(err) => {
@@ -476,6 +507,7 @@ impl WindowRouter {
     }
 
     async fn open_capture_overlay(&mut self, intent: CaptureIntent, cx: &mut AsyncApp) {
+        let t_trigger = std::time::Instant::now();
         if let Some(prev) = self.capture_window.take() {
             cx.update(|cx| {
                 if let Err(e) = prev.update(cx, |_, window, _| window.remove_window()) {
@@ -492,9 +524,10 @@ impl WindowRouter {
                 let mut guard = mgr
                     .lock()
                     .map_err(|_| "DXGI 截屏管理器锁损坏".to_string())?;
-                capture_active_screen_bgra(&mut guard, generation)
+                capture_active_screen_bgra_fast(&mut guard, generation)
             })
             .await;
+        let capture_ms = t_trigger.elapsed().as_secs_f64() * 1000.0;
 
         let raw = match captured {
             Ok(r) => r,
@@ -507,19 +540,21 @@ impl WindowRouter {
         let scale = (raw.scale_factor as f32).max(0.5);
         let detect_meta = ElementDetectMeta::from_raw(&raw);
         let screen = raw.screen;
-        let (session, raw_source) = match cx
-            .background_executor()
-            .spawn(async move { canvas_bridge::session_from_bgra(raw.frame, scale) })
-            .await
-        {
+        let backend = raw.backend;
+        let t_session = std::time::Instant::now();
+        let (session, raw_source) = match canvas_bridge::fast_capture_session_from_bgra(raw.frame, scale) {
             Ok(pair) => pair,
             Err(err) => {
                 tracing::error!("初始化截图 Session 失败：{err}");
                 return;
             }
         };
+        let session_ms = t_session.elapsed().as_secs_f64() * 1000.0;
 
+        let t_open = std::time::Instant::now();
         let services = self.services.clone();
+        let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
+        let opened_hwnd_slot = opened_hwnd.clone();
         let open_task = cx.update(|cx| {
             let bounds = Bounds::new(
                 point(px(screen.bounds.x as f32), px(screen.bounds.y as f32)),
@@ -540,14 +575,8 @@ impl WindowRouter {
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
                 if let Some(hwnd) = extract_hwnd(window) {
-                    if let Err(err) = apply_capture_overlay(
-                        hwnd,
-                        screen.physical_origin_x,
-                        screen.physical_origin_y,
-                        screen.physical_width as i32,
-                        screen.physical_height as i32,
-                    ) {
-                        tracing::warn!("设置全屏截图遮罩窗样式失败：{err}");
+                    if let Ok(mut guard) = opened_hwnd_slot.lock() {
+                        *guard = Some(hwnd);
                     }
                 }
                 cx.new(|cx| {
@@ -568,7 +597,29 @@ impl WindowRouter {
 
         match open_task.await {
             Ok((handle, _)) => {
+                // 在 cx.update 借用释放之后调用 Win32 SetWindowPos / SetForegroundWindow，
+                // 避免同步 WM_MOVE / WM_ACTIVATE 重入 GPUI 导致 RefCell already borrowed。
+                if let Some(hwnd) = opened_hwnd.lock().ok().and_then(|g| *g) {
+                    if let Err(err) = apply_capture_overlay(
+                        hwnd,
+                        screen.physical_origin_x,
+                        screen.physical_origin_y,
+                        screen.physical_width as i32,
+                        screen.physical_height as i32,
+                    ) {
+                        tracing::warn!("设置全屏截图遮罩窗样式失败：{err}");
+                    }
+                }
                 self.capture_window = Some(handle);
+                tracing::debug!(
+                    target: "dock_mapper::capture_perf",
+                    backend,
+                    capture_ms,
+                    session_ms,
+                    window_open_ms = t_open.elapsed().as_secs_f64() * 1000.0,
+                    total_first_frame_ms = t_trigger.elapsed().as_secs_f64() * 1000.0,
+                    "极速截图首帧已展示"
+                );
             }
             Err(err) => {
                 tracing::error!("等待截图遮罩窗打开失败：{err}");
@@ -580,26 +631,35 @@ impl WindowRouter {
         let Some((handle, entity)) = &self.capsule_window else {
             return false;
         };
-        cx.update(|cx| {
+        let active_hwnd = cx.update(|cx| {
             handle
                 .update(cx, |_, window, cx| {
                     if !entity.read(cx).active_session() {
-                        return false;
+                        return None;
                     }
-                    if let Some(hwnd) = extract_hwnd(window) {
-                        if let Err(err) = bring_to_front(hwnd) {
-                            tracing::warn!("前置录屏胶囊失败：{err}");
-                        }
-                    }
-                    window.activate_window();
-                    window.push_notification(
-                        Notification::info("已有录屏会话，请先完成或取消当前会话"),
-                        cx,
-                    );
-                    true
+                    Some(extract_hwnd(window))
                 })
-                .unwrap_or(false)
-        })
+                .ok()
+                .flatten()
+        });
+        let Some(hwnd_opt) = active_hwnd else {
+            return false;
+        };
+        if let Some(hwnd) = hwnd_opt {
+            if let Err(err) = bring_to_front(hwnd) {
+                tracing::warn!("前置录屏胶囊失败：{err}");
+            }
+        }
+        cx.update(|cx| {
+            let _ = handle.update(cx, |_, window, cx| {
+                window.activate_window();
+                window.push_notification(
+                    Notification::info("已有录屏会话，请先完成或取消当前会话"),
+                    cx,
+                );
+            });
+        });
+        true
     }
 
     fn deliver_user_notice(&self, level: UserNoticeLevel, message: String, cx: &mut AsyncApp) {
@@ -676,6 +736,8 @@ impl WindowRouter {
         );
         let router = self.services.router.clone();
 
+        let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
+        let opened_hwnd_slot = opened_hwnd.clone();
         let open_task = cx.update(|cx| {
             let bounds = Bounds::centered(
                 None,
@@ -697,10 +759,8 @@ impl WindowRouter {
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
                 if let Some(hwnd) = extract_hwnd(window) {
-                    if let Err(err) =
-                        position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, true)
-                    {
-                        tracing::warn!("设置录屏胶囊位置/防捕获样式失败：{err}");
+                    if let Ok(mut guard) = opened_hwnd_slot.lock() {
+                        *guard = Some(hwnd);
                     }
                 }
                 let entity = cx.new(|cx| RecordCapsuleView::new(req, router, window, cx));
@@ -725,6 +785,13 @@ impl WindowRouter {
 
         match open_task.await {
             Ok((handle, entity)) => {
+                if let Some(hwnd) = opened_hwnd.lock().ok().and_then(|g| *g) {
+                    if let Err(err) =
+                        position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, true)
+                    {
+                        tracing::warn!("设置录屏胶囊位置/防捕获样式失败：{err}");
+                    }
+                }
                 self.capsule_window = Some((handle, entity));
             }
             Err(err) => {
@@ -766,6 +833,8 @@ impl WindowRouter {
             clamp_popup_rect(cur_x - phys_w / 2, cur_y - 40, phys_w, phys_h, area);
 
         let services = self.services.clone();
+        let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
+        let opened_hwnd_slot = opened_hwnd.clone();
         let open_task = cx.update(|cx| {
             let bounds = Bounds::centered(None, size(px(logical_w), px(logical_h)), cx);
             let options = WindowOptions {
@@ -780,10 +849,8 @@ impl WindowRouter {
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
                 if let Some(hwnd) = extract_hwnd(window) {
-                    if let Err(err) =
-                        position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, false)
-                    {
-                        tracing::warn!("设置 Quick Paste 浮窗位置/样式失败：{err}");
+                    if let Ok(mut guard) = opened_hwnd_slot.lock() {
+                        *guard = Some(hwnd);
                     }
                 }
                 cx.new(|cx| QuickPastePopup::new(services, target, window, cx))
@@ -792,6 +859,13 @@ impl WindowRouter {
 
         match open_task.await {
             Ok((handle, _)) => {
+                if let Some(hwnd) = opened_hwnd.lock().ok().and_then(|g| *g) {
+                    if let Err(err) =
+                        position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, false)
+                    {
+                        tracing::warn!("设置 Quick Paste 浮窗位置/样式失败：{err}");
+                    }
+                }
                 self.quick_paste_window = Some(handle);
             }
             Err(err) => {
@@ -844,11 +918,6 @@ impl WindowRouter {
                     if let Ok(mut guard) = opened_hwnd_slot.lock() {
                         *guard = Some(hwnd);
                     }
-                    if let Err(err) =
-                        position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, false)
-                    {
-                        tracing::warn!("设置托盘弹出菜单样式/位置失败：{err}");
-                    }
                 }
                 cx.new(|cx| TrayMenuPopup::new(services, window, cx))
             })
@@ -856,8 +925,16 @@ impl WindowRouter {
 
         match open_task.await {
             Ok((handle, _)) => {
+                let hwnd = opened_hwnd.lock().ok().and_then(|g| *g);
+                if let Some(hwnd) = hwnd {
+                    if let Err(err) =
+                        position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, false)
+                    {
+                        tracing::warn!("设置托盘弹出菜单样式/位置失败：{err}");
+                    }
+                }
                 self.tray_menu_window = Some(handle);
-                self.tray_menu_hwnd = opened_hwnd.lock().ok().and_then(|g| *g);
+                self.tray_menu_hwnd = hwnd;
             }
             Err(err) => {
                 tracing::error!("打开托盘弹出菜单浮窗失败：{err}");

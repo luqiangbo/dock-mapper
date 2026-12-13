@@ -15,6 +15,7 @@ use gpui_kit::component::{
     WindowExt as _,
     group_box::{GroupBox, GroupBoxVariants as _},
     h_flex,
+    separator::Separator,
     tag::Tag,
     v_flex,
 };
@@ -367,12 +368,13 @@ impl Render for CaptureSettingsPage {
                 h_flex()
                     .gap_2()
                     .flex_wrap()
+                    .items_center()
                     .child(
                         Button::new("cap-start-shot")
                             .with_size(Size::Small)
-                            .primary()
+                            .secondary()
                             .icon(icon(ActionIcon::Capture))
-                            .label("截图")
+                            .label("极速截图")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.services.router.trigger_screenshot();
                             })),
@@ -382,7 +384,7 @@ impl Render for CaptureSettingsPage {
                             .with_size(Size::Small)
                             .secondary()
                             .icon(icon(ActionIcon::Ocr))
-                            .label("OCR")
+                            .label("快速 OCR")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.services.router.trigger_quick_ocr();
                             })),
@@ -392,10 +394,36 @@ impl Render for CaptureSettingsPage {
                             .with_size(Size::Small)
                             .secondary()
                             .icon(icon(ActionIcon::Record))
-                            .label("录屏")
+                            .label("区域录屏")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.services.router.trigger_record_region();
                             })),
+                    )
+                    .child(Separator::vertical().h(px(18.0)))
+                    .when(dirty, |e| e.child(Tag::warning().small().child("未保存")))
+                    .child(
+                        Button::new("cap-set-discard")
+                            .with_size(Size::Small)
+                            .ghost()
+                            .disabled(!dirty)
+                            .icon(icon(ActionIcon::Reset))
+                            .label("放弃更改")
+                            .tooltip("放弃未保存修改")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reload_from_store(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("cap-set-save")
+                            .with_size(Size::Small)
+                            .primary()
+                            .disabled(!dirty)
+                            .icon(icon(ActionIcon::Save))
+                            .label("保存设置")
+                            .tooltip("保存截图与录屏设置")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_settings(window, cx)),
+                            ),
                     )
                     .into_any_element(),
             ),
@@ -499,37 +527,6 @@ impl Render for CaptureSettingsPage {
                     ),
             );
 
-        let footer = h_flex()
-            .flex_shrink_0()
-            .px_4()
-            .py_3()
-            .gap_2()
-            .flex_wrap()
-            .items_center()
-            .border_t_1()
-            .border_color(cx.theme().border)
-            .when(dirty, |e| e.child(Tag::warning().child("有未保存更改")))
-            .child(
-                Button::new("cap-set-discard")
-                    .with_size(Size::Small)
-                    .ghost()
-                    .disabled(!dirty)
-                    .icon(icon(ActionIcon::Reset))
-                    .label("放弃")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.reload_from_store(window, cx);
-                    })),
-            )
-            .child(
-                Button::new("cap-set-save")
-                    .with_size(Size::Small)
-                    .primary()
-                    .disabled(!dirty)
-                    .icon(icon(ActionIcon::Save))
-                    .label("保存")
-                    .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
-            );
-
         v_flex()
             .size_full()
             .min_w_0()
@@ -553,6 +550,5 @@ impl Render for CaptureSettingsPage {
                             .child(recorder),
                     ),
             )
-            .child(footer)
     }
 }

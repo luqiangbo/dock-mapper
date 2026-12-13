@@ -2,17 +2,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::gpui::{
-    App, Bounds, ContentMask, Context, Corners, EventEmitter, FocusHandle, InteractiveElement,
-    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollEvent, Styled,
-    Subscription, Task, Window, canvas, div, point, px, size,
+    App, Bounds, ContentMask, Context, Corners, CursorStyle, EventEmitter, FocusHandle,
+    InteractiveElement, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render, RenderImage, ScrollDelta,
+    ScrollEvent, Styled, Subscription, Task, Window, canvas, div, point, px, rgb, rgba, size,
 };
 
 use crate::overlay::paint_overlay;
 use crate::pixel::GpuImageSlot;
 use crate::protocol::{
-    AlphaMode, CanvasMode, CanvasPointerEvent, CanvasViewEvent, FrameSource, RectF,
-    RenderBackground, RenderJob, RenderQuality, SessionPort, ViewportState,
+    AlphaMode, CanvasCursorHint, CanvasMode, CanvasPointerEvent, CanvasViewEvent, FrameSource,
+    RectF, RenderBackground, RenderJob, RenderQuality, SessionPort, ViewportState,
 };
 use crate::viewport::compute_reprojection_rect;
 use crate::worker::RenderWorkerHandle;
@@ -25,6 +25,8 @@ const MAX_ZOOM: f32 = 32.0;
 struct PanDragState {
     start_screen: [f32; 2],
     start_origin_world: [f32; 2],
+    from_right_button: bool,
+    moved: bool,
 }
 
 pub struct FigCanvasView {
@@ -34,6 +36,10 @@ pub struct FigCanvasView {
     debug_bar: bool,
     dark: bool,
     forward_pointer_to_session: bool,
+    /// 分层截图模式：保留常驻 GPU 截屏底图，仅把透明矢量标注层作为轻量 `EngineFrame` 局部光栅化叠加。
+    layered_capture_mode: bool,
+    render_crop_world: Option<RectF>,
+    base_capture: Option<Arc<RenderImage>>,
     error: Option<String>,
     session: Arc<dyn SessionPort>,
     worker: Option<RenderWorkerHandle>,
@@ -112,11 +118,25 @@ impl FigCanvasView {
 
         let release_sub = cx.on_release(|view: &mut Self, cx: &mut App| {
             view.image_slot.clear(None, cx);
+            if let Some(base) = view.base_capture.take() {
+                cx.drop_image(base, None);
+            }
         });
 
         let mut image_slot = GpuImageSlot::default();
+        let mut base_capture = None;
+        let mut layered_capture_mode = false;
         if let Some(raw) = initial_raw_capture {
-            image_slot.replace(raw, window, cx);
+            if mode == CanvasMode::QuickCapture {
+                if let FrameSource::RawCapture { image, .. } = raw {
+                    base_capture = Some(image);
+                    layered_capture_mode = true;
+                } else {
+                    image_slot.replace(raw, window, cx);
+                }
+            } else {
+                image_slot.replace(raw, window, cx);
+            }
         }
 
         let viewport = ViewportState {
@@ -133,10 +153,17 @@ impl FigCanvasView {
         Self {
             mode,
             alpha: AlphaMode::Straight,
-            background: RenderBackground::PageDefault,
+            background: if layered_capture_mode {
+                RenderBackground::Transparent
+            } else {
+                RenderBackground::PageDefault
+            },
             debug_bar: false,
             dark: false,
             forward_pointer_to_session: mode == CanvasMode::Studio,
+            layered_capture_mode,
+            render_crop_world: None,
+            base_capture,
             error: startup_error,
             session,
             worker,
@@ -182,11 +209,29 @@ impl FigCanvasView {
         self.forward_pointer_to_session = enabled;
     }
 
+    pub fn set_layered_capture_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.layered_capture_mode != enabled {
+            self.layered_capture_mode = enabled;
+            self.background = if enabled {
+                RenderBackground::Transparent
+            } else {
+                RenderBackground::PageDefault
+            };
+            self.request_render(RenderQuality::Full, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn set_render_crop_world(&mut self, crop: Option<RectF>) {
+        self.render_crop_world = crop;
+    }
+
     pub fn is_raw_capture(&self) -> bool {
-        matches!(
-            self.image_slot.current(),
-            Some(FrameSource::RawCapture { .. })
-        )
+        self.layered_capture_mode && self.image_slot.current().is_none()
+            || matches!(
+                self.image_slot.current(),
+                Some(FrameSource::RawCapture { .. })
+            )
     }
 
     pub fn viewport(&self) -> ViewportState {
@@ -290,10 +335,16 @@ impl FigCanvasView {
             cx.notify();
             return;
         };
+        let region_world = if self.layered_capture_mode {
+            self.render_crop_world
+        } else {
+            None
+        };
         if let Err(e) = worker.submit(RenderJob {
             generation: self.next_generation,
             input,
             viewport: self.viewport,
+            region_world,
             quality,
             alpha: self.alpha,
             background: self.background,
@@ -396,15 +447,31 @@ impl FigCanvasView {
             return;
         }
 
+        if self.mode == CanvasMode::Studio && event.button == MouseButton::Right {
+            if let Ok(changed) = self.session.hit_select_at_world(world_pos) {
+                if changed {
+                    cx.emit(CanvasViewEvent::DocumentChanged);
+                    cx.notify();
+                }
+            }
+            cx.emit(CanvasViewEvent::ContextMenuRequested {
+                screen_pos,
+                world_pos,
+            });
+            // 不 stop_propagation，交由外层 canvas_pane 的 gpui-kit ContextMenu 接管右键菜单弹出
+            return;
+        }
+
         let wants_pan = self.mode == CanvasMode::Studio
-            && (event.button == MouseButton::Right
-                || event.button == MouseButton::Middle
+            && (event.button == MouseButton::Middle
                 || (event.button == MouseButton::Left && self.space_pressed));
 
         if wants_pan {
             self.pan_drag = Some(PanDragState {
                 start_screen: screen_pos,
                 start_origin_world: self.viewport.origin_world,
+                from_right_button: event.button == MouseButton::Right,
+                moved: false,
             });
             return;
         }
@@ -415,6 +482,8 @@ impl FigCanvasView {
                 world_pos,
                 screen_pos,
                 shift: event.modifiers.shift,
+                alt: event.modifiers.alt,
+                ctrl: event.modifiers.control,
             }
         } else {
             CanvasPointerEvent::Down {
@@ -422,6 +491,8 @@ impl FigCanvasView {
                 screen_pos,
                 button,
                 shift: event.modifiers.shift,
+                alt: event.modifiers.alt,
+                ctrl: event.modifiers.control,
             }
         };
 
@@ -453,15 +524,22 @@ impl FigCanvasView {
     ) {
         let (screen_pos, world_pos) = self.to_local_and_world(event.position);
 
-        if let Some(drag) = self.pan_drag {
-            let dx = (screen_pos[0] - drag.start_screen[0]) / self.viewport.zoom;
-            let dy = (screen_pos[1] - drag.start_screen[1]) / self.viewport.zoom;
-            self.viewport.origin_world = [
-                drag.start_origin_world[0] - dx,
-                drag.start_origin_world[1] - dy,
-            ];
-            self.request_render(RenderQuality::InteractiveLod, cx);
-            cx.notify();
+        if let Some(drag) = self.pan_drag.as_mut() {
+            let raw_dx = screen_pos[0] - drag.start_screen[0];
+            let raw_dy = screen_pos[1] - drag.start_screen[1];
+            if raw_dx.hypot(raw_dy) > 4.0 {
+                drag.moved = true;
+            }
+            if !drag.from_right_button || drag.moved {
+                let dx = raw_dx / self.viewport.zoom;
+                let dy = raw_dy / self.viewport.zoom;
+                self.viewport.origin_world = [
+                    drag.start_origin_world[0] - dx,
+                    drag.start_origin_world[1] - dy,
+                ];
+                self.request_render(RenderQuality::InteractiveLod, cx);
+                cx.notify();
+            }
             return;
         }
 
@@ -470,12 +548,16 @@ impl FigCanvasView {
                 world_pos,
                 screen_pos,
                 shift: event.modifiers.shift,
+                alt: event.modifiers.alt,
+                ctrl: event.modifiers.control,
             }
         } else {
             CanvasPointerEvent::Hover {
                 world_pos,
                 screen_pos,
                 shift: event.modifiers.shift,
+                alt: event.modifiers.alt,
+                ctrl: event.modifiers.control,
             }
         };
 
@@ -499,17 +581,27 @@ impl FigCanvasView {
     }
 
     fn on_mouse_up(&mut self, event: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.pan_drag.take().is_some() {
-            self.request_render(RenderQuality::Full, cx);
+        let (screen_pos, world_pos) = self.to_local_and_world(event.position);
+        if let Some(drag) = self.pan_drag.take() {
+            if drag.from_right_button && !drag.moved && self.mode == CanvasMode::Studio {
+                cx.emit(CanvasViewEvent::ContextMenuRequested {
+                    screen_pos,
+                    world_pos,
+                });
+            } else {
+                self.request_render(RenderQuality::Full, cx);
+            }
             cx.notify();
             return;
         }
 
-        let (screen_pos, world_pos) = self.to_local_and_world(event.position);
         let pointer_ev = CanvasPointerEvent::Up {
             world_pos,
             screen_pos,
             button: map_mouse_button(event.button),
+            shift: event.modifiers.shift,
+            alt: event.modifiers.alt,
+            ctrl: event.modifiers.control,
         };
 
         if !self.forward_pointer_to_session {
@@ -584,11 +676,19 @@ impl FigCanvasView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
         if event.keystroke.modifiers.control {
-            let command = match event.keystroke.key.as_str() {
+            let command = match key {
                 "z" if event.keystroke.modifiers.shift => Some("edit.redo"),
                 "z" => Some("edit.undo"),
                 "y" => Some("edit.redo"),
+                "d" if self.mode == CanvasMode::Studio => Some("edit.duplicate"),
+                "c" if self.mode == CanvasMode::Studio => Some("edit.copy"),
+                "v" if self.mode == CanvasMode::Studio => Some("edit.paste"),
+                "g" if self.mode == CanvasMode::Studio && event.keystroke.modifiers.shift => {
+                    Some("object.ungroup")
+                }
+                "g" if self.mode == CanvasMode::Studio => Some("object.group"),
                 _ => None,
             };
             if let Some(command) = command {
@@ -597,25 +697,74 @@ impl FigCanvasView {
                         self.request_render(RenderQuality::Full, cx);
                         cx.emit(CanvasViewEvent::DocumentChanged);
                     }
-                    Err(e) => self.error = Some(e),
+                    Err(e) => tracing::debug!("canvas shortcut {command} ignored: {e}"),
                 }
+                cx.stop_propagation();
                 cx.notify();
             }
             return;
         }
 
-        if self.mode == CanvasMode::Studio
-            && matches!(event.keystroke.key.as_str(), "delete" | "backspace")
-        {
-            match self.session.run_command("edit.delete", "{}") {
-                Ok(()) => {
-                    self.request_render(RenderQuality::Full, cx);
+        if self.mode == CanvasMode::Studio {
+            let step = if event.keystroke.modifiers.shift {
+                10.0_f64
+            } else {
+                1.0_f64
+            };
+            let nudge = match key {
+                "up" | "arrowup" => Some((0.0, -step)),
+                "down" | "arrowdown" => Some((0.0, step)),
+                "left" | "arrowleft" => Some((-step, 0.0)),
+                "right" | "arrowright" => Some((step, 0.0)),
+                _ => None,
+            };
+            if let Some((dx, dy)) = nudge {
+                let params = format!(r#"{{"dx":{dx},"dy":{dy}}}"#);
+                match self.session.run_command("transform.move", &params) {
+                    Ok(()) => {
+                        self.request_render(RenderQuality::Full, cx);
+                        cx.emit(CanvasViewEvent::DocumentChanged);
+                    }
+                    Err(e) => tracing::debug!("transform.move ignored: {e}"),
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+
+            if matches!(key, "delete" | "backspace") {
+                match self.session.run_command("edit.delete", "{}") {
+                    Ok(()) => {
+                        self.request_render(RenderQuality::Full, cx);
+                        cx.emit(CanvasViewEvent::DocumentChanged);
+                    }
+                    Err(e) => tracing::debug!("edit.delete ignored: {e}"),
+                }
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+
+            let tool_cmd = match key {
+                "v" => Some("tool.move"),
+                "f" => Some("tool.frame"),
+                "r" if !self.debug_bar => Some("tool.rectangle"),
+                "o" => Some("tool.ellipse"),
+                "l" if event.keystroke.modifiers.shift => Some("tool.arrow"),
+                "l" => Some("tool.line"),
+                "t" => Some("tool.text"),
+                _ => None,
+            };
+            if let Some(cmd) = tool_cmd {
+                if let Err(e) = self.session.run_command(cmd, "{}") {
+                    tracing::debug!("tool shortcut {cmd} ignored: {e}");
+                } else {
                     cx.emit(CanvasViewEvent::DocumentChanged);
                 }
-                Err(e) => tracing::debug!("edit.delete ignored: {e}"),
+                cx.stop_propagation();
+                cx.notify();
+                return;
             }
-            cx.notify();
-            return;
         }
 
         if self.debug_bar {
@@ -666,14 +815,41 @@ impl Render for FigCanvasView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity().clone();
         let frame_source = self.image_slot.current().cloned();
+        let base_capture = if self.layered_capture_mode {
+            self.base_capture.clone()
+        } else {
+            None
+        };
         let viewport = self.viewport;
         let overlay_snapshot = self.session.overlay_snapshot().unwrap_or_else(|e| {
             self.error = Some(e);
             Default::default()
         });
+        let guide_badges: Vec<(f32, f32, String)> = if self.mode == CanvasMode::Studio {
+            overlay_snapshot
+                .snap_guides
+                .iter()
+                .filter_map(|g| {
+                    let label = g.label.as_ref()?.clone();
+                    let mx = ((g.start[0] + g.end[0]) * 0.5 - viewport.origin_world[0])
+                        * viewport.zoom;
+                    let my = ((g.start[1] + g.end[1]) * 0.5 - viewport.origin_world[1])
+                        * viewport.zoom;
+                    Some((mx, my, label))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let studio_cursor = if self.mode == CanvasMode::Studio {
+            Some(map_cursor_hint(overlay_snapshot.cursor_hint))
+        } else {
+            None
+        };
 
         let mut root = div()
             .id("fig-canvas-root")
+            .relative()
             .size_full()
             .overflow_hidden()
             .flex()
@@ -693,6 +869,9 @@ impl Render for FigCanvasView {
             .on_scroll(cx.listener(Self::on_scroll_wheel))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up));
+        if let Some(cursor) = studio_cursor {
+            root = root.cursor(cursor);
+        }
 
         if self.debug_bar {
             let status = format!(
@@ -741,6 +920,19 @@ impl Render for FigCanvasView {
                 },
                 move |bounds, _state, window, _cx| {
                     window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                        // 分层截图模式：常驻 GPU 截屏底图（0 CPU 重绘、0 GPU 重传），其上叠加透明标注层。
+                        if let Some(base) = &base_capture {
+                            if let Err(e) = window.paint_image(
+                                bounds,
+                                bounds,
+                                Corners::default(),
+                                Arc::clone(base),
+                                0,
+                                false,
+                            ) {
+                                tracing::warn!("paint_image(base_capture): {e}");
+                            }
+                        }
                         if let Some(source) = &frame_source {
                             match source {
                                 FrameSource::RawCapture { image, .. } => {
@@ -785,5 +977,36 @@ impl Render for FigCanvasView {
             .w_full()
             .flex_1(),
         )
+        .children(guide_badges.into_iter().map(|(mx, my, label)| {
+            div()
+                .absolute()
+                .left(px((mx - 14.0).max(2.0)))
+                .top(px((my - 9.0).max(2.0)))
+                .px(px(4.0))
+                .py(px(1.0))
+                .rounded(px(3.0))
+                .bg(rgba(0xFF4D_4FFF))
+                .text_color(rgb(0xFFFFFF))
+                .font_family("Consolas")
+                .text_xs()
+                .child(label)
+        }))
+    }
+}
+
+fn map_cursor_hint(hint: CanvasCursorHint) -> CursorStyle {
+    match hint {
+        CanvasCursorHint::Default => CursorStyle::Arrow,
+        CanvasCursorHint::Crosshair => CursorStyle::Crosshair,
+        CanvasCursorHint::Move => CursorStyle::Arrow,
+        CanvasCursorHint::ResizeH => CursorStyle::ResizeLeftRight,
+        CanvasCursorHint::ResizeV => CursorStyle::ResizeUpDown,
+        CanvasCursorHint::ResizeNwSe => CursorStyle::ResizeUpLeftDownRight,
+        CanvasCursorHint::ResizeNeSw => CursorStyle::ResizeUpRightDownLeft,
+        CanvasCursorHint::Rotate => CursorStyle::PointingHand,
+        CanvasCursorHint::Grab => CursorStyle::OpenHand,
+        CanvasCursorHint::Grabbing => CursorStyle::ClosedHand,
+        CanvasCursorHint::Text => CursorStyle::IBeam,
+        CanvasCursorHint::Copy => CursorStyle::OperationNotAllowed,
     }
 }

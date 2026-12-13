@@ -287,6 +287,107 @@ impl KeyCode {
                 | Self::ArrowRight
         )
     }
+
+    /// 极简短键名（用于 Select 下拉项、已选值与规则表 Kbd 徽章）。
+    pub fn short_label(self) -> &'static str {
+        let raw = self.code();
+        if let Some(letter) = raw.strip_prefix("Key") {
+            return letter;
+        }
+        if let Some(digit) = raw.strip_prefix("Num") {
+            return digit;
+        }
+        match self {
+            Self::Disabled => "Disabled",
+            Self::CapsLock => "CapsLock",
+            Self::ShiftLeft => "LShift",
+            Self::ShiftRight => "RShift",
+            Self::ControlLeft => "LCtrl",
+            Self::ControlRight => "RCtrl",
+            Self::Alt => "LAlt",
+            Self::AltRight => "RAlt",
+            Self::AltGr => "AltGr",
+            Self::MetaLeft => "LWin",
+            Self::MetaRight => "RWin",
+            Self::Tab => "Tab",
+            Self::Escape => "Esc",
+            Self::Space => "Space",
+            Self::Return => "Enter",
+            Self::Backspace => "Backspace",
+            Self::Delete => "Delete",
+            Self::Insert => "Insert",
+            Self::Home => "Home",
+            Self::End => "End",
+            Self::PageUp => "PgUp",
+            Self::PageDown => "PgDn",
+            Self::ArrowUp => "Up",
+            Self::ArrowDown => "Down",
+            Self::ArrowLeft => "Left",
+            Self::ArrowRight => "Right",
+            Self::Kp0 => "KP0",
+            Self::Kp1 => "KP1",
+            Self::Kp2 => "KP2",
+            Self::Kp3 => "KP3",
+            Self::Kp4 => "KP4",
+            Self::Kp5 => "KP5",
+            Self::Kp6 => "KP6",
+            Self::Kp7 => "KP7",
+            Self::Kp8 => "KP8",
+            Self::Kp9 => "KP9",
+            _ => raw,
+        }
+    }
+
+    /// 常见搜索别名（用于可搜索 Select 保留英文全称与中文俗称匹配）。
+    pub fn search_aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Disabled => &["disabled", "none", "off", "禁用"],
+            Self::CapsLock => &["capslock", "caps", "caps lock", "大写", "大写锁定"],
+            Self::ShiftLeft => &["lshift", "shift", "left shift", "shiftleft", "左shift"],
+            Self::ShiftRight => &["rshift", "shift", "right shift", "shiftright", "右shift"],
+            Self::ControlLeft => &["lctrl", "ctrl", "control", "left ctrl", "controlleft", "左ctrl"],
+            Self::ControlRight => &["rctrl", "ctrl", "control", "right ctrl", "controlright", "右ctrl"],
+            Self::Alt => &["lalt", "alt", "left alt", "option", "左alt"],
+            Self::AltRight => &["ralt", "alt", "right alt", "altright", "右alt"],
+            Self::AltGr => &["altgr", "alt"],
+            Self::MetaLeft => &["lwin", "win", "windows", "meta", "super", "cmd", "metaleft", "左win"],
+            Self::MetaRight => &["rwin", "win", "windows", "meta", "super", "cmd", "metaright", "右win"],
+            Self::Tab => &["tab", "制表"],
+            Self::Escape => &["esc", "escape", "退出"],
+            Self::Space => &["space", "spacebar", "空格"],
+            Self::Return => &["enter", "return", "ret", "回车"],
+            Self::Backspace => &["backspace", "bs", "bksp", "退格"],
+            Self::Delete => &["delete", "del", "删除"],
+            Self::Insert => &["insert", "ins", "插入"],
+            Self::Home => &["home", "行首"],
+            Self::End => &["end", "行末"],
+            Self::PageUp => &["pgup", "pageup", "page up", "上翻页"],
+            Self::PageDown => &["pgdn", "pagedown", "page down", "下翻页"],
+            Self::ArrowUp => &["up", "arrowup", "上", "方向上"],
+            Self::ArrowDown => &["down", "arrowdown", "下", "方向下"],
+            Self::ArrowLeft => &["left", "arrowleft", "左", "方向左"],
+            Self::ArrowRight => &["right", "arrowright", "右", "方向右"],
+            Self::Kp0 | Self::Kp1 | Self::Kp2 | Self::Kp3 | Self::Kp4 | Self::Kp5 | Self::Kp6
+            | Self::Kp7 | Self::Kp8 | Self::Kp9 => &["numpad", "keypad", "kp", "小键盘"],
+            _ => &[],
+        }
+    }
+
+    /// 判断搜索关键词是否命中短键名、内部键码或常见别名。
+    pub fn matches_query(self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return true;
+        }
+        if self.short_label().to_lowercase().contains(&q)
+            || self.code().to_lowercase().contains(&q)
+        {
+            return true;
+        }
+        self.search_aliases()
+            .iter()
+            .any(|alias| alias.to_lowercase().contains(&q))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -411,46 +512,50 @@ pub fn supported_keys() -> Vec<SupportedKey> {
         .copied()
         .map(|code| {
             let raw = code.code();
-            let (label, group) = if let Some(label) = raw.strip_prefix("Key") {
-                (label, "字母")
-            } else if let Some(label) = raw.strip_prefix("Num") {
-                (label, "数字")
+            let group = if raw.starts_with("Key") {
+                "字母"
+            } else if raw.starts_with("Num") {
+                "数字"
             } else if raw.starts_with("Kp") {
-                (raw, "数字键盘")
+                "数字键盘"
             } else if raw.starts_with('F') && raw[1..].chars().all(|char| char.is_ascii_digit()) {
-                (raw, "功能键")
+                "功能键"
             } else {
                 match code {
-                    KeyCode::Disabled => ("禁用按键", "特殊操作"),
-                    KeyCode::ControlLeft => ("左 Ctrl", "修饰键"),
-                    KeyCode::ControlRight => ("右 Ctrl", "修饰键"),
-                    KeyCode::ShiftLeft => ("左 Shift", "修饰键"),
-                    KeyCode::ShiftRight => ("右 Shift", "修饰键"),
-                    KeyCode::Alt => ("左 Alt", "修饰键"),
-                    KeyCode::AltRight => ("右 Alt", "修饰键"),
-                    KeyCode::AltGr => ("AltGr", "修饰键"),
-                    KeyCode::MetaLeft => ("左 Win", "修饰键"),
-                    KeyCode::MetaRight => ("右 Win", "修饰键"),
-                    KeyCode::CapsLock => ("大写锁定 Caps Lock", "常用编辑键"),
-                    KeyCode::Tab => ("制表 Tab", "常用编辑键"),
-                    KeyCode::Escape => ("退出 Esc", "常用编辑键"),
-                    KeyCode::Space => ("空格 Space", "常用编辑键"),
-                    KeyCode::Return => ("回车 Enter", "常用编辑键"),
-                    KeyCode::Backspace => ("退格 Backspace", "常用编辑键"),
-                    KeyCode::Delete => ("删除 Delete", "常用编辑键"),
-                    KeyCode::Insert => ("插入 Insert", "常用编辑键"),
-                    KeyCode::Home => ("行首 Home", "方向与导航"),
-                    KeyCode::End => ("行末 End", "方向与导航"),
-                    KeyCode::PageUp => ("上翻页 Page Up", "方向与导航"),
-                    KeyCode::PageDown => ("下翻页 Page Down", "方向与导航"),
-                    KeyCode::ArrowUp => ("↑ 上", "方向与导航"),
-                    KeyCode::ArrowDown => ("↓ 下", "方向与导航"),
-                    KeyCode::ArrowLeft => ("← 左", "方向与导航"),
-                    KeyCode::ArrowRight => ("→ 右", "方向与导航"),
-                    _ => (raw, "控制与导航"),
+                    KeyCode::Disabled => "特殊操作",
+                    KeyCode::ControlLeft
+                    | KeyCode::ControlRight
+                    | KeyCode::ShiftLeft
+                    | KeyCode::ShiftRight
+                    | KeyCode::Alt
+                    | KeyCode::AltRight
+                    | KeyCode::AltGr
+                    | KeyCode::MetaLeft
+                    | KeyCode::MetaRight => "修饰键",
+                    KeyCode::CapsLock
+                    | KeyCode::Tab
+                    | KeyCode::Escape
+                    | KeyCode::Space
+                    | KeyCode::Return
+                    | KeyCode::Backspace
+                    | KeyCode::Delete
+                    | KeyCode::Insert => "常用编辑键",
+                    KeyCode::Home
+                    | KeyCode::End
+                    | KeyCode::PageUp
+                    | KeyCode::PageDown
+                    | KeyCode::ArrowUp
+                    | KeyCode::ArrowDown
+                    | KeyCode::ArrowLeft
+                    | KeyCode::ArrowRight => "方向与导航",
+                    _ => "控制与导航",
                 }
             };
-            SupportedKey { code, label, group }
+            SupportedKey {
+                code,
+                label: code.short_label(),
+                group,
+            }
         })
         .collect()
 }
@@ -459,32 +564,44 @@ pub fn supported_keys() -> Vec<SupportedKey> {
 mod display_tests {
     use super::*;
     #[test]
-    fn mapping_names_distinguish_sides_and_use_familiar_names_without_changing_codes() {
+    fn mapping_names_use_compact_short_labels_and_support_alias_search() {
         let keys = supported_keys();
         for (code, expected, group) in [
-            (KeyCode::ControlLeft, "左 Ctrl", "修饰键"),
-            (KeyCode::Alt, "左 Alt", "修饰键"),
-            (KeyCode::AltRight, "右 Alt", "修饰键"),
-            (KeyCode::ControlRight, "右 Ctrl", "修饰键"),
-            (KeyCode::ShiftLeft, "左 Shift", "修饰键"),
-            (KeyCode::ShiftRight, "右 Shift", "修饰键"),
-            (KeyCode::MetaLeft, "左 Win", "修饰键"),
-            (KeyCode::MetaRight, "右 Win", "修饰键"),
-            (KeyCode::Return, "回车 Enter", "常用编辑键"),
-            (KeyCode::PageUp, "上翻页 Page Up", "方向与导航"),
-            (KeyCode::ArrowUp, "↑ 上", "方向与导航"),
-            (KeyCode::Disabled, "禁用按键", "特殊操作"),
+            (KeyCode::Escape, "Esc", "常用编辑键"),
+            (KeyCode::KeyG, "G", "字母"),
+            (KeyCode::KeyA, "A", "字母"),
+            (KeyCode::Num0, "0", "数字"),
+            (KeyCode::CapsLock, "CapsLock", "常用编辑键"),
+            (KeyCode::Tab, "Tab", "常用编辑键"),
+            (KeyCode::Space, "Space", "常用编辑键"),
+            (KeyCode::Return, "Enter", "常用编辑键"),
+            (KeyCode::ControlLeft, "LCtrl", "修饰键"),
+            (KeyCode::ControlRight, "RCtrl", "修饰键"),
+            (KeyCode::Alt, "LAlt", "修饰键"),
+            (KeyCode::AltRight, "RAlt", "修饰键"),
+            (KeyCode::ShiftLeft, "LShift", "修饰键"),
+            (KeyCode::ShiftRight, "RShift", "修饰键"),
+            (KeyCode::MetaLeft, "LWin", "修饰键"),
+            (KeyCode::MetaRight, "RWin", "修饰键"),
+            (KeyCode::F1, "F1", "功能键"),
+            (KeyCode::F12, "F12", "功能键"),
+            (KeyCode::PageUp, "PgUp", "方向与导航"),
+            (KeyCode::ArrowUp, "Up", "方向与导航"),
+            (KeyCode::Disabled, "Disabled", "特殊操作"),
         ] {
             let key = keys.iter().find(|key| key.code == code).unwrap();
             assert_eq!(key.label, expected);
             assert_eq!(key.group, group);
         }
-        assert!(
-            keys.iter()
-                .any(|key| key.code == KeyCode::KeyA && key.label == "A")
-        );
-        assert!(keys.iter().any(|key| key.code == KeyCode::Num0));
-        assert!(keys.iter().any(|key| key.code == KeyCode::Kp0));
         assert_eq!(KeyCode::ControlLeft.code(), "ControlLeft");
+        assert!(KeyCode::Escape.matches_query("escape"));
+        assert!(KeyCode::Escape.matches_query("ESC"));
+        assert!(KeyCode::ControlLeft.matches_query("ctrl"));
+        assert!(KeyCode::ControlLeft.matches_query("control"));
+        assert!(KeyCode::Return.matches_query("return"));
+        assert!(KeyCode::Return.matches_query("enter"));
+        assert!(KeyCode::CapsLock.matches_query("caps"));
+        assert!(KeyCode::MetaLeft.matches_query("win"));
+        assert!(!KeyCode::KeyG.matches_query("escape"));
     }
 }

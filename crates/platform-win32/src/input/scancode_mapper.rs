@@ -272,6 +272,77 @@ pub fn backup_decode(value: Option<&str>) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+/// 将注册表 `Scancode Map` 原始字节解析为 `(源扫描码, 目标扫描码)` 列表。
+pub fn decode_pairs(bytes: &[u8]) -> Vec<(ScanCode, ScanCode)> {
+    if bytes.len() < 16 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let max_entries = count.saturating_sub(1);
+    let mut out = Vec::new();
+    for i in 0..max_entries {
+        let offset = 12 + i * 4;
+        if offset + 4 > bytes.len() {
+            break;
+        }
+        let target = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+        let source = u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]);
+        if source == 0 && target == 0 {
+            break;
+        }
+        out.push((ScanCode(source), ScanCode(target)));
+    }
+    out
+}
+
+/// 根据扫描码反查对应的 `KeyCode`。
+pub fn key_code_from_scan_code(sc: ScanCode) -> Option<crate::KeyCode> {
+    crate::input::key_types::supported_keys()
+        .into_iter()
+        .find(|k| scan_code(k.code) == Some(sc))
+        .map(|k| k.code)
+}
+
+/// 将注册表 `Scancode Map` 原始字节格式化为人类可读的映射摘要（如 `CapsLock → Esc`）。
+pub fn decode_summary(bytes: &[u8]) -> Vec<String> {
+    decode_pairs(bytes)
+        .into_iter()
+        .map(|(src, dst)| {
+            let src_name = key_code_from_scan_code(src)
+                .map(|k| k.short_label().to_string())
+                .unwrap_or_else(|| format!("0x{:04X}", src.0));
+            let dst_name = key_code_from_scan_code(dst)
+                .map(|k| k.short_label().to_string())
+                .unwrap_or_else(|| format!("0x{:04X}", dst.0));
+            format!("{src_name} → {dst_name}")
+        })
+        .collect()
+}
+
+/// 比较当前注册表 `Scancode Map` 与本地已启用规则集合是否一致（忽略顺序）。
+pub fn registry_matches_local(raw: Option<&[u8]>, rules: &[KeyMapping]) -> bool {
+    let mut local_pairs: Vec<(u16, u16)> = Vec::new();
+    for rule in rules.iter().filter(|r| r.enabled) {
+        let (Some(src), Some(dst)) = (scan_code(rule.source_key), scan_code(rule.target_key)) else {
+            return false;
+        };
+        local_pairs.push((src.0, dst.0));
+    }
+    local_pairs.sort_unstable();
+
+    let mut reg_pairs: Vec<(u16, u16)> = raw
+        .map(|bytes| {
+            decode_pairs(bytes)
+                .into_iter()
+                .map(|(s, d)| (s.0, d.0))
+                .collect()
+        })
+        .unwrap_or_default();
+    reg_pairs.sort_unstable();
+
+    local_pairs == reg_pairs
+}
+
 /// 读取当前注册表 Scancode Map 存在状态、原始字节与本地备份目录是否存在恢复文件。
 pub fn inspect_status(recovery_dir: &std::path::Path) -> Result<(Option<Vec<u8>>, bool), String> {
     let raw = read()?;
@@ -335,5 +406,40 @@ mod tests {
             enabled: true,
         };
         assert!(encode(&[mapping]).is_err());
+    }
+
+    #[test]
+    fn decode_pairs_summary_and_local_matching() {
+        let m1 = KeyMapping {
+            id: "caps-esc".into(),
+            source_key: KeyCode::CapsLock,
+            target_key: KeyCode::Escape,
+            enabled: true,
+        };
+        let m2 = KeyMapping {
+            id: "ralt-rc".into(),
+            source_key: KeyCode::AltRight,
+            target_key: KeyCode::ControlRight,
+            enabled: true,
+        };
+        let disabled = KeyMapping {
+            id: "off".into(),
+            source_key: KeyCode::Tab,
+            target_key: KeyCode::Space,
+            enabled: false,
+        };
+        let bytes = encode(&[m1.clone(), m2.clone()]).unwrap();
+        let pairs = decode_pairs(&bytes);
+        assert_eq!(pairs.len(), 2);
+        let summary = decode_summary(&bytes);
+        assert_eq!(summary, vec!["CapsLock → Esc", "RAlt → RCtrl"]);
+        // Order-insensitive and ignores disabled local rules.
+        assert!(registry_matches_local(
+            Some(&bytes),
+            &[m2.clone(), disabled.clone(), m1.clone()]
+        ));
+        assert!(!registry_matches_local(Some(&bytes), &[m1]));
+        assert!(registry_matches_local(None, &[disabled]));
+        assert!(!registry_matches_local(Some(&bytes), &[]));
     }
 }

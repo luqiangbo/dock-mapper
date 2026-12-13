@@ -124,12 +124,34 @@ fn render(
     retained: &mut figcraft_render::Retained,
     job: &RenderJob,
 ) -> Result<RenderedFrame, String> {
+    let t0 = std::time::Instant::now();
     let vp = job.viewport;
-    let view = figcraft_render::View {
-        origin: (vp.origin_world[0] as f64, vp.origin_world[1] as f64),
-        scale: vp.zoom as f64 * vp.scale_factor as f64,
-        width: vp.viewport_px[0],
-        height: vp.viewport_px[1],
+    let scale = vp.zoom as f64 * vp.scale_factor as f64;
+    let view = if let Some(region) = job.region_world.filter(|r| r.w > 0.5 && r.h > 0.5) {
+        let pad = 24.0_f64;
+        let ox = (region.x as f64 - pad).max(vp.origin_world[0] as f64);
+        let oy = (region.y as f64 - pad).max(vp.origin_world[1] as f64);
+        let max_w = vp.viewport_px[0].max(1);
+        let max_h = vp.viewport_px[1].max(1);
+        let w = ((region.w as f64 + pad * 2.0) * scale)
+            .ceil()
+            .clamp(1.0, max_w as f64) as u32;
+        let h = ((region.h as f64 + pad * 2.0) * scale)
+            .ceil()
+            .clamp(1.0, max_h as f64) as u32;
+        figcraft_render::View {
+            origin: (ox, oy),
+            scale,
+            width: w,
+            height: h,
+        }
+    } else {
+        figcraft_render::View {
+            origin: (vp.origin_world[0] as f64, vp.origin_world[1] as f64),
+            scale,
+            width: vp.viewport_px[0],
+            height: vp.viewport_px[1],
+        }
     };
     let background = match job.background {
         RenderBackground::PageDefault => None,
@@ -164,6 +186,15 @@ fn render(
         (owned.width(), owned.height(), bytes)
     };
     rgba_to_bgra(&mut bytes);
+    tracing::debug!(
+        target: "dock_mapper::capture_perf",
+        generation = job.generation,
+        width,
+        height,
+        scoped = job.region_world.is_some(),
+        elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
+        "figcraft_render 帧光栅化完成"
+    );
     Ok(RenderedFrame {
         generation: job.generation,
         actual_view: actual,
@@ -224,6 +255,7 @@ mod tests {
                 viewport_px: [96, 64],
                 scale_factor: 1.5,
             },
+            region_world: None,
             quality: RenderQuality::Full,
             alpha: AlphaMode::Straight,
             background: RenderBackground::Transparent,
@@ -327,6 +359,7 @@ mod tests {
                     viewport_px: [32, 32],
                     scale_factor: 1.0,
                 },
+                region_world: None,
                 quality: RenderQuality::Full,
                 alpha: AlphaMode::Straight,
                 background: RenderBackground::PageDefault,
