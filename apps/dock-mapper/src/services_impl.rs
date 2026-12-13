@@ -1,19 +1,38 @@
 use app_ui::services::{
-    CaptureBridge, OcrOutput, OcrRecognizedBlock, QrDecodedItem, TranslatedBlockItem,
-};
-use ocr_translate::ocr::{OcrService, decode_qr};
-use ocr_translate::translation::{
-    BlockTranslationRequest, TranslationBlock, translate_ocr_blocks,
+    CaptureBridge, GeneralSettingsSnapshot, KeyMapperBridge, LiveStateHub, OcrOutput,
+    OcrRecognizedBlock, QrDecodedItem, RecordOutputFormat, ScancodeMapStatusInfo, SettingsBridge,
+    TranslatedBlockItem, TranslationBridge, TranslationLangKind, TranslationProviderKind,
+    TranslationSettingsSnapshot, TranslationSettingsUpdate,
 };
 use ocr_translate::TranslationService;
-use platform_win32::clipboard::listener::ClipboardSink;
-use platform_win32::events::ClipboardContent;
+use ocr_translate::ocr::{OcrService, decode_qr};
+use ocr_translate::translation::settings::{Language, Provider, SettingsDraft, SettingsView};
+use ocr_translate::translation::{
+    BlockTranslationRequest, TranslationBlock, get_translation_settings, test_translation_service,
+    translate_ocr_blocks, update_translation_settings,
+};
+use platform_win32::capture::shortcut::{HotkeyBinding, HotkeyService};
+use platform_win32::clipboard::config::ClipboardConfig as PlatformClipboardConfig;
+use platform_win32::clipboard::listener::{ClipboardSink, current_clipboard_sequence};
+use platform_win32::clipboard::quick_paste::QuickPaste;
+use platform_win32::events::{AppEvent, ClipboardContent, EventBus};
+use platform_win32::input::admin::{self, AdminAction};
+use platform_win32::input::key_mapping::KeyMappingService;
+use platform_win32::input::key_types::KeyMapping;
+use platform_win32::input::scancode_mapper;
 use platform_win32::pin::{PinGroup, PinRepository, PinSnapshot};
+use platform_win32::telemetry::sys_monitor::SysMonitorControl;
+use platform_win32::window_style::{autostart_enabled, parse_hotkey_spec, set_autostart};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use storage::clipboard::config::ClipboardConfig as StorageClipboardConfig;
+use storage::clipboard::store as clipboard_store;
 use storage::pin_archive::PinRecord;
+use storage::runtime_logs::{LogLevel, LogSource};
 use storage::settings::LocalStorage;
+
+pub const AUTOSTART_APP_NAME: &str = "DockMapper";
 
 /// 将 `platform-win32` 的 `PinRepository` 契约接到 `storage::LocalStorage`（含 `PinArchive::export_image`）。
 pub struct StoragePinRepository {
@@ -86,7 +105,7 @@ pub fn build_clipboard_sink(
             .map_err(|_| "剪贴板配置锁损坏".to_string())?
             .clone();
         match content {
-            ClipboardContent::Text(text) => storage::clipboard::store::record_text(
+            ClipboardContent::Text(text) => clipboard_store::record_text(
                 &storage.database,
                 &text,
                 None,
@@ -102,7 +121,7 @@ pub fn build_clipboard_sink(
             } => {
                 let img = image::RgbaImage::from_raw(width, height, rgba)
                     .ok_or_else(|| "剪贴板图像像素长度无效".to_string())?;
-                storage::clipboard::store::record_rgba_image(
+                clipboard_store::record_rgba_image(
                     &storage.database,
                     &media_dir,
                     &img,
@@ -115,16 +134,92 @@ pub fn build_clipboard_sink(
     })
 }
 
+/// 根据当前 `AppConfig` 构建 4 个全局热键绑定并宽容启动（返回热键服务及冲突告警）。
+pub fn build_and_start_hotkeys(
+    cfg: &ocr_translate::config::AppConfig,
+    events: EventBus,
+) -> (Option<HotkeyService>, Vec<String>) {
+    let mut bindings = Vec::new();
+    let mut warnings = Vec::new();
+
+    let mut push_binding = |id: i32, name: &str, spec: &str, fallback: Option<&str>, event: AppEvent| {
+        let effective = if spec.trim().is_empty() {
+            fallback.unwrap_or("")
+        } else {
+            spec.trim()
+        };
+        if effective.is_empty() {
+            return;
+        }
+        if let Some((modifiers, key)) = parse_hotkey_spec(effective) {
+            bindings.push(HotkeyBinding {
+                id,
+                modifiers,
+                key,
+                event,
+            });
+        } else {
+            warnings.push(format!("{name} 快捷键格式无效：{effective}"));
+        }
+    };
+
+    push_binding(
+        1,
+        "极速截图",
+        &cfg.screenshot_config.shortcut,
+        Some("Control+1"),
+        AppEvent::HotkeyScreenshot,
+    );
+    push_binding(
+        2,
+        "快速 OCR",
+        &cfg.screenshot_config.quick_ocr_shortcut,
+        Some("Ctrl+Alt+O"),
+        AppEvent::HotkeyQuickOcr,
+    );
+    push_binding(
+        3,
+        "区域录屏",
+        &cfg.recorder.shortcut,
+        Some("Ctrl+Alt+R"),
+        AppEvent::HotkeyRecordRegion,
+    );
+    push_binding(
+        4,
+        "快捷粘贴",
+        &cfg.clipboard.shortcut,
+        Some("Control+Shift+V"),
+        AppEvent::HotkeyQuickPaste,
+    );
+
+    if bindings.is_empty() {
+        return (None, warnings);
+    }
+
+    match HotkeyService::start_lenient(bindings, events) {
+        Ok((svc, failed)) => {
+            for (_id, msg) in failed {
+                warnings.push(msg);
+            }
+            (Some(svc), warnings)
+        }
+        Err(err) => {
+            warnings.push(err);
+            (None, warnings)
+        }
+    }
+}
+
 /// 将 `ocr-translate` 封装为 `app-ui` 的 `CaptureBridge` 窄接口。
 pub struct LocalCaptureBridge {
-    ocr: Arc<OcrService>,
+    ocr: Result<Arc<OcrService>, String>,
     translation: Arc<TranslationService>,
     runtime: Arc<tokio::runtime::Runtime>,
 }
 
 impl LocalCaptureBridge {
     pub fn new(
-        ocr: Arc<OcrService>,
+        ocr: Result<Arc<OcrService>, String>,
         translation: Arc<TranslationService>,
         runtime: Arc<tokio::runtime::Runtime>,
     ) -> Self {
@@ -138,7 +233,11 @@ impl LocalCaptureBridge {
 
 impl CaptureBridge for LocalCaptureBridge {
     fn recognize_png(&self, png: Vec<u8>) -> Result<OcrOutput, String> {
-        let ocr = self.ocr.clone();
+        let ocr = self
+            .ocr
+            .as_ref()
+            .map_err(|err| format!("PP-OCRv6 服务未就绪：{err}"))?
+            .clone();
         let res = self.runtime.block_on(async move { ocr.recognize(png).await })?;
         Ok(OcrOutput {
             text: res.text,
@@ -218,5 +317,527 @@ impl CaptureBridge for LocalCaptureBridge {
                 center_y: c.center_y,
             })
             .collect())
+    }
+}
+
+/// 将 `ocr-translate` 翻译设置与连通性测试封装为 `app-ui::services::TranslationBridge`。
+pub struct LocalTranslationBridge {
+    translation: Arc<TranslationService>,
+    runtime: Arc<tokio::runtime::Runtime>,
+    storage: Arc<LocalStorage>,
+    live: Arc<LiveStateHub>,
+}
+
+impl LocalTranslationBridge {
+    pub fn new(
+        translation: Arc<TranslationService>,
+        runtime: Arc<tokio::runtime::Runtime>,
+        storage: Arc<LocalStorage>,
+        live: Arc<LiveStateHub>,
+    ) -> Self {
+        Self {
+            translation,
+            runtime,
+            storage,
+            live,
+        }
+    }
+}
+
+fn map_provider_to_ui(p: Provider) -> TranslationProviderKind {
+    match p {
+        Provider::Baidu => TranslationProviderKind::Baidu,
+        Provider::Deepl => TranslationProviderKind::Deepl,
+        Provider::Openai => TranslationProviderKind::Openai,
+    }
+}
+
+fn map_provider_from_ui(p: TranslationProviderKind) -> Provider {
+    match p {
+        TranslationProviderKind::Baidu => Provider::Baidu,
+        TranslationProviderKind::Deepl => Provider::Deepl,
+        TranslationProviderKind::Openai => Provider::Openai,
+    }
+}
+
+fn map_lang_to_ui(l: Language) -> TranslationLangKind {
+    match l {
+        Language::Auto => TranslationLangKind::Auto,
+        Language::Zh => TranslationLangKind::Zh,
+        Language::En => TranslationLangKind::En,
+        Language::Ja => TranslationLangKind::Ja,
+        Language::Ko => TranslationLangKind::Ko,
+    }
+}
+
+fn map_lang_from_ui(l: TranslationLangKind) -> Language {
+    match l {
+        TranslationLangKind::Auto => Language::Auto,
+        TranslationLangKind::Zh => Language::Zh,
+        TranslationLangKind::En => Language::En,
+        TranslationLangKind::Ja => Language::Ja,
+        TranslationLangKind::Ko => Language::Ko,
+    }
+}
+
+fn map_settings_view(v: SettingsView) -> TranslationSettingsSnapshot {
+    TranslationSettingsSnapshot {
+        provider: map_provider_to_ui(v.provider),
+        source: map_lang_to_ui(v.source),
+        target: map_lang_to_ui(v.target),
+        deepl_free: v.deepl_free,
+        baidu_app_id: v.baidu_app_id,
+        openai_base_url: v.openai_base_url,
+        openai_model: v.openai_model,
+        custom_glossary: v.custom_glossary,
+        baidu_verified: v.baidu_verified,
+        deepl_verified: v.deepl_verified,
+        openai_verified: v.openai_verified,
+        baidu_key_configured: v.baidu_key_configured,
+        deepl_key_configured: v.deepl_key_configured,
+        openai_key_configured: v.openai_key_configured,
+        format_warning: v.format_warning,
+    }
+}
+
+fn map_settings_draft(u: TranslationSettingsUpdate, reset: bool) -> SettingsDraft {
+    SettingsDraft {
+        reset,
+        provider: map_provider_from_ui(u.provider),
+        source: map_lang_from_ui(u.source),
+        target: map_lang_from_ui(u.target),
+        deepl_free: u.deepl_free,
+        baidu_app_id: u.baidu_app_id,
+        openai_base_url: u.openai_base_url,
+        openai_model: u.openai_model,
+        custom_glossary: u.custom_glossary,
+        baidu_key: u.baidu_key,
+        deepl_key: u.deepl_key,
+        openai_key: u.openai_key,
+    }
+}
+
+impl TranslationBridge for LocalTranslationBridge {
+    fn get_settings(&self) -> Result<TranslationSettingsSnapshot, String> {
+        get_translation_settings(&self.translation).map(map_settings_view)
+    }
+
+    fn save_settings(
+        &self,
+        update: TranslationSettingsUpdate,
+    ) -> Result<TranslationSettingsSnapshot, String> {
+        let res = update_translation_settings(&self.translation, map_settings_draft(update, false))
+            .map(map_settings_view)?;
+        record_log(&self.storage, &self.live, LogLevel::Info, LogSource::Settings, "已更新翻译与术语表设置");
+        Ok(res)
+    }
+
+    fn test_connection(
+        &self,
+        update: TranslationSettingsUpdate,
+        sample_text: String,
+    ) -> Result<String, String> {
+        let state = self.translation.clone();
+        let draft = map_settings_draft(update, false);
+        self.runtime
+            .block_on(async move { test_translation_service(&state, draft, sample_text).await })
+    }
+
+    fn reset_settings(&self) -> Result<TranslationSettingsSnapshot, String> {
+        let draft = SettingsDraft {
+            reset: true,
+            provider: Provider::Baidu,
+            source: Language::Auto,
+            target: Language::Zh,
+            deepl_free: true,
+            baidu_app_id: String::new(),
+            openai_base_url: String::new(),
+            openai_model: String::new(),
+            custom_glossary: String::new(),
+            baidu_key: None,
+            deepl_key: None,
+            openai_key: None,
+        };
+        let res = update_translation_settings(&self.translation, draft).map(map_settings_view)?;
+        record_log(&self.storage, &self.live, LogLevel::Info, LogSource::Settings, "已重置翻译设置");
+        Ok(res)
+    }
+}
+
+/// 按键映射与 Windows 注册表 Scancode Map 桥接实现。
+pub struct LocalKeyMapperBridge {
+    translation: Arc<TranslationService>,
+    service: Arc<KeyMappingService>,
+    events: EventBus,
+    storage: Arc<LocalStorage>,
+    live: Arc<LiveStateHub>,
+    pending_restart: AtomicBool,
+}
+
+impl LocalKeyMapperBridge {
+    pub fn new(
+        translation: Arc<TranslationService>,
+        service: Arc<KeyMappingService>,
+        events: EventBus,
+        storage: Arc<LocalStorage>,
+        live: Arc<LiveStateHub>,
+    ) -> Self {
+        Self {
+            translation,
+            service,
+            events,
+            storage,
+            live,
+            pending_restart: AtomicBool::new(false),
+        }
+    }
+}
+
+impl KeyMapperBridge for LocalKeyMapperBridge {
+    fn load_rules(&self) -> (Vec<KeyMapping>, bool) {
+        match self.translation.config.lock() {
+            Ok(cfg) => (
+                platform_win32::input::key_types::parse_mappings_values(&cfg.key_mappings),
+                cfg.key_mapping_enabled,
+            ),
+            Err(_) => (Vec::new(), false),
+        }
+    }
+
+    fn save_and_apply(&self, mappings: Vec<KeyMapping>, enabled: bool) -> Result<(), String> {
+        self.service.configure(&self.events, &mappings, enabled)?;
+        let serialized = platform_win32::input::key_types::serialize_mappings_values(&mappings)?;
+
+        let _guard = self.translation.lock_mutation()?;
+        let mut next = self
+            .translation
+            .config
+            .lock()
+            .map_err(|_| "配置状态锁损坏".to_string())?
+            .clone();
+        next.key_mappings = serialized;
+        next.key_mapping_enabled = enabled;
+        ocr_translate::config::save(&self.translation.config_path, &next)?;
+        *self
+            .translation
+            .config
+            .lock()
+            .map_err(|_| "配置状态锁损坏".to_string())? = next;
+
+        record_log(
+            &self.storage,
+            &self.live,
+            LogLevel::Info,
+            LogSource::KeyMapping,
+            &format!(
+                "按键映射已更新（全局：{}，共 {} 条规则）",
+                if enabled { "开启" } else { "关闭" },
+                mappings.len()
+            ),
+        );
+        Ok(())
+    }
+
+    fn scancode_status(&self) -> Result<ScancodeMapStatusInfo, String> {
+        let recovery_dir = self.storage.root.join("keyboard-recovery");
+        let (raw, backup_available) = scancode_mapper::inspect_status(&recovery_dir)?;
+        Ok(ScancodeMapStatusInfo {
+            active_in_registry: raw.is_some(),
+            registry_bytes: raw.as_ref().map_or(0, Vec::len),
+            backup_available,
+            pending_restart: self.pending_restart.load(Ordering::Acquire),
+            is_elevated: admin::is_elevated(),
+        })
+    }
+
+    fn apply_scancode_map(&self, mappings: &[KeyMapping]) -> Result<ScancodeMapStatusInfo, String> {
+        let encoded_bytes = scancode_mapper::encode(mappings)?;
+        let current = scancode_mapper::read()?;
+        let action = AdminAction::ApplyScancodeMap {
+            encoded: scancode_mapper::backup_encode(Some(&encoded_bytes))
+                .ok_or_else(|| "编码 Scancode Map 失败".to_string())?,
+            expected_value: scancode_mapper::backup_encode(current.as_deref()),
+        };
+        let _status = admin::invoke_helper(action)?;
+        self.pending_restart.store(true, Ordering::Release);
+        record_log(
+            &self.storage,
+            &self.live,
+            LogLevel::Info,
+            LogSource::KeyMapping,
+            "已通过管理员助手写入注册表 Scancode Map",
+        );
+        self.scancode_status()
+    }
+
+    fn restore_scancode_map(&self) -> Result<ScancodeMapStatusInfo, String> {
+        let current = scancode_mapper::read()?;
+        let action = AdminAction::ClearScancodeMap {
+            expected_value: scancode_mapper::backup_encode(current.as_deref()),
+        };
+        let _status = admin::invoke_helper(action)?;
+        self.pending_restart.store(true, Ordering::Release);
+        record_log(
+            &self.storage,
+            &self.live,
+            LogLevel::Info,
+            LogSource::KeyMapping,
+            "已通过管理员助手清除注册表 Scancode Map",
+        );
+        self.scancode_status()
+    }
+}
+
+/// 常规设置持久化、热键热重载、剪贴板防自环回写与遥测采样周期控制桥接。
+pub struct LocalSettingsBridge {
+    translation: Arc<TranslationService>,
+    storage: Arc<LocalStorage>,
+    storage_clip_cfg: Arc<Mutex<StorageClipboardConfig>>,
+    platform_clip_cfg: Arc<Mutex<PlatformClipboardConfig>>,
+    self_clipboard_seq: Arc<AtomicU32>,
+    minimize_to_tray: Arc<AtomicBool>,
+    hotkey_slot: Arc<Mutex<Option<HotkeyService>>>,
+    sys_monitor: Arc<SysMonitorControl>,
+    telemetry_interval: AtomicU8,
+    events: EventBus,
+    live: Arc<LiveStateHub>,
+}
+
+impl LocalSettingsBridge {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        translation: Arc<TranslationService>,
+        storage: Arc<LocalStorage>,
+        storage_clip_cfg: Arc<Mutex<StorageClipboardConfig>>,
+        platform_clip_cfg: Arc<Mutex<PlatformClipboardConfig>>,
+        self_clipboard_seq: Arc<AtomicU32>,
+        minimize_to_tray: Arc<AtomicBool>,
+        hotkey_slot: Arc<Mutex<Option<HotkeyService>>>,
+        sys_monitor: Arc<SysMonitorControl>,
+        events: EventBus,
+        live: Arc<LiveStateHub>,
+    ) -> Self {
+        Self {
+            translation,
+            storage,
+            storage_clip_cfg,
+            platform_clip_cfg,
+            self_clipboard_seq,
+            minimize_to_tray,
+            hotkey_slot,
+            sys_monitor,
+            telemetry_interval: AtomicU8::new(1),
+            events,
+            live,
+        }
+    }
+
+    fn snapshot_from_config(&self, cfg: &ocr_translate::config::AppConfig) -> GeneralSettingsSnapshot {
+        let save_directory = cfg
+            .screenshot_config
+            .save_directory
+            .clone()
+            .unwrap_or_else(|| self.storage.root.join("captures"));
+        let record_format = if cfg.recorder.format.eq_ignore_ascii_case("webp") {
+            RecordOutputFormat::AnimatedWebp
+        } else {
+            RecordOutputFormat::Mp4H264
+        };
+        GeneralSettingsSnapshot {
+            screenshot_shortcut: cfg.screenshot_config.shortcut.clone(),
+            quick_ocr_shortcut: if cfg.screenshot_config.quick_ocr_shortcut.trim().is_empty() {
+                "Ctrl+Alt+O".into()
+            } else {
+                cfg.screenshot_config.quick_ocr_shortcut.clone()
+            },
+            quick_paste_shortcut: cfg.clipboard.shortcut.clone(),
+            record_region_shortcut: cfg.recorder.shortcut.clone(),
+            save_directory,
+            filename_prefix: cfg.screenshot_config.filename_prefix.clone(),
+            record_format,
+            record_fps: cfg.recorder.fps.clamp(15, 60),
+            record_quality: cfg.recorder.quality.clamp(40.0, 100.0),
+            record_include_cursor: cfg.recorder.include_cursor,
+            minimize_to_tray: cfg.minimize_to_tray,
+            autostart: autostart_enabled(AUTOSTART_APP_NAME),
+            theme_mode: if cfg.theme.trim().is_empty() {
+                "light".into()
+            } else {
+                cfg.theme.clone()
+            },
+            ui_font: if cfg.ui_font.trim().is_empty() {
+                "Microsoft YaHei UI".into()
+            } else {
+                cfg.ui_font.clone()
+            },
+            clipboard_enabled: cfg.clipboard.enabled,
+            clipboard_record_images: cfg.clipboard.record_images,
+            clipboard_max_items: cfg.clipboard.max_items,
+            telemetry_interval_secs: self.telemetry_interval.load(Ordering::Acquire),
+        }
+    }
+
+    fn write_clipboard_item_impl(&self, item_id: &str) -> Result<(), String> {
+        let (kind, content, _img_path) =
+            clipboard_store::read_item_for_copy(&self.storage.database, item_id)?;
+        if kind == "image" {
+            let media_dir = self.storage.root.join("clipboard");
+            let png = clipboard_store::read_image_bytes(
+                &self.storage.database,
+                &media_dir,
+                item_id,
+                false,
+            )?;
+            platform_win32::capture::clipboard::write_png(&png)?;
+        } else {
+            platform_win32::capture::clipboard::write_text(content)?;
+        }
+        // 记录本次主动写入的剪贴板序号，避免 ClipboardListener 重复捕获自身写入。
+        self.self_clipboard_seq
+            .store(current_clipboard_sequence(), Ordering::Release);
+        Ok(())
+    }
+}
+
+impl SettingsBridge for LocalSettingsBridge {
+    fn load_settings(&self) -> GeneralSettingsSnapshot {
+        match self.translation.config.lock() {
+            Ok(cfg) => self.snapshot_from_config(&cfg),
+            Err(_) => self.snapshot_from_config(&ocr_translate::config::AppConfig::default()),
+        }
+    }
+
+    fn save_settings(
+        &self,
+        next_ui: GeneralSettingsSnapshot,
+    ) -> Result<(GeneralSettingsSnapshot, Vec<String>), String> {
+        let _guard = self.translation.lock_mutation()?;
+        let mut next = self
+            .translation
+            .config
+            .lock()
+            .map_err(|_| "配置锁损坏".to_string())?
+            .clone();
+
+        next.screenshot_config.shortcut = next_ui.screenshot_shortcut.trim().to_string();
+        next.screenshot_config.quick_ocr_shortcut = next_ui.quick_ocr_shortcut.trim().to_string();
+        next.screenshot_config.save_directory = Some(next_ui.save_directory.clone());
+        next.screenshot_config.filename_prefix = if next_ui.filename_prefix.trim().is_empty() {
+            "DockMapper".into()
+        } else {
+            next_ui.filename_prefix.trim().to_string()
+        };
+        next.recorder.format = match next_ui.record_format {
+            RecordOutputFormat::Mp4H264 => "mp4".into(),
+            RecordOutputFormat::AnimatedWebp => "webp".into(),
+        };
+        next.recorder.fps = next_ui.record_fps.clamp(15, 60);
+        next.recorder.quality = next_ui.record_quality.clamp(40.0, 100.0);
+        next.recorder.include_cursor = next_ui.record_include_cursor;
+        next.recorder.shortcut = next_ui.record_region_shortcut.trim().to_string();
+
+        next.clipboard.enabled = next_ui.clipboard_enabled;
+        next.clipboard.record_images = next_ui.clipboard_record_images;
+        next.clipboard.max_items = next_ui.clipboard_max_items;
+        next.clipboard.shortcut = next_ui.quick_paste_shortcut.trim().to_string();
+        next.clipboard.normalize();
+
+        next.minimize_to_tray = next_ui.minimize_to_tray;
+        next.autostart = next_ui.autostart;
+        next.theme = next_ui.theme_mode.clone();
+        next.ui_font = if next_ui.ui_font.trim().is_empty() {
+            "Microsoft YaHei UI".into()
+        } else {
+            next_ui.ui_font.trim().to_string()
+        };
+
+        // 更新开机自启注册表项（仅当与现状不一致时写入）
+        if autostart_enabled(AUTOSTART_APP_NAME) != next.autostart {
+            set_autostart(AUTOSTART_APP_NAME, next.autostart)?;
+        }
+
+        ocr_translate::config::save(&self.translation.config_path, &next)?;
+        *self
+            .translation
+            .config
+            .lock()
+            .map_err(|_| "配置锁损坏".to_string())? = next.clone();
+
+        // 热同步各后台服务
+        self.minimize_to_tray
+            .store(next.minimize_to_tray, Ordering::Release);
+        if let Ok(mut guard) = self.storage_clip_cfg.lock() {
+            *guard = next.clipboard.clone();
+        }
+        if let Ok(mut guard) = self.platform_clip_cfg.lock() {
+            guard.enabled = next.clipboard.enabled;
+            guard.record_images = next.clipboard.record_images;
+            guard.max_items = next.clipboard.max_items;
+            guard.max_age_days = next.clipboard.max_age_days;
+            guard.shortcut = next.clipboard.shortcut.clone();
+        }
+
+        // 先停止旧热键线程释放快捷键，再按新配置重新注册
+        let warnings = if let Ok(mut slot) = self.hotkey_slot.lock() {
+            let _old = slot.take();
+            let (svc, warns) = build_and_start_hotkeys(&next, self.events.clone());
+            *slot = svc;
+            warns
+        } else {
+            vec!["热键服务锁损坏，未能热重载快捷键".into()]
+        };
+
+        record_log(
+            &self.storage,
+            &self.live,
+            LogLevel::Info,
+            LogSource::Settings,
+            "常规设置已保存并热同步到后台服务",
+        );
+
+        Ok((self.snapshot_from_config(&next), warnings))
+    }
+
+    fn reset_defaults(&self) -> Result<GeneralSettingsSnapshot, String> {
+        let mut defaults = ocr_translate::config::AppConfig::default();
+        defaults.screenshot_config.save_directory = Some(self.storage.root.join("captures"));
+        let snap = self.snapshot_from_config(&defaults);
+        let (saved, _warns) = self.save_settings(GeneralSettingsSnapshot {
+            autostart: false,
+            ..snap
+        })?;
+        Ok(saved)
+    }
+
+    fn copy_clipboard_item(&self, item_id: &str) -> Result<(), String> {
+        self.write_clipboard_item_impl(item_id)
+    }
+
+    fn paste_clipboard_item_to_target(
+        &self,
+        item_id: &str,
+        target: &QuickPaste,
+    ) -> Result<bool, String> {
+        target.paste(|| self.write_clipboard_item_impl(item_id))
+    }
+
+    fn set_telemetry_interval(&self, secs: u8) {
+        let clamped = secs.clamp(1, 5);
+        self.telemetry_interval.store(clamped, Ordering::Release);
+        self.sys_monitor.set_interval(clamped);
+    }
+}
+
+pub fn record_log(
+    storage: &LocalStorage,
+    live: &LiveStateHub,
+    level: LogLevel,
+    source: LogSource,
+    message: &str,
+) {
+    if let Err(err) = storage.logs.append(level, source, message) {
+        tracing::debug!("写入运行日志表失败：{err}");
+    } else {
+        live.bump_logs();
     }
 }

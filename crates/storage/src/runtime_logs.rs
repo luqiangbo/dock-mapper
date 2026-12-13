@@ -56,8 +56,24 @@ impl LogStore {
             .map_err(|e| e.to_string())?;
         Ok(())
     }
+    pub fn all_text(&self) -> Result<String, String> {
+        let conn = self.0.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT line FROM runtime_logs ORDER BY id ASC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut out = String::new();
+        for row in rows {
+            let line = row.map_err(|e| e.to_string())?;
+            out.push_str(&redact_sensitive_text(line.trim_end()));
+            out.push('\n');
+        }
+        Ok(out)
+    }
 }
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LogLevel {
     Info,
@@ -65,7 +81,7 @@ pub enum LogLevel {
     Error,
 }
 impl LogLevel {
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Info => "INFO",
             Self::Warn => "WARN",
@@ -73,7 +89,7 @@ impl LogLevel {
         }
     }
 }
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogSource {
     Application,
@@ -97,20 +113,20 @@ impl LogSource {
         }
     }
 }
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogLine {
-    id: String,
-    timestamp: String,
-    level: LogLevel,
-    source: String,
-    message: String,
+    pub id: String,
+    pub timestamp: String,
+    pub level: LogLevel,
+    pub source: String,
+    pub message: String,
 }
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogSnapshot {
-    lines: Vec<LogLine>,
-    truncated: bool,
+    pub lines: Vec<LogLine>,
+    pub truncated: bool,
 }
 
 fn parse_line(id: String, line: &str) -> LogLine {

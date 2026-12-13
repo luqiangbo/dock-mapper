@@ -1,5 +1,6 @@
 node_modules/
 dist/
+dock-mapper-win64-*.zip
 target/
 *.log
 .DS_Store

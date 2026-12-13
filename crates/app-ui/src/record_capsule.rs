@@ -88,7 +88,9 @@ impl RecordCapsuleView {
             RecordOutputFormat::Mp4H264 => RecordFormat::Mp4H264 {
                 bitrate_bps: self.bitrate_bps(),
             },
-            RecordOutputFormat::AnimatedWebp => RecordFormat::AnimatedWebp { quality: 82.0 },
+            RecordOutputFormat::AnimatedWebp => RecordFormat::AnimatedWebp {
+                quality: self.req.quality.clamp(10.0, 100.0),
+            },
         };
         let config = RecordConfig {
             rect: self.req.crop,

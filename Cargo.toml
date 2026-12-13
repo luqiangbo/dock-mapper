@@ -43,3 +43,10 @@ windows = "0.62.2"
 # 与锁定 FigCraft 根清单一致；依赖工程的 patch 不会传递给本 workspace。
 [patch.crates-io]
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
+
+# 保留默认 unwinding（不设 panic = "abort"），兼容 figcraft-engine 与 krilla。
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

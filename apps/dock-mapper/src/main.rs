@@ -1,20 +1,26 @@
 mod services_impl;
 mod window_router;
 
-use app_ui::services::{AppServices, RecordOutputFormat};
+use app_ui::services::{AppServices, LiveStateHub, RecordOutputFormat};
 use ocr_translate::{OcrService, TranslationService};
-use platform_win32::capture::shortcut::{HotkeyBinding, HotkeyService};
 use platform_win32::clipboard::config::ClipboardConfig as PlatformClipboardConfig;
 use platform_win32::clipboard::listener::ClipboardListener;
-use platform_win32::events::{AppEvent, EventBus};
+use platform_win32::events::EventBus;
+use platform_win32::input::key_mapping::KeyMappingService;
 use platform_win32::pin::PinContext;
+use platform_win32::telemetry::sys_monitor::{SysMonitorControl, start_sys_monitor};
 use platform_win32::tray::TrayService;
-use platform_win32::window_style::parse_hotkey_spec;
-use services_impl::{LocalCaptureBridge, StoragePinRepository, build_clipboard_sink};
-use std::sync::atomic::AtomicU32;
+use services_impl::{
+    LocalCaptureBridge, LocalKeyMapperBridge, LocalSettingsBridge, LocalTranslationBridge,
+    StoragePinRepository, build_and_start_hotkeys, build_clipboard_sink, record_log,
+};
+use std::sync::atomic::{AtomicBool, AtomicU32};
 use std::sync::{Arc, Mutex};
+use storage::runtime_logs::{LogLevel, LogSource};
 use storage::settings::LocalStorage;
-use window_router::{ChannelHostRouter, RouterCommand, WindowRouter, spawn_event_bridge};
+use window_router::{
+    ChannelHostRouter, RouterCommand, WindowRouter, apply_theme_and_font_to_app, spawn_event_bridge,
+};
 
 fn main() {
     if let Some(code) = platform_win32::input::admin::helper_exit_code_from_args(std::env::args()) {
@@ -44,14 +50,13 @@ fn main() {
     };
 
     let config_path = data_root.join("config.json");
-    let app_config: ocr_translate::config::AppConfig =
-        match storage::config::load(&config_path) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                tracing::warn!("读取配置失败，回退默认配置：{err}");
-                ocr_translate::config::AppConfig::default()
-            }
-        };
+    let app_config: ocr_translate::config::AppConfig = match storage::config::load(&config_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!("读取配置失败，回退默认配置：{err}");
+            ocr_translate::config::AppConfig::default()
+        }
+    };
 
     let history_for_translation = Arc::new(storage::history::HistoryStore::with_database(
         local_storage.root.join("history"),
@@ -64,10 +69,10 @@ fn main() {
     ));
 
     let ocr_service = match OcrService::new() {
-        Ok(s) => Arc::new(s),
+        Ok(s) => Ok(Arc::new(s)),
         Err(err) => {
-            tracing::error!("初始化 PP-OCRv6 服务失败：{err}");
-            std::process::exit(1);
+            tracing::warn!("初始化 PP-OCRv6 服务失败（非致命，OCR 功能将提示缺少模型）：{err}");
+            Err(err)
         }
     };
 
@@ -85,8 +90,43 @@ fn main() {
     };
 
     let events = EventBus::default();
+    let live = Arc::new(LiveStateHub::new(90));
     let pin_repo = Arc::new(StoragePinRepository::new(local_storage.clone()));
     let pins = PinContext::new(events.clone(), pin_repo);
+
+    // 后台遥测采样线程（每秒采集 CPU / 内存 / GPU / 网络，写入环形缓冲供仪表盘渲染）
+    let sys_monitor_ctrl = Arc::new(SysMonitorControl::new(1));
+    let sys_monitor_join = match start_sys_monitor(events.clone(), &sys_monitor_ctrl) {
+        Ok(handle) => Some(handle),
+        Err(err) => {
+            tracing::warn!("启动后台遥测采样失败（非致命）：{err}");
+            record_log(
+                &local_storage,
+                &live,
+                LogLevel::Warn,
+                LogSource::Monitor,
+                &format!("启动遥测采样失败：{err}"),
+            );
+            None
+        }
+    };
+
+    // 运行时按键映射服务
+    let key_mapping_service = Arc::new(KeyMappingService::default());
+    let saved_rules =
+        platform_win32::input::key_types::parse_mappings_values(&app_config.key_mappings);
+    if app_config.key_mapping_enabled && !saved_rules.is_empty() {
+        if let Err(err) = key_mapping_service.configure(&events, &saved_rules, true) {
+            tracing::warn!("启动时应用按键映射规则失败：{err}");
+            record_log(
+                &local_storage,
+                &live,
+                LogLevel::Warn,
+                LogSource::KeyMapping,
+                &format!("启动应用按键映射失败：{err}"),
+            );
+        }
+    }
 
     // 剪贴板监听服务（注入 ClipboardSink 落盘到 storage）
     let storage_clip_cfg = Arc::new(Mutex::new(app_config.clipboard.clone()));
@@ -98,79 +138,88 @@ fn main() {
         shortcut: app_config.clipboard.shortcut.clone(),
     }));
     let self_clipboard_seq = Arc::new(AtomicU32::new(0));
-    let _clipboard_listener = match ClipboardListener::start(
+    let clipboard_listener = match ClipboardListener::start(
         events.clone(),
-        build_clipboard_sink(local_storage.clone(), storage_clip_cfg),
-        platform_clip_cfg,
-        self_clipboard_seq,
+        build_clipboard_sink(local_storage.clone(), storage_clip_cfg.clone()),
+        platform_clip_cfg.clone(),
+        self_clipboard_seq.clone(),
     ) {
         Ok(listener) => Some(listener),
         Err(err) => {
             tracing::warn!("启动剪贴板监听失败（非致命）：{err}");
+            record_log(
+                &local_storage,
+                &live,
+                LogLevel::Warn,
+                LogSource::Application,
+                &format!("剪贴板监听启动失败：{err}"),
+            );
             None
         }
     };
 
-    // 全局热键服务：截屏、快速 OCR、区域录屏（冲突时降级记录，不阻塞工作台启动）
-    let mut bindings = Vec::new();
-    if let Some((mods, key)) = parse_hotkey_spec(&app_config.screenshot_config.shortcut) {
-        bindings.push(HotkeyBinding {
-            id: 1,
-            modifiers: mods,
-            key,
-            event: AppEvent::HotkeyScreenshot,
-        });
+    // 全局热键服务（支持在设置页热重载，单个热键冲突不阻塞其他热键）
+    let (hotkey_svc, hotkey_warnings) = build_and_start_hotkeys(&app_config, events.clone());
+    for warn in hotkey_warnings {
+        tracing::warn!("{warn}");
+        record_log(
+            &local_storage,
+            &live,
+            LogLevel::Warn,
+            LogSource::Application,
+            &warn,
+        );
     }
-    if let Some((mods, key)) = parse_hotkey_spec(&app_config.screenshot_config.quick_ocr_shortcut) {
-        bindings.push(HotkeyBinding {
-            id: 2,
-            modifiers: mods,
-            key,
-            event: AppEvent::HotkeyQuickOcr,
-        });
-    } else if let Some((mods, key)) = parse_hotkey_spec("Ctrl+Alt+O") {
-        bindings.push(HotkeyBinding {
-            id: 2,
-            modifiers: mods,
-            key,
-            event: AppEvent::HotkeyQuickOcr,
-        });
-    }
-    if let Some((mods, key)) = parse_hotkey_spec("Ctrl+Alt+R") {
-        bindings.push(HotkeyBinding {
-            id: 3,
-            modifiers: mods,
-            key,
-            event: AppEvent::HotkeyRecordRegion,
-        });
-    }
-    let _hotkey_service = if bindings.is_empty() {
-        None
-    } else {
-        match HotkeyService::start(bindings, events.clone()) {
-            Ok(svc) => Some(svc),
-            Err(err) => {
-                tracing::warn!("注册全局热键失败（可能已被其他程序占用）：{err}");
-                None
-            }
-        }
-    };
+    let hotkey_slot = Arc::new(Mutex::new(hotkey_svc));
 
     // 系统托盘服务
-    let _tray_service = match TrayService::start(events.clone()) {
+    let tray_service = match TrayService::start(events.clone()) {
         Ok(tray) => Some(tray),
         Err(err) => {
             tracing::warn!("启动系统托盘失败（非致命）：{err}");
+            record_log(
+                &local_storage,
+                &live,
+                LogLevel::Warn,
+                LogSource::Application,
+                &format!("系统托盘启动失败：{err}"),
+            );
             None
         }
     };
 
+    let minimize_to_tray = Arc::new(AtomicBool::new(app_config.minimize_to_tray));
     let (cmd_tx, cmd_rx) = async_channel::bounded::<RouterCommand>(64);
     let host_router = Arc::new(ChannelHostRouter::new(cmd_tx.clone()));
     let capture_bridge = Arc::new(LocalCaptureBridge::new(
         ocr_service,
-        translation_service,
+        translation_service.clone(),
         runtime.clone(),
+    ));
+    let translation_bridge = Arc::new(LocalTranslationBridge::new(
+        translation_service.clone(),
+        runtime.clone(),
+        local_storage.clone(),
+        live.clone(),
+    ));
+    let key_mapper_bridge = Arc::new(LocalKeyMapperBridge::new(
+        translation_service.clone(),
+        key_mapping_service.clone(),
+        events.clone(),
+        local_storage.clone(),
+        live.clone(),
+    ));
+    let settings_bridge = Arc::new(LocalSettingsBridge::new(
+        translation_service,
+        local_storage.clone(),
+        storage_clip_cfg,
+        platform_clip_cfg,
+        self_clipboard_seq,
+        minimize_to_tray.clone(),
+        hotkey_slot.clone(),
+        sys_monitor_ctrl.clone(),
+        events.clone(),
+        live.clone(),
     ));
 
     let save_dir = app_config
@@ -185,9 +234,13 @@ fn main() {
     };
 
     let services = AppServices {
-        storage: local_storage,
-        pins,
+        storage: local_storage.clone(),
+        pins: pins.clone(),
         ocr: capture_bridge,
+        translation: translation_bridge,
+        key_mapper: key_mapper_bridge,
+        settings: settings_bridge,
+        live: live.clone(),
         router: host_router,
         save_dir,
         filename_prefix: app_config.screenshot_config.filename_prefix.clone(),
@@ -196,21 +249,51 @@ fn main() {
         record_include_cursor: app_config.recorder.include_cursor,
     };
 
-    spawn_event_bridge(events, cmd_tx.clone(), services.clone(), runtime);
+    record_log(
+        &local_storage,
+        &live,
+        LogLevel::Info,
+        LogSource::Application,
+        "DockMapper Pure-Rust 启动完成",
+    );
 
-    // 启动即打开主工作台窗口（同时可通过热键/托盘随时唤醒截图、录屏与贴图编辑）
+    spawn_event_bridge(events, cmd_tx.clone(), services.clone(), runtime.clone());
+
     if let Err(err) = cmd_tx.try_send(RouterCommand::OpenStudio) {
         tracing::warn!("投递初始工作台路由失败：{err}");
     }
+
+    let initial_theme = app_config.theme.clone();
+    let initial_font = app_config.ui_font.clone();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let router = WindowRouter::new(services);
+            apply_theme_and_font_to_app(&initial_theme, &initial_font, cx);
+            let router = WindowRouter::new(services, minimize_to_tray);
             cx.spawn(async move |cx| {
                 router.run_loop(cmd_rx, cx).await;
             })
             .detach();
         });
+
+    // 优雅停止全部后台线程、热键、剪贴板监听、托盘与原生贴图归档
+    sys_monitor_ctrl.shutdown();
+    if let Some(handle) = sys_monitor_join {
+        if handle.join().is_err() {
+            tracing::warn!("后台遥测线程退出异常");
+        }
+    }
+    key_mapping_service.stop();
+    if let Some(listener) = clipboard_listener {
+        listener.stop();
+    }
+    if let Ok(mut slot) = hotkey_slot.lock() {
+        let _dropped = slot.take();
+    }
+    drop(tray_service);
+    if let Err(err) = pins.flush() {
+        tracing::warn!("退出收尾刷新贴图归档失败：{err}");
+    }
 }

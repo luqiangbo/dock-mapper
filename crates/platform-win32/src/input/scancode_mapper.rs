@@ -272,6 +272,20 @@ pub fn backup_decode(value: Option<&str>) -> Result<Option<Vec<u8>>, String> {
     }
 }
 
+/// 读取当前注册表 Scancode Map 存在状态、原始字节与本地备份目录是否存在恢复文件。
+pub fn inspect_status(recovery_dir: &std::path::Path) -> Result<(Option<Vec<u8>>, bool), String> {
+    let raw = read()?;
+    let backup_available = std::fs::read_dir(recovery_dir)
+        .ok()
+        .map(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.path().extension().is_some_and(|ext| ext == "json"))
+        })
+        .unwrap_or(false);
+    Ok((raw, backup_available))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

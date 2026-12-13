@@ -11,14 +11,18 @@ pub struct StudioConfig {
 pub struct RecorderConfig {
     pub fps: u32,
     pub format: String,
+    pub quality: f32,
     pub include_cursor: bool,
+    pub shortcut: String,
 }
 impl Default for RecorderConfig {
     fn default() -> Self {
         Self {
             fps: 30,
             format: "mp4".into(),
+            quality: 80.0,
             include_cursor: true,
+            shortcut: "Ctrl+Alt+R".into(),
         }
     }
 }
@@ -64,6 +68,8 @@ pub struct AppConfig<T: Default = serde_json::Value> {
     #[serde(alias = "mapping_enabled")]
     pub key_mapping_enabled: bool,
     pub ui_font: String,
+    pub theme: String,
+    pub autostart: bool,
     pub color_palette: ColorPaletteConfig,
     pub minimize_to_tray: bool,
     pub studio: StudioConfig,
@@ -78,6 +84,8 @@ impl<T: Default> Default for AppConfig<T> {
             key_mappings: Vec::new(),
             key_mapping_enabled: false,
             ui_font: "Microsoft YaHei UI".into(),
+            theme: "light".into(),
+            autostart: false,
             color_palette: Default::default(),
             minimize_to_tray: true,
             studio: Default::default(),
@@ -87,8 +95,9 @@ impl<T: Default> Default for AppConfig<T> {
     }
 }
 pub fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<AppConfig<T>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| format!("配置损坏：{e}")),
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{FEFF}'))
+            .map_err(|e| format!("配置损坏：{e}")),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
         Err(e) => Err(format!("读取配置失败：{e}")),
     }
@@ -98,4 +107,68 @@ pub fn save<T: Serialize + Default>(path: &Path, config: &AppConfig<T>) -> Resul
         path,
         &serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_roundtrip_persists_all_fields_and_keeps_defaults() {
+        let dir = crate::test_support::temporary_directory("dockmapper-config-roundtrip");
+        let path = dir.join("config.json");
+
+        let mut cfg = AppConfig::<serde_json::Value>::default();
+        cfg.theme = "dark".into();
+        cfg.ui_font = "Segoe UI".into();
+        cfg.autostart = true;
+        cfg.minimize_to_tray = false;
+        cfg.screenshot_config.shortcut = "Ctrl+Shift+A".into();
+        cfg.screenshot_config.quick_ocr_shortcut = "Ctrl+Alt+O".into();
+        cfg.screenshot_config.save_directory = Some(dir.join("shots"));
+        cfg.recorder.format = "webp".into();
+        cfg.recorder.fps = 24;
+        cfg.recorder.quality = 75.0;
+        cfg.recorder.shortcut = "Ctrl+Shift+R".into();
+        cfg.clipboard.shortcut = "Alt+V".into();
+        cfg.key_mapping_enabled = true;
+
+        save(&path, &cfg).unwrap();
+        let loaded = load::<serde_json::Value>(&path).unwrap();
+        assert_eq!(loaded.theme, "dark");
+        assert_eq!(loaded.ui_font, "Segoe UI");
+        assert!(loaded.autostart);
+        assert!(!loaded.minimize_to_tray);
+        assert_eq!(loaded.screenshot_config.shortcut, "Ctrl+Shift+A");
+        assert_eq!(loaded.screenshot_config.quick_ocr_shortcut, "Ctrl+Alt+O");
+        assert_eq!(loaded.screenshot_config.save_directory, Some(dir.join("shots")));
+        assert_eq!(loaded.recorder.format, "webp");
+        assert_eq!(loaded.recorder.fps, 24);
+        assert!((loaded.recorder.quality - 75.0).abs() < 1e-4);
+        assert_eq!(loaded.recorder.shortcut, "Ctrl+Shift+R");
+        assert_eq!(loaded.clipboard.shortcut, "Alt+V");
+        assert!(loaded.key_mapping_enabled);
+
+        if let Err(err) = std::fs::remove_dir_all(dir) {
+            tracing::warn!(?err, "cleanup temp config dir failed");
+        }
+    }
+
+    #[test]
+    fn loads_config_with_utf8_bom() {
+        let dir = crate::test_support::temporary_directory("dockmapper-config-bom");
+        let path = dir.join("config.json");
+
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(br#"{"minimize_to_tray": false, "theme": "dark"}"#);
+        std::fs::write(&path, raw).unwrap();
+
+        let loaded = load::<serde_json::Value>(&path).unwrap();
+        assert!(!loaded.minimize_to_tray);
+        assert_eq!(loaded.theme, "dark");
+
+        if let Err(err) = std::fs::remove_dir_all(dir) {
+            tracing::warn!(?err, "cleanup temp bom config dir failed");
+        }
+    }
 }

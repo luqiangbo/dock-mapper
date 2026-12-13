@@ -1,0 +1,645 @@
+use crate::services::{AppServices, ScancodeMapStatusInfo};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::notification::Notification;
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::select::{SearchableVec, Select, SelectItem, SelectState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow};
+use gpui_kit::component::{
+    ActiveTheme as _, IndexPath, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
+    v_flex,
+};
+use gpui_kit::gpui::{
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
+    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
+};
+use platform_win32::input::key_types::{KeyCode, KeyMapping, supported_keys};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Clone, Debug)]
+struct KeySelectItem {
+    code: KeyCode,
+    label: SharedString,
+}
+
+impl SelectItem for KeySelectItem {
+    type Value = KeyCode;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.code
+    }
+}
+
+fn key_display_label(code: KeyCode) -> String {
+    supported_keys()
+        .into_iter()
+        .find(|k| k.code == code)
+        .map(|k| format!("{} ({})", k.label, k.code.code()))
+        .unwrap_or_else(|| code.code().to_string())
+}
+
+fn source_key_items() -> Vec<KeySelectItem> {
+    supported_keys()
+        .into_iter()
+        .filter(|k| k.code != KeyCode::Disabled)
+        .map(|k| KeySelectItem {
+            code: k.code,
+            label: format!("[{}] {} ({})", k.group, k.label, k.code.code()).into(),
+        })
+        .collect()
+}
+
+fn target_key_items() -> Vec<KeySelectItem> {
+    supported_keys()
+        .into_iter()
+        .map(|k| KeySelectItem {
+            code: k.code,
+            label: format!("[{}] {} ({})", k.group, k.label, k.code.code()).into(),
+        })
+        .collect()
+}
+
+/// 按键映射配置页：运行时映射规则增删改启停、全局开关、可搜索键位选择，
+/// 以及 Windows 注册表 Scancode Map 状态查询与管理员提权应用/还原入口。
+pub struct KeyMapperPage {
+    services: AppServices,
+    rules: Vec<KeyMapping>,
+    global_enabled: bool,
+    editing_rule_id: Option<String>,
+    source_select: Entity<SelectState<SearchableVec<KeySelectItem>>>,
+    target_select: Entity<SelectState<SearchableVec<KeySelectItem>>>,
+    scancode_status: Option<ScancodeMapStatusInfo>,
+    scancode_error: Option<String>,
+    elevated_busy: bool,
+}
+
+impl KeyMapperPage {
+    pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (rules, global_enabled) = services.key_mapper.load_rules();
+        let src_items = source_key_items();
+        let dst_items = target_key_items();
+
+        let caps_idx = src_items
+            .iter()
+            .position(|k| k.code == KeyCode::CapsLock)
+            .map(IndexPath::new);
+        let esc_idx = dst_items
+            .iter()
+            .position(|k| k.code == KeyCode::Escape)
+            .map(IndexPath::new);
+
+        let source_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(src_items), caps_idx, window, cx).searchable(true)
+        });
+        let target_select = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(dst_items), esc_idx, window, cx).searchable(true)
+        });
+
+        let (scancode_status, scancode_error) = match services.key_mapper.scancode_status() {
+            Ok(st) => (Some(st), None),
+            Err(err) => (None, Some(err)),
+        };
+
+        Self {
+            services,
+            rules,
+            global_enabled,
+            editing_rule_id: None,
+            source_select,
+            target_select,
+            scancode_status,
+            scancode_error,
+            elevated_busy: false,
+        }
+    }
+
+    fn persist_and_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self
+            .services
+            .key_mapper
+            .save_and_apply(self.rules.clone(), self.global_enabled)
+        {
+            Ok(()) => {
+                window.push_notification(Notification::success("按键映射规则已保存并生效"), cx);
+            }
+            Err(err) => {
+                window.push_notification(Notification::error(format!("应用按键映射失败：{err}")), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn toggle_global(&mut self, checked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.global_enabled = checked;
+        self.persist_and_apply(window, cx);
+    }
+
+    fn add_or_update_rule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(src) = self.source_select.read(cx).selected_value().copied() else {
+            window.push_notification(Notification::warning("请先选择源按键"), cx);
+            return;
+        };
+        let Some(dst) = self.target_select.read(cx).selected_value().copied() else {
+            window.push_notification(Notification::warning("请先选择目标按键"), cx);
+            return;
+        };
+        if src == KeyCode::Disabled {
+            window.push_notification(Notification::warning("源按键不能为禁用"), cx);
+            return;
+        }
+        if src == dst {
+            window.push_notification(Notification::warning("源按键和目标按键不能相同"), cx);
+            return;
+        }
+
+        let duplicate = self.rules.iter().any(|r| {
+            r.source_key == src && self.editing_rule_id.as_deref() != Some(r.id.as_str())
+        });
+        if duplicate {
+            window.push_notification(Notification::warning("该源按键已存在映射规则，请先编辑或删除原规则"), cx);
+            return;
+        }
+
+        if let Some(edit_id) = self.editing_rule_id.take() {
+            if let Some(rule) = self.rules.iter_mut().find(|r| r.id == edit_id) {
+                rule.source_key = src;
+                rule.target_key = dst;
+            }
+        } else {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            self.rules.push(KeyMapping {
+                id: format!("map-{ts}-{}", self.rules.len() + 1),
+                source_key: src,
+                target_key: dst,
+                enabled: true,
+            });
+        }
+        self.persist_and_apply(window, cx);
+    }
+
+    fn start_edit_rule(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(rule) = self.rules.get(idx).cloned() else {
+            return;
+        };
+        self.editing_rule_id = Some(rule.id);
+        self.source_select.update(cx, |s, cx| {
+            s.set_selected_value(&rule.source_key, window, cx);
+        });
+        self.target_select.update(cx, |s, cx| {
+            s.set_selected_value(&rule.target_key, window, cx);
+        });
+        cx.notify();
+    }
+
+    fn toggle_rule(&mut self, idx: usize, checked: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(rule) = self.rules.get_mut(idx) {
+            rule.enabled = checked;
+            self.persist_and_apply(window, cx);
+        }
+    }
+
+    fn delete_rule(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if idx < self.rules.len() {
+            let removed = self.rules.remove(idx);
+            if self.editing_rule_id.as_deref() == Some(removed.id.as_str()) {
+                self.editing_rule_id = None;
+            }
+            self.persist_and_apply(window, cx);
+        }
+    }
+
+    fn refresh_scancode_status(&mut self, cx: &mut Context<Self>) {
+        match self.services.key_mapper.scancode_status() {
+            Ok(st) => {
+                self.scancode_status = Some(st);
+                self.scancode_error = None;
+            }
+            Err(err) => {
+                self.scancode_error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
+    fn confirm_apply_scancode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.elevated_busy {
+            return;
+        }
+        let enabled_rules: Vec<KeyMapping> = self
+            .rules
+            .iter()
+            .filter(|r| r.enabled)
+            .cloned()
+            .collect();
+        if enabled_rules.is_empty() {
+            window.push_notification(Notification::warning("当前没有已启用的规则可写入注册表"), cx);
+            return;
+        }
+        if let Err(err) = platform_win32::scancode_mapper::validate_rules(&enabled_rules) {
+            window.push_notification(Notification::error(format!("规则校验失败：{err}")), cx);
+            return;
+        }
+        let entity = cx.entity().clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let entity = entity.clone();
+            let rules_clone = enabled_rules.clone();
+            alert
+                .confirm()
+                .title("写入 Windows 注册表 Scancode Map")
+                .description("将通过 UAC 管理员助手把当前启用的按键映射写入 HKLM Keyboard Layout\\Scancode Map（自动备份原值），重启或重新登录系统后生效。确认继续吗？")
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.run_scancode_apply(rules_clone.clone(), window, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    fn run_scancode_apply(
+        &mut self,
+        rules: Vec<KeyMapping>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.elevated_busy = true;
+        cx.notify();
+        let bridge = self.services.key_mapper.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { bridge.apply_scancode_map(&rules) })
+                .await;
+            if let Err(err) = this.update_in(cx, |view, window, cx| {
+                view.elevated_busy = false;
+                match res {
+                    Ok(st) => {
+                        view.scancode_status = Some(st);
+                        view.scancode_error = None;
+                        window.push_notification(
+                            Notification::success("Scancode Map 已写入注册表，重新登录或重启系统后生效"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.scancode_error = Some(err.clone());
+                        window.push_notification(
+                            Notification::error(format!("写入 Scancode Map 失败：{err}")),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            }) {
+                tracing::debug!("Scancode Map 写入回写时视图已释放：{err}");
+            }
+        })
+        .detach();
+    }
+
+    fn confirm_restore_scancode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.elevated_busy {
+            return;
+        }
+        let entity = cx.entity().clone();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let entity = entity.clone();
+            alert
+                .confirm()
+                .title("清除并还原 Windows Scancode Map")
+                .description("将通过 UAC 管理员助手删除注册表中的 Scancode Map 项并备份当前状态，重启后恢复系统默认键位。确认继续吗？")
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.run_scancode_restore(window, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    fn run_scancode_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.elevated_busy = true;
+        cx.notify();
+        let bridge = self.services.key_mapper.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { bridge.restore_scancode_map() })
+                .await;
+            if let Err(err) = this.update_in(cx, |view, window, cx| {
+                view.elevated_busy = false;
+                match res {
+                    Ok(st) => {
+                        view.scancode_status = Some(st);
+                        view.scancode_error = None;
+                        window.push_notification(
+                            Notification::success("已清除注册表 Scancode Map，重启后恢复默认键位"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.scancode_error = Some(err.clone());
+                        window.push_notification(
+                            Notification::error(format!("还原 Scancode Map 失败：{err}")),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            }) {
+                tracing::debug!("Scancode Map 还原回写时视图已释放：{err}");
+            }
+        })
+        .detach();
+    }
+}
+
+impl Render for KeyMapperPage {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let card_bg = cx.theme().secondary;
+
+        let header = h_flex()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .child(
+                v_flex()
+                    .gap_0p5()
+                    .child(div().text_lg().font_semibold().child("按键映射与 Scancode Map"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("运行时低级键盘钩子即时生效；需要开机/锁屏级永久映射时可使用底部注册表 Scancode Map。"),
+                    ),
+            )
+            .child(
+                Switch::new("key-map-global-switch")
+                    .with_size(Size::Medium)
+                    .checked(self.global_enabled)
+                    .label(if self.global_enabled {
+                        "运行时映射已开启"
+                    } else {
+                        "运行时映射已暂停"
+                    })
+                    .on_change(cx.listener(|this, checked, window, cx| {
+                        this.toggle_global(*checked, window, cx);
+                    })),
+            );
+
+        let editor_bar = v_flex()
+            .p_4()
+            .gap_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(border)
+            .bg(card_bg)
+            .child(
+                div().text_sm().font_semibold().child(if self.editing_rule_id.is_some() {
+                    "编辑映射规则"
+                } else {
+                    "新增映射规则"
+                }),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap_3()
+                    .flex_wrap()
+                    .child(
+                        v_flex()
+                            .w(px(240.0))
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child("源按键（按下）"))
+                            .child(
+                                Select::new(&self.source_select)
+                                    .with_size(Size::Small)
+                                    .placeholder("选择源按键"),
+                            ),
+                    )
+                    .child(div().pt_4().text_sm().text_color(muted).child("→"))
+                    .child(
+                        v_flex()
+                            .w(px(240.0))
+                            .gap_1()
+                            .child(div().text_xs().text_color(muted).child("目标按键（输出）"))
+                            .child(
+                                Select::new(&self.target_select)
+                                    .with_size(Size::Small)
+                                    .placeholder("选择目标按键"),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .pt_4()
+                            .gap_2()
+                            .child(
+                                Button::new("km-add-btn")
+                                    .with_size(Size::Small)
+                                    .primary()
+                                    .label(if self.editing_rule_id.is_some() {
+                                        "保存修改"
+                                    } else {
+                                        "添加规则"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_or_update_rule(window, cx);
+                                    })),
+                            )
+                            .when(self.editing_rule_id.is_some(), |el| {
+                                el.child(
+                                    Button::new("km-cancel-edit")
+                                        .with_size(Size::Small)
+                                        .ghost()
+                                        .label("取消编辑")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.editing_rule_id = None;
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    ),
+            );
+
+        let rules_table = v_flex()
+            .p_4()
+            .gap_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(border)
+            .bg(card_bg)
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_sm().font_semibold().child("运行时映射规则列表"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("共 {} 条规则", self.rules.len())),
+                    ),
+            )
+            .child(if self.rules.is_empty() {
+                div()
+                    .py_6()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("尚未配置任何按键映射规则，可在上方选择源按键与目标按键后点击「添加规则」。")
+                    .into_any_element()
+            } else {
+                let mut tbody = TableBody::new();
+                for (idx, rule) in self.rules.iter().enumerate() {
+                    let src_text = key_display_label(rule.source_key);
+                    let dst_text = key_display_label(rule.target_key);
+                    let enabled = rule.enabled;
+                    tbody = tbody.child(
+                        TableRow::new()
+                            .child(TableCell::new().child(src_text))
+                            .child(TableCell::new().child(dst_text))
+                            .child(
+                                TableCell::new().child(
+                                    Switch::new(("km-row-sw", idx))
+                                        .with_size(Size::Small)
+                                        .checked(enabled)
+                                        .on_change(cx.listener(move |this, val, window, cx| {
+                                            this.toggle_rule(idx, *val, window, cx);
+                                        })),
+                                ),
+                            )
+                            .child(
+                                TableCell::new().child(
+                                    h_flex()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(("km-row-edit", idx))
+                                                .with_size(Size::XSmall)
+                                                .ghost()
+                                                .label("编辑")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.start_edit_rule(idx, window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(("km-row-del", idx))
+                                                .with_size(Size::XSmall)
+                                                .ghost()
+                                                .danger()
+                                                .label("删除")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.delete_rule(idx, window, cx);
+                                                })),
+                                        ),
+                                ),
+                            ),
+                    );
+                }
+
+                Table::new()
+                    .id("key-mapper-rules-table")
+                    .with_size(Size::Small)
+                    .child(
+                        TableHeader::new().child(
+                            TableRow::new()
+                                .child(TableHead::new().child("源按键"))
+                                .child(TableHead::new().child("目标按键"))
+                                .child(TableHead::new().child("启用状态"))
+                                .child(TableHead::new().child("操作")),
+                        ),
+                    )
+                    .child(tbody)
+                    .into_any_element()
+            });
+
+        let status_summary = if let Some(st) = &self.scancode_status {
+            format!(
+                "注册表状态：{}（{} 字节） · 本地恢复备份：{} · 当前进程权限：{}{}",
+                if st.active_in_registry {
+                    "已存在 Scancode Map"
+                } else {
+                    "未配置系统映射"
+                },
+                st.registry_bytes,
+                if st.backup_available { "已有备份" } else { "无" },
+                if st.is_elevated { "管理员" } else { "标准用户（写入时自动请求 UAC）" },
+                if st.pending_restart {
+                    " · 待重启生效"
+                } else {
+                    ""
+                }
+            )
+        } else if let Some(err) = &self.scancode_error {
+            format!("状态读取失败：{err}")
+        } else {
+            "未知状态".into()
+        };
+
+        let scancode_card = v_flex()
+            .p_4()
+            .gap_3()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(border)
+            .bg(card_bg)
+            .child(div().text_sm().font_semibold().child("系统注册表 Scancode Map（驱动级映射）"))
+            .child(div().text_xs().text_color(muted).child(status_summary))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(
+                        Button::new("sc-refresh")
+                            .with_size(Size::Small)
+                            .secondary()
+                            .label("刷新注册表状态")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_scancode_status(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("sc-apply")
+                            .with_size(Size::Small)
+                            .primary()
+                            .label(if self.elevated_busy {
+                                "等待管理员授权..."
+                            } else {
+                                "管理员提权应用到注册表"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_apply_scancode(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("sc-restore")
+                            .with_size(Size::Small)
+                            .danger()
+                            .label("管理员提权清除/还原")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_restore_scancode(window, cx);
+                            })),
+                    ),
+            );
+
+        v_flex()
+            .id("key-mapper-scroll")
+            .size_full()
+            .overflow_y_scrollbar()
+            .p_5()
+            .gap_4()
+            .child(header)
+            .child(editor_bar)
+            .child(rules_table)
+            .child(scancode_card)
+    }
+}

@@ -537,3 +537,47 @@ paint_image 比计划骨架增加 image_bounds 参数，返回 anyhow::Result<()
   - 页面：`page.add { name? }`、`page.select { id | index }`、`page.setBackground { color }`。
   - 节点属性 `node.set { id?, props: { name, visible, locked, opacity, x, y, width, height, rotation, fill, stroke, strokeWeight, cornerRadius, effects, characters, fontFamily, fontSize, fontWeight, textAlign } }`；其中模糊效果 tag 为 `"layerBlur"` / `"backgroundBlur"`（`{ "type": "layerBlur", "radius": r }`），阴影为 `"dropShadow"`（`{ "type": "dropShadow", "color": ..., "offset": [x, y], "radius": r }`）。
 - **`canvas-bridge` 背景渲染修正**：新增 `RenderBackground::{PageDefault, Transparent, Solid(DocumentColor)}`；正式工作台与截图美化模式默认 `PageDefault`（向 `figcraft_render::Options.background` 传 `None`，使文档 `Page.background` 生效，不再覆盖美化背景为透明）；M2 POC 示例显式启用 `Transparent` 与调试状态栏。
+
+## M4b GPUI Kit 0.13.0 图表/表格/表单/弹窗与常驻窗口 API 核对（2026-12-13）
+
+核对锁定版本：`gpui-kit =0.13.0`（`gpui-component 0.13.0`、`gpui-base 0.13.0`、`gpui-pre 0.3.16`、`gpui-pre-windows 0.3.16`）。
+
+### 图表 (`gpui_kit::component::chart::{LineChart, AreaChart}`)
+- **`LineChart<T, X, Y>`**（`gpui-component-0.13.0/src/chart/line_chart.rs`）：
+  - `LineChart::new(data: impl IntoIterator<Item = T>)`
+  - 链式配置：`.id(impl Into<ElementId>)`、`.x(|d: &T| X)`、`.y(|d: &T| Y)`、`.stroke(impl Into<Hsla>)`、`.name(impl Into<SharedString>)`、`.natural()` / `.linear()` / `.dot()`、`.y_domain(min, max)`、`.point_count(usize)`、`.y_axis(bool)`、`.y_tick_count(usize)`、`.y_tick_format(|v: f64| SharedString)`、`.x_axis(bool)`、`.x_tick_count(usize)`、`.grid(bool)`、`.appear(bool)`（实时监控曲线必须关闭 `.appear(false)` 避免每次刷新重播入场动画）。
+- **`AreaChart<T, X, Y>`**（`gpui-component-0.13.0/src/chart/area_chart.rs`）：
+  - 支持多序列叠加：多次调用 `.y(|d| ...)` / `.stroke(Hsla)` / `.fill(Background)` / `.name(...)` 按索引配对。
+  - 共享坐标轴与显示方法：`.id(...)`、`.y_domain(min, max)`、`.point_count(usize)`、`.y_axis(true)`、`.y_tick_format(...)`、`.x_tick_count(...)`、`.natural()` / `.linear()`、`.appear(false)`。
+
+### 表格与虚拟列表 (`component::table`、`component::virtual_list`)
+- **无状态组合表格 (`component::table::{Table, TableHeader, TableBody, TableRow, TableHead, TableCell}`)**（`gpui-component-0.13.0/src/table/table.rs`）：
+  - `Table::new().id(id).with_size(Size::Small).child(TableHeader::new()...).child(TableBody::new()...)`。
+- **数据表格 (`DataTable` / `TableState` / `TableDelegate` / `Column`)**（`gpui-component-0.13.0/src/table/{data_table,delegate,state,column}.rs`）：
+  - `TableState::new(delegate, window, cx)` 与 `DataTable::new(&state).stripe(true).bordered(true)`。
+- **虚拟列表 (`component::{v_virtual_list, VirtualList, VirtualListScrollHandle}`)**（`gpui-base-0.13.0/src/virtual_list.rs`）：
+  - `v_virtual_list(cx.entity(), id, item_sizes: Rc<Vec<Size<Pixels>>>, |view, range: Range<usize>, window, cx| -> Vec<R>)`；配合 `.track_scroll(&scroll_handle)` 实现大列表零全量渲染与 `scroll_handle.scroll_to_item(ix, ScrollStrategy::Center)` 键盘跟随滚动。
+
+### 表单、开关、下拉、滑块、弹窗与通知
+- **`Switch`**（`component::switch::Switch`，`gpui-component-0.13.0/src/switch.rs`）：
+  - `Switch::new(id).checked(bool).label(text).with_size(Size::Small).on_change(|checked: &bool, window, cx| ...)`（受控组件，回调中写状态并 `cx.notify()`）。
+- **`Select` / `SelectState` / `SearchableVec`**（`component::select::{Select, SelectState, SelectEvent, SelectItem, SearchableVec}`，`component::IndexPath`，`gpui-component-0.13.0/src/select.rs`）：
+  - 自定义选项实现 `SelectItem`（`type Value: Clone + PartialEq`、`fn title(&self) -> SharedString`、`fn value(&self) -> &Self::Value`）。
+  - `SelectState::new(SearchableVec::new(items), selected: Option<IndexPath>, window, cx).searchable(true)`；读取 `.selected_value()`；程序更新 `.set_selected_value(&val, window, cx)`；订阅 `SelectEvent::Confirm(Option<Value>)`；渲染 `Select::new(&state).with_size(Size::Small)`。
+- **`Slider` / `SliderState` / `SliderEvent` / `SliderValue`**（`component::slider::*`，`gpui-base-0.13.0/src/slider.rs`）：
+  - `SliderState::new().min(f32).max(f32).step(f32).default_value(f32)`；更新 `.set_value(val, window, cx)`；读取 `.value().end()`；订阅 `SliderEvent::Change(SliderValue)` / `SliderEvent::Release(SliderValue)`；渲染 `Slider::new(&state)`。
+- **`Dialog` / `AlertDialog` 与 `WindowExt`**（`component::{WindowExt, dialog::{Dialog, AlertDialog, DialogButtonProps}}`，`gpui-component-0.13.0/src/window_ext.rs`）：
+  - `window.open_alert_dialog(cx, |alert, _, _| alert.confirm().title(...).description(...).show_cancel(true).on_ok(|_, window, cx| { ...; true }))`（源码 `alert_dialog.rs:97`，无 `.warning()` 方法）。
+  - `window.open_dialog(cx, |dialog, window, cx| dialog.title(...).width(px(...)).child(...).on_ok(...))`、`window.close_dialog(cx)`。
+- **Toast 通知 (`component::notification::{Notification, NotificationType}`)**（`gpui-component-0.13.0/src/notification.rs`）：
+  - `window.push_notification(Notification::success("..."), cx)` / `Notification::info(...)` / `Notification::warning(...)` / `Notification::error(...)`（默认自动隐藏）。
+- **主题与字体热切换 (`component::theme::{Theme, ThemeMode}`)**（`gpui-component-0.13.0/src/theme/mod.rs`）：
+  - `Theme::change(ThemeMode::Light | ThemeMode::Dark, None, cx)`、`Theme::sync_system_appearance(Some(window), cx)`、`Theme::update(cx, |theme| { theme.font_family = font.into(); })` 自动同步 `gpui-base` 并调用 `cx.refresh_windows()`。
+
+### GPUI 图像与常驻窗口生命周期
+- **本地图像直接渲染 (`gpui::img`)**（`gpui-pre-0.3.16/src/elements/img.rs`）：
+  - `img(path_buf)` 或 `img(Arc<RenderImage>)` 直接读取本地磁盘或内存图像渲染，支持 `.object_fit(ObjectFit::Contain | ObjectFit::Cover)`，完全无需旧版 `media_protocol`。
+- **关闭主窗最小化到托盘 (`Window::on_window_should_close`)**（`gpui-pre-0.3.16/src/window.rs:7845`、`gpui-pre-windows-0.3.16/src/events.rs:318`）：
+  - `window.on_window_should_close(cx, move |window, cx| -> bool { ... })` 返回 `false` 时 Windows `WM_CLOSE` 立即返回 `Some(0)` 不销毁窗口，配合 Win32 `ShowWindow(hwnd, SW_HIDE)` 隐藏至托盘；再次打开时 `ShowWindow(hwnd, SW_SHOW / SW_RESTORE)` + `SetForegroundWindow` 即时恢复，退出时置位退出标志返回 `true` 并调用 `cx.quit()`。
+- **浮窗失焦自动隐藏 (`Context::observe_window_activation` + `Window::is_window_active`)**（`gpui-pre-0.3.16/src/app/context.rs:410`）：
+  - 订阅窗口激活变化，当 `!window.is_window_active()` 时自动关闭 Quick Paste 或托盘菜单浮窗。

@@ -1,25 +1,35 @@
+use crate::services_impl::record_log;
 use app_ui::capture_shell::{CaptureIntent, CaptureShell};
 use app_ui::main_shell::MainShell;
+use app_ui::quick_paste_popup::QuickPastePopup;
 use app_ui::record_capsule::RecordCapsuleView;
 use app_ui::services::{AppServices, HostRouter, RecordLaunchRequest, timestamped_filename};
+use app_ui::tray_menu_popup::TrayMenuPopup;
 use core_session::CoreSession;
+use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::gpui::{
-    AnyWindowHandle, AppContext as _, AsyncApp, Bounds, Entity, TitlebarOptions, Window,
+    AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Entity, TitlebarOptions, Window,
     WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 use platform_win32::capture::capture::capture_active_screen_bgra;
 use platform_win32::capture::dxgi_capture::CaptureManager;
 use platform_win32::capture::element_detection::ElementDetectMeta;
+use platform_win32::clipboard::quick_paste::QuickPaste;
 use platform_win32::events::{AppEvent, EventBus, PinEvent};
 use platform_win32::pin::native_pin;
-use platform_win32::window_style::{apply_capture_overlay, apply_tool_window, bring_to_front};
+use platform_win32::window_style::{
+    apply_capture_overlay, apply_tool_window, bring_to_front, clamp_popup_rect, cursor_screen_pos,
+    hide_window, monitor_work_area_at, position_tool_window,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use storage::runtime_logs::{LogLevel, LogSource};
 
 pub enum RouterCommand {
     OpenStudio,
+    OpenNewStudioBoard,
     OpenSessionInStudio {
         title: String,
         session: Arc<CoreSession>,
@@ -30,6 +40,15 @@ pub enum RouterCommand {
     },
     TriggerCapture(CaptureIntent),
     StartRegionRecording(RecordLaunchRequest),
+    OpenQuickPaste,
+    OpenTrayMenu {
+        screen_x: i32,
+        screen_y: i32,
+    },
+    ApplyThemeAndFont {
+        theme_mode: String,
+        ui_font: String,
+    },
     Quit,
 }
 
@@ -51,8 +70,20 @@ impl ChannelHostRouter {
 }
 
 impl HostRouter for ChannelHostRouter {
+    fn open_studio(&self) {
+        self.send(RouterCommand::OpenStudio);
+    }
+
+    fn open_new_studio_board(&self) {
+        self.send(RouterCommand::OpenNewStudioBoard);
+    }
+
     fn open_session_in_studio(&self, title: String, session: Arc<CoreSession>) {
         self.send(RouterCommand::OpenSessionInStudio { title, session });
+    }
+
+    fn open_image_in_studio(&self, title: String, path: PathBuf) {
+        self.send(RouterCommand::OpenImageInStudio { title, path });
     }
 
     fn start_region_recording(&self, req: RecordLaunchRequest) {
@@ -67,8 +98,19 @@ impl HostRouter for ChannelHostRouter {
         self.send(RouterCommand::TriggerCapture(CaptureIntent::QuickOcr));
     }
 
+    fn trigger_quick_paste(&self) {
+        self.send(RouterCommand::OpenQuickPaste);
+    }
+
     fn trigger_record_region(&self) {
         self.send(RouterCommand::TriggerCapture(CaptureIntent::RecordRegion));
+    }
+
+    fn apply_theme_and_font(&self, theme_mode: String, ui_font: String) {
+        self.send(RouterCommand::ApplyThemeAndFont {
+            theme_mode,
+            ui_font,
+        });
     }
 
     fn request_quit(&self) {
@@ -76,23 +118,47 @@ impl HostRouter for ChannelHostRouter {
     }
 }
 
-/// 统一管理全应用 4 类窗口的创建、复用、前置唤醒与 Win32 样式补设。
+/// 按配置字符串应用主题模式（light/dark/system）与 UI 字体到全局 `gpui-kit` 主题。
+pub fn apply_theme_and_font_to_app(theme_mode: &str, ui_font: &str, cx: &mut App) {
+    match theme_mode.trim().to_ascii_lowercase().as_str() {
+        "dark" => Theme::change(ThemeMode::Dark, None, cx),
+        "system" => Theme::sync_system_appearance(None, cx),
+        _ => Theme::change(ThemeMode::Light, None, cx),
+    }
+    let font = ui_font.trim();
+    if !font.is_empty() {
+        let font_owned = font.to_string();
+        Theme::update(cx, |theme| {
+            theme.font_family = font_owned.into();
+        });
+    }
+}
+
+/// 统一管理全应用 4 类窗口的创建、复用、前置唤醒、托盘隐藏与 Win32 样式补设。
 pub struct WindowRouter {
     services: AppServices,
+    minimize_to_tray: Arc<AtomicBool>,
+    quitting: Arc<AtomicBool>,
     main_window: Option<(AnyWindowHandle, Entity<MainShell>)>,
     capture_window: Option<AnyWindowHandle>,
     capsule_window: Option<AnyWindowHandle>,
+    quick_paste_window: Option<AnyWindowHandle>,
+    tray_menu_window: Option<AnyWindowHandle>,
     capture_manager: Arc<Mutex<CaptureManager>>,
     capture_generation: AtomicU64,
 }
 
 impl WindowRouter {
-    pub fn new(services: AppServices) -> Self {
+    pub fn new(services: AppServices, minimize_to_tray: Arc<AtomicBool>) -> Self {
         Self {
             services,
+            minimize_to_tray,
+            quitting: Arc::new(AtomicBool::new(false)),
             main_window: None,
             capture_window: None,
             capsule_window: None,
+            quick_paste_window: None,
+            tray_menu_window: None,
             capture_manager: Arc::new(Mutex::new(CaptureManager::default())),
             capture_generation: AtomicU64::new(1),
         }
@@ -107,6 +173,15 @@ impl WindowRouter {
             match cmd {
                 RouterCommand::OpenStudio => {
                     self.open_or_focus_studio(cx, None).await;
+                }
+                RouterCommand::OpenNewStudioBoard => {
+                    self.open_or_focus_studio(
+                        cx,
+                        Some(Box::new(|shell, window, cx| {
+                            shell.open_new_studio_board(window, cx);
+                        })),
+                    )
+                    .await;
                 }
                 RouterCommand::OpenSessionInStudio { title, session } => {
                     self.open_or_focus_studio(
@@ -132,10 +207,33 @@ impl WindowRouter {
                 RouterCommand::StartRegionRecording(req) => {
                     self.open_record_capsule(req, cx).await;
                 }
+                RouterCommand::OpenQuickPaste => {
+                    self.open_quick_paste_popup(cx).await;
+                }
+                RouterCommand::OpenTrayMenu { screen_x, screen_y } => {
+                    self.open_tray_menu_popup(screen_x, screen_y, cx).await;
+                }
+                RouterCommand::ApplyThemeAndFont {
+                    theme_mode,
+                    ui_font,
+                } => {
+                    cx.update(|cx| {
+                        apply_theme_and_font_to_app(&theme_mode, &ui_font, cx);
+                    });
+                }
                 RouterCommand::Quit => {
+                    self.quitting.store(true, Ordering::Release);
+                    self.close_all_aux_windows(cx);
                     if let Err(err) = self.services.pins.flush() {
                         tracing::warn!("退出前刷新贴图归档失败：{err}");
                     }
+                    record_log(
+                        &self.services.storage,
+                        &self.services.live,
+                        LogLevel::Info,
+                        LogSource::Application,
+                        "收到退出指令，正在优雅关闭应用",
+                    );
                     cx.update(|cx| cx.quit());
                     break;
                 }
@@ -143,22 +241,43 @@ impl WindowRouter {
         }
     }
 
+    fn close_all_aux_windows(&mut self, cx: &mut AsyncApp) {
+        let handles = [
+            self.capture_window.take(),
+            self.capsule_window.take(),
+            self.quick_paste_window.take(),
+            self.tray_menu_window.take(),
+        ];
+        cx.update(|cx| {
+            for handle in handles.into_iter().flatten() {
+                if let Err(e) = handle.update(cx, |_, window, _| window.remove_window()) {
+                    tracing::debug!("退出前关闭辅助窗口忽略：{e}");
+                }
+            }
+        });
+    }
+
     async fn open_or_focus_studio(
         &mut self,
         cx: &mut AsyncApp,
-        action: Option<Box<dyn FnOnce(&mut MainShell, &mut Window, &mut gpui_kit::gpui::Context<MainShell>) + 'static>>,
+        action: Option<
+            Box<
+                dyn FnOnce(&mut MainShell, &mut Window, &mut gpui_kit::gpui::Context<MainShell>)
+                    + 'static,
+            >,
+        >,
     ) {
         let mut action = action;
         if let Some((handle, entity)) = self.main_window.clone() {
             let alive = cx.update(|cx| {
                 handle
                     .update(cx, |_, window, cx| {
-                        window.activate_window();
                         if let Some(hwnd) = extract_hwnd(window) {
                             if let Err(err) = bring_to_front(hwnd) {
                                 tracing::debug!("前置唤醒主窗口忽略：{err}");
                             }
                         }
+                        window.activate_window();
                         if let Some(f) = action.take() {
                             entity.update(cx, |shell, cx| f(shell, window, cx));
                         }
@@ -166,12 +285,17 @@ impl WindowRouter {
                     .is_ok()
             });
             if alive {
+                cx.update(|cx| cx.activate(true));
                 return;
             }
             self.main_window = None;
         }
 
         let services = self.services.clone();
+        let minimize_flag = self.minimize_to_tray.clone();
+        let quitting_flag = self.quitting.clone();
+        let router_for_close = self.services.router.clone();
+
         let open_task = cx.update(|cx| {
             let bounds = Bounds::centered(None, size(px(1360.0), px(860.0)), cx);
             let options = WindowOptions {
@@ -186,6 +310,27 @@ impl WindowRouter {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
+                // 关闭主窗口时若开启“最小化到托盘”且未触发退出，仅隐藏 HWND，后台热键/剪贴板/托盘继续常驻。
+                let min_flag = minimize_flag.clone();
+                let quit_flag = quitting_flag.clone();
+                let router_close = router_for_close.clone();
+                window.on_window_should_close(cx, move |window, _cx| {
+                    if !quit_flag.load(Ordering::Acquire) && min_flag.load(Ordering::Acquire) {
+                        if let Some(hwnd) = extract_hwnd(window) {
+                            if let Err(err) = hide_window(hwnd) {
+                                tracing::warn!("最小化主窗口到托盘失败：{err}");
+                            } else {
+                                tracing::info!("主窗口已隐藏到系统托盘，后台服务继续运行");
+                                return false;
+                            }
+                        }
+                    }
+                    if !quit_flag.load(Ordering::Acquire) {
+                        router_close.request_quit();
+                    }
+                    true
+                });
+
                 cx.new(|cx| {
                     let mut shell = MainShell::new(services, window, cx);
                     if let Some(f) = action {
@@ -344,9 +489,127 @@ impl WindowRouter {
             }
         }
     }
+
+    async fn open_quick_paste_popup(&mut self, cx: &mut AsyncApp) {
+        // 先记录唤起前的前台窗口句柄（在关闭旧浮窗或创建新窗口之前！）
+        let mut qp_target = QuickPaste::default();
+        qp_target.remember_target();
+        let target = Arc::new(qp_target);
+
+        if let Some(prev) = self.quick_paste_window.take() {
+            cx.update(|cx| {
+                if let Err(e) = prev.update(cx, |_, window, _| window.remove_window()) {
+                    tracing::debug!("关闭旧 Quick Paste 浮窗忽略：{e}");
+                }
+            });
+        }
+
+        let (cur_x, cur_y) = cursor_screen_pos();
+        let area = monitor_work_area_at(cur_x, cur_y);
+        let logical_w = 460.0_f32;
+        let logical_h = 440.0_f32;
+        let phys_w = (logical_w * area.scale_factor).round() as i32;
+        let phys_h = (logical_h * area.scale_factor).round() as i32;
+        let (pos_x, pos_y) = clamp_popup_rect(
+            cur_x - phys_w / 2,
+            cur_y - 40,
+            phys_w,
+            phys_h,
+            area,
+        );
+
+        let services = self.services.clone();
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds::centered(None, size(px(logical_w), px(logical_h)), cx);
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                if let Some(hwnd) = extract_hwnd(window) {
+                    if let Err(err) =
+                        position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, false)
+                    {
+                        tracing::warn!("设置 Quick Paste 浮窗位置/样式失败：{err}");
+                    }
+                }
+                cx.new(|cx| QuickPastePopup::new(services, target, window, cx))
+            })
+        });
+
+        match open_task.await {
+            Ok((handle, _)) => {
+                self.quick_paste_window = Some(handle);
+            }
+            Err(err) => {
+                tracing::error!("打开 Quick Paste 浮窗失败：{err}");
+            }
+        }
+    }
+
+    async fn open_tray_menu_popup(&mut self, screen_x: i32, screen_y: i32, cx: &mut AsyncApp) {
+        if let Some(prev) = self.tray_menu_window.take() {
+            cx.update(|cx| {
+                if let Err(e) = prev.update(cx, |_, window, _| window.remove_window()) {
+                    tracing::debug!("关闭旧托盘菜单浮窗忽略：{e}");
+                }
+            });
+        }
+
+        let area = monitor_work_area_at(screen_x, screen_y);
+        let phys_w = (TrayMenuPopup::LOGICAL_WIDTH * area.scale_factor).round() as i32;
+        let phys_h = (TrayMenuPopup::LOGICAL_HEIGHT * area.scale_factor).round() as i32;
+        let (pos_x, pos_y) = clamp_popup_rect(screen_x, screen_y, phys_w, phys_h, area);
+
+        let services = self.services.clone();
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(
+                    px(TrayMenuPopup::LOGICAL_WIDTH),
+                    px(TrayMenuPopup::LOGICAL_HEIGHT),
+                ),
+            );
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                if let Some(hwnd) = extract_hwnd(window) {
+                    if let Err(err) =
+                        position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, false)
+                    {
+                        tracing::warn!("设置托盘弹出菜单样式/位置失败：{err}");
+                    }
+                }
+                cx.new(|cx| TrayMenuPopup::new(services, window, cx))
+            })
+        });
+
+        match open_task.await {
+            Ok((handle, _)) => {
+                self.tray_menu_window = Some(handle);
+            }
+            Err(err) => {
+                tracing::error!("打开托盘弹出菜单浮窗失败：{err}");
+            }
+        }
+    }
 }
 
-/// 订阅底层 `EventBus`，把热键、托盘与原生贴图事件桥接到 `WindowRouter`。
+/// 订阅底层 `EventBus`，把热键、托盘、遥测、剪贴板与原生贴图事件桥接到 `WindowRouter` 与 `LiveStateHub`。
 pub fn spawn_event_bridge(
     events: EventBus,
     cmd_tx: async_channel::Sender<RouterCommand>,
@@ -373,13 +636,22 @@ pub fn spawn_event_bridge(
                     );
                 }
                 Ok(AppEvent::HotkeyQuickPaste) => {
-                    tracing::info!("收到 Quick Paste 热键（独立浮窗将在 M4b 补齐）");
+                    send_router(&cmd_tx, RouterCommand::OpenQuickPaste);
                 }
-                Ok(AppEvent::TrayOpenStudio) | Ok(AppEvent::TrayMenuRequested { .. }) => {
+                Ok(AppEvent::TrayOpenStudio) => {
                     send_router(&cmd_tx, RouterCommand::OpenStudio);
+                }
+                Ok(AppEvent::TrayMenuRequested { screen_x, screen_y }) => {
+                    send_router(&cmd_tx, RouterCommand::OpenTrayMenu { screen_x, screen_y });
                 }
                 Ok(AppEvent::TrayQuit) => {
                     send_router(&cmd_tx, RouterCommand::Quit);
+                }
+                Ok(AppEvent::TelemetrySample(point)) => {
+                    services.live.push_telemetry(point);
+                }
+                Ok(AppEvent::ClipboardCaptured { .. }) => {
+                    services.live.bump_clipboard();
                 }
                 Ok(AppEvent::PinAction(PinEvent::OpenInStudio { pin_id, image_path })) => {
                     send_router(
@@ -410,8 +682,9 @@ pub fn spawn_event_bridge(
                     });
                 }
                 Ok(AppEvent::PinAction(PinEvent::SaveRequested { pin_id, png })) => {
-                    let dir = services.save_dir.clone();
-                    let prefix = services.filename_prefix.clone();
+                    let cfg = services.settings.load_settings();
+                    let dir = cfg.save_directory;
+                    let prefix = cfg.filename_prefix;
                     std::thread::spawn(move || {
                         let path = dir.join(timestamped_filename(&prefix, "png"));
                         match storage::paths::write_atomic(&path, &png) {
@@ -425,13 +698,15 @@ pub fn spawn_event_bridge(
                 }
                 Ok(AppEvent::ServiceError { service, message }) => {
                     tracing::error!(service, %message, "后台服务报告错误");
+                    record_log(
+                        &services.storage,
+                        &services.live,
+                        LogLevel::Error,
+                        LogSource::Application,
+                        &format!("[{service}] {message}"),
+                    );
                 }
-                Ok(
-                    AppEvent::ClipboardCaptured { .. }
-                    | AppEvent::ClipboardChanged { .. }
-                    | AppEvent::TelemetrySample(_)
-                    | AppEvent::KeyMappingChanged,
-                ) => {}
+                Ok(AppEvent::ClipboardChanged { .. } | AppEvent::KeyMappingChanged) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "AppEvent 订阅端滞后，已跳过旧事件");
                 }

@@ -747,13 +747,14 @@ impl CaptureShell {
                 return;
             }
         };
-        if let Err(err) = self.services.storage.history.create(&png) {
-            tracing::warn!("写入截图历史失败：{err}");
+        match self.services.storage.history.create(&png) {
+            Ok(_) => self.services.live.bump_history(),
+            Err(err) => tracing::warn!("写入截图历史失败：{err}"),
         }
-        let target = self
-            .services
-            .save_dir
-            .join(timestamped_filename(&self.services.filename_prefix, "png"));
+        let cfg = self.services.settings.load_settings();
+        let target = cfg
+            .save_directory
+            .join(timestamped_filename(&cfg.filename_prefix, "png"));
         match storage::paths::write_atomic(&target, &png) {
             Ok(()) => window.remove_window(),
             Err(err) => {
@@ -853,10 +854,14 @@ impl CaptureShell {
                 height: rh,
             }
             .aligned_even(),
-            save_dir: self.services.save_dir.clone(),
-            fps: self.services.record_fps,
-            format: self.services.record_format,
-            include_cursor: self.services.record_include_cursor,
+            save_dir: {
+                let cfg = self.services.settings.load_settings();
+                cfg.save_directory
+            },
+            fps: self.services.settings.load_settings().record_fps,
+            quality: self.services.settings.load_settings().record_quality,
+            format: self.services.settings.load_settings().record_format,
+            include_cursor: self.services.settings.load_settings().record_include_cursor,
         };
         if let Err(err) = req.crop.validate_within(max_w, max_h) {
             self.status_message = Some(format!("录屏区域无效：{err}"));

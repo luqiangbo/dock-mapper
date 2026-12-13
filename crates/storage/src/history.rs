@@ -263,6 +263,37 @@ impl HistoryStore {
             .map_err(|error| format!("读取截图历史图片失败：{error}"))
     }
 
+    pub fn image_path(&self, id: &str) -> Result<PathBuf, String> {
+        self.require_ready()?;
+        let path = self.entry_path(id)?.join(RESULT_FILE);
+        if !path.is_file() {
+            return Err("截图历史图片文件不存在".into());
+        }
+        Ok(path)
+    }
+
+    pub fn thumbnail_path(&self, id: &str) -> Result<PathBuf, String> {
+        self.require_ready()?;
+        let entry_path = self.entry_path(id)?;
+        let thumb_path = entry_path.join(THUMBNAIL_FILE);
+        if thumb_path.is_file() {
+            return Ok(thumb_path);
+        }
+        if let Ok(bytes) = fs::read(entry_path.join(RESULT_FILE)) {
+            if let Ok(thumb) = create_thumbnail(&bytes) {
+                if self.write_thumbnail_cache(&thumb_path, &thumb).is_ok() {
+                    return Ok(thumb_path);
+                }
+            }
+        }
+        let fallback = entry_path.join(RESULT_FILE);
+        if fallback.is_file() {
+            Ok(fallback)
+        } else {
+            Err("截图历史缩略图与原图均不存在".into())
+        }
+    }
+
     pub fn summary(&self, id: &str) -> Result<ScreenshotHistorySummary, String> {
         self.require_ready()?;
         let path = self.entry_path(id)?;

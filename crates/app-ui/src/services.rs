@@ -1,8 +1,13 @@
 use core_session::CoreSession;
+use platform_win32::clipboard::quick_paste::QuickPaste;
+use platform_win32::events::TelemetryPoint;
+use platform_win32::input::key_types::KeyMapping;
 use platform_win32::pin::PinContext;
 use recorder::{CropRect, MonitorRect};
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use storage::settings::LocalStorage;
 
@@ -47,6 +52,201 @@ pub trait CaptureBridge: Send + Sync {
     fn decode_qr_png(&self, png: &[u8]) -> Result<Vec<QrDecodedItem>, String>;
 }
 
+/// 翻译服务提供商枚举（解耦 `ocr-translate` 直接依赖）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslationProviderKind {
+    Baidu,
+    Deepl,
+    Openai,
+}
+
+impl TranslationProviderKind {
+    pub const ALL: &'static [Self] = &[Self::Baidu, Self::Deepl, Self::Openai];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Baidu => "百度翻译",
+            Self::Deepl => "DeepL",
+            Self::Openai => "OpenAI 兼容大模型",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslationLangKind {
+    Auto,
+    Zh,
+    En,
+    Ja,
+    Ko,
+}
+
+impl TranslationLangKind {
+    pub const SOURCE_ALL: &'static [Self] = &[Self::Auto, Self::Zh, Self::En, Self::Ja, Self::Ko];
+    pub const TARGET_ALL: &'static [Self] = &[Self::Zh, Self::En, Self::Ja, Self::Ko];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动检测",
+            Self::Zh => "中文",
+            Self::En => "英语",
+            Self::Ja => "日语",
+            Self::Ko => "韩语",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlossaryRow {
+    pub source: String,
+    pub target: String,
+}
+
+/// 将 `custom_glossary` 文本解析为结构化术语行（支持 `=` / `＝` / `->` / `→`）。
+pub fn parse_glossary_rows(raw: &str) -> Vec<GlossaryRow> {
+    let mut rows = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let split = trimmed
+            .split_once('=')
+            .or_else(|| trimmed.split_once('＝'))
+            .or_else(|| trimmed.split_once("->"))
+            .or_else(|| trimmed.split_once('→'));
+        if let Some((src, dst)) = split {
+            let src = src.trim();
+            let dst = dst.trim();
+            if !src.is_empty() && !dst.is_empty() {
+                rows.push(GlossaryRow {
+                    source: src.to_string(),
+                    target: dst.to_string(),
+                });
+            }
+        }
+    }
+    rows
+}
+
+/// 将术语行列表序列化回 `source = target` 多行文本。
+pub fn serialize_glossary_rows(rows: &[GlossaryRow]) -> String {
+    rows.iter()
+        .filter(|r| !r.source.trim().is_empty() && !r.target.trim().is_empty())
+        .map(|r| format!("{} = {}", r.source.trim(), r.target.trim()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[derive(Debug, Clone)]
+pub struct TranslationSettingsSnapshot {
+    pub provider: TranslationProviderKind,
+    pub source: TranslationLangKind,
+    pub target: TranslationLangKind,
+    pub deepl_free: bool,
+    pub baidu_app_id: String,
+    pub openai_base_url: String,
+    pub openai_model: String,
+    pub custom_glossary: String,
+    pub baidu_verified: bool,
+    pub deepl_verified: bool,
+    pub openai_verified: bool,
+    pub baidu_key_configured: bool,
+    pub deepl_key_configured: bool,
+    pub openai_key_configured: bool,
+    pub format_warning: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct TranslationSettingsUpdate {
+    pub provider: TranslationProviderKind,
+    pub source: TranslationLangKind,
+    pub target: TranslationLangKind,
+    pub deepl_free: bool,
+    pub baidu_app_id: String,
+    pub openai_base_url: String,
+    pub openai_model: String,
+    pub custom_glossary: String,
+    /// `None` 保持现有密钥；`Some("")` 清除；`Some(val)` 更新。
+    pub baidu_key: Option<String>,
+    pub deepl_key: Option<String>,
+    pub openai_key: Option<String>,
+}
+
+/// 由 `apps/dock-mapper` 注入的翻译配置与连通性测试窄接口。
+pub trait TranslationBridge: Send + Sync {
+    fn get_settings(&self) -> Result<TranslationSettingsSnapshot, String>;
+    fn save_settings(
+        &self,
+        update: TranslationSettingsUpdate,
+    ) -> Result<TranslationSettingsSnapshot, String>;
+    fn test_connection(
+        &self,
+        update: TranslationSettingsUpdate,
+        sample_text: String,
+    ) -> Result<String, String>;
+    fn reset_settings(&self) -> Result<TranslationSettingsSnapshot, String>;
+}
+
+/// Windows 注册表 Scancode Map 当前状态快照。
+#[derive(Debug, Clone)]
+pub struct ScancodeMapStatusInfo {
+    pub active_in_registry: bool,
+    pub registry_bytes: usize,
+    pub backup_available: bool,
+    pub pending_restart: bool,
+    pub is_elevated: bool,
+}
+
+/// 由 `apps/dock-mapper` 注入的按键映射与 Scancode Map 管理窄接口。
+pub trait KeyMapperBridge: Send + Sync {
+    fn load_rules(&self) -> (Vec<KeyMapping>, bool);
+    fn save_and_apply(&self, mappings: Vec<KeyMapping>, enabled: bool) -> Result<(), String>;
+    fn scancode_status(&self) -> Result<ScancodeMapStatusInfo, String>;
+    fn apply_scancode_map(&self, mappings: &[KeyMapping]) -> Result<ScancodeMapStatusInfo, String>;
+    fn restore_scancode_map(&self) -> Result<ScancodeMapStatusInfo, String>;
+}
+
+/// 常规设置快照（持久化在 `config.json` 并热同步到各后台服务）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeneralSettingsSnapshot {
+    pub screenshot_shortcut: String,
+    pub quick_ocr_shortcut: String,
+    pub quick_paste_shortcut: String,
+    pub record_region_shortcut: String,
+    pub save_directory: PathBuf,
+    pub filename_prefix: String,
+    pub record_format: RecordOutputFormat,
+    pub record_fps: u32,
+    pub record_quality: f32,
+    pub record_include_cursor: bool,
+    pub minimize_to_tray: bool,
+    pub autostart: bool,
+    pub theme_mode: String,
+    pub ui_font: String,
+    pub clipboard_enabled: bool,
+    pub clipboard_record_images: bool,
+    pub clipboard_max_items: u32,
+    pub telemetry_interval_secs: u8,
+}
+
+/// 由 `apps/dock-mapper` 注入的常规设置、剪贴板回写与遥测采样控制接口。
+pub trait SettingsBridge: Send + Sync {
+    fn load_settings(&self) -> GeneralSettingsSnapshot;
+    fn save_settings(
+        &self,
+        next: GeneralSettingsSnapshot,
+    ) -> Result<(GeneralSettingsSnapshot, Vec<String>), String>;
+    fn reset_defaults(&self) -> Result<GeneralSettingsSnapshot, String>;
+    fn copy_clipboard_item(&self, item_id: &str) -> Result<(), String>;
+    fn paste_clipboard_item_to_target(
+        &self,
+        item_id: &str,
+        target: &QuickPaste,
+    ) -> Result<bool, String>;
+    fn set_telemetry_interval(&self, secs: u8);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordOutputFormat {
     Mp4H264,
@@ -75,17 +275,152 @@ pub struct RecordLaunchRequest {
     pub crop: CropRect,
     pub save_dir: PathBuf,
     pub fps: u32,
+    pub quality: f32,
     pub format: RecordOutputFormat,
     pub include_cursor: bool,
 }
 
+/// 供仪表盘图表使用的固定容量遥测采样点。
+#[derive(Debug, Clone)]
+pub struct TelemetryEntry {
+    pub seq: u64,
+    pub label: String,
+    pub point: TelemetryPoint,
+}
+
+/// 定长遥测环形缓冲（默认保留最近 90 个采样点）。
+#[derive(Debug, Clone)]
+pub struct TelemetryRingBuffer {
+    capacity: usize,
+    next_seq: u64,
+    entries: VecDeque<TelemetryEntry>,
+}
+
+impl TelemetryRingBuffer {
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(2);
+        Self {
+            capacity: cap,
+            next_seq: 1,
+            entries: VecDeque::with_capacity(cap),
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn push(&mut self, point: TelemetryPoint) {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let label = format_hms_from_ms(point.timestamp_ms);
+        if self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(TelemetryEntry { seq, label, point });
+    }
+
+    pub fn snapshot(&self) -> Vec<TelemetryEntry> {
+        self.entries.iter().cloned().collect()
+    }
+
+    pub fn latest(&self) -> Option<&TelemetryEntry> {
+        self.entries.back()
+    }
+}
+
+/// 跨线程共享的实时遥测环形缓冲 + 剪贴板/历史变更版本号（供 UI 低开销响应式刷新）。
+pub struct LiveStateHub {
+    telemetry: RwLock<TelemetryRingBuffer>,
+    telemetry_rev: AtomicU64,
+    clipboard_rev: AtomicU64,
+    history_rev: AtomicU64,
+    log_rev: AtomicU64,
+}
+
+impl LiveStateHub {
+    pub fn new(telemetry_capacity: usize) -> Self {
+        Self {
+            telemetry: RwLock::new(TelemetryRingBuffer::new(telemetry_capacity)),
+            telemetry_rev: AtomicU64::new(0),
+            clipboard_rev: AtomicU64::new(0),
+            history_rev: AtomicU64::new(0),
+            log_rev: AtomicU64::new(0),
+        }
+    }
+
+    pub fn push_telemetry(&self, point: TelemetryPoint) {
+        if let Ok(mut guard) = self.telemetry.write() {
+            guard.push(point);
+        }
+        self.telemetry_rev.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn telemetry_snapshot(&self) -> (u64, Vec<TelemetryEntry>, usize) {
+        let rev = self.telemetry_rev.load(Ordering::Acquire);
+        match self.telemetry.read() {
+            Ok(guard) => (rev, guard.snapshot(), guard.capacity()),
+            Err(_) => (rev, Vec::new(), 90),
+        }
+    }
+
+    pub fn telemetry_rev(&self) -> u64 {
+        self.telemetry_rev.load(Ordering::Acquire)
+    }
+
+    pub fn bump_clipboard(&self) {
+        self.clipboard_rev.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn clipboard_rev(&self) -> u64 {
+        self.clipboard_rev.load(Ordering::Acquire)
+    }
+
+    pub fn bump_history(&self) {
+        self.history_rev.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn history_rev(&self) -> u64 {
+        self.history_rev.load(Ordering::Acquire)
+    }
+
+    pub fn bump_logs(&self) {
+        self.log_rev.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn log_rev(&self) -> u64 {
+        self.log_rev.load(Ordering::Acquire)
+    }
+}
+
+fn format_hms_from_ms(ts_ms: i64) -> String {
+    let secs = (ts_ms / 1000).rem_euclid(86_400);
+    let h = secs / 3600;
+    let m = (secs % 3600) / 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
 /// 由 `apps/dock-mapper/src/window_router.rs` 实现的窗口路由回调。
 pub trait HostRouter: Send + Sync {
+    fn open_studio(&self);
+    fn open_new_studio_board(&self);
     fn open_session_in_studio(&self, title: String, session: Arc<CoreSession>);
+    fn open_image_in_studio(&self, title: String, path: PathBuf);
     fn start_region_recording(&self, req: RecordLaunchRequest);
     fn trigger_screenshot(&self);
     fn trigger_quick_ocr(&self);
+    fn trigger_quick_paste(&self);
     fn trigger_record_region(&self);
+    fn apply_theme_and_font(&self, theme_mode: String, ui_font: String);
     fn request_quit(&self);
 }
 
@@ -94,12 +429,27 @@ pub struct AppServices {
     pub storage: Arc<LocalStorage>,
     pub pins: PinContext,
     pub ocr: Arc<dyn CaptureBridge>,
+    pub translation: Arc<dyn TranslationBridge>,
+    pub key_mapper: Arc<dyn KeyMapperBridge>,
+    pub settings: Arc<dyn SettingsBridge>,
+    pub live: Arc<LiveStateHub>,
     pub router: Arc<dyn HostRouter>,
     pub save_dir: PathBuf,
     pub filename_prefix: String,
     pub record_fps: u32,
     pub record_format: RecordOutputFormat,
     pub record_include_cursor: bool,
+}
+
+impl AppServices {
+    /// 动态读取最新常规设置中的截图保存目录与录屏默认值。
+    pub fn current_save_dir(&self) -> PathBuf {
+        self.settings.load_settings().save_directory
+    }
+
+    pub fn current_filename_prefix(&self) -> String {
+        self.settings.load_settings().filename_prefix
+    }
 }
 
 /// 按录屏区域面积与帧率自适应默认 MP4 H.264 码率（单位 bps，2 Mbps – 18 Mbps）。
@@ -124,9 +474,43 @@ pub fn timestamped_filename(prefix: &str, ext: &str) -> String {
     format!("{safe_prefix}_{millis}.{ext}")
 }
 
+/// 将字节数格式化为人类可读的 `B / KB / MB / GB`。
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// 将网络速率（bytes/s）格式化为 `B/s / KB/s / MB/s`。
+pub fn format_rate(bytes_per_sec: u64) -> String {
+    format!("{}/s", format_bytes(bytes_per_sec))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(ts_ms: i64, cpu: f32) -> TelemetryPoint {
+        TelemetryPoint {
+            timestamp_ms: ts_ms,
+            cpu_percent: cpu,
+            mem_used_mb: 4096,
+            mem_total_mb: 16384,
+            gpu_percent: Some(cpu * 0.5),
+            net_rx_bytes_per_sec: 1024,
+            net_tx_bytes_per_sec: 512,
+        }
+    }
 
     #[test]
     fn adaptive_bitrate_scales_with_area_and_clamps() {
@@ -136,5 +520,34 @@ mod tests {
         assert_eq!(small, 2_000_000);
         assert!(fhd > small && fhd < uhd);
         assert_eq!(uhd, 18_000_000);
+    }
+
+    #[test]
+    fn telemetry_ring_buffer_caps_length_and_evicts_oldest() {
+        let mut ring = TelemetryRingBuffer::new(60);
+        assert!(ring.is_empty());
+        for i in 0..85 {
+            ring.push(sample(i * 1000, i as f32));
+        }
+        assert_eq!(ring.len(), 60);
+        let snap = ring.snapshot();
+        assert_eq!(snap.len(), 60);
+        assert_eq!(snap.first().unwrap().point.cpu_percent, 25.0);
+        assert_eq!(snap.last().unwrap().point.cpu_percent, 84.0);
+        assert_eq!(ring.latest().unwrap().seq, 85);
+    }
+
+    #[test]
+    fn glossary_roundtrip_parses_multiple_separators_and_ignores_comments() {
+        let raw = "# comment\nGPU = 图形处理器\nCanvas -> 画布\nLayer → 图层\n无效行\n";
+        let rows = parse_glossary_rows(raw);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].source, "GPU");
+        assert_eq!(rows[0].target, "图形处理器");
+        assert_eq!(rows[1].source, "Canvas");
+        assert_eq!(rows[2].target, "图层");
+
+        let serialized = serialize_glossary_rows(&rows);
+        assert_eq!(parse_glossary_rows(&serialized), rows);
     }
 }

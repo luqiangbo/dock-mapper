@@ -297,6 +297,21 @@ pub struct KeyMapping {
     pub enabled: bool,
 }
 
+pub fn parse_mappings_values(values: &[serde_json::Value]) -> Vec<KeyMapping> {
+    values
+        .iter()
+        .filter_map(|v| serde_json::from_value::<KeyMapping>(v.clone()).ok())
+        .collect()
+}
+
+pub fn serialize_mappings_values(mappings: &[KeyMapping]) -> Result<Vec<serde_json::Value>, String> {
+    mappings
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("序列化按键映射失败：{e}"))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SupportedKey {
     pub code: KeyCode,

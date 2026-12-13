@@ -556,6 +556,30 @@ pub fn clear_unfavorited(db: &Database, media_dir: &Path) -> Result<usize, Strin
     Ok(removed)
 }
 
+pub fn image_file_path(
+    db: &Database,
+    media_dir: &Path,
+    id: &str,
+    thumbnail: bool,
+) -> Result<PathBuf, String> {
+    let (img, thumb): (Option<String>, Option<String>) = {
+        let conn = db.lock()?;
+        conn.query_row(
+            "SELECT image_path, thumb_path FROM clipboard_items WHERE id = ?1",
+            params![id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .map_err(|error| format!("未找到剪贴板图片记录：{error}"))?
+    };
+    let name = if thumbnail { thumb.or(img) } else { img }
+        .ok_or_else(|| "该记录不包含图片".to_string())?;
+    let path = media_dir.join(name);
+    if !path.is_file() {
+        return Err("剪贴板图片文件不存在".into());
+    }
+    Ok(path)
+}
+
 pub fn read_image_bytes(
     db: &Database,
     media_dir: &Path,
