@@ -211,11 +211,18 @@ mod tests {
         assert!(sink.push_bgra_pitched(&frame_b, row_pitch, 0, None).unwrap());
         assert_eq!(sink.encoded_frames(), 2);
 
-        let tmp = std::env::temp_dir().join("dock_mapper_webp_sink_unit.webp");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "dock_mapper_webp_sink_unit_{}_{}.webp",
+            std::process::id(),
+            nanos
+        ));
         sink.finalize_to_file(200, &tmp).expect("finalize webp");
 
         let bytes = std::fs::read(&tmp).expect("read webp");
-        let _ = std::fs::remove_file(&tmp);
         assert!(bytes.len() > 12);
         assert_eq!(&bytes[0..4], b"RIFF");
         assert_eq!(&bytes[8..12], b"WEBP");
@@ -226,5 +233,6 @@ mod tests {
         assert_eq!(decoded[0].dimensions(), (width, height));
         assert_eq!(decoded[0].data()[3], 255);
         assert!(decoded[1].timestamp() > decoded[0].timestamp());
+        let _ = std::fs::remove_file(&tmp);
     }
 }

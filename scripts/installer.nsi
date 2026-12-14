@@ -50,6 +50,7 @@ Section "MainSection" SEC01
   nsExec::ExecToStack 'taskkill /F /IM ${PRODUCT_EXE}'
   Pop $0
   Pop $1
+  Sleep 300
 
   File /r "${DIST_DIR}\*.*"
 
@@ -72,6 +73,7 @@ Section "Uninstall"
   nsExec::ExecToStack 'taskkill /F /IM ${PRODUCT_EXE}'
   Pop $0
   Pop $1
+  Sleep 300
 
   Delete "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
   RMDir /r "$INSTDIR\resources"

@@ -1,8 +1,6 @@
 name: Checks
 
 on:
-  push:
-    branches: [main]
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -14,25 +12,35 @@ jobs:
   quality:
     name: Rust workspace gate
     runs-on: windows-latest
+    timeout-minutes: 30
     concurrency:
       group: checks-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: true
+      cancel-in-progress: ${{ github.event_name != 'workflow_call' }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@v6
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @('${{ github.workspace }}', (Join-Path $HOME '.cargo'), $env:TEMP)
+          if ($env:CARGO_HOME) { $paths += $env:CARGO_HOME }
+          foreach ($p in ($paths | Where-Object { $_ } | Select-Object -Unique)) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "Skip Defender exclusion for ${p}: $($_.Exception.Message)" }
+          }
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.100.1
+      - uses: taiki-e/install-action@nextest
       - uses: swatinem/rust-cache@v2
         with:
-          key: windows-x86_64
+          shared-key: windows-x86_64-test
           cache-on-failure: true
       - name: Prepare ort-sys rc.12 output directories for Cargo 1.100.1
         shell: pwsh
         run: New-Item -ItemType Directory -Force target/debug/build/examples,target/debug/build/deps | Out-Null
-      - name: Check locked workspace
-        run: cargo check --workspace --locked
       - name: Test core behavior (model tests remain ignored)
-        run: cargo test --workspace --locked
+        run: cargo nextest run --workspace --locked
       - name: Verify dependency boundaries
         shell: pwsh
         run: |

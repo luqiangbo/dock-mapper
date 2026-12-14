@@ -3,6 +3,10 @@ name: Release
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**.md'
+      - 'LICENSE'
   workflow_dispatch:
     inputs:
       version:
@@ -13,27 +17,35 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: dockmapper-release
+  cancel-in-progress: false
+
 jobs:
   validate:
     name: Required checks
     uses: ./.github/workflows/checks.yml
 
-  build-release:
-    name: Build & publish GitHub Release
-    needs: validate
+  build:
+    name: Build release artifacts
     runs-on: windows-latest
-    concurrency:
-      group: dockmapper-release
-      cancel-in-progress: false
-    permissions:
-      contents: write
+    timeout-minutes: 45
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          fetch-depth: 1
+
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          $paths = @('${{ github.workspace }}', (Join-Path $HOME '.cargo'), $env:TEMP)
+          if ($env:CARGO_HOME) { $paths += $env:CARGO_HOME }
+          foreach ($p in ($paths | Where-Object { $_ } | Select-Object -Unique)) {
+            try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "Skip Defender exclusion for ${p}: $($_.Exception.Message)" }
+          }
 
       - name: Allocate release version
         id: version
@@ -42,6 +54,7 @@ jobs:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           $ErrorActionPreference = 'Stop'
+          git fetch --tags --force --quiet
           if ($env:INPUT_VERSION -and $env:INPUT_VERSION.Trim()) {
             $version = $env:INPUT_VERSION.Trim().TrimStart('v')
           } else {
@@ -68,7 +81,7 @@ jobs:
 
       - uses: swatinem/rust-cache@v2
         with:
-          key: windows-x86_64-release
+          shared-key: windows-x86_64-release
           cache-on-failure: true
 
       - name: Build release binary, Portable Zip, and NSIS installer
@@ -77,26 +90,58 @@ jobs:
           $ErrorActionPreference = 'Stop'
           ./scripts/package-release.ps1 -Zip -Nsis -Version "${{ steps.version.outputs.version }}"
 
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = '${{ steps.version.outputs.version }}'
+          $files = @(
+            "dock-mapper_${version}_x64-setup.exe",
+            "dock-mapper-win64-${version}.zip"
+          )
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $f"
+          }
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) 'SHA256SUMS.txt'), ($lines -join "`n") + "`n", $utf8NoBom)
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            dock-mapper_${{ steps.version.outputs.version }}_x64-setup.exe
+            dock-mapper-win64-${{ steps.version.outputs.version }}.zip
+            SHA256SUMS.txt
+
+  publish:
+    name: Publish GitHub Release & Winget update
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.version.outputs.tag }}
-          name: DockMapper ${{ steps.version.outputs.tag }}
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: DockMapper ${{ needs.build.outputs.tag }}
           generate_release_notes: true
           files: |
-            dock-mapper_${{ steps.version.outputs.version }}_x64-setup.exe
-            dock-mapper-win64-${{ steps.version.outputs.version }}.zip
+            release-assets/dock-mapper_${{ needs.build.outputs.version }}_x64-setup.exe
+            release-assets/dock-mapper-win64-${{ needs.build.outputs.version }}.zip
+            release-assets/SHA256SUMS.txt
 
-  submit-winget:
-    name: Submit Winget update
-    needs: build-release
-    runs-on: ubuntu-latest
-    concurrency:
-      group: dockmapper-winget
-      cancel-in-progress: false
-    permissions:
-      contents: read
-    steps:
       - name: Check WINGET_TOKEN availability
         id: token
         env:
@@ -111,9 +156,9 @@ jobs:
 
       - name: Submit manifest to winget-pkgs
         if: steps.token.outputs.configured == 'true'
-        uses: vedantmgoyal9/winget-releaser@main
+        uses: vedantmgoyal9/winget-releaser@v2
         with:
           identifier: luqiangbo.DockMapper
-          version: ${{ needs.build-release.outputs.version }}
+          version: ${{ needs.build.outputs.version }}
           installers-regex: '_x64-setup\.exe$'
           token: ${{ secrets.WINGET_TOKEN }}
