@@ -1,0 +1,119 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional version override (e.g. 2026.1215.1); leave empty for auto CalVer'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Required checks
+    uses: ./.github/workflows/checks.yml
+
+  build-release:
+    name: Build & publish GitHub Release
+    needs: validate
+    runs-on: windows-latest
+    concurrency:
+      group: dockmapper-release
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Allocate release version
+        id: version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:INPUT_VERSION -and $env:INPUT_VERSION.Trim()) {
+            $version = $env:INPUT_VERSION.Trim().TrimStart('v')
+          } else {
+            $shanghai = (Get-Date).ToUniversalTime().AddHours(8)
+            $datePart = "$($shanghai.Year).$($shanghai.Month * 100 + $shanghai.Day)"
+            $existingTags = @(git tag -l "v$datePart.*" | Where-Object { $_ })
+            $maxPatch = 0
+            foreach ($t in $existingTags) {
+              if ($t -match "^v$([regex]::Escape($datePart))\.(\d+)$") {
+                $n = [int]$Matches[1]
+                if ($n -gt $maxPatch) { $maxPatch = $n }
+              }
+            }
+            $version = "$datePart.$($maxPatch + 1)"
+          }
+          $tag = "v$version"
+          Write-Host "Allocated release version: $version (tag: $tag)"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64-release
+          cache-on-failure: true
+
+      - name: Build release binary, Portable Zip, and NSIS installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/package-release.ps1 -Zip -Nsis -Version "${{ steps.version.outputs.version }}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: DockMapper ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dock-mapper_${{ steps.version.outputs.version }}_x64-setup.exe
+            dock-mapper-win64-${{ steps.version.outputs.version }}.zip
+
+  submit-winget:
+    name: Submit Winget update
+    needs: build-release
+    runs-on: ubuntu-latest
+    concurrency:
+      group: dockmapper-winget
+      cancel-in-progress: false
+    permissions:
+      contents: read
+    steps:
+      - name: Check WINGET_TOKEN availability
+        id: token
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if [ -n "$WINGET_TOKEN" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "WINGET_TOKEN is not configured; skipping Winget submission."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Submit manifest to winget-pkgs
+        if: steps.token.outputs.configured == 'true'
+        uses: vedantmgoyal9/winget-releaser@main
+        with:
+          identifier: luqiangbo.DockMapper
+          version: ${{ needs.build-release.outputs.version }}
+          installers-regex: '_x64-setup\.exe$'
+          token: ${{ secrets.WINGET_TOKEN }}

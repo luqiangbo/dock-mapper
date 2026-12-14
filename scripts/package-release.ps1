@@ -2,9 +2,11 @@
 [CmdletBinding()]
 param(
     [string]$OutputDir = 'dist',
+    [string]$Version = '',
     [switch]$KillRunning,
     [switch]$RunTests,
-    [switch]$Zip
+    [switch]$Zip,
+    [switch]$Nsis
 )
 
 Set-StrictMode -Version Latest
@@ -76,19 +78,54 @@ try {
     Write-Host ("  dock-mapper.exe : {0:N2} MiB ({1:N0} bytes)" -f ($exeInfo.Length / 1MB), $exeInfo.Length)
     Write-Host ("  dist total      : {0:N2} MiB ({1:N0} bytes, {2} files)" -f ($distTotalBytes / 1MB), $distTotalBytes, $distFiles.Count)
 
-    if ($Zip) {
-        $version = '0.1.0'
+    $resolvedVersion = $Version.Trim()
+    if (-not $resolvedVersion) {
+        $resolvedVersion = '0.1.0'
         $cargoToml = Get-Content -Raw (Join-Path $repoRoot 'Cargo.toml')
         if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
-            $version = $Matches[1]
+            $resolvedVersion = $Matches[1]
         }
-        $zipPath = Join-Path $repoRoot "dock-mapper-win64-$version.zip"
+    }
+
+    if ($Zip) {
+        $zipPath = Join-Path $repoRoot "dock-mapper-win64-$resolvedVersion.zip"
         if (Test-Path $zipPath) {
             Remove-Item -Force -Path $zipPath
         }
         Compress-Archive -Path (Join-Path $distPath '*') -DestinationPath $zipPath -Force
         $zipInfo = Get-Item $zipPath
         Write-Host ("  zip archive     : {0} ({1:N2} MiB, {2:N0} bytes)" -f $zipInfo.Name, ($zipInfo.Length / 1MB), $zipInfo.Length)
+    }
+
+    if ($Nsis) {
+        $makensisCmd = Get-Command makensis -ErrorAction SilentlyContinue
+        if ($makensisCmd) {
+            $makensisExe = $makensisCmd.Source
+        } else {
+            $defaultNsis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+            if (Test-Path $defaultNsis) {
+                $makensisExe = $defaultNsis
+            } else {
+                throw "makensis.exe not found in PATH or '$defaultNsis'"
+            }
+        }
+        $nsisScript = Join-Path $repoRoot 'scripts/installer.nsi'
+        $iconPath = Join-Path $repoRoot 'resources/icons/icon.ico'
+        $installerPath = Join-Path $repoRoot "dock-mapper_${resolvedVersion}_x64-setup.exe"
+        if (Test-Path $installerPath) {
+            Remove-Item -Force -Path $installerPath
+        }
+        & $makensisExe `
+            "/DPRODUCT_VERSION=$resolvedVersion" `
+            "/DDIST_DIR=$distPath" `
+            "/DICON_PATH=$iconPath" `
+            "/DOUT_FILE=$installerPath" `
+            $nsisScript
+        if ($LASTEXITCODE -ne 0) {
+            throw "makensis failed with exit code $LASTEXITCODE"
+        }
+        $installerInfo = Get-Item $installerPath
+        Write-Host ("  nsis installer  : {0} ({1:N2} MiB, {2:N0} bytes)" -f $installerInfo.Name, ($installerInfo.Length / 1MB), $installerInfo.Length)
     }
 }
 finally {
