@@ -1,0 +1,16 @@
+[package]
+name = "app-ui"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui-kit.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+image.workspace = true
+storage = { path = "../storage" }
+core-session = { path = "../core-session" }
+canvas-bridge = { path = "../canvas-bridge" }
+recorder = { path = "../recorder" }
+platform-win32 = { path = "../platform-win32" }

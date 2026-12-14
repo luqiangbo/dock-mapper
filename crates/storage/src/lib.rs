@@ -1,0 +1,13 @@
+pub mod clipboard;
+pub mod config;
+pub mod db;
+pub mod diagnostics;
+pub mod history;
+pub mod image_store;
+pub mod paths;
+pub mod pin_archive;
+pub mod pin_groups;
+pub mod runtime_logs;
+pub mod settings;
+#[cfg(test)]
+mod test_support;

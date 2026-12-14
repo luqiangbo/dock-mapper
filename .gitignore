@@ -1,9 +1,8 @@
 node_modules/
 dist/
+dock-mapper-win64-*.zip
 target/
 *.log
 .DS_Store
 .codegraph/
 graphify-out/
-/src-tauri/resources/runtime/vc_redist.x64.exe
-/src-tauri/resources/runtime/*.dll

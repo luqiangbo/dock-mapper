@@ -1,87 +1,91 @@
-# DockMapper 项目规则
+# AGENTS.md — DockMapper Pure-Rust 重构架构守则
 
-## 适用范围
+本项目是 `dock-mapper` 的纯 Rust 全量重构版（Windows 个人自用），彻底废弃原有的 Tauri 2 / React / WebView2 / TypeScript 前端栈。
+核心定位：**单核双模式**——一套 `figcraft` 无头设计引擎 + 一套 `gpui` / `gpui-kit` 界面壳层，同时承载“极速截图与标注工具”和“自用轻量级 Figma 工作台”，并保留原有核心桌面效率模块（原生贴图、本地 PP-OCRv6 与块级翻译、剪贴板历史与 Quick Paste、按键映射、系统监控、无 FFmpeg 区域录屏）。
 
-本文件适用于整个仓库。子目录存在更具体的 `AGENTS.md` 时，以更近的规则为准。
+---
 
-## 项目概况
+## 1. 范围边界（严禁擅自恢复已废弃功能）
 
-- 目标平台为 Windows 11 x64，使用 PowerShell，不使用 WSL。
-- 桌面端由 Tauri 2、Rust、React 19 和 TypeScript 构成，包管理器固定使用 pnpm。
-- 截图、OCR、贴图和配置数据默认只在本机处理；不要擅自增加云端依赖或遥测。
-- 设置继续使用原子 JSON 事务；截图历史继续使用 PNG、manifest 和缩略图。
-- 图片等大二进制 IPC 保留手写封装，不要改为 JSON/Specta 传输。
+### 保留与新建模块
+1. **极速截图模式**：DXGI 抓屏、UI 元素探测吸附、选区框选、FigCraft 矢量标注与截图美化、OCR 划词覆盖层与一键原位翻译图层、二维码解码、贴图联动、一键转入轻量 Figma 工作台。
+2. **轻量 Figma 工作台（Studio）**：多标签 `.figcraft` 存取、无限画布缩放平移、左侧图层树、右侧上下文属性检查器、SVG 可编辑导入、PNG/WebP/SVG/PDF 导出。
+3. **无 FFmpeg 区域录屏**：静态编译 `webp-animation`（动态 WebP）+ Windows Media Foundation 原生 GPU 硬件编码（MP4 H.264）+ 4 条 2px 外扩 Win32 镂空边框窗。
+4. **复用原有纯 Rust 后端**：原生贴图（`native_pin` + 分组归档）、PP-OCRv6（`vendor/paddleocr_rs_onnx` + `resources/ocr/`）、多源/AI 块级翻译与术语表、剪贴板监听与 Quick Paste、运行时按键映射与 Scancode Map、硬件/网络遥测、SQLite 历史与日志、系统托盘。
 
-## 实现约束
+### 明确删除（禁止迁移或重写）
+- ❌ 任务栏监控条（旧 `taskbar.rs` / `widget.rs` / `widget_layout.rs`）
+- ❌ 长截图拼接（旧 `screenshot/stitch.rs`）
+- ❌ GIF 录屏与 FFmpeg 外部调用（旧 `screenshot/gif_recorder.rs`，禁止调用系统 `PATH` 或捆绑 `ffmpeg.exe`）
+- ❌ 按键可视化与鼠标全屏特效（旧 `key_visualizer.rs` / `visualizer_effects.rs`）
+- ❌ 旧版 Tauri 壳、React/TS 前端、`media_protocol.rs`、`ipc_contract.rs`、`legacy_key_mapping.rs`、自动更新与 WinGet 发布脚本
 
-- 通用 UI 优先复用已安装的 Ant Design 组件（按钮、表单、菜单、弹层、反馈等），禁止重复实现 antd 已覆盖的交互；截图画布、选区、原生窗口拖拽等领域交互保留专用实现。
-- 先沿真实调用链定位问题：界面入口 → 前端状态 → API 薄封装 → Tauri 命令 → Rust 状态/持久化 → 再次读取。
-- 截图浮层保持组合入口职责；新增交互优先放入对应 hook、面板或领域模块，避免继续扩大 `ScreenshotOverlay.tsx` 和 `lib.rs`。
-- 对异步界面显式处理加载、空数据、成功和失败状态。不得使用无反馈的 `.catch(() => undefined)` 隐藏用户可感知错误。
-- 弹层、二级菜单或选择器的可见性不能依赖“已有数据”；首次使用时也必须能打开并看到明确空状态。
-- 持久化功能至少考虑首次为空、首次写入、重复写入/上限、重新打开后读取，以及写入失败。
-- 捕获浮层中的异步结果必须受捕获代次约束，防止旧截图结果写入新会话。
-- Windows 坐标、选区和窗口候选继续以物理像素及捕获代次校验，不能向前端暴露原始 HWND。
-- OCR 模型相关测试必须标记 `#[ignore]`；不得在常规验证中初始化模型。
-- 修改类型化 IPC 时同步更新绑定或薄封装；原始二进制 IPC 不纳入 JSON 绑定。
+---
 
-## 性能与交互架构准则
+## 2. Workspace 依赖红线（违反即视为失败）
 
-所有涉及图像、画布、列表、录屏、剪贴板与高频遥测的功能，默认遵循以下性能准则，避免主线程阻塞与无效重渲染：
+全仓库仅允许以下单向依赖流，严禁引入循环依赖或越层调用：
 
-- **二进制与结构化数据分离**：禁止把大图用 `toDataURL` / Base64 塞进 JSON 持久化或跨 IPC 传输；原图/缩略图/帧缓冲使用原始二进制文件与二进制 IPC（或自定义协议直出），JSON 仅保留轻量元数据与矢量描述。
-- **离主线程解码与异步编码**：前端解码二进制图片优先使用 `createImageBitmap(blob)`（后台线程解码），导出优先使用异步 `canvas.toBlob` 或将原始字节交由 Rust 后台线程处理，避免同步 `toDataURL` 卡顿主线程。
-- **画布高频交互零 React 重渲染**：拖拽、缩放、旋转、绘制预览等 60–1000Hz 指针事件不得逐帧触发 React `setState`；应通过 `requestAnimationFrame` 合并帧、采用“静态层 + 活动交互层”双层分离绘制，并在局部坐标系缓存矢量/手绘 `Drawable`，仅在手势结束时提交一次状态与历史快照。
-- **Rust 侧并发与流式流水线**：长截图拼接采用降采样/粗精两段匹配；GIF 录屏等耗时编码采用“采集 + 有界缓冲 + 后台并行编码”流水线，避免停止后长时间阻塞；历史缩略图与剪贴板检索优先在 Rust 侧完成压缩缓存与索引（如 SQLite FTS5）。
-- **大列表与高频图表**：百条以上历史/剪贴板列表采用按需懒加载与虚拟化滚动；高频系统监控趋势图优先使用固定容量环形缓冲与 `requestAnimationFrame` 直绘 Canvas。
+| Crate | 允许依赖的内部 Crate | 允许依赖的重型外部栈 | 禁止依赖 |
+| :--- | :--- | :--- | :--- |
+| `crates/platform-win32` | 无 | `windows`、`tokio` | `gpui`、`gpui-kit`、`figcraft-*` |
+| `crates/storage` | 无 | `rusqlite`、`serde`、`image` | `gpui`、`figcraft-*`、`windows` |
+| `crates/ocr-translate` | `paddleocr_rs_onnx`、`storage` | `reqwest`、`image` | `gpui`、`figcraft-*` |
+| `crates/recorder` | `platform-win32` | `webp-animation`、`windows` | `gpui`、`figcraft-*`、任何 `ffmpeg` |
+| `crates/core-session` | `storage`、`ocr-translate` | `figcraft-doc`、`figcraft-engine`、`figcraft-format`、`figcraft-render`（仅导出） | `gpui`、`gpui-kit` |
+| `crates/canvas-bridge` | `core-session`、`platform-win32` | `gpui`（由 `gpui-kit` 再导出）、`figcraft-render`、`image`、`smallvec`、`async-channel` | `figcraft-ui-egui` |
+| `crates/app-ui` | `storage`、`core-session`、`canvas-bridge`、`recorder`、`platform-win32` | `gpui-kit` | 直接依赖 `figcraft-*`、`figcraft-render` |
+| `apps/dock-mapper` | 以上全部 | `gpui-kit` | 业务逻辑（只做装配与窗口路由） |
 
-## OCR 模型更新与 INT8 量化流程
+**强制约束**：
+- **唯一胶水点**：全仓库只有 `crates/canvas-bridge` 允许同时出现 `gpui` 和 `figcraft-render`。
+- **禁止引入 FigCraft L6 前端与网络模块**：禁止直接或传递依赖 `figcraft-ui-egui`、`figcraft-collab-net`，以及任何 `egui` / `eframe` / `winit`；只引入 L0–L5 无头内核并锁定根 `Cargo.toml` 中同一个 Git `rev`。明确允许 `figcraft-engine` 传递引入 L2 无头核心 `figcraft-collab`（无网络同步模型）和 `figcraft-plugin`。
+- **统一 GPUI 版本**：所有 crate 必须通过 `gpui_kit::gpui` 导入 GPUI 类型，禁止在子 crate 中单独声明另一份 `gpui` 版本。
 
-内置离线 OCR 模型位于 `src-tauri/resources/ocr/`，仓库中保存的是动态 INT8（`QUInt8` + `per_channel=True`）量化产物（约 8 MB，较原始 FP32 缩减 ~73%）。后续升级上游 PaddleOCR / RapidOCR ONNX 模型时，按以下步骤转换并更新记录：
+---
 
-1. 将新下载的上游 FP32 ONNX 模型（如 `PP-OCRv6_small_det.onnx`、`PP-OCRv6_small_rec.onnx`）与对应字典文件放入 `src-tauri/resources/ocr/`（若文件名变更，同步更新 `src-tauri/src/ocr.rs`）。
-2. 先试跑量化与相似度校验（使用 `uv` 隔离环境，不污染全局 Python）：
-   ```powershell
-   uv run --with onnx --with onnxruntime python scripts/quantize-ocr-models.py --dry-run
-   ```
-   核对输出体积缩减与 `cosine`（建议 ≥ 0.90）、`mean_abs` 无异常；如模型文件名变化，追加 `--models <det.onnx> <rec.onnx>`。
-3. 校验通过后就地转换（可选 `--backup-dir <目录>` 备份原 FP32 模型）：
-   ```powershell
-   uv run --with onnx --with onnxruntime python scripts/quantize-ocr-models.py
-   ```
-4. 使用 `Get-FileHash -Algorithm SHA256` 更新 `src-tauri/resources/ocr/NOTICE.md` 中的上游来源、量化说明与最终产物 SHA-256。
-5. 需要实测端到端识别质量时，手动在桌面端运行截图 OCR 回归或显式执行 `#[ignore]` OCR 模型测试（常规交付验证仍保持 `--skip model`）。
+## 3. 核心架构铁律（防呆守则）
 
-## 测试与交付证据
+1. **禁止在 GPUI 侧维护第二套文档/节点状态**
+   - 所有图层坐标、选中状态、Undo/Redo 全部归 `core-session`（封装 `figcraft_engine::Session`）管理。
+   - `app-ui` 的按钮和属性检查器只能通过 `SessionPort::run_command(cmd_id, params_json)` 派发命令并读取只读快照，不得缓存可写节点坐标。
+2. **禁止在 GPUI 主线程同步调用 `figcraft-render`**
+   - 文档渲染必须在 `canvas-bridge` 的独立后台线程运行，且该线程必须长期持有 `figcraft_render::Retained` 实例做增量重绘。
+   - 任务投递必须使用单槽覆盖（Latest-Wins），禁止用无界 FIFO 队列堆积过期帧。
+3. **像素转换与显存释放不可省略**
+   - `figcraft-render` 输出预乘 RGBA8，`gpui::RenderImage` 要求 BGRA8；必须在 `canvas-bridge/src/pixel.rs` 做 R/B 交换，并在 POC 中实测验证半透明阴影是否需要 un-premultiply。
+   - 每次替换画布帧或关闭视图时，**必须**调用 `cx.drop_image(old_img, window)` 释放 GPUI Sprite Atlas 显存；严禁只丢弃 `Arc<RenderImage>` 导致 4K 拖拽显存泄漏。
+4. **截图选区蒙版、窗口吸附框与 OCR 划词走 GPUI 覆盖层，禁止污染 `figcraft-doc`**
+   - 截图暗色遮罩、8 向手柄、对齐线、窗口探测框、只读 OCR 文本高亮框全部放进 `OverlaySnapshot`，由 `canvas-bridge/src/overlay.rs` 用 GPU `paint_quad` 绘制。
+   - 仅当用户主动点击“一键原位翻译为可编辑图层”时，才通过 `core-session` 原子命令将翻译块写入 `figcraft-doc`（物理像素坐标必须先除以显示器 `scale_factor` 再叠加底图 Frame 原点）。
+5. **录屏全程零 FFmpeg、零整屏 CPU 回读**
+   - MP4 必须通过 `ID3D11Device` + `IMFDXGIDeviceManager` + `IMFSinkWriter` 走 GPU 零拷贝硬件编码，并维护 3 块裁剪纹理环形池防止异步编码花屏。
+   - WebP 必须先用 `CopySubresourceRegion` 裁剪到小尺寸 `D3D11_USAGE_STAGING` 纹理再回读 CPU。
+   - 录屏外框必须用 4 条 2px 外扩置顶 Win32 细窗 + `WDA_EXCLUDEFROMCAPTURE`，禁止用全屏透明覆盖窗。
+6. **4 类窗口上限**
+   - 全应用仅允许 4 类窗口：① 主工作台窗（`gpui-kit` 多标签）、② 全屏截图遮罩窗（GPUI + `canvas-bridge`）、③ 轻量工具浮窗（Quick Paste / 托盘菜单 / 录屏胶囊与 4 边框）、④ 原生贴图窗（复用 `native_pin`）。
 
-### 验证范围与命令
+---
 
-本节明确允许并要求执行下列轻量行为测试，替代旧的“交付前只跑类型检查和 Rust 测试”约束。保留禁止重型构建和模型初始化的边界。
+## 4. 上游 Pre-1.0 API 先查后写协议（防幻觉指令）
 
-- 修改代码后，在根目录执行 `pnpm typecheck`，在 `src-tauri` 执行 `cargo test -- --skip model`；前端改动还必须执行下述 Vitest，不能用这两项代替。
-- 修改 React 组件、hook、提示文案、布局、状态或前端 API 后，执行 `pnpm exec vitest run <相关测试文件...>`。先检索修改模块的调用方与关联 `.test.ts` / `.test.tsx`，覆盖受影响的既有测试及新增测试，不能只跑自己新写的测试。
-- 修改共享展示组件、全局状态、公共 hook 或 IPC 薄封装，影响多个入口或无法可靠限定测试范围时，执行 `pnpm test` 完整前端套件。修复 CI 失败或准备提交、PR、发布代码前，也必须执行完整前端套件。
-- 修改 CI、版本或发布脚本时，读取 `.github/workflows/checks.yml` 及相关工作流，执行其中受影响的轻量检查。当定向检查无法覆盖调用方时，扩大行为测试范围。
-- `pnpm test` 是前端行为测试，不是生产构建；不运行 `pnpm build`、模型初始化测试、`pnpm format:check` 或 `cargo fmt --check`。确需格式修复时直接格式化涉及文件。
-- 仅修改文档或注释时，核对内容、链接和 diff，无需运行不受影响的前端或 Rust 测试。真实环境交互验收另按修改行为安排，不引入重型构建或擅自安装测试工具。
+`gpui-kit`、`gpui` 和 `figcraft` 均处于活跃迭代期。在编写或修改任何调用上游 API 的代码前，Agent **必须先执行以下检查，严禁凭记忆瞎猜字段名或方法签名**：
 
-### 行为变更与回归测试
+1. 使用 `cargo metadata` 或直接读取 `$CARGO_HOME/git/checkouts/figcraft-*` 与 `gpui-kit-*` 的源码，确认以下真实签名后再写代码：
+   - `figcraft_render::retained::Retained` 的构造函数与渲染方法参数（`View` / `Options` / `Pixmap` 字节提取方法）。
+   - `figcraft_engine::Session` 的命令派发、指针事件处理、选区查询和文档快照获取 API。
+   - `gpui::Window::paint_image`、`gpui::quad`、`gpui::App::drop_image` 与 `Context::spawn_in` 的精确签名。
+   - `gpui-kit` 的初始化入口（如 `gpui_kit::init(cx)`）与图表/表格/弹窗/输入控件的导出路径。
+2. 如上游 API 与参考骨架有差异，以**实际锁定版本的 crate 源码为准**，仅调整对应隔离层（`core-session/src/session.rs` 或 `canvas-bridge/src/{worker,view,pixel}.rs`），不得破坏对外 trait 契约。
 
-1. 修改前明确入口、状态变化、预期结果和失败反馈，并找出现有测试覆盖的位置。对新增或修复行为编写贴近状态转换的测试，测试名称描述用户可观察结果。
-2. 修复测试或 CI 失败时，先用最小命令复现原始失败；修复后重跑同一测试，再执行上述交付检查。收到 CI 报错时，核对工作流实际执行的命令，不能只补一次类型检查。
-3. 修改文案、提示位置或共享组件时，同步检查消费者中的文案、结构、可见性及交互断言。产品行为改变后，应更新测试的预期与测试边界，保留加载、空状态、成功、失败及重试的必要覆盖。
-4. Portal、effect 注册、外部 store 等客户端行为不能靠 `renderToStaticMarkup` 验证。静态渲染不执行 effect；测试应在正确边界检查传递的内容和状态，并用真实状态逻辑测试替换、清理等行为。使用 mock 时注明覆盖边界，不把 mock 通过当作真实 Portal 或原生窗口交互通过。
-5. 测试必须能在目标行为出错时失败。不得通过跳过测试、删除关键断言、放宽匹配或修改正确的业务行为来凑绿；新增依赖前遵循工具安装规则。
+---
 
-### 交付结论
+## 5. 每个里程碑交付前的强制自检门禁
 
-- 分别列出静态检查、自动化行为测试和真实交互验证的执行结果；测试文件范围和命令必须与本次最终代码一致。
-- “已添加测试”“类型检查通过”“Rust 测试通过”均不能表述为“前端行为已验证”。定向测试通过只能证明对应范围；只有实际执行并通过完整前端套件，才可称完整前端测试通过。
-- 本地验证与远端 CI 分开报告；未执行工作流的全部检查或未获得远端结果时，明确写“未验证完整 CI”，不能声称 Quality gate 已通过。
-- 任何检查失败都先处理或如实报告。重跑通过也须说明首轮失败及原因是否查明，不能把重复运行当作缺陷已解决的证据。
-- 未做 Tauri 真实交互时，明确写“未做真实交互验证”，列出仍需确认的场景和最短人工路径，不得声称功能已经端到端通过。
-
-## 完成定义
-
-一次用户可见功能交付必须同时说明：改动入口、关键状态、数据是否持久化、错误如何呈现、执行过的验证，以及仍需人工确认的场景。没有对应证据时使用“已实现但未做真实交互验证”，不要写“已完全解决”。
-
+每次声明一个阶段（M0–M4）完成前，必须按顺序通过以下检查：
+1. `cargo check --workspace` 零错误、无新增关键 warning。
+2. `cargo test --workspace` 全部通过（含坐标变换、重投影矩形、DPI 换算、帧代际丢弃单测）。
+3. 依赖边界核验：运行 `cargo tree -p app-ui --depth 1` 确认 app-ui 直接依赖不含 `figcraft-*`（包括 `figcraft-render`）；运行 `cargo tree -p platform-win32` 确认不包含 `gpui` 与 `figcraft`。
+4. 禁止在生产代码中遗留 `todo!()`、`unimplemented!()` 或静默吞错的 `let _ = ...`（显式注释原因的通道通知除外）。
+5. 严格按阶段推进：未经确认，不要在一个回合里跨越多个里程碑大改。
+6. 必须保留并提交根目录 `Cargo.lock`，锁定 `ort` / `ort-sys` 为 `2.0.0-rc.12`；验证使用 `--locked`，禁止通过 `cargo update` 升级这两个包。

@@ -1,0 +1,4375 @@
+use crate::hud_theme;
+use std::time::{Duration, Instant};
+use crate::icons::{ActionIcon, icon};
+use crate::services::{
+    AppServices, OcrRecognizedBlock, RecordLaunchRequest, make_valid_pin_id, timestamped_filename,
+};
+use canvas_bridge::protocol::{
+    CanvasMode, CanvasPointerEvent, CanvasViewEvent, DraftPreview, FrameSource, OcrOverlayBlock,
+    RectF, SessionPort, ViewportState,
+};
+use canvas_bridge::view::FigCanvasView;
+use core_session::CoreSession;
+use core_session::capture_doc::{
+    DEFAULT_ANNOTATION_COLOR, ocr_physical_px_to_world_rect, snap_endpoint_angle,
+};
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::separator::Separator;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{
+    Colorize as _, Selectable as _, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
+    notification::Notification, v_flex,
+};
+use gpui_kit::gpui::{
+    Anchor, AppContext as _, Context, CursorStyle, Div, Entity, FocusHandle, Focusable as _, Hsla,
+    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    Styled, Subscription, Task, Window, div, prelude::FluentBuilder as _, px, rgb, rgba,
+    transparent_black,
+};
+use platform_win32::capture::capture::ActiveScreen;
+use platform_win32::capture::element_detection::{ElementDetectMeta, query_elements_meta_blocking};
+use platform_win32::capture::window_candidates;
+use platform_win32::pin::pin_geometry::PinWindowGeometry;
+use platform_win32::pin::pin_runtime::PinOptions;
+use recorder::{CropRect, MonitorRect};
+use serde_json::json;
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static PIN_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureIntent {
+    Normal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureTool {
+    Crop,
+    Select,
+    Brush,
+    Rectangle,
+    Ellipse,
+    Line,
+    Arrow,
+    Text,
+    Mosaic,
+    Eraser,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CaptureKeyAction {
+    None,
+    CancelInlineText,
+    ClearOcrOrQr,
+    ExitAnnotationToolOrSelection,
+    ClearCrop,
+    CloseWindow,
+    DeleteSelectedNodes,
+    NudgeCursor(i32, i32),
+    CopyLoupeColor,
+    ToggleLoupeFormat,
+    CopyCapture,
+    SaveCapture,
+    Undo,
+    Redo,
+}
+
+/// 截图窗口全局按键路由状态机（非原位文字编辑态调用）：
+/// - `Esc` 严格分层：原位文字输入 → 标注工具/选中标注 → OCR/二维码浮层 → 已确认选区 → 退出窗口；
+/// - `Backspace` / `Delete` 删除选中标注；
+/// - 预选态方向键 1px 微调光标、`C` 复制当前像素色值、`Shift` 切换色值显示格式。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn decide_capture_key_action(
+    key: &str,
+    ctrl: bool,
+    shift: bool,
+    has_pending_text: bool,
+    has_ocr_or_qr: bool,
+    in_annotation_tool: bool,
+    has_selected_node: bool,
+    has_crop: bool,
+    crop_confirmed: bool,
+) -> CaptureKeyAction {
+    if key == "escape" {
+        if has_pending_text {
+            return CaptureKeyAction::CancelInlineText;
+        }
+        if in_annotation_tool || has_selected_node {
+            return CaptureKeyAction::ExitAnnotationToolOrSelection;
+        }
+        if has_ocr_or_qr {
+            return CaptureKeyAction::ClearOcrOrQr;
+        }
+        if has_crop {
+            return CaptureKeyAction::ClearCrop;
+        }
+        return CaptureKeyAction::CloseWindow;
+    }
+    if ctrl {
+        return match key {
+            "c" => CaptureKeyAction::CopyCapture,
+            "s" => CaptureKeyAction::SaveCapture,
+            "z" if shift => CaptureKeyAction::Redo,
+            "z" => CaptureKeyAction::Undo,
+            "y" => CaptureKeyAction::Redo,
+            _ => CaptureKeyAction::None,
+        };
+    }
+    if matches!(key, "backspace" | "delete") && has_selected_node {
+        return CaptureKeyAction::DeleteSelectedNodes;
+    }
+    if !crop_confirmed {
+        return match key {
+            "up" | "arrowup" => CaptureKeyAction::NudgeCursor(0, -1),
+            "down" | "arrowdown" => CaptureKeyAction::NudgeCursor(0, 1),
+            "left" | "arrowleft" => CaptureKeyAction::NudgeCursor(-1, 0),
+            "right" | "arrowright" => CaptureKeyAction::NudgeCursor(1, 0),
+            "c" => CaptureKeyAction::CopyLoupeColor,
+            "shift" => CaptureKeyAction::ToggleLoupeFormat,
+            _ => CaptureKeyAction::None,
+        };
+    }
+    CaptureKeyAction::None
+}
+
+/// 格式化取色放大镜像素色值（默认 `#rrggbb` 小写 HEX，支持切换大写 HEX 或 `RGB(r, g, b)`）。
+pub(crate) fn format_loupe_color(rgb: [u8; 3], use_rgb: bool, uppercase: bool) -> String {
+    if use_rgb {
+        format!("RGB({}, {}, {})", rgb[0], rgb[1], rgb[2])
+    } else if uppercase {
+        format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2])
+    } else {
+        format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+    }
+}
+
+/// 方向键 1px 移动物理光标并严格钳制在当前显示器物理边界内。
+pub(crate) fn step_cursor_phys(
+    cur: (i32, i32),
+    dx: i32,
+    dy: i32,
+    origin: (i32, i32),
+    size: (u32, u32),
+) -> (i32, i32) {
+    let max_x = origin.0.saturating_add(size.0.saturating_sub(1) as i32);
+    let max_y = origin.1.saturating_add(size.1.saturating_sub(1) as i32);
+    (
+        cur.0.saturating_add(dx).clamp(origin.0, max_x),
+        cur.1.saturating_add(dy).clamp(origin.1, max_y),
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InlineTextKeyAction {
+    PassToIme,
+    Commit,
+    Cancel,
+    NewlineOrEdit,
+}
+
+/// PS 式原位文字输入按键状态机（中文 IME 组合态优先放行，防止拼写选词时误提交/误取消）。
+pub(crate) fn decide_inline_text_key_action(
+    key: &str,
+    ctrl: bool,
+    is_composing: bool,
+) -> InlineTextKeyAction {
+    if is_composing {
+        return InlineTextKeyAction::PassToIme;
+    }
+    match key {
+        "escape" => InlineTextKeyAction::Cancel,
+        "enter" if ctrl => InlineTextKeyAction::Commit,
+        _ => InlineTextKeyAction::NewlineOrEdit,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MosaicMode {
+    Pixelate,
+    Blur,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureAsyncOp {
+    Copy,
+    Save,
+    Pin,
+    Translate,
+    Qr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolbarPlacement {
+    Below,
+    Above,
+    InsideBottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CropDragKind {
+    Create,
+    Move,
+    ResizeNW,
+    ResizeN,
+    ResizeNE,
+    ResizeE,
+    ResizeSE,
+    ResizeS,
+    ResizeSW,
+    ResizeW,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CropInteraction {
+    kind: CropDragKind,
+    start_screen: [f32; 2],
+    initial_crop: RectF,
+}
+
+#[derive(Debug, Clone)]
+enum AnnotationDrag {
+    Shape {
+        tool: CaptureTool,
+        start_world: [f32; 2],
+        last_world: [f32; 2],
+    },
+    Freehand {
+        points: Vec<[f32; 2]>,
+    },
+    MoveText {
+        node_id: u64,
+        start_world: [f32; 2],
+        initial_pos: [f32; 2],
+        moved: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct PendingTextAnchor {
+    screen_pos: [f32; 2],
+    world_pos: [f32; 2],
+    editing_node_id: Option<u64>,
+    font_family: String,
+}
+
+/// 按当前多行文本最长行估算 `AutoWidth` 无框原位输入框宽度（绝不因窄容器强制折行）。
+pub(crate) fn compute_inline_text_width(text: &str, font_size: f32, max_w: f32) -> f32 {
+    let fs = font_size.clamp(10.0, 192.0);
+    let max_line_px = text
+        .split('\n')
+        .map(|line| {
+            line.chars()
+                .map(|c| if c.is_ascii() { fs * 0.62 } else { fs * 1.08 })
+                .sum::<f32>()
+        })
+        .fold(0.0_f32, f32::max);
+    let min_w = (fs * 4.5).clamp(84.0, 220.0);
+    (max_line_px + fs * 1.6 + 24.0)
+        .max(min_w)
+        .min(max_w.max(min_w))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HorizontalAnchor {
+    /// 对称居中槽位：`[left, left + width]` 的中点严格等于 `crop.x + crop.w * 0.5`，
+    /// 配合 `v_flex().items_center()` 让主工具栏与二级属性条彼此居中且精准对齐选区水平中线。
+    CenterSlot { left: f32, width: f32 },
+    /// 贴近屏幕左缘时按左边界钳制，仍由 `v_flex().items_center()` 保持主/二级条彼此居中。
+    ClampLeft { left: f32, max_width: f32 },
+    /// 贴近屏幕右缘时按右边界钳制，仍由 `v_flex().items_center()` 保持主/二级条彼此居中。
+    ClampRight { right: f32, max_width: f32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CaptureToolbarLayout {
+    horizontal: HorizontalAnchor,
+    top: f32,
+    max_bar_width: f32,
+    stack_height: f32,
+    wrapped: bool,
+    placement: ToolbarPlacement,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum StatusPillLayout {
+    TopLeft { left: f32, top: f32, max_w: f32 },
+    TopRightAnchored { right: f32, top: f32, max_w: f32 },
+}
+
+const HUD_MARGIN: f32 = 8.0;
+const HUD_GAP: f32 = 8.0;
+const HUD_BTN_W: f32 = 28.0;
+const HUD_BTN_GAP: f32 = 4.0;
+const HUD_SEP_W: f32 = 9.0;
+const HUD_PAD_X: f32 = 16.0;
+const HUD_SINGLE_ROW_H: f32 = 38.0;
+const HUD_TWO_ROW_H: f32 = 72.0;
+const HUD_SECONDARY_ROW_H: f32 = 36.0;
+const CAPTURE_TOOLBAR_BUTTONS: usize = 19;
+const CAPTURE_TOOLBAR_SEPARATORS: usize = 3;
+const HANDLE_HIT_RADIUS: f32 = 10.0;
+pub(crate) const AUTO_OCR_DEBOUNCE_MS: u64 = 140;
+
+const STROKE_WIDTH_PRESETS: &[(f32, &str)] = &[(2.0, "细"), (4.0, "中"), (7.0, "粗")];
+const RECT_RADIUS_PRESETS: &[(f32, &str)] = &[(0.0, "0"), (4.0, "4"), (8.0, "8"), (16.0, "16")];
+const FONT_SIZE_PRESETS: &[(f32, &str)] = &[(14.0, "小"), (20.0, "中"), (28.0, "大")];
+const MOSAIC_SIZE_PRESETS: &[(f32, &str)] = &[(8.0, "细"), (14.0, "中"), (22.0, "粗")];
+const ERASER_RADIUS_PRESETS: &[(f32, &str)] = &[(8.0, "小"), (16.0, "中"), (28.0, "大")];
+
+fn capture_featured_colors() -> Vec<Hsla> {
+    [
+        0xEF4444u32, // 默认红
+        0xF59E0B,    // 琥珀黄
+        0x3B82F6,    // 亮蓝
+        0x22C55E,    // 翠绿
+        0x111827,    // 墨黑
+        0xFFFFFF,    // 纯白
+        0xA855F7,    // 紫色
+        0x06B6D4,    // 青色
+    ]
+    .into_iter()
+    .map(|hex| rgb(hex).into())
+    .collect()
+}
+
+fn parse_hex_u32_rgba(hex: &str) -> u32 {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6 {
+        if let Ok(v) = u32::from_str_radix(s, 16) {
+            return (v << 8) | 0xFF;
+        }
+    } else if s.len() == 8 {
+        if let Ok(v) = u32::from_str_radix(s, 16) {
+            return v;
+        }
+    }
+    0xEF44_44FF
+}
+
+fn parse_hex_to_hsla(hex: &str) -> Hsla {
+    let rgba = parse_hex_u32_rgba(hex);
+    rgb(rgba >> 8).into()
+}
+
+/// 根据选区水平中线整体居中定位主工具栏 + 二级属性栏纵向栈，
+/// 按「选区下方 → 选区上方 → 选区内底部」自动翻转并严格钳制在当前显示器工作区内。
+fn compute_capture_toolbar_layout(
+    crop: RectF,
+    viewport_w: f32,
+    viewport_h: f32,
+    button_count: usize,
+    separator_count: usize,
+    has_secondary: bool,
+) -> CaptureToolbarLayout {
+    let vw = viewport_w.max(200.0);
+    let vh = viewport_h.max(160.0);
+    let avail_w = (vw - HUD_MARGIN * 2.0).max(160.0);
+
+    let natural_w = HUD_PAD_X
+        + (button_count as f32) * HUD_BTN_W
+        + (button_count.saturating_sub(1) as f32) * HUD_BTN_GAP
+        + (separator_count as f32) * HUD_SEP_W;
+
+    let (max_bar_width, main_h, wrapped) = if natural_w <= avail_w {
+        (natural_w, HUD_SINGLE_ROW_H, false)
+    } else {
+        let two_row_w = ((natural_w * 0.56).max(260.0)).min(avail_w);
+        (two_row_w, HUD_TWO_ROW_H, true)
+    };
+
+    let stack_height = if has_secondary {
+        main_h + HUD_GAP + HUD_SECONDARY_ROW_H
+    } else {
+        main_h
+    };
+
+    let crop_center_x = (crop.x + crop.w * 0.5).clamp(HUD_MARGIN, vw - HUD_MARGIN);
+    let left_room = (crop_center_x - HUD_MARGIN).max(0.0);
+    let right_room = (vw - HUD_MARGIN - crop_center_x).max(0.0);
+    let needed_half = max_bar_width * 0.5;
+    let horizontal = if left_room >= needed_half && right_room >= needed_half {
+        let slot_half = left_room.min(right_room);
+        HorizontalAnchor::CenterSlot {
+            left: crop_center_x - slot_half,
+            width: slot_half * 2.0,
+        }
+    } else if left_room < right_room {
+        HorizontalAnchor::ClampLeft {
+            left: HUD_MARGIN,
+            max_width: avail_w,
+        }
+    } else {
+        HorizontalAnchor::ClampRight {
+            right: HUD_MARGIN,
+            max_width: avail_w,
+        }
+    };
+
+    let max_top = (vh - stack_height - HUD_MARGIN).max(HUD_MARGIN);
+    let below = crop.y + crop.h + HUD_GAP;
+    let above = crop.y - stack_height - HUD_GAP;
+
+    let (top, placement) = if below + stack_height + HUD_MARGIN <= vh {
+        (below.clamp(HUD_MARGIN, max_top), ToolbarPlacement::Below)
+    } else if above >= HUD_MARGIN {
+        (above.clamp(HUD_MARGIN, max_top), ToolbarPlacement::Above)
+    } else {
+        let inside = (crop.y + crop.h - stack_height - HUD_GAP).clamp(HUD_MARGIN, max_top);
+        (inside, ToolbarPlacement::InsideBottom)
+    };
+
+    CaptureToolbarLayout {
+        horizontal,
+        top,
+        max_bar_width,
+        stack_height,
+        wrapped,
+        placement,
+    }
+}
+
+/// 为二维码结果等独立浮层计算以选区中线居中、紧邻工具栏栈且不重叠不越界的位置。
+fn compute_secondary_hud_pos(
+    crop: RectF,
+    toolbar: &CaptureToolbarLayout,
+    panel_w: f32,
+    panel_h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> (f32, f32) {
+    let vw = viewport_w.max(200.0);
+    let vh = viewport_h.max(160.0);
+    let clamped_w = panel_w.min((vw - HUD_MARGIN * 2.0).max(120.0));
+    let crop_center_x = crop.x + crop.w * 0.5;
+    let left = (crop_center_x - clamped_w * 0.5)
+        .clamp(HUD_MARGIN, (vw - clamped_w - HUD_MARGIN).max(HUD_MARGIN));
+
+    let below_bar = toolbar.top + toolbar.stack_height + HUD_GAP;
+    let above_bar = toolbar.top - panel_h - HUD_GAP;
+    let max_top = (vh - panel_h - HUD_MARGIN).max(HUD_MARGIN);
+
+    let top = match toolbar.placement {
+        ToolbarPlacement::Below => {
+            if below_bar + panel_h + HUD_MARGIN <= vh {
+                below_bar
+            } else if above_bar >= HUD_MARGIN {
+                above_bar
+            } else {
+                max_top
+            }
+        }
+        ToolbarPlacement::Above | ToolbarPlacement::InsideBottom => {
+            if above_bar >= HUD_MARGIN {
+                above_bar
+            } else if below_bar + panel_h + HUD_MARGIN <= vh {
+                below_bar
+            } else {
+                HUD_MARGIN
+            }
+        }
+    };
+
+    (left, top.clamp(HUD_MARGIN, max_top))
+}
+
+/// 计算状态提示胶囊位置：
+/// 选区确定后采用严格右边界锚定（`right = viewport_w - anchor_right`），
+/// 确保无论文案长短都严丝合缝贴齐选区框右上角，贴边时向内钳制，窄选区时避让左上角尺寸徽章。
+fn compute_status_pill_layout(
+    crop: Option<RectF>,
+    size_badge_rect: Option<(f32, f32, f32, f32)>,
+    pill_h: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> StatusPillLayout {
+    let vw = viewport_w.max(200.0);
+    let vh = viewport_h.max(160.0);
+    let max_top = (vh - pill_h - HUD_MARGIN).max(HUD_MARGIN);
+
+    let Some(c) = crop else {
+        return StatusPillLayout::TopLeft {
+            left: HUD_MARGIN + 4.0,
+            top: HUD_MARGIN + 4.0,
+            max_w: (vw - HUD_MARGIN * 2.0 - 8.0).clamp(140.0, 380.0),
+        };
+    };
+
+    let min_pill_w = 112.0_f32.min((vw - HUD_MARGIN * 2.0).max(60.0));
+    let anchor_right = (c.x + c.w).clamp(HUD_MARGIN + min_pill_w, vw - HUD_MARGIN);
+    let right = (vw - anchor_right).max(HUD_MARGIN);
+    let mut top = if c.y >= pill_h + HUD_MARGIN + 4.0 {
+        c.y - pill_h - 6.0
+    } else {
+        (c.y + 6.0).clamp(HUD_MARGIN, max_top)
+    };
+    let mut max_w = (anchor_right - HUD_MARGIN).clamp(min_pill_w, 360.0);
+
+    // 若与左上角尺寸徽章处于同一水平带：有足够宽度则直接缩减 max_w 防撞，否则下移至徽章下方并继续严格右对齐选区右缘。
+    if let Some((bx, by, bw, bh)) = size_badge_rect {
+        let overlaps_y = top < by + bh + 4.0 && top + pill_h > by - 4.0;
+        if overlaps_y {
+            let room_beside_badge = anchor_right - (bx + bw + 8.0);
+            if room_beside_badge >= min_pill_w {
+                max_w = room_beside_badge.min(360.0);
+            } else {
+                top = (by + bh + 6.0).clamp(HUD_MARGIN, max_top);
+            }
+        }
+    }
+
+    StatusPillLayout::TopRightAnchored {
+        right,
+        top: top.clamp(HUD_MARGIN, max_top),
+        max_w,
+    }
+}
+
+fn hit_test_crop_drag(crop: RectF, pos: [f32; 2]) -> Option<CropDragKind> {
+    let x0 = crop.x;
+    let y0 = crop.y;
+    let x1 = crop.x + crop.w;
+    let y1 = crop.y + crop.h;
+    let xm = crop.x + crop.w * 0.5;
+    let ym = crop.y + crop.h * 0.5;
+    let handles = [
+        (CropDragKind::ResizeNW, x0, y0),
+        (CropDragKind::ResizeN, xm, y0),
+        (CropDragKind::ResizeNE, x1, y0),
+        (CropDragKind::ResizeE, x1, ym),
+        (CropDragKind::ResizeSE, x1, y1),
+        (CropDragKind::ResizeS, xm, y1),
+        (CropDragKind::ResizeSW, x0, y1),
+        (CropDragKind::ResizeW, x0, ym),
+    ];
+    for (kind, hx, hy) in handles {
+        if (pos[0] - hx).abs() <= HANDLE_HIT_RADIUS && (pos[1] - hy).abs() <= HANDLE_HIT_RADIUS {
+            return Some(kind);
+        }
+    }
+    if pos[0] >= x0 && pos[0] <= x1 && pos[1] >= y0 && pos[1] <= y1 {
+        return Some(CropDragKind::Move);
+    }
+    None
+}
+
+fn apply_crop_interaction(
+    inter: CropInteraction,
+    cur: [f32; 2],
+    viewport_w: f32,
+    viewport_h: f32,
+) -> RectF {
+    let vw = viewport_w.max(16.0);
+    let vh = viewport_h.max(16.0);
+    let dx = cur[0] - inter.start_screen[0];
+    let dy = cur[1] - inter.start_screen[1];
+    let init = inter.initial_crop;
+
+    match inter.kind {
+        CropDragKind::Create => {
+            let x0 = inter.start_screen[0].clamp(0.0, vw);
+            let y0 = inter.start_screen[1].clamp(0.0, vh);
+            let x1 = cur[0].clamp(0.0, vw);
+            let y1 = cur[1].clamp(0.0, vh);
+            RectF {
+                x: x0.min(x1),
+                y: y0.min(y1),
+                w: (x1 - x0).abs(),
+                h: (y1 - y0).abs(),
+            }
+        }
+        CropDragKind::Move => {
+            let nx = (init.x + dx).clamp(0.0, (vw - init.w).max(0.0));
+            let ny = (init.y + dy).clamp(0.0, (vh - init.h).max(0.0));
+            RectF {
+                x: nx,
+                y: ny,
+                w: init.w,
+                h: init.h,
+            }
+        }
+        kind => {
+            let mut l = init.x;
+            let mut t = init.y;
+            let mut r = init.x + init.w;
+            let mut b = init.y + init.h;
+            match kind {
+                CropDragKind::ResizeNW => {
+                    l += dx;
+                    t += dy;
+                }
+                CropDragKind::ResizeN => t += dy,
+                CropDragKind::ResizeNE => {
+                    r += dx;
+                    t += dy;
+                }
+                CropDragKind::ResizeE => r += dx,
+                CropDragKind::ResizeSE => {
+                    r += dx;
+                    b += dy;
+                }
+                CropDragKind::ResizeS => b += dy,
+                CropDragKind::ResizeSW => {
+                    l += dx;
+                    b += dy;
+                }
+                CropDragKind::ResizeW => l += dx,
+                _ => {}
+            }
+            let x0 = l.min(r).clamp(0.0, vw);
+            let x1 = l.max(r).clamp(0.0, vw);
+            let y0 = t.min(b).clamp(0.0, vh);
+            let y1 = t.max(b).clamp(0.0, vh);
+            RectF {
+                x: x0,
+                y: y0,
+                w: (x1 - x0).max(8.0),
+                h: (y1 - y0).max(8.0),
+            }
+        }
+    }
+}
+
+fn isolate_hud_events(el: Div) -> Div {
+    el.occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
+}
+
+/// 全屏极速截图遮罩窗：
+/// 下层为 `FigCanvasView::new(CanvasMode::QuickCapture, ...)`，
+/// 上层以 `absolute()` 叠放居中浮动主/二级标注栏与选区右上角紧凑状态胶囊。
+pub struct CaptureShell {
+    services: AppServices,
+    session: Arc<CoreSession>,
+    canvas: Entity<FigCanvasView>,
+    screen: ActiveScreen,
+    scale_factor: f32,
+    detect_meta: ElementDetectMeta,
+
+    active_tool: CaptureTool,
+    annotation_color: String,
+    stroke_width: f32,
+    rect_corner_radius: f32,
+    shape_filled: bool,
+    text_font_size: f32,
+    mosaic_mode: MosaicMode,
+    mosaic_block_size: f32,
+    eraser_radius: f32,
+    eraser_dragging: bool,
+    eraser_path: Vec<[f32; 2]>,
+    eraser_hit_ids: Vec<u64>,
+    eraser_trail_samples: Vec<([f32; 2], f32, Instant)>,
+    eraser_trail_animating: bool,
+    undo_pulse_until: Option<Instant>,
+    redo_pulse_until: Option<Instant>,
+    cursor_screen: Option<[f32; 2]>,
+    loupe_rgb_mode: bool,
+    loupe_hex_upper: bool,
+
+    color_picker: Entity<ColorPickerState>,
+    text_input: Entity<TextareaState>,
+    pending_text: Option<PendingTextAnchor>,
+
+    crop_rect: Option<RectF>,
+    crop_interaction: Option<CropInteraction>,
+    hover_crop_handle: Option<CropDragKind>,
+    annotation_drag: Option<AnnotationDrag>,
+    crop_confirmed: bool,
+    engine_active: bool,
+
+    ocr_enabled: bool,
+    ocr_busy: bool,
+    ocr_origin_world: [f32; 2],
+    ocr_blocks: Vec<OcrRecognizedBlock>,
+    selected_ocr: HashSet<usize>,
+    hovered_ocr: Option<usize>,
+
+    qr_results: Vec<String>,
+    status_message: Option<String>,
+    status_is_error: bool,
+    uia_probe_seq: u64,
+    uia_busy: bool,
+    uia_pending: Option<(f64, f64)>,
+    request_generation: RequestGeneration,
+    auto_ocr_generation: RequestGeneration,
+    auto_ocr_task: Option<Task<()>>,
+    export_busy: bool,
+    active_async_op: Option<CaptureAsyncOp>,
+
+    focus_handle: FocusHandle,
+    _subs: Vec<Subscription>,
+}
+
+impl CaptureShell {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        services: AppServices,
+        session: Arc<CoreSession>,
+        initial_raw_capture: FrameSource,
+        screen: ActiveScreen,
+        scale_factor: f32,
+        detect_meta: ElementDetectMeta,
+        intent: CaptureIntent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let session_port: Arc<dyn SessionPort> = session.clone();
+        let canvas = cx.new(|cx| {
+            FigCanvasView::new(
+                CanvasMode::QuickCapture,
+                session_port,
+                Some(initial_raw_capture),
+                window,
+                cx,
+            )
+        });
+
+        let color_picker = cx.new(|cx| {
+            ColorPickerState::new(window, cx)
+                .default_value(parse_hex_to_hsla(DEFAULT_ANNOTATION_COLOR))
+        });
+        let text_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(1, 16)
+                .submit_on_enter(false)
+                .soft_wrap(false)
+        });
+
+        let mut subs = Vec::new();
+        subs.push(
+            cx.subscribe_in(&canvas, window, |this, _, event, window, cx| {
+                if let CanvasViewEvent::Pointer { event, viewport } = event {
+                    this.handle_overlay_pointer(event.clone(), *viewport, window, cx);
+                }
+            }),
+        );
+        subs.push(cx.subscribe_in(
+            &color_picker,
+            window,
+            |this, _, ev: &ColorPickerEvent, _, cx| {
+                if let ColorPickerEvent::Change(Some(color)) = ev {
+                    this.annotation_color = color.to_hex();
+                    cx.notify();
+                }
+            },
+        ));
+        subs.push(
+            cx.subscribe_in(&text_input, window, |this, state, ev: &InputEvent, window, cx| {
+                match ev {
+                    InputEvent::PressEnter { secondary: true, .. } => {
+                        if !state.read(cx).is_composing() {
+                            this.commit_pending_text(window, cx);
+                        }
+                    }
+                    InputEvent::Change => {
+                        if this.pending_text.is_some() {
+                            cx.notify();
+                        }
+                    }
+                    _ => {}
+                }
+            }),
+        );
+
+        // 首帧已可见后再后台异步扫描窗口候选，不拖慢点击截图到上屏的首帧延迟。
+        if detect_meta.window_candidates.is_empty() {
+            let origin_x = screen.physical_origin_x;
+            let origin_y = screen.physical_origin_y;
+            let phys_w = screen.physical_width;
+            let phys_h = screen.physical_height;
+            let scale_f64 = scale_factor.max(0.5) as f64;
+            cx.spawn(async move |this, cx| {
+                let t0 = std::time::Instant::now();
+                let candidates = cx
+                    .background_executor()
+                    .spawn(async move {
+                        window_candidates::candidates_for_monitor(
+                            origin_x, origin_y, phys_w, phys_h, scale_f64,
+                        )
+                    })
+                    .await;
+                tracing::debug!(
+                    target: "dock_mapper::capture_perf",
+                    candidates = candidates.len(),
+                    elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
+                    "首帧上屏后异步窗口候选扫描完成"
+                );
+                let _ = this.update(cx, |view, _| {
+                    view.detect_meta.window_candidates = candidates;
+                });
+            })
+            .detach();
+        }
+
+        let focus_handle = cx.focus_handle();
+        window.focus(&focus_handle, cx);
+
+        let initial_hint = match intent {
+            CaptureIntent::Normal => "拖动框选或单击窗口 · Esc 退出",
+        };
+
+        Self {
+            services,
+            session,
+            canvas,
+            screen,
+            scale_factor: scale_factor.max(0.5),
+            detect_meta,
+            active_tool: CaptureTool::Crop,
+            annotation_color: DEFAULT_ANNOTATION_COLOR.to_string(),
+            stroke_width: 4.0,
+            rect_corner_radius: 4.0,
+            shape_filled: false,
+            text_font_size: 20.0,
+            mosaic_mode: MosaicMode::Pixelate,
+            mosaic_block_size: 14.0,
+            eraser_radius: 16.0,
+            eraser_dragging: false,
+            eraser_path: Vec::new(),
+            eraser_hit_ids: Vec::new(),
+            eraser_trail_samples: Vec::new(),
+            eraser_trail_animating: false,
+            undo_pulse_until: None,
+            redo_pulse_until: None,
+            cursor_screen: None,
+            loupe_rgb_mode: false,
+            loupe_hex_upper: true,
+            color_picker,
+            text_input,
+            pending_text: None,
+            crop_rect: None,
+            crop_interaction: None,
+            hover_crop_handle: None,
+            annotation_drag: None,
+            crop_confirmed: false,
+            engine_active: false,
+            ocr_enabled: false,
+            ocr_busy: false,
+            ocr_origin_world: [0.0, 0.0],
+            ocr_blocks: Vec::new(),
+            selected_ocr: HashSet::new(),
+            hovered_ocr: None,
+            qr_results: Vec::new(),
+            status_message: Some(initial_hint.into()),
+            status_is_error: false,
+            uia_probe_seq: 0,
+            uia_busy: false,
+            uia_pending: None,
+            request_generation: RequestGeneration::default(),
+            auto_ocr_generation: RequestGeneration::default(),
+            auto_ocr_task: None,
+            export_busy: false,
+            active_async_op: None,
+            focus_handle,
+            _subs: subs,
+        }
+    }
+
+    fn effective_crop_logical(&self) -> RectF {
+        self.crop_rect.unwrap_or(RectF {
+            x: 0.0,
+            y: 0.0,
+            w: (self.screen.physical_width as f32 / self.scale_factor).max(1.0),
+            h: (self.screen.physical_height as f32 / self.scale_factor).max(1.0),
+        })
+    }
+
+    fn enter_engine_if_needed(&mut self, cx: &mut Context<Self>) {
+        if !self.engine_active {
+            self.engine_active = true;
+            self.canvas.update(cx, |canvas, cx| {
+                canvas.enter_engine_rendering(cx);
+            });
+        }
+    }
+
+    fn cancel_uia_probe(&mut self) {
+        self.uia_pending = None;
+        self.uia_probe_seq = self.uia_probe_seq.wrapping_add(1);
+    }
+
+    fn clear_draft_preview(&mut self, cx: &mut Context<Self>) {
+        self.annotation_drag = None;
+        self.eraser_dragging = false;
+        self.eraser_path.clear();
+        self.eraser_hit_ids.clear();
+        self.session.clear_erase_preview();
+        if let Err(err) = self.session.update_overlay(|o| {
+            o.draft_preview = None;
+            o.eraser_cursor = None;
+        }) {
+            tracing::warn!("清除交互预览失败：{err}");
+        }
+        self.canvas.update(cx, |_, cx| cx.notify());
+    }
+
+    fn annotation_rgba_u32(&self) -> u32 {
+        parse_hex_u32_rgba(&self.annotation_color)
+    }
+
+    fn cancel_pending_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(anchor) = self.pending_text.take() {
+            if anchor.editing_node_id.is_some() {
+                if let Err(err) = self.session.set_editing_text_node(None) {
+                    tracing::warn!("取消文字编辑后恢复节点可见性失败：{err}");
+                }
+                self.canvas
+                    .update(cx, |c, cx| c.notify_document_changed(cx));
+            }
+            self.text_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+        }
+    }
+
+    fn begin_reedit_text_node(
+        &mut self,
+        info: core_session::TextNodeEditInfo,
+        viewport: ViewportState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.annotation_drag = None;
+        if let Err(err) = self.session.set_editing_text_node(Some(info.node_id)) {
+            tracing::warn!("标记正在编辑的文字节点失败：{err}");
+        }
+        self.canvas
+            .update(cx, |c, cx| c.notify_document_changed(cx));
+        let screen_pos = [
+            (info.world_pos[0] - viewport.origin_world[0]) * viewport.zoom,
+            (info.world_pos[1] - viewport.origin_world[1]) * viewport.zoom,
+        ];
+        self.annotation_color = info.color_hex;
+        self.text_font_size = (info.font_size as f32).clamp(10.0, 192.0);
+        self.pending_text = Some(PendingTextAnchor {
+            screen_pos,
+            world_pos: info.world_pos,
+            editing_node_id: Some(info.node_id),
+            font_family: info.font_family,
+        });
+        let chars = info.characters;
+        self.text_input.update(cx, |i, cx| {
+            i.set_value(chars, window, cx);
+            i.focus(window, cx);
+        });
+        self.status_message = Some("双击原位编辑文字（Enter 换行，Ctrl+Enter 提交）".into());
+        cx.notify();
+    }
+
+    fn commit_pending_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(anchor) = self.pending_text.take() else {
+            return;
+        };
+        let raw_text = self.text_input.read(cx).value().to_string();
+        let trimmed_empty = raw_text.trim().is_empty();
+        self.text_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        window.focus(&self.focus_handle, cx);
+        if let Err(err) = self.session.set_editing_text_node(None) {
+            tracing::warn!("提交文字后恢复节点可见性失败：{err}");
+        }
+
+        if let Some(node_id) = anchor.editing_node_id {
+            if trimmed_empty {
+                if let Err(err) = self
+                    .session
+                    .run_command("node.delete", &json!({"ids": [node_id]}).to_string())
+                {
+                    self.status_message = Some(format!("删除空文字失败：{err}"));
+                } else {
+                    self.canvas
+                        .update(cx, |c, cx| c.notify_document_changed(cx));
+                    self.status_message = Some("已删除空文字标注".into());
+                }
+                cx.notify();
+                return;
+            }
+            match self.session.run_command(
+                "node.set",
+                &json!({
+                    "id": node_id,
+                    "props": {
+                        "characters": raw_text,
+                        "fill": self.annotation_color,
+                        "fontSize": self.text_font_size,
+                        "textAutoResize": "widthAndHeight"
+                    }
+                })
+                .to_string(),
+            ) {
+                Ok(()) => {
+                    self.canvas
+                        .update(cx, |c, cx| c.notify_document_changed(cx));
+                    self.status_message = Some("已更新文字标注".into());
+                }
+                Err(err) => {
+                    self.status_message = Some(format!("更新文字失败：{err}"));
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if trimmed_empty {
+            cx.notify();
+            return;
+        }
+        self.enter_engine_if_needed(cx);
+        match self.session.run_command(
+            "capture.addText",
+            &json!({
+                "x": anchor.world_pos[0],
+                "y": anchor.world_pos[1],
+                "text": raw_text,
+                "color": self.annotation_color,
+                "fontSize": self.text_font_size,
+                "fontFamily": anchor.font_family,
+                "textAutoResize": "widthAndHeight"
+            })
+            .to_string(),
+        ) {
+            Ok(()) => {
+                self.canvas
+                    .update(cx, |c, cx| c.notify_document_changed(cx));
+                self.status_message = Some("已添加文字标注".into());
+            }
+            Err(err) => {
+                self.status_message = Some(format!("添加文字失败：{err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn commit_active_annotation_drag(
+        &mut self,
+        end_world: [f32; 2],
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(drag) = self.annotation_drag.take() else {
+            return;
+        };
+        let t0 = std::time::Instant::now();
+        if let Err(err) = self.session.update_overlay(|o| o.draft_preview = None) {
+            tracing::warn!("清除交互预览失败：{err}");
+        }
+
+        let color = self.annotation_color.clone();
+        let sw = self.stroke_width;
+        let corner_radius = self.rect_corner_radius;
+        let filled = self.shape_filled;
+
+        let res = match drag {
+            AnnotationDrag::MoveText { .. } => Ok(()),
+            AnnotationDrag::Freehand { mut points } => {
+                if points
+                    .last()
+                    .is_none_or(|p| (p[0] - end_world[0]).hypot(p[1] - end_world[1]) > 0.5)
+                {
+                    points.push(end_world);
+                }
+                if points.len() < 2 {
+                    self.canvas.update(cx, |_, cx| cx.notify());
+                    return;
+                }
+                self.enter_engine_if_needed(cx);
+                let json_pts: Vec<[f32; 2]> = points;
+                self.session.run_command(
+                    "capture.addFreehand",
+                    &json!({
+                        "points": json_pts,
+                        "color": color,
+                        "strokeWidth": sw,
+                    })
+                    .to_string(),
+                )
+            }
+            AnnotationDrag::Shape {
+                tool, start_world, ..
+            } => {
+                let effective_end = if matches!(tool, CaptureTool::Line | CaptureTool::Arrow) {
+                    snap_endpoint_angle(start_world, end_world, shift)
+                } else {
+                    end_world
+                };
+                let dx = (effective_end[0] - start_world[0]).abs();
+                let dy = (effective_end[1] - start_world[1]).abs();
+                if tool != CaptureTool::Mosaic && dx < 2.0 && dy < 2.0 {
+                    self.canvas.update(cx, |_, cx| cx.notify());
+                    return;
+                }
+                self.enter_engine_if_needed(cx);
+                match tool {
+                    CaptureTool::Rectangle | CaptureTool::Ellipse => {
+                        let cmd = if tool == CaptureTool::Ellipse {
+                            "capture.addEllipse"
+                        } else {
+                            "capture.addRect"
+                        };
+                        self.session.run_command(
+                            cmd,
+                            &json!({
+                                "x": start_world[0].min(effective_end[0]),
+                                "y": start_world[1].min(effective_end[1]),
+                                "width": dx.max(2.0),
+                                "height": dy.max(2.0),
+                                "color": color,
+                                "strokeWidth": sw,
+                                "filled": filled,
+                                "cornerRadius": corner_radius,
+                            })
+                            .to_string(),
+                        )
+                    }
+                    CaptureTool::Line => self.session.run_command(
+                        "capture.addLine",
+                        &json!({
+                            "start": start_world,
+                            "end": effective_end,
+                            "color": color,
+                            "strokeWidth": sw,
+                        })
+                        .to_string(),
+                    ),
+                    CaptureTool::Arrow => self.session.run_command(
+                        "capture.addArrow",
+                        &json!({
+                            "start": start_world,
+                            "end": effective_end,
+                            "color": color,
+                            "strokeWidth": sw,
+                        })
+                        .to_string(),
+                    ),
+                    CaptureTool::Mosaic => {
+                        let (bx, by, bw, bh) = if dx >= 6.0 && dy >= 6.0 {
+                            (
+                                start_world[0].min(effective_end[0]),
+                                start_world[1].min(effective_end[1]),
+                                dx,
+                                dy,
+                            )
+                        } else {
+                            let crop = self.effective_crop_logical();
+                            let bw = (crop.w * 0.3).clamp(48.0, 220.0);
+                            let bh = (crop.h * 0.16).clamp(28.0, 100.0);
+                            (
+                                effective_end[0] - bw * 0.5,
+                                effective_end[1] - bh * 0.5,
+                                bw,
+                                bh,
+                            )
+                        };
+                        let mode = match self.mosaic_mode {
+                            MosaicMode::Pixelate => "mosaic",
+                            MosaicMode::Blur => "blur",
+                        };
+                        self.session.run_command(
+                            "capture.addMosaic",
+                            &json!({
+                                "x": bx,
+                                "y": by,
+                                "width": bw,
+                                "height": bh,
+                                "blockSize": self.mosaic_block_size,
+                                "radius": self.mosaic_block_size * 1.4,
+                                "mode": mode,
+                            })
+                            .to_string(),
+                        )
+                    }
+                    _ => Ok(()),
+                }
+            }
+        };
+
+        tracing::debug!(
+            target: "dock_mapper::capture_perf",
+            elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
+            ok = res.is_ok(),
+            "松手提交标注命令耗时"
+        );
+        match res {
+            Ok(()) => {
+                self.canvas
+                    .update(cx, |c, cx| c.notify_document_changed(cx));
+            }
+            Err(err) => {
+                self.status_message = Some(format!("提交标注失败：{err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_annotation_draft_pointer(
+        &mut self,
+        tool: CaptureTool,
+        event: CanvasPointerEvent,
+        viewport: ViewportState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if tool == CaptureTool::Text {
+            match event {
+                CanvasPointerEvent::DoubleClick { world_pos, .. } => {
+                    self.annotation_drag = None;
+                    if self.pending_text.is_some() {
+                        if self.text_input.read(cx).is_composing() {
+                            return;
+                        }
+                        self.commit_pending_text(window, cx);
+                    }
+                    if let Ok(Some(existing)) = self.session.text_node_at_world(world_pos) {
+                        self.begin_reedit_text_node(existing, viewport, window, cx);
+                    }
+                }
+                CanvasPointerEvent::Down {
+                    screen_pos,
+                    world_pos,
+                    button: 0,
+                    ..
+                } => {
+                    if self.pending_text.is_some() {
+                        if self.text_input.read(cx).is_composing() {
+                            return;
+                        }
+                        let has_text = !self.text_input.read(cx).value().trim().is_empty();
+                        if has_text {
+                            self.commit_pending_text(window, cx);
+                            return;
+                        }
+                        self.cancel_pending_text(window, cx);
+                    }
+                    if let Ok(Some(existing)) = self.session.text_node_at_world(world_pos) {
+                        if let Err(err) = self.session.run_command(
+                            "select.set",
+                            &json!({"ids": [existing.node_id]}).to_string(),
+                        ) {
+                            tracing::warn!("选中已有文字标注失败：{err}");
+                        }
+                        self.annotation_drag = Some(AnnotationDrag::MoveText {
+                            node_id: existing.node_id,
+                            start_world: world_pos,
+                            initial_pos: existing.world_pos,
+                            moved: false,
+                        });
+                        self.canvas.update(cx, |_, cx| cx.notify());
+                        cx.notify();
+                        return;
+                    }
+                    self.pending_text = Some(PendingTextAnchor {
+                        screen_pos,
+                        world_pos,
+                        editing_node_id: None,
+                        font_family: "Microsoft YaHei UI".to_string(),
+                    });
+                    self.text_input.update(cx, |i, cx| {
+                        i.set_value("", window, cx);
+                        i.focus(window, cx);
+                    });
+                    cx.notify();
+                }
+                CanvasPointerEvent::Move { world_pos, .. } => {
+                    let next_pos = match self.annotation_drag.as_mut() {
+                        Some(AnnotationDrag::MoveText {
+                            node_id,
+                            start_world,
+                            initial_pos,
+                            moved,
+                        }) => {
+                            let dx = world_pos[0] - start_world[0];
+                            let dy = world_pos[1] - start_world[1];
+                            if dx.hypot(dy) > 2.0 {
+                                *moved = true;
+                            }
+                            if *moved {
+                                Some((*node_id, initial_pos[0] + dx, initial_pos[1] + dy))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some((node_id, nx, ny)) = next_pos {
+                        if let Err(err) = self.session.run_command(
+                            "node.set",
+                            &json!({"id": node_id, "props": {"x": nx, "y": ny}}).to_string(),
+                        ) {
+                            tracing::warn!("拖拽移动文字标注失败：{err}");
+                        }
+                        self.canvas
+                            .update(cx, |c, cx| c.notify_document_changed(cx));
+                    }
+                }
+                CanvasPointerEvent::Up { button: 0, .. } => {
+                    if let Some(AnnotationDrag::MoveText { moved, .. }) = self.annotation_drag.take()
+                    {
+                        if moved {
+                            self.status_message = Some("已移动文字位置".into());
+                            self.canvas
+                                .update(cx, |c, cx| c.notify_document_changed(cx));
+                            cx.notify();
+                        }
+                    }
+                }
+                CanvasPointerEvent::Down { button: 1, .. } => {
+                    if self.pending_text.is_some() && !self.text_input.read(cx).is_composing() {
+                        self.cancel_pending_text(window, cx);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match event {
+            CanvasPointerEvent::Down {
+                world_pos,
+                button: 0,
+                ..
+            }
+            | CanvasPointerEvent::DoubleClick { world_pos, .. } => {
+                self.cancel_uia_probe();
+                let color_rgba = self.annotation_rgba_u32();
+                if tool == CaptureTool::Brush {
+                    let pts = vec![world_pos];
+                    self.annotation_drag = Some(AnnotationDrag::Freehand { points: pts.clone() });
+                    let preview = Some(DraftPreview::Freehand {
+                        points: pts,
+                        color_rgba,
+                        stroke_width: self.stroke_width,
+                    });
+                    if let Err(err) = self.session.update_overlay(|o| o.draft_preview = preview) {
+                        tracing::warn!("更新手绘预览失败：{err}");
+                    }
+                } else {
+                    self.annotation_drag = Some(AnnotationDrag::Shape {
+                        tool,
+                        start_world: world_pos,
+                        last_world: world_pos,
+                    });
+                    let preview = build_draft_preview(
+                        tool,
+                        world_pos,
+                        world_pos,
+                        color_rgba,
+                        self.stroke_width,
+                        self.shape_filled,
+                        self.rect_corner_radius,
+                    );
+                    if let Err(err) = self.session.update_overlay(|o| o.draft_preview = preview) {
+                        tracing::warn!("更新交互预览失败：{err}");
+                    }
+                }
+                self.canvas.update(cx, |_, cx| cx.notify());
+            }
+            CanvasPointerEvent::Move {
+                world_pos, shift, ..
+            } => {
+                let color_rgba = self.annotation_rgba_u32();
+                let sw = self.stroke_width;
+                let filled = self.shape_filled;
+                let corner_radius = self.rect_corner_radius;
+                let preview = match self.annotation_drag.as_mut() {
+                    Some(AnnotationDrag::Freehand { points }) => {
+                        let should_push = points.last().is_none_or(|last| {
+                            (world_pos[0] - last[0]).hypot(world_pos[1] - last[1]) >= 2.0
+                        });
+                        if should_push {
+                            points.push(world_pos);
+                        }
+                        Some(DraftPreview::Freehand {
+                            points: points.clone(),
+                            color_rgba,
+                            stroke_width: sw,
+                        })
+                    }
+                    Some(AnnotationDrag::Shape {
+                        tool: drag_tool,
+                        start_world,
+                        last_world,
+                    }) => {
+                        let effective_end =
+                            if matches!(*drag_tool, CaptureTool::Line | CaptureTool::Arrow) {
+                                snap_endpoint_angle(*start_world, world_pos, shift)
+                            } else {
+                                world_pos
+                            };
+                        *last_world = effective_end;
+                        build_draft_preview(
+                            *drag_tool,
+                            *start_world,
+                            effective_end,
+                            color_rgba,
+                            sw,
+                            filled,
+                            corner_radius,
+                        )
+                    }
+                    Some(AnnotationDrag::MoveText { .. }) => return,
+                    None => return,
+                };
+                if let Err(err) = self.session.update_overlay(|o| o.draft_preview = preview) {
+                    tracing::warn!("更新交互预览失败：{err}");
+                }
+                self.canvas.update(cx, |_, cx| cx.notify());
+            }
+            CanvasPointerEvent::Up {
+                world_pos,
+                button: 0,
+                shift,
+                ..
+            } => {
+                self.commit_active_annotation_drag(world_pos, shift, cx);
+            }
+            CanvasPointerEvent::Down { button: 1, .. } => {
+                if self.annotation_drag.is_some() {
+                    self.clear_draft_preview(cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_eraser_pointer(
+        &mut self,
+        event: CanvasPointerEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let radius = self.eraser_radius;
+        match event {
+            CanvasPointerEvent::Hover { world_pos, .. } => {
+                let _ = self
+                    .session
+                    .update_overlay(|o| o.eraser_cursor = Some((world_pos, radius)));
+                self.canvas.update(cx, |_, cx| cx.notify());
+            }
+            CanvasPointerEvent::Down {
+                world_pos,
+                button: 0,
+                ..
+            }
+            | CanvasPointerEvent::DoubleClick { world_pos, .. } => {
+                self.enter_engine_if_needed(cx);
+                self.eraser_dragging = true;
+                self.eraser_path.clear();
+                self.eraser_path.push(world_pos);
+                self.push_eraser_trail_sample(world_pos, radius, cx);
+                let _ = self
+                    .session
+                    .update_overlay(|o| o.eraser_cursor = Some((world_pos, radius)));
+                if let Ok(hits) = self
+                    .session
+                    .preview_erase_annotations(&self.eraser_path, radius)
+                {
+                    if hits != self.eraser_hit_ids {
+                        self.eraser_hit_ids = hits;
+                        self.canvas
+                            .update(cx, |c, cx| c.notify_document_changed(cx));
+                    } else {
+                        self.canvas.update(cx, |_, cx| cx.notify());
+                    }
+                }
+            }
+            CanvasPointerEvent::Move { world_pos, .. } => {
+                let _ = self
+                    .session
+                    .update_overlay(|o| o.eraser_cursor = Some((world_pos, radius)));
+                if self.eraser_dragging {
+                    let push = self.eraser_path.last().is_none_or(|last| {
+                        (world_pos[0] - last[0]).hypot(world_pos[1] - last[1]) >= 2.0
+                    });
+                    if push {
+                        self.eraser_path.push(world_pos);
+                        self.push_eraser_trail_sample(world_pos, radius, cx);
+                    }
+                    if let Ok(hits) = self
+                        .session
+                        .preview_erase_annotations(&self.eraser_path, radius)
+                    {
+                        if hits != self.eraser_hit_ids {
+                            self.eraser_hit_ids = hits;
+                            self.canvas
+                                .update(cx, |c, cx| c.notify_document_changed(cx));
+                            return;
+                        }
+                    }
+                }
+                self.canvas.update(cx, |_, cx| cx.notify());
+            }
+            CanvasPointerEvent::Up { button: 0, .. } => {
+                self.commit_active_eraser_drag(cx);
+            }
+            CanvasPointerEvent::Down { button: 1, .. } => {
+                if self.eraser_dragging {
+                    self.eraser_dragging = false;
+                    self.eraser_path.clear();
+                    self.eraser_hit_ids.clear();
+                    self.session.clear_erase_preview();
+                    self.canvas
+                        .update(cx, |c, cx| c.notify_document_changed(cx));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn commit_active_eraser_drag(&mut self, cx: &mut Context<Self>) {
+        if !self.eraser_dragging {
+            return;
+        }
+        self.eraser_dragging = false;
+        let ids = std::mem::take(&mut self.eraser_hit_ids);
+        self.eraser_path.clear();
+        match self.session.commit_erase_annotations(&ids) {
+            Ok(count) if count > 0 => {
+                self.status_is_error = false;
+                self.status_message = Some(format!("已擦除 {count} 处标注（Ctrl+Z 可恢复）"));
+                self.canvas
+                    .update(cx, |c, cx| c.notify_document_changed(cx));
+                cx.notify();
+            }
+            Ok(_) => {
+                self.session.clear_erase_preview();
+                self.canvas.update(cx, |_, cx| cx.notify());
+            }
+            Err(err) => {
+                self.session.clear_erase_preview();
+                self.status_is_error = true;
+                self.status_message = Some(format!("擦除失败：{err}"));
+                self.canvas
+                    .update(cx, |c, cx| c.notify_document_changed(cx));
+                cx.notify();
+            }
+        }
+    }
+
+    fn handle_overlay_pointer(
+        &mut self,
+        event: CanvasPointerEvent,
+        _viewport: ViewportState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.export_busy {
+            return;
+        }
+        if let CanvasPointerEvent::Hover { screen_pos, .. }
+        | CanvasPointerEvent::Move { screen_pos, .. }
+        | CanvasPointerEvent::Down { screen_pos, .. } = &event
+        {
+            self.cursor_screen = Some(*screen_pos);
+        }
+        if self.pending_text.is_none() && matches!(event, CanvasPointerEvent::Down { .. }) {
+            window.focus(&self.focus_handle, cx);
+        }
+        if self.active_tool == CaptureTool::Eraser {
+            self.handle_eraser_pointer(event, cx);
+            return;
+        }
+        if uses_lightweight_draft_preview(self.active_tool) || self.active_tool == CaptureTool::Text
+        {
+            self.handle_annotation_draft_pointer(self.active_tool, event, _viewport, window, cx);
+            return;
+        }
+        // 在选区调整模式下双击已有文字标注，也可直接进入原位重编辑
+        if let CanvasPointerEvent::DoubleClick { world_pos, .. } = &event {
+            if self.crop_confirmed {
+                if let Ok(Some(existing)) = self.session.text_node_at_world(*world_pos) {
+                    self.active_tool = CaptureTool::Text;
+                    self.begin_reedit_text_node(existing, _viewport, window, cx);
+                    return;
+                }
+            }
+        }
+
+        // 选区就绪且自动 OCR 识别出文字块后，优先放行 8 向调整手柄，其余命中文本块时支持直接悬停高亮与单击复制。
+        if self.ocr_enabled && self.crop_confirmed && self.crop_interaction.is_none() {
+            let on_resize_handle = match &event {
+                CanvasPointerEvent::Hover { screen_pos, .. }
+                | CanvasPointerEvent::Down { screen_pos, .. } => self
+                    .crop_rect
+                    .and_then(|c| hit_test_crop_drag(c, *screen_pos))
+                    .is_some_and(|k| !matches!(k, CropDragKind::Move)),
+                _ => false,
+            };
+            if !on_resize_handle {
+                match &event {
+                    CanvasPointerEvent::Hover { world_pos, .. } => {
+                        let next = self.hit_ocr_block(*world_pos);
+                        if next != self.hovered_ocr {
+                            self.hovered_ocr = next;
+                            self.sync_ocr_overlay(cx);
+                        }
+                    }
+                    CanvasPointerEvent::Down {
+                        world_pos,
+                        button: 0,
+                        ..
+                    } => {
+                        if let Some(idx) = self.hit_ocr_block(*world_pos) {
+                            if !self.selected_ocr.remove(&idx) {
+                                self.selected_ocr.insert(idx);
+                            }
+                            self.sync_ocr_overlay(cx);
+                            self.copy_selected_ocr_text(cx);
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let vp = window.viewport_size();
+        let vw = f32::from(vp.width).max(320.0);
+        let vh = f32::from(vp.height).max(240.0);
+
+        match event {
+            CanvasPointerEvent::Hover { screen_pos, .. } => {
+                if self.crop_confirmed {
+                    let next_handle = self
+                        .crop_rect
+                        .and_then(|c| hit_test_crop_drag(c, screen_pos));
+                    if matches!(next_handle, Some(CropDragKind::Move)) {
+                        platform_win32::window_style::set_cursor_size_all();
+                    }
+                    if next_handle != self.hover_crop_handle {
+                        self.hover_crop_handle = next_handle;
+                        cx.notify();
+                    }
+                } else {
+                    if should_probe_uia(
+                        self.active_tool,
+                        self.crop_confirmed,
+                        self.crop_interaction.is_some(),
+                    ) {
+                        self.probe_element_under_cursor(
+                            screen_pos[0] as f64,
+                            screen_pos[1] as f64,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }
+            }
+            CanvasPointerEvent::Down {
+                screen_pos,
+                button: 0,
+                ..
+            }
+            | CanvasPointerEvent::DoubleClick { screen_pos, .. } => {
+                self.cancel_uia_probe();
+                if self.crop_confirmed {
+                    if let Some(crop) = self.crop_rect {
+                        if let Some(kind) = hit_test_crop_drag(crop, screen_pos) {
+                            self.invalidate_results();
+                            self.crop_interaction = Some(CropInteraction {
+                                kind,
+                                start_screen: screen_pos,
+                                initial_crop: crop,
+                            });
+                            cx.notify();
+                            return;
+                        }
+                    }
+                }
+                self.invalidate_results();
+                self.crop_confirmed = false;
+                let init = RectF {
+                    x: screen_pos[0],
+                    y: screen_pos[1],
+                    w: 0.0,
+                    h: 0.0,
+                };
+                self.crop_rect = Some(init);
+                self.crop_interaction = Some(CropInteraction {
+                    kind: CropDragKind::Create,
+                    start_screen: screen_pos,
+                    initial_crop: init,
+                });
+                self.sync_crop_overlay(cx);
+            }
+            CanvasPointerEvent::Down { button: 1, .. } => {
+                if self.crop_confirmed || self.crop_rect.is_some() {
+                    self.invalidate_results();
+                    self.crop_rect = None;
+                    self.crop_confirmed = false;
+                    self.crop_interaction = None;
+                    self.hover_crop_handle = None;
+                    self.ocr_enabled = false;
+                    self.ocr_blocks.clear();
+                    self.selected_ocr.clear();
+                    self.sync_crop_overlay(cx);
+                } else {
+                    window.remove_window();
+                }
+            }
+            CanvasPointerEvent::Move { screen_pos, .. } => {
+                if let Some(inter) = self.crop_interaction {
+                    if inter.kind == CropDragKind::Move {
+                        platform_win32::window_style::set_cursor_size_all();
+                    }
+                    self.crop_rect = Some(apply_crop_interaction(inter, screen_pos, vw, vh));
+                    self.sync_crop_overlay(cx);
+                }
+            }
+            CanvasPointerEvent::Up {
+                screen_pos,
+                button: 0,
+                ..
+            } => {
+                let Some(inter) = self.crop_interaction.take() else {
+                    return;
+                };
+                let next = apply_crop_interaction(inter, screen_pos, vw, vh);
+                if inter.kind != CropDragKind::Create {
+                    self.crop_rect = Some(next);
+                    self.crop_confirmed = true;
+                    self.sync_crop_overlay(cx);
+                    self.schedule_auto_ocr(cx);
+                    return;
+                }
+                if next.w >= 8.0 && next.h >= 8.0 {
+                    self.crop_rect = Some(next);
+                    self.confirm_crop(window, cx);
+                } else if let Ok(overlay) = self.session.overlay_snapshot() {
+                    if let Some(detected) = overlay.detected_window_rect {
+                        self.crop_rect = Some(detected);
+                        self.confirm_crop(window, cx);
+                    } else {
+                        self.crop_rect = None;
+                        self.sync_crop_overlay(cx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn confirm_crop(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_uia_probe();
+        self.crop_confirmed = true;
+        self.status_is_error = false;
+        self.sync_crop_overlay(cx);
+        self.status_message = Some("选区已就绪".into());
+        self.schedule_auto_ocr(cx);
+        cx.notify();
+    }
+
+    fn probe_element_under_cursor(&mut self, x: f64, y: f64, cx: &mut Context<Self>) {
+        if let Some(candidate) = self.detect_meta.hit_window_candidate(x, y) {
+            let immediate = RectF {
+                x: candidate.x as f32,
+                y: candidate.y as f32,
+                w: candidate.width as f32,
+                h: candidate.height as f32,
+            };
+            if let Err(err) = self.session.update_overlay(|o| {
+                o.detected_window_rect = Some(immediate);
+            }) {
+                tracing::warn!("更新窗口吸附框失败：{err}");
+            }
+            self.canvas.update(cx, |_, cx| cx.notify());
+        }
+
+        self.uia_probe_seq = self.uia_probe_seq.wrapping_add(1);
+        self.uia_pending = Some((x, y));
+        if self.uia_busy {
+            return;
+        }
+        self.uia_busy = true;
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(60))
+                    .await;
+                let next = this.update(cx, |view, _| {
+                    if view.crop_confirmed || view.crop_interaction.is_some() {
+                        view.uia_pending = None;
+                    }
+                    view.uia_pending
+                        .take()
+                        .map(|(x, y)| (view.uia_probe_seq, view.detect_meta.clone(), x, y))
+                });
+                let Ok(Some((seq, meta, x, y))) = next else {
+                    if let Err(err) = this.update(cx, |view, _| view.uia_busy = false) {
+                        tracing::debug!("探测窗口已关闭：{err}");
+                    }
+                    break;
+                };
+                let found = cx
+                    .background_executor()
+                    .spawn(async move { query_elements_meta_blocking(&meta, x, y) })
+                    .await;
+                if this
+                    .update(cx, |view, cx| {
+                        if seq != view.uia_probe_seq
+                            || view.crop_confirmed
+                            || view.crop_interaction.is_some()
+                        {
+                            return;
+                        }
+                        match found {
+                            Ok(items) => {
+                                if let Some(item) = items.first() {
+                                    let rect = RectF {
+                                        x: item.x as f32,
+                                        y: item.y as f32,
+                                        w: item.width as f32,
+                                        h: item.height as f32,
+                                    };
+                                    if let Err(err) = view
+                                        .session
+                                        .update_overlay(|o| o.detected_window_rect = Some(rect))
+                                    {
+                                        tracing::warn!("更新 UIA 探测框失败：{err}");
+                                    }
+                                    view.canvas.update(cx, |_, cx| cx.notify());
+                                }
+                            }
+                            Err(err) => tracing::debug!("UIA 探测失败，保留窗口候选框：{err}"),
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn invalidate_results(&mut self) {
+        self.request_generation.advance();
+        self.auto_ocr_generation.advance();
+        self.auto_ocr_task = None;
+        self.uia_probe_seq = self.uia_probe_seq.wrapping_add(1);
+        self.ocr_busy = false;
+        self.ocr_enabled = false;
+        self.ocr_blocks.clear();
+        self.selected_ocr.clear();
+        self.hovered_ocr = None;
+        self.qr_results.clear();
+        self.status_is_error = false;
+        if matches!(
+            self.active_async_op,
+            Some(CaptureAsyncOp::Translate | CaptureAsyncOp::Qr)
+        ) {
+            self.active_async_op = None;
+        }
+    }
+
+    fn sync_crop_overlay(&mut self, cx: &mut Context<Self>) {
+        let crop = self.crop_rect;
+        let show_handles = self.crop_confirmed && self.active_tool == CaptureTool::Crop;
+        if let Err(err) = self.session.update_overlay(|o| {
+            o.capture_crop = crop;
+            o.show_resize_handles = show_handles;
+            if crop.is_some() {
+                o.detected_window_rect = None;
+            }
+            if !self.ocr_enabled {
+                o.ocr_blocks.clear();
+            }
+        }) {
+            self.status_message = Some(err);
+        }
+        self.canvas.update(cx, |c, cx| {
+            c.set_render_crop_world(crop);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn sync_ocr_overlay(&mut self, cx: &mut Context<Self>) {
+        let scale = self.scale_factor;
+        let origin = self.ocr_origin_world;
+        let blocks: Vec<OcrOverlayBlock> = if self.ocr_enabled {
+            self.ocr_blocks
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let [x, y, w, h] =
+                        ocr_physical_px_to_world_rect(b.x, b.y, b.width, b.height, scale, origin);
+                    OcrOverlayBlock {
+                        id: i as u64,
+                        bounds_world: RectF { x, y, w, h },
+                        hovered: self.hovered_ocr == Some(i),
+                        selected: self.selected_ocr.contains(&i),
+                        inline_translation: None,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Err(err) = self.session.update_overlay(|o| {
+            o.ocr_blocks = blocks;
+        }) {
+            self.status_message = Some(err);
+        }
+        self.canvas.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn hit_ocr_block(&self, world: [f32; 2]) -> Option<usize> {
+        let scale = self.scale_factor;
+        let origin = self.ocr_origin_world;
+        self.ocr_blocks.iter().enumerate().find_map(|(i, b)| {
+            let [x, y, w, h] =
+                ocr_physical_px_to_world_rect(b.x, b.y, b.width, b.height, scale, origin);
+            if world[0] >= x && world[1] >= y && world[0] <= x + w && world[1] <= y + h {
+                Some(i)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn copy_selected_ocr_text(&mut self, cx: &mut Context<Self>) {
+        let mut indices: Vec<usize> = if self.selected_ocr.is_empty() {
+            (0..self.ocr_blocks.len()).collect()
+        } else {
+            self.selected_ocr.iter().copied().collect()
+        };
+        indices.sort_unstable();
+        let text = indices
+            .into_iter()
+            .filter_map(|i| self.ocr_blocks.get(i).map(|b| b.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if text.trim().is_empty() {
+            return;
+        }
+        match platform_win32::capture::clipboard::write_text(text) {
+            Ok(()) => {
+                self.status_message = Some("已复制 OCR 文本".into());
+            }
+            Err(err) => {
+                self.status_message = Some(format!("复制失败：{err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_tool(&mut self, tool: CaptureTool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
+        if self.pending_text.is_some() {
+            self.commit_pending_text(window, cx);
+        }
+        self.cancel_uia_probe();
+        self.clear_draft_preview(cx);
+        self.active_tool = tool;
+        self.status_is_error = false;
+        // 切换标注工具时保留已自动识别的 OCR 文本块供原位译图复用，仅在非选区模式下隐藏高亮框以免遮挡绘制。
+        self.ocr_enabled = tool == CaptureTool::Crop && !self.ocr_blocks.is_empty();
+        self.sync_ocr_overlay(cx);
+        self.sync_crop_overlay(cx);
+
+        if tool == CaptureTool::Crop {
+            let _ = self.session.clear_selection();
+            self.canvas
+                .update(cx, |c, _| c.set_forward_pointer_to_session(false));
+            self.status_message = Some("可拖动边框调整选区".into());
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+
+        if tool == CaptureTool::Eraser {
+            let _ = self.session.clear_selection();
+            self.enter_engine_if_needed(cx);
+            self.canvas
+                .update(cx, |c, _| c.set_forward_pointer_to_session(false));
+            self.status_message = Some("按住左键滑动擦除标注（不破坏底图，Ctrl+Z 恢复）".into());
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+
+        if uses_lightweight_draft_preview(tool) || tool == CaptureTool::Text {
+            let _ = self.session.clear_selection();
+            self.canvas
+                .update(cx, |c, _| c.set_forward_pointer_to_session(false));
+            self.status_message = Some(match tool {
+                CaptureTool::Brush => "画笔模式".into(),
+                CaptureTool::Rectangle => "矩形标注".into(),
+                CaptureTool::Ellipse => "椭圆标注".into(),
+                CaptureTool::Line => "直线标注（按住 Shift 吸附角度）".into(),
+                CaptureTool::Arrow => "箭头标注（按住 Shift 吸附角度）".into(),
+                CaptureTool::Text => "点击画面直接输入文字（Ctrl+Enter 提交）".into(),
+                CaptureTool::Mosaic => "拖动涂抹马赛克".into(),
+                _ => "绘制标注".into(),
+            });
+            window.focus(&self.focus_handle, cx);
+            cx.notify();
+            return;
+        }
+
+        // CaptureTool::Select — 直接进入引擎交互选择/移动标注
+        self.enter_engine_if_needed(cx);
+        if let Err(err) = self.session.run_command("tool.move", "{}") {
+            self.status_message = Some(format!("切换工具失败：{err}"));
+        } else {
+            self.canvas
+                .update(cx, |c, _| c.set_forward_pointer_to_session(true));
+            self.status_message = Some("选择并调整标注（Backspace/Delete 删除）".into());
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn push_eraser_trail_sample(&mut self, world_pos: [f32; 2], radius: f32, cx: &mut Context<Self>) {
+        self.eraser_trail_samples.push((world_pos, radius, Instant::now()));
+        if self.eraser_trail_samples.len() > 96 {
+            let drain = self.eraser_trail_samples.len() - 96;
+            self.eraser_trail_samples.drain(0..drain);
+        }
+        self.sync_eraser_trail_overlay(cx);
+        if !self.eraser_trail_animating {
+            self.eraser_trail_animating = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |view, cx| {
+                            view.sync_eraser_trail_overlay(cx);
+                            if view.eraser_trail_samples.is_empty() {
+                                view.eraser_trail_animating = false;
+                                false
+                            } else {
+                                true
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn sync_eraser_trail_overlay(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.eraser_trail_samples.retain(|(_, _, t)| {
+            now.saturating_duration_since(*t).as_secs_f32() * 1000.0
+                < canvas_bridge::overlay::ERASER_TRAIL_FADE_MS
+        });
+        let trail: Vec<([f32; 2], f32, f32)> = self
+            .eraser_trail_samples
+            .iter()
+            .map(|&(pos, radius, t)| {
+                let age_ms = now.saturating_duration_since(t).as_secs_f32() * 1000.0;
+                (pos, radius, canvas_bridge::overlay::watercolor_trail_alpha(age_ms))
+            })
+            .collect();
+        let _ = self.session.update_overlay(|o| o.eraser_trail = trail);
+        self.canvas.update(cx, |_, cx| cx.notify());
+    }
+
+    fn run_undo_redo(&mut self, redo: bool, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
+        let cmd = if redo { "edit.redo" } else { "edit.undo" };
+        self.enter_engine_if_needed(cx);
+        if let Err(err) = self.session.run_command(cmd, "{}") {
+            self.status_is_error = true;
+            self.status_message = Some(format!("{}失败：{err}", if redo { "重做" } else { "撤销" }));
+        } else {
+            let pulse_until = Instant::now() + Duration::from_millis(220);
+            if redo {
+                self.redo_pulse_until = Some(pulse_until);
+            } else {
+                self.undo_pulse_until = Some(pulse_until);
+            }
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(230))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let now = Instant::now();
+                    if view.undo_pulse_until.is_some_and(|t| now >= t) {
+                        view.undo_pulse_until = None;
+                    }
+                    if view.redo_pulse_until.is_some_and(|t| now >= t) {
+                        view.redo_pulse_until = None;
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            self.status_is_error = false;
+            self.canvas
+                .update(cx, |c, cx| c.notify_document_changed(cx));
+            self.status_message = Some(if redo { "已重做" } else { "已撤销" }.into());
+        }
+        cx.notify();
+    }
+
+    /// 选区确定或调整停手约 140ms 后自动后台运行离线 PP-OCRv6，绑定选区代际 ID，绝不阻塞画布绘制。
+    fn schedule_auto_ocr(&mut self, cx: &mut Context<Self>) {
+        if !self.crop_confirmed || self.export_busy {
+            return;
+        }
+        self.auto_ocr_generation.advance();
+        let generation = self.auto_ocr_generation.0;
+        let crop = self.effective_crop_logical();
+        let session = self.session.clone();
+        let ocr = self.services.ocr.clone();
+        let services = self.services.clone();
+        let scale = self.scale_factor as f64;
+        self.ocr_origin_world = [crop.x, crop.y];
+
+        self.auto_ocr_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(AUTO_OCR_DEBOUNCE_MS))
+                .await;
+
+            let still_valid = this
+                .update(cx, |view, _| {
+                    should_run_auto_ocr(
+                        view.auto_ocr_generation.0,
+                        generation,
+                        view.crop_confirmed,
+                        view.crop_interaction.is_some(),
+                        view.export_busy,
+                    )
+                })
+                .unwrap_or(false);
+            if !still_valid {
+                return;
+            }
+
+            let started = std::time::Instant::now();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let png = session.export_crop_png_bytes(crop, scale)?;
+                    ocr.recognize_png(png)
+                })
+                .await;
+            let elapsed_ms = started.elapsed().as_millis();
+
+            if let Err(err) = this.update(cx, |view, cx| {
+                if !should_run_auto_ocr(
+                    view.auto_ocr_generation.0,
+                    generation,
+                    view.crop_confirmed,
+                    view.crop_interaction.is_some(),
+                    view.export_busy,
+                ) {
+                    return;
+                }
+                match result {
+                    Ok(out) => {
+                        let count = out.blocks.len();
+                        services.record_log(
+                            storage::runtime_logs::LogLevel::Info,
+                            storage::runtime_logs::LogSource::Ocr,
+                            format!(
+                                "截图选区自动离线 OCR 完成：识别 {count} 个文本块，耗时 {elapsed_ms}ms（选区 {:.0}×{:.0}）",
+                                crop.w * scale as f32,
+                                crop.h * scale as f32
+                            ),
+                        );
+                        view.ocr_blocks = out.blocks;
+                        view.selected_ocr.clear();
+                        view.hovered_ocr = None;
+                        view.ocr_enabled =
+                            count > 0 && view.active_tool == CaptureTool::Crop;
+                        view.sync_ocr_overlay(cx);
+                        if count > 0 && view.active_tool == CaptureTool::Crop && !view.status_is_error {
+                            view.status_message =
+                                Some(format!("已识别 {count} 处文字，点击即可复制"));
+                        }
+                    }
+                    Err(e) => {
+                        services.record_log(
+                            storage::runtime_logs::LogLevel::Warn,
+                            storage::runtime_logs::LogSource::Ocr,
+                            format!("截图选区自动离线 OCR 失败（耗时 {elapsed_ms}ms）：{e}"),
+                        );
+                    }
+                }
+                cx.notify();
+            }) {
+                tracing::debug!("自动 OCR 回调时截图窗口已关闭：{err}");
+            }
+        }));
+    }
+
+    fn run_inline_translate(&mut self, cx: &mut Context<Self>) {
+        if self.ocr_busy || self.export_busy {
+            return;
+        }
+        self.enter_engine_if_needed(cx);
+        self.request_generation.advance();
+        let generation = self.request_generation.0;
+        let crop = self.effective_crop_logical();
+        let existing_blocks = self.ocr_blocks.clone();
+        let existing_origin = self.ocr_origin_world;
+        let scale = self.scale_factor;
+        let session = self.session.clone();
+        let ocr = self.services.ocr.clone();
+        self.ocr_busy = true;
+        self.active_async_op = Some(CaptureAsyncOp::Translate);
+        self.status_is_error = false;
+        self.status_message = Some("正在翻译…".into());
+        let services_log = self.services.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let frame_id = session.ensure_screenshot_injected()?;
+                    let (blocks, origin_world) = if existing_blocks.is_empty() {
+                        let png = session.export_crop_png_bytes(crop, scale as f64)?;
+                        (ocr.recognize_png(png)?.blocks, [crop.x, crop.y])
+                    } else {
+                        (existing_blocks, existing_origin)
+                    };
+                    if blocks.is_empty() {
+                        return Err("未识别到可翻译文本".into());
+                    }
+                    let translated = ocr.translate_blocks(blocks)?;
+                    let offset_px_x = origin_world[0] * scale;
+                    let offset_px_y = origin_world[1] * scale;
+                    let payload_blocks: Vec<serde_json::Value> = translated
+                        .into_iter()
+                        .map(|t| {
+                            json!({
+                                "rect_px": [
+                                    (t.rect_px[0] + offset_px_x).max(0.0),
+                                    (t.rect_px[1] + offset_px_y).max(0.0),
+                                    t.rect_px[2],
+                                    t.rect_px[3]
+                                ],
+                                "original": t.original,
+                                "translated": t.translated
+                            })
+                        })
+                        .collect();
+                    Ok::<_, String>(
+                        json!({ "frame": frame_id, "scale_factor": scale, "blocks": payload_blocks }),
+                    )
+                })
+                .await;
+
+            if let Err(err) = this.update(cx, |view, cx| {
+                if !view.request_generation.accepts(generation) {
+                    return;
+                }
+                view.ocr_busy = false;
+                if view.active_async_op == Some(CaptureAsyncOp::Translate) {
+                    view.active_async_op = None;
+                }
+                match result {
+                    Ok(payload) => {
+                        let count = payload["blocks"].as_array().map_or(0, Vec::len);
+                        if let Err(err) = view
+                            .session
+                            .run_command("capture.translate", &payload.to_string())
+                        {
+                            services_log.record_log(
+                                storage::runtime_logs::LogLevel::Error,
+                                storage::runtime_logs::LogSource::Ocr,
+                                format!("截图原位译图写入图层失败：{err}"),
+                            );
+                            view.status_is_error = true;
+                            view.status_message = Some(format!("原位翻译失败：{err}"));
+                            cx.notify();
+                            return;
+                        }
+                        services_log.record_log(
+                            storage::runtime_logs::LogLevel::Info,
+                            storage::runtime_logs::LogSource::Ocr,
+                            format!("截图原位译图完成：已生成 {count} 个译文图层"),
+                        );
+                        view.status_is_error = false;
+                        view.ocr_enabled = false;
+                        view.sync_ocr_overlay(cx);
+                        view.canvas.update(cx, |c, cx| {
+                            c.set_forward_pointer_to_session(true);
+                            c.notify_document_changed(cx);
+                        });
+                        view.status_message = Some(format!("已生成 {count} 个译文图层"));
+                    }
+                    Err(e) => {
+                        services_log.record_log(
+                            storage::runtime_logs::LogLevel::Error,
+                            storage::runtime_logs::LogSource::Ocr,
+                            format!("截图原位译图失败：{e}"),
+                        );
+                        view.status_is_error = true;
+                        view.status_message = Some(format!("原位翻译失败：{e}"));
+                    }
+                }
+                cx.notify();
+            }) {
+                tracing::debug!("翻译回调时截图窗口已关闭：{err}");
+            }
+        })
+        .detach();
+    }
+
+    fn decode_qr(&mut self, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
+        self.ocr_busy = false;
+        self.request_generation.advance();
+        let generation = self.request_generation.0;
+        let crop = self.effective_crop_logical();
+        let session = self.session.clone();
+        let ocr = self.services.ocr.clone();
+        let scale = self.scale_factor as f64;
+        self.active_async_op = Some(CaptureAsyncOp::Qr);
+        self.status_is_error = false;
+        self.status_message = Some("正在扫描二维码…".into());
+        let services_log = self.services.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let png = session.export_crop_png_bytes(crop, scale)?;
+                    ocr.decode_qr_png(&png)
+                })
+                .await;
+            if let Err(err) = this.update(cx, |view, cx| {
+                if !view.request_generation.accepts(generation) {
+                    return;
+                }
+                if view.active_async_op == Some(CaptureAsyncOp::Qr) {
+                    view.active_async_op = None;
+                }
+                match result {
+                    Ok(items) if items.is_empty() => {
+                        view.qr_results.clear();
+                        view.status_is_error = false;
+                        view.status_message = Some("未检测到二维码".into());
+                    }
+                    Ok(items) => {
+                        view.qr_results = items.into_iter().map(|i| i.content).collect();
+                        view.status_message = Some(match view.qr_results.first() {
+                            Some(first) => {
+                                match platform_win32::capture::clipboard::write_text(first.clone())
+                                {
+                                    Ok(()) => {
+                                        view.status_is_error = false;
+                                        format!("解码 {} 个二维码并已复制", view.qr_results.len())
+                                    }
+                                    Err(err) => {
+                                        services_log.record_log(
+                                            storage::runtime_logs::LogLevel::Error,
+                                            storage::runtime_logs::LogSource::Screenshot,
+                                            format!("二维码解码后复制失败：{err}"),
+                                        );
+                                        view.status_is_error = true;
+                                        format!("解码成功但复制失败：{err}")
+                                    }
+                                }
+                            }
+                            None => "未检测到二维码".into(),
+                        });
+                    }
+                    Err(e) => {
+                        services_log.record_log(
+                            storage::runtime_logs::LogLevel::Error,
+                            storage::runtime_logs::LogSource::Screenshot,
+                            format!("二维码解码失败：{e}"),
+                        );
+                        view.status_is_error = true;
+                        view.status_message = Some(format!("二维码解码失败：{e}"));
+                    }
+                }
+                cx.notify();
+            }) {
+                tracing::debug!("二维码回调时截图窗口已关闭：{err}");
+            }
+        })
+        .detach();
+    }
+
+    fn copy_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_capture(0, window, cx);
+    }
+    fn save_capture_png(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_capture(1, window, cx);
+    }
+    fn pin_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.export_capture(2, window, cx);
+    }
+
+    fn export_capture(&mut self, action: u8, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
+        if self.pending_text.is_some() {
+            self.commit_pending_text(window, cx);
+        }
+        let op = match action {
+            0 => CaptureAsyncOp::Copy,
+            1 => CaptureAsyncOp::Save,
+            _ => CaptureAsyncOp::Pin,
+        };
+        self.export_busy = true;
+        self.active_async_op = Some(op);
+        self.status_is_error = false;
+        self.status_message = Some(match op {
+            CaptureAsyncOp::Copy => "正在复制…".into(),
+            CaptureAsyncOp::Save => "正在保存 PNG…".into(),
+            _ => "正在贴图…".into(),
+        });
+        let crop = self.effective_crop_logical();
+        let scale = self.scale_factor;
+        let session = self.session.clone();
+        let services = self.services.clone();
+        let services_log = self.services.clone();
+        let origin = (self.screen.physical_origin_x, self.screen.physical_origin_y);
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match action {
+                        0 => {
+                            let img = session.export_crop_rgba(crop, scale as f64)?;
+                            platform_win32::capture::clipboard::write_rgba(
+                                img.width(),
+                                img.height(),
+                                img.as_raw(),
+                            )?;
+                            services.record_log(
+                                storage::runtime_logs::LogLevel::Info,
+                                storage::runtime_logs::LogSource::Screenshot,
+                                format!("截图已复制到剪贴板（{}×{}）", img.width(), img.height()),
+                            );
+                        }
+                        1 => {
+                            let png = session.export_crop_png_bytes(crop, scale as f64)?;
+                            let cfg = services.settings.load_settings();
+                            let target = storage::config::ensure_unique_output_path(
+                                &cfg.save_directory,
+                                cfg.file_naming_pattern,
+                                "png",
+                            )?;
+                            storage::paths::write_atomic(&target, &png)?;
+                            services.record_log(
+                                storage::runtime_logs::LogLevel::Info,
+                                storage::runtime_logs::LogSource::Screenshot,
+                                format!("截图已保存至 {}（{} 字节）", target.display(), png.len()),
+                            );
+                            if let Err(err) = services.storage.history.create(&png) {
+                                services.record_log(
+                                    storage::runtime_logs::LogLevel::Warn,
+                                    storage::runtime_logs::LogSource::Screenshot,
+                                    format!("截图历史写入失败：{err}"),
+                                );
+                                return Ok(Some(format!(
+                                    "已保存至 {}，历史写入失败：{err}",
+                                    target.display()
+                                )));
+                            }
+                            services.live.bump_history();
+                        }
+                        _ => {
+                            let png = session.export_crop_png_bytes(crop, scale as f64)?;
+                            let seq = PIN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                            let id = make_valid_pin_id("capture", seq);
+                            let geometry = PinWindowGeometry {
+                                x: origin.0 + (crop.x * scale).round() as i32,
+                                y: origin.1 + (crop.y * scale).round() as i32,
+                                width: (crop.w * scale).round().max(16.0) as u32,
+                                height: (crop.h * scale).round().max(16.0) as u32,
+                                scale: 1.0,
+                                sequence: seq,
+                            };
+                            services.pins.create(
+                                id.clone(),
+                                Arc::from(png),
+                                geometry,
+                                PinOptions::default(),
+                            )?;
+                            services.record_log(
+                                storage::runtime_logs::LogLevel::Info,
+                                storage::runtime_logs::LogSource::Screenshot,
+                                format!(
+                                    "截图置顶贴图创建成功：id={id}，位置=({}, {})，尺寸={}×{}",
+                                    geometry.x, geometry.y, geometry.width, geometry.height
+                                ),
+                            );
+                        }
+                    }
+                    Ok::<Option<String>, String>(None)
+                })
+                .await;
+            if let Err(err) = this.update_in(cx, |view, window, cx| {
+                view.export_busy = false;
+                if view.active_async_op == Some(op) {
+                    view.active_async_op = None;
+                }
+                match result {
+                    Ok(None) => window.remove_window(),
+                    Ok(Some(warning)) => {
+                        view.status_is_error = false;
+                        view.status_message = Some(warning.clone());
+                        window.push_notification(Notification::warning(warning), cx);
+                    }
+                    Err(err) => {
+                        let source = if op == CaptureAsyncOp::Pin {
+                            storage::runtime_logs::LogSource::Screenshot
+                        } else {
+                            storage::runtime_logs::LogSource::Screenshot
+                        };
+                        let op_name = match op {
+                            CaptureAsyncOp::Copy => "复制截图",
+                            CaptureAsyncOp::Save => "保存截图",
+                            _ => "创建贴图",
+                        };
+                        services_log.record_log(
+                            storage::runtime_logs::LogLevel::Error,
+                            source,
+                            format!("截图内{op_name}失败：{err}"),
+                        );
+                        let msg = format!("{op_name}失败：{err}");
+                        view.status_is_error = true;
+                        view.status_message = Some(msg.clone());
+                        window.push_notification(Notification::error(msg), cx);
+                    }
+                }
+                cx.notify();
+            }) {
+                tracing::debug!("截图处理完成时窗口已关闭：{err}");
+            }
+        })
+        .detach();
+    }
+
+    fn open_in_studio(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
+        if self.pending_text.is_some() {
+            self.commit_pending_text(window, cx);
+        }
+        self.invalidate_results();
+        self.export_busy = true;
+        self.status_message = Some("正在转入工作台…".into());
+        let session = self.session.clone();
+        let router = self.services.router.clone();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    session.ensure_screenshot_injected()?;
+                    session.update_overlay(|o| {
+                        o.capture_crop = None;
+                        o.detected_window_rect = None;
+                        o.show_resize_handles = true;
+                        o.ocr_blocks.clear();
+                        o.draft_preview = None;
+                    })?;
+                    Ok::<Arc<CoreSession>, String>(session)
+                })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.export_busy = false;
+                match res {
+                    Ok(session) => {
+                        router.open_session_in_studio("截图编辑".into(), session);
+                        window.remove_window();
+                    }
+                    Err(err) => {
+                        view.status_message = Some(format!("转入工作台失败：{err}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn switch_to_region_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
+        self.invalidate_results();
+        let crop = self.effective_crop_logical();
+        let max_w = self.screen.physical_width.max(2);
+        let max_h = self.screen.physical_height.max(2);
+        let rx = (crop.x * self.scale_factor)
+            .round()
+            .clamp(0.0, (max_w - 2) as f32) as u32;
+        let ry = (crop.y * self.scale_factor)
+            .round()
+            .clamp(0.0, (max_h - 2) as f32) as u32;
+        let rw = (crop.w * self.scale_factor)
+            .round()
+            .clamp(2.0, (max_w - rx) as f32) as u32;
+        let rh = (crop.h * self.scale_factor)
+            .round()
+            .clamp(2.0, (max_h - ry) as f32) as u32;
+
+        let cfg = self.services.settings.load_settings();
+        let req = RecordLaunchRequest {
+            monitor: MonitorRect {
+                x: self.screen.physical_origin_x,
+                y: self.screen.physical_origin_y,
+                width: max_w,
+                height: max_h,
+            },
+            crop: CropRect {
+                x: rx,
+                y: ry,
+                width: rw,
+                height: rh,
+            }
+            .aligned_even(),
+            save_dir: cfg.save_directory,
+            fps: cfg.record_fps,
+            quality: cfg.record_quality,
+            format: cfg.record_format,
+            include_cursor: cfg.record_include_cursor,
+        };
+        if let Err(err) = req.crop.validate_within(max_w, max_h) {
+            self.services.record_log(
+                storage::runtime_logs::LogLevel::Error,
+                storage::runtime_logs::LogSource::Screenshot,
+                format!("截图转区域录屏校验失败：{err}"),
+            );
+            self.status_is_error = true;
+            self.status_message = Some(format!("录屏区域无效：{err}"));
+            cx.notify();
+            return;
+        }
+        self.services.record_log(
+            storage::runtime_logs::LogLevel::Info,
+            storage::runtime_logs::LogSource::Screenshot,
+            format!(
+                "从截图进入区域录屏：选区=({}, {}, {}×{})，显示器=({}, {}, {}×{})，格式={}",
+                req.crop.x,
+                req.crop.y,
+                req.crop.width,
+                req.crop.height,
+                req.monitor.x,
+                req.monitor.y,
+                req.monitor.width,
+                req.monitor.height,
+                req.format.label()
+            ),
+        );
+        self.services.router.start_region_recording(req);
+        window.remove_window();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending_text.is_some() && self.text_input.focus_handle(cx).is_focused(window) {
+            let composing = self.text_input.read(cx).is_composing();
+            match decide_inline_text_key_action(
+                event.keystroke.key.as_str(),
+                event.keystroke.modifiers.control,
+                composing,
+            ) {
+                InlineTextKeyAction::PassToIme | InlineTextKeyAction::NewlineOrEdit => return,
+                InlineTextKeyAction::Commit => {
+                    cx.stop_propagation();
+                    self.commit_pending_text(window, cx);
+                    return;
+                }
+                InlineTextKeyAction::Cancel => {
+                    cx.stop_propagation();
+                    self.cancel_pending_text(window, cx);
+                    return;
+                }
+            }
+        }
+        if self.text_input.focus_handle(cx).is_focused(window) {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        let has_selected_node = self.session.has_selection();
+        let has_ocr_or_qr = self.ocr_enabled || !self.qr_results.is_empty() || self.ocr_busy;
+        let has_crop = self.crop_rect.is_some() || self.crop_interaction.is_some();
+        let action = decide_capture_key_action(
+            key,
+            event.keystroke.modifiers.control,
+            event.keystroke.modifiers.shift,
+            self.pending_text.is_some(),
+            has_ocr_or_qr,
+            self.active_tool != CaptureTool::Crop,
+            has_selected_node,
+            has_crop,
+            self.crop_confirmed,
+        );
+        match action {
+            CaptureKeyAction::None => {}
+            CaptureKeyAction::CancelInlineText => {
+                cx.stop_propagation();
+                self.cancel_pending_text(window, cx);
+            }
+            CaptureKeyAction::ExitAnnotationToolOrSelection => {
+                cx.stop_propagation();
+                if self.export_busy {
+                    return;
+                }
+                let _ = self.session.clear_selection();
+                self.select_tool(CaptureTool::Crop, window, cx);
+            }
+            CaptureKeyAction::ClearOcrOrQr => {
+                cx.stop_propagation();
+                if self.export_busy {
+                    return;
+                }
+                self.invalidate_results();
+                self.sync_ocr_overlay(cx);
+            }
+            CaptureKeyAction::ClearCrop => {
+                cx.stop_propagation();
+                if self.export_busy {
+                    return;
+                }
+                self.invalidate_results();
+                self.crop_rect = None;
+                self.crop_confirmed = false;
+                self.crop_interaction = None;
+                self.hover_crop_handle = None;
+                self.sync_crop_overlay(cx);
+            }
+            CaptureKeyAction::CloseWindow => {
+                cx.stop_propagation();
+                if !self.export_busy {
+                    window.remove_window();
+                }
+            }
+            CaptureKeyAction::DeleteSelectedNodes => {
+                cx.stop_propagation();
+                if self.export_busy {
+                    return;
+                }
+                self.enter_engine_if_needed(cx);
+                match self.session.run_command("edit.delete", "{}") {
+                    Ok(()) => {
+                        self.status_is_error = false;
+                        self.status_message = Some("已删除选中标注".into());
+                        self.canvas
+                            .update(cx, |c, cx| c.notify_document_changed(cx));
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        tracing::debug!("删除选中标注忽略：{err}");
+                    }
+                }
+            }
+            CaptureKeyAction::NudgeCursor(dx, dy) => {
+                cx.stop_propagation();
+                let cur = platform_win32::window_style::cursor_screen_pos();
+                let next = step_cursor_phys(
+                    cur,
+                    dx,
+                    dy,
+                    (self.screen.physical_origin_x, self.screen.physical_origin_y),
+                    (self.screen.physical_width, self.screen.physical_height),
+                );
+                if platform_win32::window_style::set_cursor_screen_pos(next.0, next.1).is_ok() {
+                    let local_x = (next.0 - self.screen.physical_origin_x) as f32 / self.scale_factor;
+                    let local_y = (next.1 - self.screen.physical_origin_y) as f32 / self.scale_factor;
+                    self.cursor_screen = Some([local_x, local_y]);
+                    cx.notify();
+                }
+            }
+            CaptureKeyAction::CopyLoupeColor => {
+                cx.stop_propagation();
+                if let Some((rgb_px, px_x, px_y)) = self.current_loupe_pixel() {
+                    let formatted =
+                        format_loupe_color(rgb_px, self.loupe_rgb_mode, self.loupe_hex_upper);
+                    match platform_win32::capture::clipboard::write_text(formatted.clone()) {
+                        Ok(()) => {
+                            self.status_is_error = false;
+                            self.status_message = Some(format!("已复制色值 {formatted}"));
+                            self.services.record_log(
+                                storage::runtime_logs::LogLevel::Info,
+                                storage::runtime_logs::LogSource::Screenshot,
+                                format!("截图取色已复制：{formatted}（坐标 {px_x}, {px_y}）"),
+                            );
+                        }
+                        Err(err) => {
+                            self.status_is_error = true;
+                            self.status_message = Some(format!("复制色值失败：{err}"));
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+            CaptureKeyAction::ToggleLoupeFormat => {
+                // Shift 切换：大写 HEX → 小写 HEX → RGB → 大写 HEX
+                if !self.loupe_rgb_mode && self.loupe_hex_upper {
+                    self.loupe_hex_upper = false;
+                } else if !self.loupe_rgb_mode {
+                    self.loupe_rgb_mode = true;
+                } else {
+                    self.loupe_rgb_mode = false;
+                    self.loupe_hex_upper = true;
+                }
+                cx.notify();
+            }
+            CaptureKeyAction::CopyCapture => {
+                cx.stop_propagation();
+                self.copy_capture(window, cx);
+            }
+            CaptureKeyAction::SaveCapture => {
+                cx.stop_propagation();
+                self.save_capture_png(window, cx);
+            }
+            CaptureKeyAction::Undo => {
+                cx.stop_propagation();
+                self.run_undo_redo(false, cx);
+            }
+            CaptureKeyAction::Redo => {
+                cx.stop_propagation();
+                self.run_undo_redo(true, cx);
+            }
+        }
+    }
+
+    fn current_loupe_pixel(&self) -> Option<([u8; 3], i32, i32)> {
+        let pos = self.cursor_screen?;
+        let phys_x = (pos[0] * self.scale_factor)
+            .floor()
+            .clamp(0.0, self.screen.physical_width.saturating_sub(1) as f32) as i32;
+        let phys_y = (pos[1] * self.scale_factor)
+            .floor()
+            .clamp(0.0, self.screen.physical_height.saturating_sub(1) as f32) as i32;
+        let rgb_px = self.session.sample_capture_pixel(phys_x, phys_y)?;
+        Some((rgb_px, phys_x, phys_y))
+    }
+
+    fn current_cursor_style(&self) -> CursorStyle {
+        match self.active_tool {
+            CaptureTool::Crop => match self.hover_crop_handle {
+                Some(CropDragKind::Move) => {
+                    platform_win32::window_style::set_cursor_size_all();
+                    CursorStyle::Arrow
+                }
+                Some(CropDragKind::ResizeN | CropDragKind::ResizeS) => CursorStyle::ResizeUpDown,
+                Some(CropDragKind::ResizeE | CropDragKind::ResizeW) => CursorStyle::ResizeLeftRight,
+                Some(CropDragKind::ResizeNW | CropDragKind::ResizeSE) => {
+                    CursorStyle::ResizeUpLeftDownRight
+                }
+                Some(CropDragKind::ResizeNE | CropDragKind::ResizeSW) => {
+                    CursorStyle::ResizeUpRightDownLeft
+                }
+                _ => CursorStyle::Crosshair,
+            },
+            CaptureTool::Select => CursorStyle::Arrow,
+            CaptureTool::Text => CursorStyle::IBeam,
+            CaptureTool::Brush
+            | CaptureTool::Rectangle
+            | CaptureTool::Ellipse
+            | CaptureTool::Line
+            | CaptureTool::Arrow
+            | CaptureTool::Mosaic
+            | CaptureTool::Eraser => CursorStyle::Crosshair,
+        }
+    }
+
+    fn has_secondary_property_bar(&self) -> bool {
+        matches!(
+            self.active_tool,
+            CaptureTool::Brush
+                | CaptureTool::Rectangle
+                | CaptureTool::Ellipse
+                | CaptureTool::Line
+                | CaptureTool::Arrow
+                | CaptureTool::Text
+                | CaptureTool::Mosaic
+                | CaptureTool::Eraser
+        )
+    }
+
+    fn render_secondary_bar(&mut self, max_w: f32, cx: &mut Context<Self>) -> Option<Div> {
+        if !self.has_secondary_property_bar() {
+            return None;
+        }
+        let hud_btn = hud_theme::button_variant(cx);
+        let hud_active = hud_theme::active_button_variant(cx);
+        let hud_surface = hud_theme::surface();
+        let hud_border = hud_theme::border();
+        let hud_sep = hud_theme::separator();
+        let hud_text = hud_theme::text();
+
+        let mut bar = isolate_hud_events(
+            h_flex()
+                .max_w(px(max_w))
+                .px_2()
+                .py_1()
+                .gap_1p5()
+                .items_center()
+                .rounded(px(9.0))
+                .bg(hud_surface)
+                .border_1()
+                .border_color(hud_border)
+                .text_xs()
+                .text_color(hud_text),
+        );
+
+        let make_sep = || {
+            Separator::vertical()
+                .h(px(14.0))
+                .mx(px(1.0))
+                .color(hud_sep)
+        };
+
+        match self.active_tool {
+            CaptureTool::Brush
+            | CaptureTool::Rectangle
+            | CaptureTool::Ellipse
+            | CaptureTool::Line
+            | CaptureTool::Arrow => {
+                bar = bar
+                    .child(
+                        ColorPicker::new(&self.color_picker)
+                            .with_size(Size::XSmall)
+                            .anchor(Anchor::TopLeft)
+                            .featured_colors(capture_featured_colors())
+                            .accessibility_label("选择标注颜色"),
+                    )
+                    .child(make_sep());
+
+                for (idx, &(w, name)) in STROKE_WIDTH_PRESETS.iter().enumerate() {
+                    let active = (self.stroke_width - w).abs() < 0.5;
+                    let dot_sz = (4.0 + (idx as f32) * 3.0).clamp(4.0, 11.0);
+                    bar = bar.child(
+                        Button::new(("cap-sw", idx))
+                            .with_size(Size::XSmall)
+                            .compact()
+                            .custom(if active { hud_active } else { hud_btn })
+                            .selected(active)
+                            .tooltip(format!("线宽：{name} ({w:.0}px)"))
+                            .child(
+                                div()
+                                    .w(px(dot_sz))
+                                    .h(px(dot_sz))
+                                    .rounded_full()
+                                    .bg(hud_text),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.stroke_width = w;
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                if matches!(self.active_tool, CaptureTool::Rectangle | CaptureTool::Ellipse) {
+                    bar = bar.child(make_sep()).child(
+                        Button::new("cap-fill-toggle")
+                            .with_size(Size::XSmall)
+                            .compact()
+                            .custom(if self.shape_filled {
+                                hud_active
+                            } else {
+                                hud_btn
+                            })
+                            .selected(self.shape_filled)
+                            .icon(icon(ActionIcon::Fill))
+                            .tooltip(if self.shape_filled {
+                                "实心填充（点击切换描边）"
+                            } else {
+                                "空心描边（点击切换填充）"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.shape_filled = !this.shape_filled;
+                                cx.notify();
+                            })),
+                    );
+                }
+
+                if self.active_tool == CaptureTool::Rectangle {
+                    bar = bar
+                        .child(make_sep())
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(hud_theme::secondary_text())
+                                .child("圆角"),
+                        );
+                    for (idx, &(r, name)) in RECT_RADIUS_PRESETS.iter().enumerate() {
+                        let active = (self.rect_corner_radius - r).abs() < 0.5;
+                        bar = bar.child(
+                            Button::new(("cap-radius", idx))
+                                .with_size(Size::XSmall)
+                                .compact()
+                                .custom(if active { hud_active } else { hud_btn })
+                                .selected(active)
+                                .label(name)
+                                .tooltip(format!("矩形圆角：{r:.0}px"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.rect_corner_radius = r;
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                }
+            }
+            CaptureTool::Text => {
+                bar = bar
+                    .child(
+                        ColorPicker::new(&self.color_picker)
+                            .with_size(Size::XSmall)
+                            .anchor(Anchor::TopLeft)
+                            .featured_colors(capture_featured_colors())
+                            .accessibility_label("选择文字颜色"),
+                    )
+                    .child(make_sep());
+                for (idx, &(sz, name)) in FONT_SIZE_PRESETS.iter().enumerate() {
+                    let active = (self.text_font_size - sz).abs() < 0.5;
+                    bar = bar.child(
+                        Button::new(("cap-fs", idx))
+                            .with_size(Size::XSmall)
+                            .compact()
+                            .custom(if active { hud_active } else { hud_btn })
+                            .selected(active)
+                            .label(name)
+                            .tooltip(format!("字号：{sz:.0}px"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.text_font_size = sz;
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+            CaptureTool::Mosaic => {
+                bar = bar
+                    .child(
+                        Button::new("cap-mosaic-pixel")
+                            .with_size(Size::XSmall)
+                            .compact()
+                            .custom(if self.mosaic_mode == MosaicMode::Pixelate {
+                                hud_active
+                            } else {
+                                hud_btn
+                            })
+                            .selected(self.mosaic_mode == MosaicMode::Pixelate)
+                            .icon(icon(ActionIcon::ToolBlur))
+                            .tooltip("像素马赛克（置底不遮挡标注）")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mosaic_mode = MosaicMode::Pixelate;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("cap-mosaic-blur")
+                            .with_size(Size::XSmall)
+                            .compact()
+                            .custom(if self.mosaic_mode == MosaicMode::Blur {
+                                hud_active
+                            } else {
+                                hud_btn
+                            })
+                            .selected(self.mosaic_mode == MosaicMode::Blur)
+                            .icon(icon(ActionIcon::BlurSoft))
+                            .tooltip("高斯模糊（置底不遮挡标注）")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.mosaic_mode = MosaicMode::Blur;
+                                cx.notify();
+                            })),
+                    )
+                    .child(make_sep());
+                for (idx, &(sz, name)) in MOSAIC_SIZE_PRESETS.iter().enumerate() {
+                    let active = (self.mosaic_block_size - sz).abs() < 0.5;
+                    bar = bar.child(
+                        Button::new(("cap-msz", idx))
+                            .with_size(Size::XSmall)
+                            .compact()
+                            .custom(if active { hud_active } else { hud_btn })
+                            .selected(active)
+                            .label(name)
+                            .tooltip(format!("粒度：{name} ({sz:.0}px)"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.mosaic_block_size = sz;
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+            CaptureTool::Eraser => {
+                bar = bar.child(
+                    div()
+                        .text_xs()
+                        .text_color(hud_theme::secondary_text())
+                        .child("橡皮擦大小"),
+                );
+                for (idx, &(r, name)) in ERASER_RADIUS_PRESETS.iter().enumerate() {
+                    let active = (self.eraser_radius - r).abs() < 0.5;
+                    bar = bar.child(
+                        Button::new(("cap-er", idx))
+                            .with_size(Size::XSmall)
+                            .compact()
+                            .custom(if active { hud_active } else { hud_btn })
+                            .selected(active)
+                            .label(name)
+                            .tooltip(format!("橡皮擦半径：{name} ({r:.0}px)"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.eraser_radius = r;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            })),
+                    );
+                }
+            }
+            _ => return None,
+        }
+
+        Some(bar)
+    }
+}
+
+impl Render for CaptureShell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let viewport_size = window.viewport_size();
+        let win_w = f32::from(viewport_size.width).max(320.0);
+        let win_h = f32::from(viewport_size.height).max(240.0);
+        let is_busy = self.export_busy;
+
+        let hud_ghost = hud_theme::ghost_button_variant(cx);
+        let hud_active = hud_theme::active_button_variant(cx);
+        let hud_surface = hud_theme::surface();
+        let hud_elevated = hud_theme::elevated();
+        let hud_border = hud_theme::border();
+        let hud_subtle = hud_theme::subtle_border();
+        let hud_sep = hud_theme::separator();
+        let hud_text = hud_theme::text();
+        let hud_secondary = hud_theme::secondary_text();
+        let hud_muted = hud_theme::muted_text();
+
+        let crop = self.crop_rect;
+        let size_badge = crop.map(|c| {
+            let pw = (c.w * self.scale_factor).round() as u32;
+            let ph = (c.h * self.scale_factor).round() as u32;
+            let badge_w = 136.0_f32;
+            let badge_h = 24.0_f32;
+            let top = if c.y >= badge_h + HUD_MARGIN + 4.0 {
+                c.y - badge_h - 6.0
+            } else {
+                (c.y + 6.0).clamp(HUD_MARGIN, (win_h - badge_h - HUD_MARGIN).max(HUD_MARGIN))
+            };
+            let left = c
+                .x
+                .clamp(HUD_MARGIN, (win_w - badge_w - HUD_MARGIN).max(HUD_MARGIN));
+            (left, top, badge_w, badge_h, format!("{pw} × {ph} px"))
+        });
+
+        let has_secondary = self.has_secondary_property_bar();
+        let toolbar_layout = crop.filter(|_| self.crop_confirmed).map(|c| {
+            compute_capture_toolbar_layout(
+                c,
+                win_w,
+                win_h,
+                CAPTURE_TOOLBAR_BUTTONS,
+                CAPTURE_TOOLBAR_SEPARATORS,
+                has_secondary,
+            )
+        });
+
+        let mut root = div()
+            .id("capture-shell-root")
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .cursor(self.current_cursor_style())
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, ev: &gpui_kit::gpui::MouseUpEvent, window, cx| {
+                    // 若拖动划过 HUD 浮层后在浮层上松手，兜底收尾提交，绝不粘连。
+                    let sx = f32::from(ev.position.x);
+                    let sy = f32::from(ev.position.y);
+                    if this.eraser_dragging {
+                        this.commit_active_eraser_drag(cx);
+                    } else if this.annotation_drag.is_some() {
+                        let vp = this.canvas.read(cx).viewport();
+                        let wx = vp.origin_world[0] + sx / vp.zoom;
+                        let wy = vp.origin_world[1] + sy / vp.zoom;
+                        this.commit_active_annotation_drag([wx, wy], ev.modifiers.shift, cx);
+                    } else if let Some(inter) = this.crop_interaction.take() {
+                        let vp_sz = window.viewport_size();
+                        let next = apply_crop_interaction(
+                            inter,
+                            [sx, sy],
+                            f32::from(vp_sz.width).max(320.0),
+                            f32::from(vp_sz.height).max(240.0),
+                        );
+                        if next.w >= 8.0 && next.h >= 8.0 {
+                            this.crop_rect = Some(next);
+                            this.crop_confirmed = true;
+                            this.sync_crop_overlay(cx);
+                            this.schedule_auto_ocr(cx);
+                        }
+                    }
+                }),
+            )
+            .child(self.canvas.clone());
+
+        // 截图预选阶段：指针旁紧凑高对比取色放大镜（11×11 像素格 + 中心红框十字准星 + 坐标/HEX/RGB + 快捷提示）
+        if !self.crop_confirmed && self.crop_interaction.is_none() {
+            if let (Some(cur), Some((rgb_px, phys_x, phys_y))) =
+                (self.cursor_screen, self.current_loupe_pixel())
+            {
+                if let Some(patch) = self.session.sample_capture_patch(phys_x, phys_y, 5) {
+                    let cell_px = 11.0_f32;
+                    let grid_px = cell_px * 11.0;
+                    let card_w = grid_px + 14.0;
+                    let card_h = grid_px + 54.0;
+                    let offset = 18.0_f32;
+                    let left = if cur[0] + offset + card_w + HUD_MARGIN <= win_w {
+                        cur[0] + offset
+                    } else {
+                        (cur[0] - offset - card_w).max(HUD_MARGIN)
+                    };
+                    let top = if cur[1] + offset + card_h + HUD_MARGIN <= win_h {
+                        cur[1] + offset
+                    } else {
+                        (cur[1] - offset - card_h).max(HUD_MARGIN)
+                    };
+                    let color_hex_u32 = ((rgb_px[0] as u32) << 16)
+                        | ((rgb_px[1] as u32) << 8)
+                        | (rgb_px[2] as u32);
+                    let color_label =
+                        format_loupe_color(rgb_px, self.loupe_rgb_mode, self.loupe_hex_upper);
+
+                    let mut grid = v_flex()
+                        .w(px(grid_px))
+                        .h(px(grid_px))
+                        .rounded(px(4.0))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(hud_border);
+                    for row in 0..11usize {
+                        let mut row_el = h_flex().w(px(grid_px)).h(px(cell_px));
+                        for col in 0..11usize {
+                            let px_rgb = patch[row * 11 + col];
+                            let u32_rgb = ((px_rgb[0] as u32) << 16)
+                                | ((px_rgb[1] as u32) << 8)
+                                | (px_rgb[2] as u32);
+                            let is_center = row == 5 && col == 5;
+                            let mut cell = div().w(px(cell_px)).h(px(cell_px)).bg(rgb(u32_rgb));
+                            if is_center {
+                                cell = cell.border_2().border_color(rgb(0xEF4444));
+                            } else if row == 5 || col == 5 {
+                                cell = cell.border_1().border_color(rgba(0xEF44_4444));
+                            }
+                            row_el = row_el.child(cell);
+                        }
+                        grid = grid.child(row_el);
+                    }
+
+                    let loupe = v_flex()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(card_w))
+                        .p(px(7.0))
+                        .gap(px(6.0))
+                        .rounded_lg()
+                        .shadow_lg()
+                        .bg(hud_surface)
+                        .border_1()
+                        .border_color(hud_border)
+                        .child(grid)
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_1p5()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(color_hex_u32))
+                                                .border_1()
+                                                .border_color(hud_border),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family("Consolas")
+                                                .text_size(px(11.0))
+                                                .font_semibold()
+                                                .text_color(hud_text)
+                                                .child(color_label),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .font_family("Consolas")
+                                        .text_size(px(10.0))
+                                        .text_color(hud_muted)
+                                        .child(format!("({phys_x}, {phys_y})")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(hud_secondary)
+                                .child("↑↓←→ 1px 微调 · C 复制 · Shift 切换"),
+                        );
+                    root = root.child(loupe);
+                }
+            }
+        }
+
+        // 选区左上角实时尺寸等宽徽章
+        if let Some((left, top, _, _, ref label)) = size_badge {
+            root = root.child(
+                isolate_hud_events(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .px_2()
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(hud_surface)
+                        .border_1()
+                        .border_color(hud_subtle)
+                        .font_family("Consolas")
+                        .text_xs()
+                        .text_color(hud_text),
+                )
+                .child(label.clone()),
+            );
+        }
+
+        // 紧凑状态胶囊：选区确定后严格基于右边界锚定贴齐选区框右上角，避免随文案长短向左漂移
+        if let Some(status) = &self.status_message {
+            let is_error = self.status_is_error;
+            let any_async_busy = self.active_async_op.is_some();
+            let pill_h = 26.0_f32;
+            let badge_rect = size_badge.as_ref().map(|(l, t, w, h, _)| (*l, *t, *w, *h));
+            let pill_layout = compute_status_pill_layout(crop, badge_rect, pill_h, win_w, win_h);
+
+            // 默认 OCR 识别完成与常规状态提示：无背景色、无边框的干净纯文字（带深色柔光阴影确保深浅壁纸均清晰可读）
+            let mut pill_box = h_flex()
+                .absolute()
+                .px_1()
+                .py(px(2.0))
+                .gap_1p5()
+                .items_center()
+                .text_xs()
+                .font_medium()
+                .text_color(if is_error {
+                    hud_theme::danger()
+                } else {
+                    rgb(0xF8FAFC).into()
+                });
+
+            let right_aligned = match pill_layout {
+                StatusPillLayout::TopLeft { left, top, max_w } => {
+                    pill_box = pill_box.left(px(left)).top(px(top)).max_w(px(max_w));
+                    false
+                }
+                StatusPillLayout::TopRightAnchored { right, top, max_w } => {
+                    pill_box = pill_box
+                        .right(px(right))
+                        .top(px(top))
+                        .max_w(px(max_w))
+                        .justify_end();
+                    true
+                }
+            };
+
+            let status_pill = isolate_hud_events(pill_box)
+                .when(any_async_busy, |this| {
+                    this.child(
+                        Spinner::new()
+                            .with_size(Size::XSmall)
+                            .color(hud_theme::accent_border()),
+                    )
+                })
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .when(right_aligned, |d| d.text_right())
+                        .child(status.clone()),
+                );
+            root = root.child(status_pill);
+        }
+
+        // PS 式无边框原位文字直输（默认 AutoWidth 不自动换行，仅手动 Enter 换行；Ctrl+Enter 或点画布他处提交，Esc 取消）
+        if let Some(anchor) = &self.pending_text {
+            let max_w = (win_w - anchor.screen_pos[0] - HUD_MARGIN).max(160.0);
+            let live_text = self.text_input.read(cx).value();
+            let font_size = self.text_font_size;
+            let dyn_w = compute_inline_text_width(live_text.as_ref(), font_size, max_w);
+            // 补偿 XSmall Textarea 的 4px 水平内边距 + 1px 极轻参考虚线，确保提交落盘零跳变。
+            let left = (anchor.screen_pos[0] - 5.0)
+                .clamp(HUD_MARGIN, (win_w - dyn_w.min(win_w - HUD_MARGIN * 2.0) - HUD_MARGIN).max(HUD_MARGIN));
+            let top = (anchor.screen_pos[1] - 1.0)
+                .clamp(HUD_MARGIN, (win_h - font_size - 16.0).max(HUD_MARGIN));
+            let text_color = parse_hex_to_hsla(&self.annotation_color);
+            let font_family = anchor.font_family.clone();
+            root = root.child(
+                isolate_hud_events(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(dyn_w))
+                        .bg(transparent_black())
+                        .border_1()
+                        .border_dashed()
+                        .border_color(rgba(0xFFFF_FF55))
+                        .rounded(px(2.0)),
+                )
+                .child(
+                    Textarea::new(&self.text_input)
+                        .appearance(false)
+                        .bordered(false)
+                        .with_size(Size::XSmall)
+                        .bg(transparent_black())
+                        .text_color(text_color)
+                        .text_size(px(font_size))
+                        .font_family(font_family),
+                ),
+            );
+        }
+
+        // 二维码结果浮层
+        if !self.qr_results.is_empty() {
+            let panel_w = 360.0_f32.min((win_w - HUD_MARGIN * 2.0).max(200.0));
+            let panel_h = (52.0 + (self.qr_results.len().min(5) as f32) * 30.0).min(220.0);
+            let (qr_left, qr_top) = match (crop, &toolbar_layout) {
+                (Some(c), Some(layout)) => {
+                    compute_secondary_hud_pos(c, layout, panel_w, panel_h, win_w, win_h)
+                }
+                _ => (12.0, 52.0),
+            };
+            let mut qr_box = isolate_hud_events(
+                v_flex()
+                    .absolute()
+                    .left(px(qr_left))
+                    .top(px(qr_top))
+                    .w(px(panel_w))
+                    .p_2()
+                    .gap_1()
+                    .rounded(px(8.0))
+                    .bg(hud_surface)
+                    .border_1()
+                    .border_color(hud_theme::accent_border())
+                    .text_xs()
+                    .text_color(hud_text),
+            )
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().font_semibold().child("二维码解码结果"))
+                    .child(
+                        Button::new("qr-close")
+                            .with_size(Size::XSmall)
+                            .custom(hud_ghost)
+                            .compact()
+                            .icon(icon(ActionIcon::Close))
+                            .tooltip("关闭 (Esc)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.qr_results.clear();
+                                cx.notify();
+                            })),
+                    ),
+            );
+            for (idx, content) in self.qr_results.iter().enumerate() {
+                qr_box = qr_box.child(
+                    h_flex()
+                        .gap_2()
+                        .min_w_0()
+                        .items_center()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(4.0))
+                        .bg(hud_elevated)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(hud_secondary)
+                                .child(content.clone()),
+                        )
+                        .child(
+                            Clipboard::new(("qr-copy", idx))
+                                .with_size(Size::XSmall)
+                                .tooltip("复制二维码内容")
+                                .value(content.clone()),
+                        ),
+                );
+            }
+            root = root.child(qr_box);
+        }
+
+        // 主浮动工具栏 + 二级属性栏纵向统一居中栈（彼此居中且以选区水平中线整体居中）
+        if let (Some(_), Some(layout)) = (crop, toolbar_layout) {
+            let make_tool_btn = |id: &'static str,
+                                 ic: ActionIcon,
+                                 tip: &'static str,
+                                 selected: bool,
+                                 loading: bool| {
+                Button::new(id)
+                    .with_size(Size::XSmall)
+                    .compact()
+                    .custom(if selected { hud_active } else { hud_ghost })
+                    .selected(selected)
+                    .loading(loading)
+                    .disabled(is_busy && !loading)
+                    .when(is_busy && !loading, |b| b.text_color(hud_muted))
+                    .icon(icon(ic))
+                    .tooltip(tip)
+            };
+
+            let make_sep = || {
+                Separator::vertical()
+                    .h(px(16.0))
+                    .mx(px(2.0))
+                    .color(hud_sep)
+            };
+
+            let toolbar = isolate_hud_events(
+                h_flex()
+                    .max_w(px(layout.max_bar_width))
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .when(layout.wrapped, |el| el.flex_wrap())
+                    .items_center()
+                    .rounded(px(10.0))
+                    .bg(hud_surface)
+                    .border_1()
+                    .border_color(hud_border)
+                    .text_color(hud_text),
+            )
+            // 1. 绘图与编辑组：选择 → 矩形 → 椭圆 → 直线 → 箭头 → 画笔 → 文字 → 马赛克 → 橡皮擦
+            .child(
+                make_tool_btn(
+                    "cap-tool-select",
+                    ActionIcon::ToolSelect,
+                    "选择与移动标注",
+                    self.active_tool == CaptureTool::Select,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_tool(CaptureTool::Select, window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-tool-rect",
+                    ActionIcon::ToolRect,
+                    "矩形标注",
+                    self.active_tool == CaptureTool::Rectangle,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_tool(CaptureTool::Rectangle, window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-tool-ellipse",
+                    ActionIcon::ToolEllipse,
+                    "椭圆标注",
+                    self.active_tool == CaptureTool::Ellipse,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_tool(CaptureTool::Ellipse, window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-tool-line",
+                    ActionIcon::ToolLine,
+                    "直线标注 (按住 Shift 吸附角度)",
+                    self.active_tool == CaptureTool::Line,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_tool(CaptureTool::Line, window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-tool-arrow",
+                    ActionIcon::ToolArrow,
+                    "箭头标注 (按住 Shift 吸附角度)",
+                    self.active_tool == CaptureTool::Arrow,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_tool(CaptureTool::Arrow, window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-tool-brush",
+                    ActionIcon::ToolBrush,
+                    "自由画笔",
+                    self.active_tool == CaptureTool::Brush,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_tool(CaptureTool::Brush, window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-tool-text",
+                    ActionIcon::ToolText,
+                    "文字标注",
+                    self.active_tool == CaptureTool::Text,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_tool(CaptureTool::Text, window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-tool-blur",
+                    ActionIcon::ToolBlur,
+                    "马赛克 / 模糊",
+                    self.active_tool == CaptureTool::Mosaic,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_tool(CaptureTool::Mosaic, window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-tool-eraser",
+                    ActionIcon::ToolEraser,
+                    "滑动橡皮擦（仅擦除标注，不破坏底图）",
+                    self.active_tool == CaptureTool::Eraser,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_tool(CaptureTool::Eraser, window, cx);
+                })),
+            )
+            .child(make_sep())
+            // 2. 撤销组：撤销 → 重做（不可用暗灰低透明，可用亮色高亮，点击时短暂主色脉冲）
+            .child({
+                let can_undo = self
+                    .session
+                    .document_overview()
+                    .map(|s| s.can_undo)
+                    .unwrap_or(false)
+                    && !is_busy;
+                let pulsing = self
+                    .undo_pulse_until
+                    .is_some_and(|until| Instant::now() < until);
+                Button::new("cap-undo")
+                    .with_size(Size::XSmall)
+                    .compact()
+                    .custom(if pulsing { hud_active } else { hud_ghost })
+                    .disabled(!can_undo)
+                    .when(!can_undo, |b| b.opacity(0.35).text_color(hud_muted))
+                    .when(can_undo && !pulsing, |b| b.text_color(rgb(0xFFFFFF)))
+                    .icon(icon(ActionIcon::Undo))
+                    .tooltip("撤销 (Ctrl+Z)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.run_undo_redo(false, cx);
+                        window.focus(&this.focus_handle, cx);
+                    }))
+            })
+            .child({
+                let can_redo = self
+                    .session
+                    .document_overview()
+                    .map(|s| s.can_redo)
+                    .unwrap_or(false)
+                    && !is_busy;
+                let pulsing = self
+                    .redo_pulse_until
+                    .is_some_and(|until| Instant::now() < until);
+                Button::new("cap-redo")
+                    .with_size(Size::XSmall)
+                    .compact()
+                    .custom(if pulsing { hud_active } else { hud_ghost })
+                    .disabled(!can_redo)
+                    .when(!can_redo, |b| b.opacity(0.35).text_color(hud_muted))
+                    .when(can_redo && !pulsing, |b| b.text_color(rgb(0xFFFFFF)))
+                    .icon(icon(ActionIcon::Redo))
+                    .tooltip("重做 (Ctrl+Y)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.run_undo_redo(true, cx);
+                        window.focus(&this.focus_handle, cx);
+                    }))
+            })
+            .child(make_sep())
+            // 3. 扩展功能组：原位译图 → 二维码 → 区域录屏 → 转入工作台
+            .child(
+                make_tool_btn(
+                    "cap-translate",
+                    ActionIcon::Translation,
+                    "原位译图",
+                    false,
+                    self.active_async_op == Some(CaptureAsyncOp::Translate),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.run_inline_translate(cx);
+                    window.focus(&this.focus_handle, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-qr",
+                    ActionIcon::Qr,
+                    "扫描二维码",
+                    !self.qr_results.is_empty(),
+                    self.active_async_op == Some(CaptureAsyncOp::Qr),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.decode_qr(cx);
+                    window.focus(&this.focus_handle, cx);
+                })),
+            )
+            .child(
+                make_tool_btn("cap-record", ActionIcon::Record, "区域录屏", false, false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.switch_to_region_record(window, cx);
+                    })),
+            )
+            .child(
+                make_tool_btn("cap-studio", ActionIcon::Studio, "转入工作台编辑", false, false)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_in_studio(window, cx);
+                    })),
+            )
+            .child(make_sep())
+            // 4. 输出动作组：取消 → 贴图 → 保存 → 复制（中性 HUD 按钮样式，不高亮）
+            .child(
+                make_tool_btn("cap-close", ActionIcon::Close, "取消 / 退出 (Esc)", false, false)
+                    .on_click(|_, window, _| {
+                        window.remove_window();
+                    }),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-pin",
+                    ActionIcon::Pin,
+                    "置顶贴图",
+                    false,
+                    self.active_async_op == Some(CaptureAsyncOp::Pin),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.pin_capture(window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-save",
+                    ActionIcon::Save,
+                    "保存 PNG (Ctrl+S)",
+                    false,
+                    self.active_async_op == Some(CaptureAsyncOp::Save),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.save_capture_png(window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-copy",
+                    ActionIcon::Copy,
+                    "复制到剪贴板 (Ctrl+C)",
+                    false,
+                    self.active_async_op == Some(CaptureAsyncOp::Copy),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.copy_capture(window, cx);
+                })),
+            );
+
+            let secondary = self.render_secondary_bar(
+                (win_w - HUD_MARGIN * 2.0).max(160.0),
+                cx,
+            );
+            let mut stack = v_flex()
+                .absolute()
+                .top(px(layout.top))
+                .gap(px(HUD_GAP))
+                .items_center();
+            stack = match layout.horizontal {
+                HorizontalAnchor::CenterSlot { left, width } => stack.left(px(left)).w(px(width)),
+                HorizontalAnchor::ClampLeft { left, max_width } => {
+                    stack.left(px(left)).max_w(px(max_width))
+                }
+                HorizontalAnchor::ClampRight { right, max_width } => {
+                    stack.right(px(right)).max_w(px(max_width))
+                }
+            };
+            stack = match layout.placement {
+                ToolbarPlacement::Below => stack
+                    .child(toolbar)
+                    .when_some(secondary, |s, sub| s.child(sub)),
+                ToolbarPlacement::Above | ToolbarPlacement::InsideBottom => stack
+                    .when_some(secondary, |s, sub| s.child(sub))
+                    .child(toolbar),
+            };
+            root = root.child(stack);
+        }
+
+        root
+    }
+}
+
+#[derive(Default)]
+struct RequestGeneration(u64);
+impl RequestGeneration {
+    fn advance(&mut self) {
+        self.0 = self.0.wrapping_add(1);
+    }
+    fn accepts(&self, generation: u64) -> bool {
+        self.0 == generation
+    }
+}
+
+fn uses_lightweight_draft_preview(tool: CaptureTool) -> bool {
+    matches!(
+        tool,
+        CaptureTool::Brush
+            | CaptureTool::Rectangle
+            | CaptureTool::Ellipse
+            | CaptureTool::Line
+            | CaptureTool::Arrow
+            | CaptureTool::Mosaic
+    )
+}
+
+fn should_probe_uia(tool: CaptureTool, crop_confirmed: bool, dragging_crop: bool) -> bool {
+    tool == CaptureTool::Crop && !crop_confirmed && !dragging_crop
+}
+
+pub(crate) fn should_run_auto_ocr(
+    current_gen: u64,
+    task_gen: u64,
+    crop_confirmed: bool,
+    dragging_crop: bool,
+    export_busy: bool,
+) -> bool {
+    current_gen == task_gen && crop_confirmed && !dragging_crop && !export_busy
+}
+
+fn build_draft_preview(
+    tool: CaptureTool,
+    start: [f32; 2],
+    end: [f32; 2],
+    color_rgba: u32,
+    stroke_width: f32,
+    filled: bool,
+    corner_radius: f32,
+) -> Option<DraftPreview> {
+    let rect = RectF {
+        x: start[0].min(end[0]),
+        y: start[1].min(end[1]),
+        w: (end[0] - start[0]).abs(),
+        h: (end[1] - start[1]).abs(),
+    };
+    match tool {
+        CaptureTool::Rectangle => Some(DraftPreview::Rect {
+            rect,
+            color_rgba,
+            stroke_width,
+            filled,
+            corner_radius,
+        }),
+        CaptureTool::Ellipse => Some(DraftPreview::Ellipse {
+            rect,
+            color_rgba,
+            stroke_width,
+            filled,
+        }),
+        CaptureTool::Line => Some(DraftPreview::Line {
+            start,
+            end,
+            color_rgba,
+            stroke_width,
+        }),
+        CaptureTool::Arrow => Some(DraftPreview::Arrow {
+            start,
+            end,
+            color_rgba,
+            stroke_width,
+        }),
+        CaptureTool::Mosaic => Some(DraftPreview::Blur { rect }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_selection_or_request_rejects_old_results() {
+        let mut requests = RequestGeneration::default();
+        requests.advance();
+        let old = requests.0;
+        assert!(requests.accepts(old));
+        requests.advance();
+        assert!(!requests.accepts(old));
+        assert!(requests.accepts(requests.0));
+        requests.0 = u64::MAX;
+        requests.advance();
+        assert!(!requests.accepts(u64::MAX));
+    }
+
+    #[test]
+    fn auto_ocr_generation_rejects_stale_or_dragging_results() {
+        assert!((120..=150).contains(&AUTO_OCR_DEBOUNCE_MS));
+        assert!(should_run_auto_ocr(3, 3, true, false, false));
+        assert!(!should_run_auto_ocr(4, 3, true, false, false));
+        assert!(!should_run_auto_ocr(3, 3, false, false, false));
+        assert!(!should_run_auto_ocr(3, 3, true, true, false));
+        assert!(!should_run_auto_ocr(3, 3, true, false, true));
+    }
+
+    #[test]
+    fn toolbar_centers_on_crop_and_flips_near_edges() {
+        assert_eq!(CAPTURE_TOOLBAR_BUTTONS, 19, "含新增滑动橡皮擦工具（共 19 按钮）");
+        let mid = RectF {
+            x: 500.0,
+            y: 200.0,
+            w: 600.0,
+            h: 300.0,
+        };
+        // 含二级属性条时整体栈仍严格居中于选区中线 (500 + 300 = 800)
+        let layout = compute_capture_toolbar_layout(
+            mid,
+            1920.0,
+            1080.0,
+            CAPTURE_TOOLBAR_BUTTONS,
+            CAPTURE_TOOLBAR_SEPARATORS,
+            true,
+        );
+        assert_eq!(layout.placement, ToolbarPlacement::Below);
+        assert!(!layout.wrapped);
+        match layout.horizontal {
+            HorizontalAnchor::CenterSlot { left, width } => {
+                let center_x = left + width * 0.5;
+                assert!((center_x - 800.0).abs() < 0.5);
+                assert!(left >= HUD_MARGIN - 0.5);
+                assert!(left + width <= 1920.0 - HUD_MARGIN + 0.5);
+            }
+            other => panic!("expected symmetric CenterSlot, got {other:?}"),
+        }
+        assert!(layout.top >= mid.y + mid.h);
+        assert!(layout.stack_height > HUD_SINGLE_ROW_H);
+
+        // 贴近右缘自动以 ClampRight 钳制
+        let right_edge = RectF {
+            x: 1720.0,
+            y: 200.0,
+            w: 180.0,
+            h: 200.0,
+        };
+        let r_layout = compute_capture_toolbar_layout(
+            right_edge,
+            1920.0,
+            1080.0,
+            CAPTURE_TOOLBAR_BUTTONS,
+            CAPTURE_TOOLBAR_SEPARATORS,
+            true,
+        );
+        assert!(matches!(
+            r_layout.horizontal,
+            HorizontalAnchor::ClampRight { right, .. } if (right - HUD_MARGIN).abs() < 0.5
+        ));
+
+        // 贴底自动翻到选区上方（含二级条总高也不越界）
+        let bottom = RectF {
+            x: 400.0,
+            y: 780.0,
+            w: 500.0,
+            h: 280.0,
+        };
+        let layout = compute_capture_toolbar_layout(
+            bottom,
+            1920.0,
+            1080.0,
+            CAPTURE_TOOLBAR_BUTTONS,
+            CAPTURE_TOOLBAR_SEPARATORS,
+            true,
+        );
+        assert_eq!(layout.placement, ToolbarPlacement::Above);
+        assert!(layout.top + layout.stack_height <= bottom.y);
+
+        // 全屏选区落入选区内底部
+        let full = RectF {
+            x: 0.0,
+            y: 0.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
+        let layout = compute_capture_toolbar_layout(
+            full,
+            1920.0,
+            1080.0,
+            CAPTURE_TOOLBAR_BUTTONS,
+            CAPTURE_TOOLBAR_SEPARATORS,
+            true,
+        );
+        assert_eq!(layout.placement, ToolbarPlacement::InsideBottom);
+        assert!(
+            layout.top >= HUD_MARGIN
+                && layout.top + layout.stack_height <= 1080.0 - HUD_MARGIN + 0.5
+        );
+    }
+
+    #[test]
+    fn status_pill_right_anchors_to_crop_top_right_and_avoids_size_badge() {
+        // 无选区时在左上角
+        assert!(matches!(
+            compute_status_pill_layout(None, None, 26.0, 1920.0, 1080.0),
+            StatusPillLayout::TopLeft { .. }
+        ));
+
+        let crop = RectF {
+            x: 300.0,
+            y: 120.0,
+            w: 600.0,
+            h: 320.0,
+        };
+        let badge = Some((300.0, 90.0, 136.0, 24.0));
+        // 无论文案长短，右边界始终严丝合缝贴齐选区右缘 x=900 (right = 1920 - 900 = 1020)
+        match compute_status_pill_layout(Some(crop), badge, 26.0, 1920.0, 1080.0) {
+            StatusPillLayout::TopRightAnchored { right, top, max_w } => {
+                assert!(((1920.0 - right) - 900.0).abs() < 0.5);
+                assert!(top + 26.0 <= crop.y);
+                assert!(max_w <= 360.0 && max_w >= 112.0);
+            }
+            other => panic!("expected TopRightAnchored, got {other:?}"),
+        }
+
+        // 选区贴顶贴右且极窄时，自动避让尺寸徽章并严格右缘向内钳制
+        let tiny_top = RectF {
+            x: 1800.0,
+            y: 4.0,
+            w: 118.0,
+            h: 80.0,
+        };
+        let badge2 = Some((1776.0, 10.0, 136.0, 24.0));
+        match compute_status_pill_layout(Some(tiny_top), badge2, 26.0, 1920.0, 1080.0) {
+            StatusPillLayout::TopRightAnchored { right, top, max_w } => {
+                assert!(right >= HUD_MARGIN - 0.5);
+                assert!(top >= 10.0 + 24.0, "窄选区下状态胶囊应下移避让尺寸徽章");
+                assert!(top + 26.0 <= 1080.0 - HUD_MARGIN + 0.5);
+                assert!(max_w >= 112.0);
+            }
+            other => panic!("expected TopRightAnchored, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn toolbar_wraps_and_clamps_on_narrow_viewport() {
+        let left_edge = RectF {
+            x: 0.0,
+            y: 40.0,
+            w: 80.0,
+            h: 200.0,
+        };
+        let layout = compute_capture_toolbar_layout(
+            left_edge,
+            460.0,
+            360.0,
+            CAPTURE_TOOLBAR_BUTTONS,
+            CAPTURE_TOOLBAR_SEPARATORS,
+            true,
+        );
+        assert!(layout.wrapped);
+        assert!(matches!(
+            layout.horizontal,
+            HorizontalAnchor::ClampLeft { left, max_width }
+                if (left - HUD_MARGIN).abs() < 0.5 && left + max_width <= 460.0 - HUD_MARGIN + 0.5
+        ));
+        assert!(
+            layout.top >= HUD_MARGIN
+                && layout.top + layout.stack_height <= 360.0 - HUD_MARGIN + 0.5
+        );
+
+        let (sub_left, sub_top) =
+            compute_secondary_hud_pos(left_edge, &layout, 240.0, 36.0, 460.0, 360.0);
+        assert!(sub_left >= HUD_MARGIN && sub_left + 240.0 <= 460.0 - HUD_MARGIN + 0.5);
+        assert!(sub_top >= HUD_MARGIN && sub_top + 36.0 <= 360.0 - HUD_MARGIN + 0.5);
+        let overlaps_y = sub_top < layout.top + layout.stack_height && sub_top + 36.0 > layout.top;
+        assert!(!overlaps_y);
+    }
+
+    #[test]
+    fn draft_preview_and_crop_handles_work_reliably() {
+        assert!(uses_lightweight_draft_preview(CaptureTool::Brush));
+        assert!(uses_lightweight_draft_preview(CaptureTool::Rectangle));
+        assert!(uses_lightweight_draft_preview(CaptureTool::Ellipse));
+        assert!(uses_lightweight_draft_preview(CaptureTool::Line));
+        assert!(uses_lightweight_draft_preview(CaptureTool::Arrow));
+        assert!(uses_lightweight_draft_preview(CaptureTool::Mosaic));
+        assert!(!uses_lightweight_draft_preview(CaptureTool::Crop));
+        assert!(!uses_lightweight_draft_preview(CaptureTool::Select));
+
+        assert_eq!(parse_hex_u32_rgba(DEFAULT_ANNOTATION_COLOR), 0xEF44_44FF);
+        assert_eq!(
+            build_draft_preview(
+                CaptureTool::Rectangle,
+                [120.0, 90.0],
+                [40.0, 30.0],
+                0xEF44_44FF,
+                4.0,
+                false,
+                16.0
+            ),
+            Some(DraftPreview::Rect {
+                rect: RectF {
+                    x: 40.0,
+                    y: 30.0,
+                    w: 80.0,
+                    h: 60.0,
+                },
+                color_rgba: 0xEF44_44FF,
+                stroke_width: 4.0,
+                filled: false,
+                corner_radius: 16.0,
+            })
+        );
+
+        let crop = RectF {
+            x: 100.0,
+            y: 100.0,
+            w: 200.0,
+            h: 150.0,
+        };
+        assert_eq!(hit_test_crop_drag(crop, [100.0, 100.0]), Some(CropDragKind::ResizeNW));
+        assert_eq!(hit_test_crop_drag(crop, [300.0, 250.0]), Some(CropDragKind::ResizeSE));
+        assert_eq!(hit_test_crop_drag(crop, [200.0, 175.0]), Some(CropDragKind::Move));
+        assert_eq!(hit_test_crop_drag(crop, [20.0, 20.0]), None);
+
+        let moved = apply_crop_interaction(
+            CropInteraction {
+                kind: CropDragKind::Move,
+                start_screen: [200.0, 175.0],
+                initial_crop: crop,
+            },
+            [250.0, 205.0],
+            1920.0,
+            1080.0,
+        );
+        assert_eq!(moved.x, 150.0);
+        assert_eq!(moved.y, 130.0);
+        assert_eq!(moved.w, 200.0);
+        assert_eq!(moved.h, 150.0);
+    }
+
+    #[test]
+    fn batch8_default_red_line_arrow_corner_radius_and_ime_text_state_machine() {
+        assert_eq!(DEFAULT_ANNOTATION_COLOR, "#EF4444");
+        let red = parse_hex_u32_rgba(DEFAULT_ANNOTATION_COLOR);
+        assert_eq!(red, 0xEF44_44FF);
+
+        // Line & Arrow preview preserve default red color and endpoints
+        assert_eq!(
+            build_draft_preview(
+                CaptureTool::Line,
+                [10.0, 20.0],
+                [110.0, 20.0],
+                red,
+                3.0,
+                false,
+                0.0
+            ),
+            Some(DraftPreview::Line {
+                start: [10.0, 20.0],
+                end: [110.0, 20.0],
+                color_rgba: red,
+                stroke_width: 3.0,
+            })
+        );
+        assert_eq!(
+            build_draft_preview(
+                CaptureTool::Arrow,
+                [10.0, 20.0],
+                [110.0, 120.0],
+                red,
+                3.0,
+                false,
+                0.0
+            ),
+            Some(DraftPreview::Arrow {
+                start: [10.0, 20.0],
+                end: [110.0, 120.0],
+                color_rgba: red,
+                stroke_width: 3.0,
+            })
+        );
+        assert_eq!(
+            build_draft_preview(
+                CaptureTool::Ellipse,
+                [0.0, 0.0],
+                [80.0, 40.0],
+                red,
+                3.0,
+                false,
+                0.0
+            ),
+            Some(DraftPreview::Ellipse {
+                rect: RectF {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 80.0,
+                    h: 40.0,
+                },
+                color_rgba: red,
+                stroke_width: 3.0,
+                filled: false,
+            })
+        );
+
+        // PS-style inline text key state machine + IME composition guard
+        assert_eq!(
+            decide_inline_text_key_action("enter", false, true),
+            InlineTextKeyAction::PassToIme
+        );
+        assert_eq!(
+            decide_inline_text_key_action("enter", true, true),
+            InlineTextKeyAction::PassToIme
+        );
+        assert_eq!(
+            decide_inline_text_key_action("escape", false, true),
+            InlineTextKeyAction::PassToIme
+        );
+        assert_eq!(
+            decide_inline_text_key_action("enter", false, false),
+            InlineTextKeyAction::NewlineOrEdit
+        );
+        assert_eq!(
+            decide_inline_text_key_action("enter", true, false),
+            InlineTextKeyAction::Commit
+        );
+        assert_eq!(
+            decide_inline_text_key_action("escape", false, false),
+            InlineTextKeyAction::Cancel
+        );
+    }
+
+    #[test]
+    fn inline_text_width_expands_horizontally_and_tracks_longest_explicit_line() {
+        let w_empty = compute_inline_text_width("", 20.0, 1200.0);
+        let w_short = compute_inline_text_width("Hi", 20.0, 1200.0);
+        let w_long = compute_inline_text_width(
+            "这是一段很长的单行截图标注文字用于验证不自动折行",
+            20.0,
+            1200.0,
+        );
+        assert!(w_empty >= 84.0);
+        assert!(w_short >= w_empty);
+        assert!(
+            w_long > w_short * 3.0,
+            "AutoWidth inline box must expand horizontally with text: short={w_short}, long={w_long}"
+        );
+
+        let w_multiline = compute_inline_text_width("短行\n第二行稍微长一点\n短", 20.0, 1200.0);
+        let w_longest_single = compute_inline_text_width("第二行稍微长一点", 20.0, 1200.0);
+        assert!((w_multiline - w_longest_single).abs() < 0.01);
+    }
+
+    #[test]
+    fn loupe_color_formatting_and_1px_cursor_step_clamping() {
+        assert_eq!(format_loupe_color([0xEF, 0x44, 0x44], false, true), "#EF4444");
+        assert_eq!(format_loupe_color([0xCC, 0xCC, 0xCC], false, false), "#cccccc");
+        assert_eq!(format_loupe_color([16, 32, 48], true, true), "RGB(16, 32, 48)");
+
+        assert_eq!(step_cursor_phys((100, 100), 1, 0, (0, 0), (1920, 1080)), (101, 100));
+        assert_eq!(step_cursor_phys((0, 0), -1, -1, (0, 0), (1920, 1080)), (0, 0));
+        assert_eq!(
+            step_cursor_phys((1919, 1079), 1, 1, (0, 0), (1920, 1080)),
+            (1919, 1079)
+        );
+    }
+
+    #[test]
+    fn capture_key_routing_esc_layers_and_backspace_delete() {
+        // 1. Esc 分层：原位文字 -> 标注工具/选中标注 -> OCR/QR -> 已确认选区 -> 关闭窗口
+        assert_eq!(
+            decide_capture_key_action("escape", false, false, true, false, true, true, true, true),
+            CaptureKeyAction::CancelInlineText
+        );
+        assert_eq!(
+            decide_capture_key_action("escape", false, false, false, false, true, false, true, true),
+            CaptureKeyAction::ExitAnnotationToolOrSelection
+        );
+        assert_eq!(
+            decide_capture_key_action("escape", false, false, false, false, false, true, true, true),
+            CaptureKeyAction::ExitAnnotationToolOrSelection
+        );
+        assert_eq!(
+            decide_capture_key_action("escape", false, false, false, true, false, false, true, true),
+            CaptureKeyAction::ClearOcrOrQr
+        );
+        assert_eq!(
+            decide_capture_key_action("escape", false, false, false, false, false, false, true, true),
+            CaptureKeyAction::ClearCrop
+        );
+        assert_eq!(
+            decide_capture_key_action("escape", false, false, false, false, false, false, false, false),
+            CaptureKeyAction::CloseWindow
+        );
+
+        // 2. Backspace 与 Delete 删除选中标注
+        assert_eq!(
+            decide_capture_key_action("backspace", false, false, false, false, true, true, true, true),
+            CaptureKeyAction::DeleteSelectedNodes
+        );
+        assert_eq!(
+            decide_capture_key_action("delete", false, false, false, false, true, true, true, true),
+            CaptureKeyAction::DeleteSelectedNodes
+        );
+        assert_eq!(
+            decide_capture_key_action("backspace", false, false, false, false, true, false, true, true),
+            CaptureKeyAction::None
+        );
+
+        // 3. 预选态方向键 1px 移动 & C 复制色值
+        assert_eq!(
+            decide_capture_key_action("up", false, false, false, false, false, false, false, false),
+            CaptureKeyAction::NudgeCursor(0, -1)
+        );
+        assert_eq!(
+            decide_capture_key_action("c", false, false, false, false, false, false, false, false),
+            CaptureKeyAction::CopyLoupeColor
+        );
+    }
+}

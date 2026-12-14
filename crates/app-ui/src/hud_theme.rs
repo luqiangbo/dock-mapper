@@ -1,0 +1,103 @@
+//! Opaque, high-contrast HUD palette, independent of the main window theme.
+use gpui_kit::component::button::ButtonCustomVariant;
+use gpui_kit::gpui::{App, Hsla, rgb};
+
+pub fn surface() -> Hsla {
+    rgb(0x181B22).into()
+}
+pub fn elevated() -> Hsla {
+    rgb(0x232936).into()
+}
+pub fn border() -> Hsla {
+    rgb(0x727D8F).into()
+}
+pub fn subtle_border() -> Hsla {
+    rgb(0x3B4558).into()
+}
+pub fn text() -> Hsla {
+    rgb(0xF3F4F6).into()
+}
+pub fn secondary_text() -> Hsla {
+    rgb(0xB8C1CF).into()
+}
+pub fn muted_text() -> Hsla {
+    rgb(0x94A0B4).into()
+}
+pub fn button() -> Hsla {
+    rgb(0x4B5972).into()
+}
+pub fn button_hover() -> Hsla {
+    rgb(0x46536A).into()
+}
+pub fn button_active() -> Hsla {
+    rgb(0x55647E).into()
+}
+pub fn separator() -> Hsla {
+    rgb(0x3B4558).into()
+}
+pub fn accent_border() -> Hsla {
+    rgb(0x60A5FA).into()
+}
+pub fn accent() -> Hsla {
+    rgb(0x3B82F6).into()
+}
+pub fn accent_hover() -> Hsla {
+    rgb(0x2563EB).into()
+}
+pub fn danger() -> Hsla {
+    rgb(0xFCA5A5).into()
+}
+pub fn danger_solid() -> Hsla {
+    rgb(0xDC2626).into()
+}
+pub fn danger_hover() -> Hsla {
+    rgb(0xB91C1C).into()
+}
+pub fn success() -> Hsla {
+    rgb(0x86EFAC).into()
+}
+pub fn warning() -> Hsla {
+    rgb(0xF59E0B).into()
+}
+
+/// Standard neutral HUD button variant, unaffected by light/dark main theme.
+pub fn button_variant(cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .color(button())
+        .foreground(text())
+        .hover(button_hover())
+        .hover_foreground(text())
+        .active(button_active())
+}
+
+/// Active/selected HUD toggle button variant (e.g. MP4 / WebP format switcher, active tool).
+/// Pair with `.selected(true)` when a solid opaque accent fill is desired.
+pub fn active_button_variant(cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .color(accent())
+        .foreground(text())
+        .hover(accent_hover())
+        .hover_foreground(text())
+        .active(accent())
+}
+
+/// Subtle ghost HUD button variant (e.g. Cancel / secondary icon action).
+pub fn ghost_button_variant(cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .color(elevated())
+        .foreground(secondary_text())
+        .hover(button_hover())
+        .hover_foreground(text())
+        .active(button_active())
+}
+
+/// High-contrast danger HUD button variant (e.g. Start / Stop recording).
+/// Pair with `.selected(true)` for a solid opaque danger fill.
+pub fn danger_button_variant(cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .color(danger_solid())
+        .foreground(text())
+        .hover(danger_hover())
+        .hover_foreground(text())
+        .active(danger_solid())
+}
