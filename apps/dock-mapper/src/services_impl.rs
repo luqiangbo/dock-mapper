@@ -23,7 +23,7 @@ use platform_win32::input::scancode_mapper;
 use platform_win32::pin::{PinGroup, PinRepository, PinSnapshot};
 use platform_win32::taskbar_widget::TaskbarWidgetService;
 use platform_win32::taskbar_widget::layout::{
-    TaskbarWidgetSpec, WidgetItemKind, WidgetItemSpec,
+    TaskbarWidgetSpec, WidgetGroupSpec, WidgetItemKind, WidgetMemoryMode,
 };
 use platform_win32::telemetry::sys_monitor::SysMonitorControl;
 use platform_win32::window_style::{autostart_enabled, parse_hotkey_spec, set_autostart};
@@ -42,24 +42,39 @@ pub fn to_platform_widget_spec(
     cfg: &storage::config::TaskbarWidgetConfig,
 ) -> TaskbarWidgetSpec {
     let normalized = cfg.clone().normalized();
+    let map_kind = |k: storage::config::TaskbarWidgetItemKind| match k {
+        storage::config::TaskbarWidgetItemKind::Upload => WidgetItemKind::Upload,
+        storage::config::TaskbarWidgetItemKind::Download => WidgetItemKind::Download,
+        storage::config::TaskbarWidgetItemKind::Cpu => WidgetItemKind::Cpu,
+        storage::config::TaskbarWidgetItemKind::Memory => WidgetItemKind::Memory,
+        storage::config::TaskbarWidgetItemKind::Gpu => WidgetItemKind::Gpu,
+        storage::config::TaskbarWidgetItemKind::Vram => WidgetItemKind::Vram,
+        storage::config::TaskbarWidgetItemKind::DiskRead => WidgetItemKind::DiskRead,
+        storage::config::TaskbarWidgetItemKind::DiskWrite => WidgetItemKind::DiskWrite,
+    };
+    let map_mem_mode = |m: storage::config::MemoryDisplayMode| match m {
+        storage::config::MemoryDisplayMode::Percent => WidgetMemoryMode::Percent,
+        storage::config::MemoryDisplayMode::UsedGb => WidgetMemoryMode::UsedGb,
+    };
     TaskbarWidgetSpec {
         enabled: normalized.enabled,
-        items: normalized
-            .items
-            .into_iter()
-            .map(|item| WidgetItemSpec {
-                kind: match item.kind {
-                    storage::config::TaskbarWidgetItemKind::Network => WidgetItemKind::Network,
-                    storage::config::TaskbarWidgetItemKind::Cpu => WidgetItemKind::Cpu,
-                    storage::config::TaskbarWidgetItemKind::Memory => WidgetItemKind::Memory,
-                    storage::config::TaskbarWidgetItemKind::Gpu => WidgetItemKind::Gpu,
-                    storage::config::TaskbarWidgetItemKind::ScreenshotAction => {
-                        WidgetItemKind::ScreenshotAction
-                    }
-                },
-                visible: item.visible,
+        groups: normalized
+            .groups
+            .iter()
+            .map(|g| WidgetGroupSpec {
+                items: g.items.iter().copied().map(map_kind).collect(),
             })
             .collect(),
+        memory_display_mode: map_mem_mode(normalized.memory_display_mode),
+        vram_display_mode: map_mem_mode(normalized.vram_display_mode),
+        show_bottom_bar: normalized.show_bottom_bar,
+        dim_zero_speed: normalized.dim_zero_speed,
+        compact_units: normalized.compact_units,
+        single_row_font_size: normalized.single_row_font_size,
+        double_row_font_size: normalized.double_row_font_size,
+        font_weight: normalized.font_weight,
+        group_gap: normalized.group_gap,
+        horizontal_offset: normalized.horizontal_offset,
     }
 }
 
@@ -302,12 +317,16 @@ impl CaptureBridge for LocalCaptureBridge {
         let req_blocks: Vec<TranslationBlock> = blocks
             .iter()
             .enumerate()
+            .filter(|(_, b)| !b.text.trim().is_empty())
             .map(|(idx, b)| TranslationBlock {
                 id: idx as u32,
-                text: b.text.clone(),
+                text: b.text.trim().to_string(),
                 fixed_source: None,
             })
             .collect();
+        if req_blocks.is_empty() {
+            return Err("未识别到可翻译文本".into());
+        }
         let req = BlockTranslationRequest {
             blocks: req_blocks,
             provider,
@@ -748,7 +767,7 @@ impl LocalSettingsBridge {
             .screenshot_config
             .save_directory
             .clone()
-            .unwrap_or_else(|| self.storage.root.join("captures"));
+            .unwrap_or_else(storage::config::default_save_dir);
         let record_format = if cfg.recorder.format.eq_ignore_ascii_case("webp") {
             RecordOutputFormat::AnimatedWebp
         } else {
@@ -767,7 +786,7 @@ impl LocalSettingsBridge {
             },
             quick_paste_shortcut: cfg.clipboard.shortcut.clone(),
             save_directory,
-            filename_prefix: cfg.screenshot_config.filename_prefix.clone(),
+            file_naming_pattern: cfg.file_naming_pattern,
             record_format,
             record_fps: cfg.recorder.fps.clamp(15, 60),
             record_quality: cfg.recorder.quality.clamp(40.0, 100.0),
@@ -847,11 +866,7 @@ impl SettingsBridge for LocalSettingsBridge {
         next.screenshot_config.pin_shortcut = next_ui.quick_pin_shortcut.trim().to_string();
         next.screenshot_config.quick_ocr_shortcut.clear();
         next.screenshot_config.save_directory = Some(next_ui.save_directory.clone());
-        next.screenshot_config.filename_prefix = if next_ui.filename_prefix.trim().is_empty() {
-            "DockMapper".into()
-        } else {
-            next_ui.filename_prefix.trim().to_string()
-        };
+        next.file_naming_pattern = next_ui.file_naming_pattern;
         next.recorder.format = match next_ui.record_format {
             RecordOutputFormat::Mp4H264 => "mp4".into(),
             RecordOutputFormat::AnimatedWebp => "webp".into(),
@@ -993,7 +1008,7 @@ impl SettingsBridge for LocalSettingsBridge {
             &format!(
                 "任务栏挂件配置已更新（启用={}，可见项={}）",
                 widget_cfg.enabled,
-                widget_cfg.items.iter().filter(|i| i.visible).count()
+                widget_cfg.active_item_count()
             ),
         );
         Ok(widget_cfg)
@@ -1002,7 +1017,8 @@ impl SettingsBridge for LocalSettingsBridge {
     fn reset_defaults(&self) -> Result<(GeneralSettingsSnapshot, Vec<String>), String> {
         let _guard = self.translation.lock_mutation()?;
         let mut defaults = ocr_translate::config::AppConfig::default();
-        defaults.screenshot_config.save_directory = Some(self.storage.root.join("captures"));
+        defaults.screenshot_config.save_directory = Some(storage::config::default_save_dir());
+        defaults.file_naming_pattern = storage::config::FileNamingPattern::default();
         defaults.clipboard.normalize();
 
         if autostart_enabled(AUTOSTART_APP_NAME) != defaults.autostart {

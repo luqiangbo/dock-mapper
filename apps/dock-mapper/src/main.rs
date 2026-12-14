@@ -1,4 +1,5 @@
 mod services_impl;
+mod widget_icons;
 mod window_router;
 
 use app_ui::services::{AppServices, LiveStateHub, RecordOutputFormat};
@@ -228,10 +229,11 @@ fn main() {
         }
     };
 
-    // Windows 任务栏挂件服务（消费共享遥测流，无重复采样线程）
+    // Windows 任务栏挂件服务（消费共享遥测流，无重复采样线程；按 DPI 实时光栅化 gpui-kit 同源单色图标）
     let taskbar_widget_service = match TaskbarWidgetService::start(
         to_platform_widget_spec(&app_config.taskbar_widget),
         events.clone(),
+        widget_icons::build_taskbar_icon_provider(),
     ) {
         Ok(svc) => Some(svc),
         Err(err) => {
@@ -246,6 +248,9 @@ fn main() {
             None
         }
     };
+    platform_win32::pin::native_pin::register_pin_toolbar_icons(
+        widget_icons::rasterize_pin_toolbar_icons(18),
+    );
     let taskbar_widget_slot = Arc::new(Mutex::new(taskbar_widget_service));
 
     let minimize_to_tray = Arc::new(AtomicBool::new(app_config.minimize_to_tray));
@@ -287,7 +292,7 @@ fn main() {
         .screenshot_config
         .save_directory
         .clone()
-        .unwrap_or_else(|| data_root.join("captures"));
+        .unwrap_or_else(storage::config::default_save_dir);
     let record_format = if app_config.recorder.format.eq_ignore_ascii_case("webp") {
         RecordOutputFormat::AnimatedWebp
     } else {
@@ -304,7 +309,7 @@ fn main() {
         live: live.clone(),
         router: host_router,
         save_dir,
-        filename_prefix: app_config.screenshot_config.filename_prefix.clone(),
+        file_naming_pattern: app_config.file_naming_pattern,
         record_fps: app_config.recorder.fps.max(10),
         record_format,
         record_include_cursor: app_config.recorder.include_cursor,
@@ -336,6 +341,7 @@ fn main() {
     let initial_font = app_config.ui_font.clone();
 
     let router_cmd_tx = cmd_tx.clone();
+    let router_taskbar_widget = taskbar_widget_slot.clone();
     gpui_kit::application()
         .with_assets(DockMapperAssets)
         .run(move |cx| {
@@ -347,7 +353,12 @@ fn main() {
                 &initial_font,
                 cx,
             );
-            let router = WindowRouter::new(services, router_cmd_tx, minimize_to_tray);
+            let router = WindowRouter::new(
+                services,
+                router_cmd_tx,
+                minimize_to_tray,
+                router_taskbar_widget,
+            );
             cx.spawn(async move |cx| {
                 router.run_loop(cmd_rx, cx).await;
             })

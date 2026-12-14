@@ -622,6 +622,7 @@ mod tests {
                 mem_total_mb: 0,
                 net_rx_bytes_per_sec: 2048,
                 net_tx_bytes_per_sec: 1024,
+                ..Default::default()
             },
         };
         let derived = ChartSample::from(&entry);

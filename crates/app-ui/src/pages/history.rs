@@ -248,11 +248,16 @@ impl HistoryPage {
         let live = services.live.clone();
         let initial_rev = live.history_rev();
         let watch_task = cx.spawn_in(window, async move |this, cx| {
+            let mut last_seen_rev = initial_rev;
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(700))
                     .await;
                 let rev = live.history_rev();
+                if rev == last_seen_rev {
+                    continue;
+                }
+                last_seen_rev = rev;
                 let keep = this.update(cx, |view, cx| {
                     if rev != view.last_history_rev {
                         view.last_history_rev = rev;
@@ -529,8 +534,8 @@ impl HistoryPage {
                 .spawn(async move {
                     let bytes = services.storage.history.image(&id)?;
                     let dir = services.current_save_dir();
-                    let prefix = services.current_filename_prefix();
-                    let path = dir.join(timestamped_filename(&prefix, "png"));
+                    let pattern = services.current_file_naming_pattern();
+                    let path = storage::config::ensure_unique_output_path(&dir, pattern, "png")?;
                     storage::paths::write_atomic(&path, &bytes)?;
                     Ok::<PathBuf, String>(path)
                 })
@@ -813,32 +818,119 @@ impl HistoryPage {
         let id_fav = id.clone();
         let id_del = id.clone();
 
+        let cur_idx = self.selected_index().unwrap_or(0);
+        let total = self.filtered.len();
+        let has_prev = cur_idx > 0;
+        let has_next = cur_idx + 1 < total;
+        let dim_tag = format!("{} × {}", entry.width, entry.height);
+        let size_tag = format_bytes(entry.total_bytes);
+
         v_flex()
             .w_full()
-            .max_h(px(620.0))
+            .max_h(px(680.0))
             .gap_3()
             .overflow_y_scrollbar()
             .child(
-                div()
+                h_flex()
                     .w_full()
-                    .h(px(320.0))
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(Tag::info().small().child(dim_tag))
+                            .child(Tag::secondary().small().child(size_tag))
+                            .when(total > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(format!("{} / {}", cur_idx + 1, total)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("支持 ← / → 方向键切换上一张 / 下一张"),
+                    ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(380.0))
                     .rounded(cx.theme().radius_lg)
                     .border_1()
                     .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary)
+                    .bg(cx.theme().secondary.opacity(0.72))
+                    .shadow_sm()
                     .overflow_hidden()
                     .flex()
                     .items_center()
                     .justify_center()
+                    .p_3()
                     .when_some(full_path, |el, p| {
-                        el.child(img(p).size_full().object_fit(ObjectFit::Contain))
+                        el.child(
+                            img(p)
+                                .size_full()
+                                .rounded(cx.theme().radius)
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
+                    .when(has_prev, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_3()
+                                .top_1_2()
+                                .child(
+                                    Button::new("hist-dlg-prev")
+                                        .with_size(Size::Small)
+                                        .secondary()
+                                        .tooltip("上一张 (←)")
+                                        .label("‹")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_selection(-1, cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(has_next, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .right_3()
+                                .top_1_2()
+                                .child(
+                                    Button::new("hist-dlg-next")
+                                        .with_size(Size::Small)
+                                        .secondary()
+                                        .tooltip("下一张 (→)")
+                                        .label("›")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.step_selection(1, cx);
+                                        })),
+                                ),
+                        )
                     }),
             )
             .child(
                 h_flex()
                     .w_full()
+                    .px_3()
+                    .py_2()
+                    .rounded(cx.theme().radius_lg)
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background.opacity(0.88))
+                    .shadow_xs()
                     .gap_2()
                     .flex_wrap()
+                    .items_center()
                     .child(
                         Button::new("hist-dlg-copy")
                             .with_size(Size::Small)

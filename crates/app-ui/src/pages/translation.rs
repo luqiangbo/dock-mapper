@@ -1,3 +1,4 @@
+use crate::components::autosave::{AUTOSAVE_DEBOUNCE_MS, AutoSaveTracker};
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
@@ -31,7 +32,7 @@ use gpui_kit::gpui::{
     SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use std::collections::BTreeMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenAiPresetSpec {
@@ -326,6 +327,9 @@ pub struct TranslationSettingsPage {
     keys_visible: [bool; 3],
     tested_config: Option<String>,
     last_test_outcome: Option<TestRunOutcome>,
+    autosave: AutoSaveTracker,
+    syncing_from_store: bool,
+    config_collapsed: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -504,9 +508,14 @@ impl TranslationSettingsPage {
             &openai_base_url,
             &openai_model,
             &openai_key,
-            &glossary_src_input,
-            &glossary_dst_input,
         ] {
+            subs.push(cx.subscribe_in(input, window, |this, _, ev, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.schedule_autosave(window, cx);
+                }
+            }));
+        }
+        for input in [&glossary_src_input, &glossary_dst_input] {
             subs.push(cx.subscribe(input, |_, _, ev, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
@@ -514,6 +523,17 @@ impl TranslationSettingsPage {
             }));
         }
         let glossary_rows = parse_glossary_rows(&snapshot.custom_glossary);
+        let init_ready = match snapshot.provider {
+            TranslationProviderKind::Baidu => {
+                !snapshot.baidu_app_id.trim().is_empty() && snapshot.baidu_key_configured
+            }
+            TranslationProviderKind::Deepl => snapshot.deepl_key_configured,
+            TranslationProviderKind::Openai => {
+                !snapshot.openai_base_url.trim().is_empty()
+                    && !snapshot.openai_model.trim().is_empty()
+                    && snapshot.openai_key_configured
+            }
+        };
 
         Self {
             services,
@@ -543,6 +563,9 @@ impl TranslationSettingsPage {
             keys_visible: [false; 3],
             tested_config: None,
             last_test_outcome: None,
+            autosave: AutoSaveTracker::default(),
+            syncing_from_store: false,
+            config_collapsed: init_ready,
             _subs: subs,
         }
     }
@@ -703,31 +726,56 @@ impl TranslationSettingsPage {
         cx.notify();
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.testing {
+    fn active_provider_ready(&self, snap: &TranslationSettingsSnapshot) -> bool {
+        match snap.provider {
+            TranslationProviderKind::Baidu => {
+                !snap.baidu_app_id.trim().is_empty() && snap.baidu_key_configured
+            }
+            TranslationProviderKind::Deepl => snap.deepl_key_configured,
+            TranslationProviderKind::Openai => {
+                !snap.openai_base_url.trim().is_empty()
+                    && !snap.openai_model.trim().is_empty()
+                    && snap.openai_key_configured
+            }
+        }
+    }
+
+    fn schedule_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.syncing_from_store || self.testing {
             return;
         }
-        let src = self.glossary_src_input.read(cx).value().trim().to_string();
-        let dst = self.glossary_dst_input.read(cx).value().trim().to_string();
-        if !src.is_empty() || !dst.is_empty() {
-            if src.is_empty() || dst.is_empty() {
-                window.push_notification(
-                    Notification::warning("请补全术语原文与译文，或取消术语编辑"),
-                    cx,
-                );
-                return;
-            }
-            self.add_or_update_glossary(window, cx);
-        }
+        let generation = self.autosave.mark_pending();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(AUTOSAVE_DEBOUNCE_MS))
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if !view.autosave.accepts(generation) {
+                    return;
+                }
+                view.commit_autosave(generation, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn commit_autosave(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
         let update = self.build_update(cx);
         match self.services.translation.save_settings(update) {
             Ok(snap) => {
-                self.sync_from_snapshot(snap, window, cx);
-                window.push_notification(Notification::success("翻译与术语表设置已保存"), cx);
+                let ready = self.active_provider_ready(&snap);
+                self.snapshot = snap;
+                self.autosave.mark_saved(generation);
+                if ready {
+                    self.config_collapsed = true;
+                }
+                cx.notify();
             }
             Err(err) => {
-                window
-                    .push_notification(Notification::error(format!("保存翻译设置失败：{err}")), cx);
+                self.autosave.mark_conflict(generation, err.clone());
+                window.push_notification(Notification::warning(format!("翻译配置未保存：{err}")), cx);
+                cx.notify();
             }
         }
     }
@@ -769,8 +817,13 @@ impl TranslationSettingsPage {
                         view.test_result_output.update(cx, |ta, cx| {
                             ta.set_value(translated.clone(), window, cx);
                         });
+                        if let Ok(fresh) = view.services.translation.get_settings() {
+                            view.snapshot = fresh;
+                        }
+                        view.autosave.reset_saved();
+                        view.config_collapsed = true;
                         window.push_notification(
-                            Notification::success(format!("试译完成（{elapsed_ms} ms）")),
+                            Notification::success(format!("试译完成（{elapsed_ms} ms），配置已自动保存并就绪")),
                             cx,
                         );
                     }
@@ -1345,7 +1398,86 @@ impl Render for TranslationSettingsPage {
                             ),
                     ),
             )
-            .child(provider_fields);
+            .child(if self.config_collapsed {
+                let engine_summary = match self.provider {
+                    TranslationProviderKind::Baidu => {
+                        format!(
+                            "百度翻译 · AppID: {}",
+                            if self.snapshot.baidu_app_id.is_empty() {
+                                "已配置"
+                            } else {
+                                self.snapshot.baidu_app_id.as_str()
+                            }
+                        )
+                    }
+                    TranslationProviderKind::Deepl => format!(
+                        "DeepL ({}) · API Key 已配置",
+                        if self.deepl_free { "Free" } else { "Pro" }
+                    ),
+                    TranslationProviderKind::Openai => format!(
+                        "OpenAI 兼容 · {} · {}",
+                        if self.snapshot.openai_model.is_empty() {
+                            "默认模型"
+                        } else {
+                            self.snapshot.openai_model.as_str()
+                        },
+                        if self.snapshot.openai_base_url.is_empty() {
+                            "默认端点"
+                        } else {
+                            self.snapshot.openai_base_url.as_str()
+                        }
+                    ),
+                };
+                h_flex()
+                    .w_full()
+                    .p_3()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().secondary.opacity(0.45))
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .min_w_0()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(Tag::success().small().child("已就绪"))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_medium()
+                                            .text_color(fg)
+                                            .child("当前翻译引擎摘要"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .truncate()
+                                    .child(engine_summary),
+                            ),
+                    )
+                    .child(
+                        Button::new("tr-expand-config")
+                            .with_size(Size::Small)
+                            .outline()
+                            .disabled(self.testing)
+                            .label("编辑配置")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.config_collapsed = false;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            } else {
+                provider_fields
+            });
 
         let src_chars = self.test_source_input.read(cx).value().chars().count();
         let result_entity = self.test_result_output.clone();
@@ -1609,31 +1741,7 @@ impl Render for TranslationSettingsPage {
             .gap_2()
             .flex_wrap()
             .items_center()
-            .when(dirty, |e| e.child(Tag::warning().small().child("未保存")))
-            .child(
-                Button::new("tr-discard")
-                    .with_size(Size::Small)
-                    .ghost()
-                    .disabled(self.testing || !dirty)
-                    .icon(icon(ActionIcon::Reset))
-                    .label("放弃更改")
-                    .tooltip("恢复最近保存的配置与术语表")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if !this.testing {
-                            this.sync_from_snapshot(this.snapshot.clone(), window, cx);
-                        }
-                    })),
-            )
-            .child(
-                Button::new("tr-save-btn")
-                    .with_size(Size::Small)
-                    .primary()
-                    .disabled(self.testing || !dirty)
-                    .icon(icon(ActionIcon::Save))
-                    .label("保存设置")
-                    .tooltip("保存配置及全部术语草稿")
-                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
-            )
+            .child(self.autosave.status_tag().small())
             .child(Separator::vertical().h(px(18.0)))
             .child(
                 Button::new("tr-reset-btn")

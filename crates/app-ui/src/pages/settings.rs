@@ -1,3 +1,4 @@
+use crate::components::autosave::{AUTOSAVE_DEBOUNCE_MS, AutoSaveTracker};
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
@@ -193,6 +194,8 @@ pub struct SettingsAndLogsPage {
     font_select: Entity<SelectState<SearchableVec<FontSelectItem>>>,
     font_input: Entity<InputState>,
     using_custom_font: bool,
+    autosave: AutoSaveTracker,
+    syncing_from_store: bool,
 
     // Runtime logs
     log_lines: Vec<LogLine>,
@@ -299,9 +302,9 @@ impl SettingsAndLogsPage {
                 this.apply_log_filter(cx);
             }
         }));
-        subs.push(cx.subscribe(&font_input, |_, _, ev, cx| {
+        subs.push(cx.subscribe_in(&font_input, window, |this, _, ev, window, cx| {
             if matches!(ev, InputEvent::Change) {
-                cx.notify();
+                this.schedule_autosave(window, cx);
             }
         }));
         let live = services.live.clone();
@@ -341,6 +344,8 @@ impl SettingsAndLogsPage {
             font_select,
             font_input,
             using_custom_font,
+            autosave: AutoSaveTracker::default(),
+            syncing_from_store: false,
             log_lines: Vec::new(),
             filtered_logs: Vec::new(),
             log_level_filter: LogLevelFilter::All,
@@ -469,8 +474,27 @@ impl SettingsAndLogsPage {
         cx.notify();
     }
 
-    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 先读取最新持久化配置，只覆写常规设置字段，避免覆盖「截图设置」「剪贴板设置」的更改。
+    fn schedule_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.syncing_from_store {
+            return;
+        }
+        let generation = self.autosave.mark_pending();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(AUTOSAVE_DEBOUNCE_MS))
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if !view.autosave.accepts(generation) {
+                    return;
+                }
+                view.commit_autosave(generation, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn commit_autosave(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
         let latest = self.services.settings.load_settings();
         let next = self.collect_general_fields(&latest, cx);
         match self.services.settings.save_settings(next) {
@@ -481,21 +505,19 @@ impl SettingsAndLogsPage {
                     saved.dark_theme_name.clone(),
                     saved.ui_font.clone(),
                 );
-                self.sync_inputs_from_draft(saved, window, cx);
+                self.saved_snapshot = saved.clone();
+                self.draft = saved;
                 if warnings.is_empty() {
-                    window.push_notification(Notification::success("常规设置已保存并立即生效"), cx);
+                    self.autosave.mark_saved(generation);
                 } else {
-                    window.push_notification(
-                        Notification::warning(format!(
-                            "设置已保存，部分热键冲突：{}",
-                            warnings.join("；")
-                        )),
-                        cx,
-                    );
+                    self.autosave.mark_conflict(generation, warnings.join("；"));
                 }
+                cx.notify();
             }
             Err(err) => {
-                window.push_notification(Notification::error(format!("保存设置失败：{err}")), cx);
+                self.autosave.mark_conflict(generation, err.clone());
+                window.push_notification(Notification::error(format!("自动保存失败：{err}")), cx);
+                cx.notify();
             }
         }
     }
@@ -653,13 +675,13 @@ impl SettingsAndLogsPage {
                             .tooltip(desc)
                             .with_size(Size::Small)
                             .checked(checked)
-                            .on_change(cx.listener(move |this, value, _, cx| {
+                            .on_change(cx.listener(move |this, value, window, cx| {
                                 if idx == 0 {
                                     this.draft.autostart = *value;
                                 } else {
                                     this.draft.minimize_to_tray = *value;
                                 }
-                                cx.notify();
+                                this.schedule_autosave(window, cx);
                             })),
                     ),
             );
@@ -1106,30 +1128,7 @@ impl Render for SettingsAndLogsPage {
                 .gap_2()
                 .flex_wrap()
                 .items_center()
-                .when(dirty, |e| e.child(Tag::warning().small().child("未保存")))
-                .child(
-                    Button::new("set-discard")
-                        .with_size(Size::Small)
-                        .ghost()
-                        .disabled(!dirty)
-                        .icon(icon(ActionIcon::Reset))
-                        .label("放弃更改")
-                        .tooltip("恢复已保存的表单值")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let saved = this.services.settings.load_settings();
-                            this.sync_inputs_from_draft(saved, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("set-save-all")
-                        .with_size(Size::Small)
-                        .primary()
-                        .disabled(!dirty)
-                        .icon(icon(ActionIcon::Save))
-                        .label("保存设置")
-                        .tooltip("保存当前表单设置")
-                        .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
-                )
+                .child(self.autosave.status_tag().small())
                 .child(Separator::vertical().h(px(18.0)))
                 .child(
                     Button::new("set-reset-all")

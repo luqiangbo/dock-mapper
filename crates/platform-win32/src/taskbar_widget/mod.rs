@@ -3,20 +3,16 @@
 //! Renders a frameless, non-activating, per-pixel alpha layered tool window
 //! (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED`)
 //! positioned inside the Windows taskbar safe zone to the left of `TrayNotifyWnd`.
-//!
-//! - Consumes shared `TelemetryPoint` updates from `sys_monitor` (no duplicate sampling thread).
-//! - Automatically hides when disabled, when all items are hidden, when the taskbar is hidden,
-//!   or when a fullscreen app/game/presentation is active.
-//! - Adapts text and icon contrast automatically to Windows taskbar dark/light theme.
 
 pub mod layout;
 
 use crate::events::{AppEvent, EventBus, TelemetryPoint};
+use crate::window_style::{hide_window_instant, uncloak_window};
 use layout::{
-    RenderedItemSlot, SafeSlotProbe, SafeSlotTarget, TaskbarAlignment, TaskbarWidgetSpec,
-    WidgetItemKind, calculate_safe_slot, estimate_minimum_width, estimate_preferred_width,
-    format_compact_speed, format_cpu_percent, format_gpu_percent, format_memory_percent,
-    layout_item_slots,
+    RenderedGroupSlot, SafeSlotProbe, SafeSlotTarget, TaskbarAlignment, TaskbarWidgetSpec,
+    WidgetItemKind, calculate_safe_slot, compute_double_row_vertical_layout,
+    estimate_minimum_width, estimate_preferred_width, format_item_value, is_true_fullscreen_window,
+    layout_group_slots,
 };
 use std::cell::RefCell;
 use std::ffi::OsStr;
@@ -30,10 +26,11 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
     BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, FF_MODERN, FIXED_PITCH, FW_MEDIUM, FW_SEMIBOLD,
-    GetDC, GetMonitorInfoW, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-    OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_BOLD, FW_EXTRABOLD, FW_LIGHT, FW_MEDIUM,
+    FW_NORMAL, GetDC, GetMonitorInfoW, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+    MonitorFromWindow, OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
+    TRANSPARENT, VARIABLE_PITCH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -41,57 +38,125 @@ use windows::Win32::System::Registry::{
     RegQueryValueExW,
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-};
 use windows::Win32::UI::Shell::{
-    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-    SHQueryUserNotificationState,
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
-    FindWindowW, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowRect,
-    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE,
-    MSG, PostMessageW, PostThreadMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SWP_SHOWWINDOW, SetCursor, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WM_APP, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE,
-    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, FindWindowW,
+    GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
+    GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE,
+    MSG, PostMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT,
+    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK,
+    WM_MOUSEACTIVATE, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, w};
 
-const WM_MOUSELEAVE: u32 = 0x02A3;
-
 const WM_WIDGET_REFRESH: u32 = WM_APP + 101;
 const WM_WIDGET_TELEMETRY: u32 = WM_APP + 102;
+const WM_WIDGET_REASSERT: u32 = WM_APP + 103;
+
 const LAYOUT_TIMER_ID: usize = 1;
-const LAYOUT_POLL_MS: u32 = 1200;
+const LAYOUT_POLL_MS: u32 = 2500;
+const REASSERT_TIMER_ID: usize = 2;
+const REASSERT_DEBOUNCE_MS: u32 = 80;
+
+/// 抗锯齿单色 Alpha 蒙版（由调用方按当前 DPI 从 `gpui-kit` Lucide SVG 光栅化生成）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonochromeGlyphMask {
+    pub width: u32,
+    pub height: u32,
+    pub alpha: Vec<u8>,
+}
+
+/// 8 项监控图标（区分单行大尺寸与双行紧凑尺寸）。
+#[derive(Debug, Clone, Default)]
+pub struct TaskbarWidgetIconMasks {
+    pub upload: Option<MonochromeGlyphMask>,
+    pub download: Option<MonochromeGlyphMask>,
+    pub cpu: Option<MonochromeGlyphMask>,
+    pub memory: Option<MonochromeGlyphMask>,
+    pub gpu: Option<MonochromeGlyphMask>,
+    pub vram: Option<MonochromeGlyphMask>,
+    pub disk_read: Option<MonochromeGlyphMask>,
+    pub disk_write: Option<MonochromeGlyphMask>,
+}
+
+impl TaskbarWidgetIconMasks {
+    pub fn get(&self, kind: WidgetItemKind) -> Option<&MonochromeGlyphMask> {
+        match kind {
+            WidgetItemKind::Upload => self.upload.as_ref(),
+            WidgetItemKind::Download => self.download.as_ref(),
+            WidgetItemKind::Cpu => self.cpu.as_ref(),
+            WidgetItemKind::Memory => self.memory.as_ref(),
+            WidgetItemKind::Gpu => self.gpu.as_ref(),
+            WidgetItemKind::Vram => self.vram.as_ref(),
+            WidgetItemKind::DiskRead => self.disk_read.as_ref(),
+            WidgetItemKind::DiskWrite => self.disk_write.as_ref(),
+        }
+    }
+}
+
+/// 任务栏挂件单行与双行两套高清单色图标集合。
+#[derive(Debug, Clone, Default)]
+pub struct TaskbarWidgetIconSet {
+    pub single_row: TaskbarWidgetIconMasks,
+    pub double_row: TaskbarWidgetIconMasks,
+}
+
+impl TaskbarWidgetIconSet {
+    pub fn get(&self, kind: WidgetItemKind, is_double_row: bool) -> Option<&MonochromeGlyphMask> {
+        if is_double_row {
+            self.double_row.get(kind)
+        } else {
+            self.single_row.get(kind)
+        }
+    }
+}
+
+/// 按当前显示器 DPI 缩放比动态生成高清抗锯齿单色图标蒙版的回调。
+pub type TaskbarWidgetIconProvider = Arc<dyn Fn(f64) -> TaskbarWidgetIconSet + Send + Sync>;
 
 #[derive(Clone)]
 struct SharedWidgetState {
     spec: Arc<Mutex<TaskbarWidgetSpec>>,
     telemetry: Arc<Mutex<TelemetryPoint>>,
     enabled: Arc<AtomicBool>,
+    capture_suspended: Arc<AtomicBool>,
     hwnd: Arc<AtomicIsize>,
+    icon_provider: TaskbarWidgetIconProvider,
     events: EventBus,
+}
+
+impl SharedWidgetState {
+    fn should_accept_telemetry_redraw(&self) -> bool {
+        self.enabled.load(Ordering::Acquire) && !self.capture_suspended.load(Ordering::Acquire)
+    }
 }
 
 struct ThreadWindowState {
     shared: SharedWidgetState,
     current_slot: Option<SafeSlotTarget>,
     current_scale: f64,
-    rendered_slots: Vec<RenderedItemSlot>,
-    hovered_screenshot: bool,
-    tracking_mouse: bool,
+    icons_scale: f64,
+    icons: TaskbarWidgetIconSet,
+    rendered_groups: Vec<RenderedGroupSlot>,
     visible: bool,
+    last_reason: String,
+    last_layout_signature: String,
     timer_active: bool,
     light_taskbar: bool,
 }
 
 thread_local! {
     static WIDGET_STATE: RefCell<Option<ThreadWindowState>> = const { RefCell::new(None) };
+    static HOOK_TARGET_HWND: RefCell<isize> = const { RefCell::new(0) };
+    static TASKBAR_CREATED_MSG: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// Handle to the running native Win32 taskbar widget thread.
@@ -102,21 +167,19 @@ pub struct TaskbarWidgetService {
 }
 
 impl TaskbarWidgetService {
-    pub fn start(initial_spec: TaskbarWidgetSpec, events: EventBus) -> Result<Self, String> {
+    pub fn start(
+        initial_spec: TaskbarWidgetSpec,
+        events: EventBus,
+        icon_provider: TaskbarWidgetIconProvider,
+    ) -> Result<Self, String> {
         let initial_enabled = initial_spec.enabled;
         let shared = SharedWidgetState {
             spec: Arc::new(Mutex::new(initial_spec)),
-            telemetry: Arc::new(Mutex::new(TelemetryPoint {
-                timestamp_ms: 0,
-                cpu_percent: 0.0,
-                mem_used_mb: 0,
-                mem_total_mb: 0,
-                gpu_percent: None,
-                net_rx_bytes_per_sec: 0,
-                net_tx_bytes_per_sec: 0,
-            })),
+            telemetry: Arc::new(Mutex::new(TelemetryPoint::default())),
             enabled: Arc::new(AtomicBool::new(initial_enabled)),
+            capture_suspended: Arc::new(AtomicBool::new(false)),
             hwnd: Arc::new(AtomicIsize::new(0)),
+            icon_provider,
             events,
         };
 
@@ -140,7 +203,6 @@ impl TaskbarWidgetService {
         })
     }
 
-    /// Update configuration (enabled state, item visibility, item order) and immediately refresh.
     pub fn update_spec(&self, spec: TaskbarWidgetSpec) {
         self.shared.enabled.store(spec.enabled, Ordering::Release);
         if let Ok(mut guard) = self.shared.spec.lock() {
@@ -159,13 +221,11 @@ impl TaskbarWidgetService {
         }
     }
 
-    /// Feed a new telemetry sample from the shared `sys_monitor` stream.
-    /// No-op when the widget is disabled so zero redraws happen while turned off.
     pub fn update_telemetry(&self, point: TelemetryPoint) {
         if let Ok(mut guard) = self.shared.telemetry.lock() {
             *guard = point;
         }
-        if !self.shared.enabled.load(Ordering::Acquire) {
+        if !self.shared.should_accept_telemetry_redraw() {
             return;
         }
         let raw = self.shared.hwnd.load(Ordering::Acquire);
@@ -179,6 +239,32 @@ impl TaskbarWidgetService {
                 );
             }
         }
+    }
+
+    pub fn set_capture_suspended(&self, suspended: bool) {
+        self.shared
+            .capture_suspended
+            .store(suspended, Ordering::Release);
+        let raw = self.shared.hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            if suspended {
+                let _ = hide_window_instant(raw);
+            } else {
+                let _ = uncloak_window(raw);
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as *mut _)),
+                    WM_WIDGET_REFRESH,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
+
+    pub fn is_capture_suspended(&self) -> bool {
+        self.shared.capture_suspended.load(Ordering::Acquire)
     }
 
     pub fn shutdown(&mut self) {
@@ -199,6 +285,47 @@ impl Drop for TaskbarWidgetService {
     }
 }
 
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if event == EVENT_OBJECT_LOCATIONCHANGE && id_object != 0 {
+        return;
+    }
+    if event == EVENT_OBJECT_LOCATIONCHANGE && !is_shell_tray_hwnd(hwnd) {
+        return;
+    }
+    HOOK_TARGET_HWND.with(|slot| {
+        let raw = *slot.borrow();
+        if raw != 0 {
+            let _ = PostMessageW(
+                Some(HWND(raw as *mut _)),
+                WM_WIDGET_REASSERT,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    });
+}
+
+unsafe fn is_shell_tray_hwnd(hwnd: HWND) -> bool {
+    if hwnd.0.is_null() {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    let len = GetClassNameW(hwnd, &mut cls);
+    if len <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&cls[..len as usize]);
+    name == "Shell_TrayWnd"
+}
+
 unsafe fn run_widget_thread(
     shared: SharedWidgetState,
     ready_tx: std::sync::mpsc::SyncSender<Result<u32, String>>,
@@ -212,7 +339,7 @@ unsafe fn run_widget_thread(
             lpszClassName: class_name,
             lpfnWndProc: Some(widget_wnd_proc),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            style: windows::Win32::UI::WindowsAndMessaging::CS_DBLCLKS,
+            style: CS_DBLCLKS,
             ..Default::default()
         };
         if RegisterClassW(&wnd_class) == 0
@@ -249,24 +376,59 @@ unsafe fn run_widget_thread(
         }
     };
 
+    let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+    TASKBAR_CREATED_MSG.with(|c| c.set(taskbar_created_msg));
     shared.hwnd.store(hwnd.0 as isize, Ordering::Release);
+    HOOK_TARGET_HWND.with(|slot| *slot.borrow_mut() = hwnd.0 as isize);
+
     WIDGET_STATE.with(|slot| {
         *slot.borrow_mut() = Some(ThreadWindowState {
             shared: shared.clone(),
             current_slot: None,
             current_scale: 1.0,
-            rendered_slots: Vec::new(),
-            hovered_screenshot: false,
-            tracking_mouse: false,
+            icons_scale: 0.0,
+            icons: TaskbarWidgetIconSet::default(),
+            rendered_groups: Vec::new(),
             visible: false,
+            last_reason: String::new(),
+            last_layout_signature: String::new(),
             timer_active: false,
             light_taskbar: is_taskbar_light_theme(),
         });
     });
 
+    // 挂载轻量事件钩子：前台切换 / 最小化恢复 / 任务栏位置变化时防抖即时保活 Z-Order。
+    let hook_fg = SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_FOREGROUND,
+        None,
+        Some(win_event_proc),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+    );
+    let hook_min = SetWinEventHook(
+        EVENT_SYSTEM_MINIMIZEEND,
+        EVENT_SYSTEM_MINIMIZEEND,
+        None,
+        Some(win_event_proc),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+    );
+    let hook_loc = SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE,
+        EVENT_OBJECT_LOCATIONCHANGE,
+        None,
+        Some(win_event_proc),
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+    );
+
     let _ = ready_tx.send(Ok(tid));
 
-    refresh_layout_and_paint(hwnd);
+    refresh_layout_and_paint(hwnd, true);
 
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -274,8 +436,20 @@ unsafe fn run_widget_thread(
         DispatchMessageW(&msg);
     }
 
+    if !hook_fg.is_invalid() {
+        let _ = UnhookWinEvent(hook_fg);
+    }
+    if !hook_min.is_invalid() {
+        let _ = UnhookWinEvent(hook_min);
+    }
+    if !hook_loc.is_invalid() {
+        let _ = UnhookWinEvent(hook_loc);
+    }
+
+    HOOK_TARGET_HWND.with(|slot| *slot.borrow_mut() = 0);
     shared.hwnd.store(0, Ordering::Release);
     let _ = KillTimer(Some(hwnd), LAYOUT_TIMER_ID);
+    let _ = KillTimer(Some(hwnd), REASSERT_TIMER_ID);
     let _ = DestroyWindow(hwnd);
     WIDGET_STATE.with(|slot| {
         *slot.borrow_mut() = None;
@@ -288,18 +462,36 @@ unsafe extern "system" fn widget_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let is_taskbar_created = TASKBAR_CREATED_MSG.with(|c| {
+        let m = c.get();
+        m != 0 && msg == m
+    });
+    if is_taskbar_created {
+        refresh_layout_and_paint(hwnd, true);
+        return LRESULT(0);
+    }
+
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-        WM_WIDGET_REFRESH => {
-            refresh_layout_and_paint(hwnd);
+        WM_WIDGET_REFRESH | WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            refresh_layout_and_paint(hwnd, true);
+            LRESULT(0)
+        }
+        WM_WIDGET_REASSERT => {
+            SetTimer(Some(hwnd), REASSERT_TIMER_ID, REASSERT_DEBOUNCE_MS, None);
             LRESULT(0)
         }
         WM_WIDGET_TELEMETRY => {
-            repaint_if_visible(hwnd);
+            on_telemetry_update(hwnd);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == LAYOUT_TIMER_ID => {
-            refresh_layout_and_paint(hwnd);
+            refresh_layout_and_paint(hwnd, false);
+            LRESULT(0)
+        }
+        WM_TIMER if wparam.0 == REASSERT_TIMER_ID => {
+            let _ = KillTimer(Some(hwnd), REASSERT_TIMER_ID);
+            refresh_layout_and_paint(hwnd, true);
             LRESULT(0)
         }
         WM_SETTINGCHANGE => {
@@ -308,78 +500,13 @@ unsafe extern "system" fn widget_wnd_proc(
                     state.light_taskbar = is_taskbar_light_theme();
                 }
             });
-            refresh_layout_and_paint(hwnd);
-            LRESULT(0)
-        }
-        WM_MOUSEMOVE => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let mut need_repaint = false;
-            let mut over_screenshot = false;
-            WIDGET_STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    if !state.tracking_mouse {
-                        let mut tme = TRACKMOUSEEVENT {
-                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                            dwFlags: TME_LEAVE,
-                            hwndTrack: hwnd,
-                            dwHoverTime: 0,
-                        };
-                        let _ = TrackMouseEvent(&mut tme);
-                        state.tracking_mouse = true;
-                    }
-                    over_screenshot = hit_screenshot_slot(&state.rendered_slots, x, y);
-                    if state.hovered_screenshot != over_screenshot {
-                        state.hovered_screenshot = over_screenshot;
-                        need_repaint = true;
-                    }
-                }
-            });
-            if let Ok(cursor) = LoadCursorW(None, if over_screenshot { IDC_HAND } else { IDC_ARROW })
-            {
-                SetCursor(Some(cursor));
-            }
-            if need_repaint {
-                repaint_if_visible(hwnd);
-            }
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            let mut need_repaint = false;
-            WIDGET_STATE.with(|slot| {
-                if let Some(state) = slot.borrow_mut().as_mut() {
-                    state.tracking_mouse = false;
-                    if state.hovered_screenshot {
-                        state.hovered_screenshot = false;
-                        need_repaint = true;
-                    }
-                }
-            });
-            if need_repaint {
-                repaint_if_visible(hwnd);
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            WIDGET_STATE.with(|slot| {
-                if let Some(state) = slot.borrow().as_ref() {
-                    if hit_screenshot_slot(&state.rendered_slots, x, y) {
-                        state.shared.events.send(AppEvent::TaskbarWidgetScreenshot);
-                    }
-                }
-            });
+            refresh_layout_and_paint(hwnd, true);
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             WIDGET_STATE.with(|slot| {
                 if let Some(state) = slot.borrow().as_ref() {
-                    if !hit_screenshot_slot(&state.rendered_slots, x, y) {
-                        state.shared.events.send(AppEvent::TrayToggleMainWindow);
-                    }
+                    state.shared.events.send(AppEvent::TrayToggleMainWindow);
                 }
             });
             LRESULT(0)
@@ -402,21 +529,67 @@ unsafe extern "system" fn widget_wnd_proc(
     }
 }
 
-fn hit_screenshot_slot(slots: &[RenderedItemSlot], x: i32, y: i32) -> bool {
-    slots.iter().any(|slot| {
-        slot.kind == WidgetItemKind::ScreenshotAction
-            && x >= slot.left
-            && x <= slot.right
-            && y >= slot.top
-            && y <= slot.bottom
-    })
+unsafe fn on_telemetry_update(hwnd: HWND) {
+    WIDGET_STATE.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(state) = borrow.as_ref() else {
+            return;
+        };
+        if !state.visible || !state.shared.should_accept_telemetry_redraw() {
+            return;
+        }
+        let Some(target) = state.current_slot else {
+            return;
+        };
+        let spec = state
+            .shared
+            .spec
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let telemetry = state
+            .shared
+            .telemetry
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        render_layered_widget(
+            hwnd,
+            target,
+            state.current_scale,
+            &spec,
+            &state.rendered_groups,
+            &telemetry,
+            state.light_taskbar,
+            &state.icons,
+        );
+    });
 }
 
-unsafe fn refresh_layout_and_paint(hwnd: HWND) {
-    WIDGET_STATE.with(|slot| {
+fn record_visibility_transition(state: &mut ThreadWindowState, visible: bool, reason: &str) {
+    if state.last_reason != reason {
+        state.last_reason = reason.to_string();
+        state
+            .shared
+            .events
+            .send(AppEvent::TaskbarWidgetVisibilityChanged {
+                visible,
+                reason: reason.to_string(),
+            });
+    }
+}
+
+enum PostRefreshAction {
+    None,
+    Hide,
+    Show(SafeSlotTarget),
+}
+
+unsafe fn refresh_layout_and_paint(hwnd: HWND, force_topmost: bool) {
+    let action = WIDGET_STATE.with(|slot| -> PostRefreshAction {
         let mut borrow = slot.borrow_mut();
         let Some(state) = borrow.as_mut() else {
-            return;
+            return PostRefreshAction::None;
         };
 
         let spec = state
@@ -426,13 +599,30 @@ unsafe fn refresh_layout_and_paint(hwnd: HWND) {
             .map(|g| g.clone())
             .unwrap_or_default();
 
-        if !spec.enabled {
-            hide_widget(hwnd, state);
+        if state.shared.capture_suspended.load(Ordering::Acquire) {
+            let need_hide = hide_widget_state(state, "capture_suspend");
             if state.timer_active {
                 let _ = KillTimer(Some(hwnd), LAYOUT_TIMER_ID);
                 state.timer_active = false;
             }
-            return;
+            return if need_hide {
+                PostRefreshAction::Hide
+            } else {
+                PostRefreshAction::None
+            };
+        }
+
+        if !spec.enabled {
+            let need_hide = hide_widget_state(state, "disabled");
+            if state.timer_active {
+                let _ = KillTimer(Some(hwnd), LAYOUT_TIMER_ID);
+                state.timer_active = false;
+            }
+            return if need_hide {
+                PostRefreshAction::Hide
+            } else {
+                PostRefreshAction::None
+            };
         }
 
         if !state.timer_active {
@@ -442,25 +632,51 @@ unsafe fn refresh_layout_and_paint(hwnd: HWND) {
 
         state.light_taskbar = is_taskbar_light_theme();
 
-        let preferred_w = estimate_preferred_width(&spec.items);
-        let minimum_w = estimate_minimum_width(&spec.items);
-        if preferred_w <= 0.0 || is_fullscreen_active() {
-            hide_widget(hwnd, state);
-            return;
+        let telemetry = state
+            .shared
+            .telemetry
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+
+        let preferred_w = estimate_preferred_width(&spec);
+        let minimum_w = estimate_minimum_width(&spec);
+        if preferred_w <= 0.0 {
+            return if hide_widget_state(state, "disabled") {
+                PostRefreshAction::Hide
+            } else {
+                PostRefreshAction::None
+            };
+        }
+        if is_fullscreen_active() {
+            return if hide_widget_state(state, "fullscreen") {
+                PostRefreshAction::Hide
+            } else {
+                PostRefreshAction::None
+            };
         }
 
         let Some((taskbar_hwnd, taskbar_rect)) = find_visible_taskbar() else {
-            hide_widget(hwnd, state);
-            return;
+            return if hide_widget_state(state, "taskbar_hidden") {
+                PostRefreshAction::Hide
+            } else {
+                PostRefreshAction::None
+            };
         };
-        if is_foreground_covering_monitor(taskbar_hwnd) {
-            hide_widget(hwnd, state);
-            return;
+        if is_foreground_true_fullscreen(taskbar_hwnd) {
+            return if hide_widget_state(state, "fullscreen") {
+                PostRefreshAction::Hide
+            } else {
+                PostRefreshAction::None
+            };
         }
 
         let Some(tray_rect) = find_child_rect(taskbar_hwnd, "TrayNotifyWnd") else {
-            hide_widget(hwnd, state);
-            return;
+            return if hide_widget_state(state, "taskbar_hidden") {
+                PostRefreshAction::Hide
+            } else {
+                PostRefreshAction::None
+            };
         };
         let task_list_rect = find_child_rect(taskbar_hwnd, "MSTaskListWClass");
         let scale = monitor_scale_for_hwnd(taskbar_hwnd);
@@ -474,46 +690,77 @@ unsafe fn refresh_layout_and_paint(hwnd: HWND) {
             scale,
             preferred_w,
             minimum_w,
+            spec.horizontal_offset,
         ) else {
-            hide_widget(hwnd, state);
-            return;
+            return if hide_widget_state(state, "insufficient_space") {
+                PostRefreshAction::Hide
+            } else {
+                PostRefreshAction::None
+            };
         };
 
         let geometry_changed = state.current_slot != Some(target)
             || (state.current_scale - scale).abs() > 0.01
-            || !state.visible;
+            || !state.visible
+            || force_topmost;
 
         state.current_slot = Some(target);
         state.current_scale = scale;
-        state.rendered_slots =
-            layout_item_slots(&spec.items, target.width_px, target.height_px, scale);
+        if (state.icons_scale - scale).abs() > 0.01 {
+            state.icons = (state.shared.icon_provider)(scale);
+            state.icons_scale = scale;
+        }
+        state.rendered_groups =
+            layout_group_slots(&spec, target.width_px, target.height_px, scale);
 
-        let telemetry = state
-            .shared
-            .telemetry
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or(TelemetryPoint {
-                timestamp_ms: 0,
-                cpu_percent: 0.0,
-                mem_used_mb: 0,
-                mem_total_mb: 0,
-                gpu_percent: None,
-                net_rx_bytes_per_sec: 0,
-                net_tx_bytes_per_sec: 0,
-            });
+        let clipped_count = spec.groups.len().saturating_sub(state.rendered_groups.len());
+        let layout_sig = format!(
+            "safe_width={}px requested_width={}px shown_groups={} clipped_groups={}",
+            target.available_px,
+            (preferred_w * scale).ceil() as i32,
+            state.rendered_groups.len(),
+            clipped_count
+        );
+        if state.last_layout_signature != layout_sig {
+            state.last_layout_signature = layout_sig.clone();
+            state
+                .shared
+                .events
+                .send(AppEvent::TaskbarWidgetVisibilityChanged {
+                    visible: true,
+                    reason: layout_sig,
+                });
+        }
 
         render_layered_widget(
             hwnd,
             target,
             scale,
-            &state.rendered_slots,
+            &spec,
+            &state.rendered_groups,
             &telemetry,
             state.light_taskbar,
-            state.hovered_screenshot,
+            &state.icons,
         );
 
         if geometry_changed {
+            state.visible = true;
+            record_visibility_transition(state, true, "visible");
+            PostRefreshAction::Show(target)
+        } else {
+            PostRefreshAction::None
+        }
+    });
+
+    // 在完全释放 WIDGET_STATE RefCell 借用后再调用 Win32 ShowWindow / SetWindowPos，
+    // 彻底杜绝同步 WndProc 重入（WM_WINDOWPOSCHANGED / WM_DPICHANGED）触发 RefCell already mutably borrowed。
+    match action {
+        PostRefreshAction::None => {}
+        PostRefreshAction::Hide => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        PostRefreshAction::Show(target) => {
+            let _ = uncloak_window(hwnd.0 as isize);
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -524,57 +771,17 @@ unsafe fn refresh_layout_and_paint(hwnd: HWND) {
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            state.visible = true;
         }
-    });
-}
-
-unsafe fn repaint_if_visible(hwnd: HWND) {
-    WIDGET_STATE.with(|slot| {
-        let borrow = slot.borrow();
-        let Some(state) = borrow.as_ref() else {
-            return;
-        };
-        if !state.visible {
-            return;
-        }
-        let Some(target) = state.current_slot else {
-            return;
-        };
-        let telemetry = state
-            .shared
-            .telemetry
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or(TelemetryPoint {
-                timestamp_ms: 0,
-                cpu_percent: 0.0,
-                mem_used_mb: 0,
-                mem_total_mb: 0,
-                gpu_percent: None,
-                net_rx_bytes_per_sec: 0,
-                net_tx_bytes_per_sec: 0,
-            });
-        render_layered_widget(
-            hwnd,
-            target,
-            state.current_scale,
-            &state.rendered_slots,
-            &telemetry,
-            state.light_taskbar,
-            state.hovered_screenshot,
-        );
-    });
-}
-
-unsafe fn hide_widget(hwnd: HWND, state: &mut ThreadWindowState) {
-    if state.visible {
-        let _ = ShowWindow(hwnd, SW_HIDE);
-        state.visible = false;
     }
+}
+
+unsafe fn hide_widget_state(state: &mut ThreadWindowState, reason: &str) -> bool {
+    let was_visible = state.visible;
+    state.visible = false;
     state.current_slot = None;
-    state.rendered_slots.clear();
-    state.hovered_screenshot = false;
+    state.rendered_groups.clear();
+    record_visibility_transition(state, false, reason);
+    was_visible
 }
 
 // ============================================================================
@@ -639,27 +846,30 @@ unsafe fn monitor_scale_for_hwnd(hwnd: HWND) -> f64 {
 unsafe fn is_fullscreen_active() -> bool {
     matches!(
         SHQueryUserNotificationState(),
-        Ok(QUNS_BUSY | QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+        Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
     )
 }
 
-unsafe fn is_foreground_covering_monitor(taskbar_hwnd: HWND) -> bool {
+unsafe fn is_foreground_true_fullscreen(taskbar_hwnd: HWND) -> bool {
     let fg = GetForegroundWindow();
     if fg.0.is_null() || fg == taskbar_hwnd {
         return false;
     }
-    // Ignore desktop shell windows (Progman / WorkerW) which match monitor size.
     let mut cls = [0u16; 64];
     let len = GetClassNameW(fg, &mut cls);
-    if len > 0 {
+    let is_shell = if len > 0 {
         let name = String::from_utf16_lossy(&cls[..len as usize]);
-        if matches!(
+        matches!(
             name.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        ) {
-            return false;
-        }
-    }
+            "Progman"
+                | "WorkerW"
+                | "Shell_TrayWnd"
+                | "Shell_SecondaryTrayWnd"
+                | "Windows.UI.Core.CoreWindow"
+        )
+    } else {
+        false
+    };
     let Some(fg_rect) = window_rect(fg) else {
         return false;
     };
@@ -672,10 +882,8 @@ unsafe fn is_foreground_covering_monitor(taskbar_hwnd: HWND) -> bool {
         return false;
     }
     let m = info.rcMonitor;
-    fg_rect[0] <= m.left
-        && fg_rect[1] <= m.top
-        && fg_rect[2] >= m.right
-        && fg_rect[3] >= m.bottom
+    let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+    is_true_fullscreen_window(fg_rect, [m.left, m.top, m.right, m.bottom], style, is_shell)
 }
 
 unsafe fn read_hkcu_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
@@ -702,7 +910,6 @@ unsafe fn read_hkcu_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {
     }
 }
 
-/// Returns `true` when Windows taskbar uses Light theme (`SystemUsesLightTheme == 1`).
 unsafe fn is_taskbar_light_theme() -> bool {
     read_hkcu_dword(
         w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
@@ -727,52 +934,29 @@ unsafe fn read_taskbar_alignment() -> TaskbarAlignment {
 #[derive(Clone, Copy)]
 struct WidgetPalette {
     text: [u8; 3],
-    muted: [u8; 3],
-    up_accent: [u8; 3],
-    down_accent: [u8; 3],
-    warn: [u8; 3],
-    danger: [u8; 3],
-    hover_bg: [u8; 4],
     icon: [u8; 3],
+    bar_track_alpha: u8,
+    bar_fill_alpha: u8,
 }
 
 fn widget_palette(light_taskbar: bool) -> WidgetPalette {
     if light_taskbar {
         WidgetPalette {
-            text: [0x1A, 0x1F, 0x29],
-            muted: [0x4B, 0x55, 0x63],
-            up_accent: [0x0D, 0x6E, 0xFD],
-            down_accent: [0x0F, 0x76, 0x6E],
-            warn: [0xB4, 0x53, 0x09],
-            danger: [0xC8, 0x1E, 0x1E],
-            hover_bg: [0x00, 0x00, 0x00, 0x1F],
-            icon: [0x1F, 0x29, 0x37],
+            text: [0x18, 0x18, 0x1B],
+            icon: [0x18, 0x18, 0x1B],
+            bar_track_alpha: 0x38, // ~22% 深炭底轨
+            bar_fill_alpha: 0xE0,  // 高对比实心填充
         }
     } else {
         WidgetPalette {
-            text: [0xF3, 0xF6, 0xFA],
-            muted: [0xB8, 0xC2, 0xCC],
-            up_accent: [0x7D, 0xD3, 0xFC],
-            down_accent: [0x6E, 0xE7, 0xB7],
-            warn: [0xFB, 0xBF, 0x24],
-            danger: [0xF8, 0x71, 0x71],
-            hover_bg: [0xFF, 0xFF, 0xFF, 0x26],
-            icon: [0xF3, 0xF6, 0xFA],
+            text: [0xF4, 0xF4, 0xF5],
+            icon: [0xF4, 0xF4, 0xF5],
+            bar_track_alpha: 0x42, // ~26% 柔和白色底轨
+            bar_fill_alpha: 0xE6,  // 高对比实心填充
         }
     }
 }
 
-fn percent_color(pct: f32, pal: WidgetPalette) -> [u8; 3] {
-    if pct >= 85.0 {
-        pal.danger
-    } else if pct >= 65.0 {
-        pal.warn
-    } else {
-        pal.text
-    }
-}
-
-/// Premultiplied BGRA pixel blend (`src` is non-premultiplied RGBA).
 fn blend_pixel(dst: &mut [u8], width: usize, height: usize, x: i32, y: i32, rgba: [u8; 4]) {
     if x < 0 || y < 0 || x as usize >= width || y as usize >= height || rgba[3] == 0 {
         return;
@@ -845,55 +1029,103 @@ fn fill_rounded_rect(
     }
 }
 
-fn draw_screenshot_icon(
+fn blend_glyph_mask(
     dst: &mut [u8],
-    width: usize,
-    height: usize,
-    slot: RenderedItemSlot,
-    scale: f64,
+    dst_w: usize,
+    dst_h: usize,
+    origin_x: i32,
+    origin_y: i32,
+    mask: &MonochromeGlyphMask,
     rgb: [u8; 3],
+    opacity: f32,
 ) {
-    let cx = (slot.left + slot.right) / 2;
-    let cy = (slot.top + slot.bottom) / 2;
-    let half = (7.0 * scale).round() as i32;
-    let arm = (4.0 * scale).round().max(2.0) as i32;
-    let stroke = (1.6 * scale).round().max(1.0) as i32;
-    let rgba = [rgb[0], rgb[1], rgb[2], 245];
-
-    let x0 = cx - half;
-    let y0 = cy - half;
-    let x1 = cx + half;
-    let y1 = cy + half;
-
-    let mut fill_box = |l: i32, t: i32, r: i32, b: i32| {
-        for py in t..b {
-            for px in l..r {
-                blend_pixel(dst, width, height, px, py, rgba);
-            }
+    let mw = mask.width as usize;
+    let mh = mask.height as usize;
+    if mw == 0 || mh == 0 || mask.alpha.len() < mw * mh {
+        return;
+    }
+    let op = opacity.clamp(0.0, 1.0);
+    for py in 0..mh {
+        let ty = origin_y + py as i32;
+        if ty < 0 || ty as usize >= dst_h {
+            continue;
         }
-    };
-
-    // 4 crisp viewfinder corners
-    fill_box(x0, y0, x0 + arm, y0 + stroke);
-    fill_box(x0, y0, x0 + stroke, y0 + arm);
-
-    fill_box(x1 - arm, y0, x1, y0 + stroke);
-    fill_box(x1 - stroke, y0, x1, y0 + arm);
-
-    fill_box(x0, y1 - stroke, x0 + arm, y1);
-    fill_box(x0, y1 - arm, x0 + stroke, y1);
-
-    fill_box(x1 - arm, y1 - stroke, x1, y1);
-    fill_box(x1 - stroke, y1 - arm, x1, y1);
-
-    // Center capture crosshair dot
-    let dot = (2.0 * scale).round().max(2.0) as i32;
-    let d0 = dot / 2;
-    fill_box(cx - d0, cy - d0, cx - d0 + dot, cy - d0 + dot);
+        let row = py * mw;
+        for px in 0..mw {
+            let raw_a = mask.alpha[row + px];
+            if raw_a == 0 {
+                continue;
+            }
+            let alpha = ((raw_a as f32) * op).round() as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let tx = origin_x + px as i32;
+            if tx < 0 || tx as usize >= dst_w {
+                continue;
+            }
+            blend_pixel(dst, dst_w, dst_h, tx, ty, [rgb[0], rgb[1], rgb[2], alpha]);
+        }
+    }
 }
 
-/// Render crisp grayscale-antialiased text into `dst` (premultiplied BGRA) by rasterizing
-/// white-on-black into a scratch DIB and using luminance as exact alpha coverage.
+/// 绘制带柔和底色轨道的圆角底部进度条（高度约 2.5~3px 按 DPI 缩放）。
+fn draw_bottom_progress_bar(
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    left: i32,
+    bottom: i32,
+    right: i32,
+    scale: f64,
+    percent: f32,
+    pal: WidgetPalette,
+) {
+    let bar_h = (2.75 * scale).round().max(2.0) as i32;
+    let y0 = bottom - bar_h;
+    let width = (right - left).max(0);
+    if width < 4 {
+        return;
+    }
+    let r = (bar_h as f32) * 0.5;
+    fill_rounded_rect(
+        dst,
+        dst_w,
+        dst_h,
+        left,
+        y0,
+        right,
+        bottom,
+        r,
+        [pal.text[0], pal.text[1], pal.text[2], pal.bar_track_alpha],
+    );
+    let fill_w = ((width as f32) * (percent.clamp(0.0, 100.0) / 100.0)).round() as i32;
+    if fill_w >= 2 {
+        fill_rounded_rect(
+            dst,
+            dst_w,
+            dst_h,
+            left,
+            y0,
+            (left + fill_w).min(right),
+            bottom,
+            r,
+            [pal.text[0], pal.text[1], pal.text[2], pal.bar_fill_alpha],
+        );
+    }
+}
+
+/// 固定微软雅黑字重映射：解决 Win32 GDI 下微软雅黑中档字重合并问题，确保 300/400/500/600/700 层次清晰。
+fn resolve_yahei_gdi_font(font_weight: u16) -> (&'static str, i32, f32) {
+    match font_weight {
+        0..=349 => ("Microsoft YaHei UI Light", FW_LIGHT.0 as i32, 1.0),
+        350..=449 => ("Microsoft YaHei UI", FW_NORMAL.0 as i32, 1.0),
+        450..=549 => ("Microsoft YaHei UI", FW_MEDIUM.0 as i32, 0.82),
+        550..=649 => ("Microsoft YaHei UI", FW_BOLD.0 as i32, 0.96),
+        _ => ("Microsoft YaHei UI", FW_EXTRABOLD.0 as i32, 0.76),
+    }
+}
+
 unsafe fn draw_alpha_text(
     dst: &mut [u8],
     dst_w: usize,
@@ -901,8 +1133,9 @@ unsafe fn draw_alpha_text(
     rect: RECT,
     text: &str,
     font_px: i32,
-    weight: i32,
+    font_weight: u16,
     rgb: [u8; 3],
+    opacity: f32,
     flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
 ) {
     let w = (rect.right - rect.left).max(0) as usize;
@@ -940,11 +1173,11 @@ unsafe fn draw_alpha_text(
     }
     let old_bmp = SelectObject(dc, HGDIOBJ(bmp.0));
 
-    // Clear scratch buffer to pure black (0 coverage)
     let scratch = std::slice::from_raw_parts_mut(bits as *mut u8, w * h * 4);
     scratch.fill(0);
 
-    let face: Vec<u16> = OsStr::new("Consolas")
+    let (face_name, gdi_weight, alpha_gamma) = resolve_yahei_gdi_font(font_weight);
+    let face: Vec<u16> = OsStr::new(face_name)
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
@@ -953,7 +1186,7 @@ unsafe fn draw_alpha_text(
         0,
         0,
         0,
-        weight,
+        gdi_weight,
         0,
         0,
         0,
@@ -961,7 +1194,7 @@ unsafe fn draw_alpha_text(
         OUT_TT_PRECIS,
         CLIP_DEFAULT_PRECIS,
         ANTIALIASED_QUALITY,
-        (FIXED_PITCH.0 | FF_MODERN.0) as u32,
+        (VARIABLE_PITCH.0 | FF_SWISS.0) as u32,
         PCWSTR(face.as_ptr()),
     );
     let old_font = SelectObject(dc, HGDIOBJ(font.0));
@@ -977,6 +1210,7 @@ unsafe fn draw_alpha_text(
     };
     let _ = DrawTextW(dc, &mut wide, &mut local_rc, flags | DT_NOPREFIX);
 
+    let op = opacity.clamp(0.0, 1.0);
     for py in 0..h {
         let ty = rect.top + py as i32;
         if ty < 0 || ty as usize >= dst_h {
@@ -990,7 +1224,16 @@ unsafe fn draw_alpha_text(
             let sidx = (py * w + px) * 4;
             let cov = scratch[sidx].max(scratch[sidx + 1]).max(scratch[sidx + 2]);
             if cov > 0 {
-                blend_pixel(dst, dst_w, dst_h, tx, ty, [rgb[0], rgb[1], rgb[2], cov]);
+                let norm = (cov as f32) / 255.0;
+                let boosted = if (alpha_gamma - 1.0).abs() > 1e-3 {
+                    norm.powf(alpha_gamma)
+                } else {
+                    norm
+                };
+                let a = (boosted * 255.0 * op).round().clamp(0.0, 255.0) as u8;
+                if a > 0 {
+                    blend_pixel(dst, dst_w, dst_h, tx, ty, [rgb[0], rgb[1], rgb[2], a]);
+                }
             }
         }
     }
@@ -1002,14 +1245,81 @@ unsafe fn draw_alpha_text(
     let _ = DeleteDC(dc);
 }
 
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_item_row(
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    bar_bottom: Option<i32>,
+    kind: WidgetItemKind,
+    is_double_row: bool,
+    scale: f64,
+    spec: &TaskbarWidgetSpec,
+    telemetry: &TelemetryPoint,
+    pal: WidgetPalette,
+    icons: &TaskbarWidgetIconSet,
+) {
+    let (text, pct_opt, dimmed) = format_item_value(kind, telemetry, spec);
+    let opacity = if dimmed { 0.45 } else { 1.0 };
+    let font_px = ((if is_double_row {
+        spec.double_row_font_size
+    } else {
+        spec.single_row_font_size
+    }) as f64
+        * scale)
+        .round() as i32;
+    let gap = (2.5 * scale).round().max(2.0) as i32;
+    let mask = icons.get(kind, is_double_row);
+
+    // 图标与文字始终在 [top, bottom] 内严格垂直居中，绝不因进度条顶偏文字。
+    let text_left = if let Some(m) = mask.filter(|m| m.width > 0 && m.height > 0) {
+        let iy = top + ((bottom - top - m.height as i32) / 2);
+        blend_glyph_mask(dst, dst_w, dst_h, left, iy, m, pal.icon, opacity);
+        left + m.width as i32 + gap
+    } else {
+        left
+    };
+
+    draw_alpha_text(
+        dst,
+        dst_w,
+        dst_h,
+        RECT {
+            left: text_left,
+            top,
+            right,
+            bottom,
+        },
+        &text,
+        font_px,
+        spec.font_weight,
+        pal.text,
+        opacity,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    // 带底色进度条紧贴对应行文字正下方 1~2px，不破坏垂直居中。
+    if spec.show_bottom_bar {
+        if let (Some(pct), Some(b_bot)) = (pct_opt, bar_bottom) {
+            draw_bottom_progress_bar(dst, dst_w, dst_h, left + 1, b_bot, right - 1, scale, pct, pal);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 unsafe fn render_layered_widget(
     hwnd: HWND,
     target: SafeSlotTarget,
     scale: f64,
-    slots: &[RenderedItemSlot],
+    spec: &TaskbarWidgetSpec,
+    groups: &[RenderedGroupSlot],
     telemetry: &TelemetryPoint,
     light_taskbar: bool,
-    hovered_screenshot: bool,
+    icons: &TaskbarWidgetIconSet,
 ) {
     let w = target.width_px.max(1) as usize;
     let h = target.height_px.max(1) as usize;
@@ -1050,145 +1360,77 @@ unsafe fn render_layered_widget(
 
     let pixels = std::slice::from_raw_parts_mut(bits as *mut u8, w * h * 4);
     pixels.fill(0);
-    // Near-invisible alpha (1/255) ensures clicks & right-clicks hit the widget cleanly
-    // while keeping the taskbar Mica/Acrylic surface completely transparent underneath.
     for chunk in pixels.chunks_exact_mut(4) {
         chunk[3] = 1;
     }
 
     let pal = widget_palette(light_taskbar);
-    let net_font_px = (11.0 * scale).round() as i32;
-    let metric_font_px = (12.0 * scale).round() as i32;
 
-    for &slot in slots {
-        match slot.kind {
-            WidgetItemKind::Network => {
-                let mid = (slot.top + slot.bottom) / 2;
-                let up_rc = RECT {
-                    left: slot.left,
-                    top: slot.top + (2.0 * scale).round() as i32,
-                    right: slot.right,
-                    bottom: mid,
-                };
-                let down_rc = RECT {
-                    left: slot.left,
-                    top: mid,
-                    right: slot.right,
-                    bottom: slot.bottom - (2.0 * scale).round() as i32,
-                };
-                let up_text = format!("↑{}", format_compact_speed(telemetry.net_tx_bytes_per_sec));
-                let down_text =
-                    format!("↓{}", format_compact_speed(telemetry.net_rx_bytes_per_sec));
-                draw_alpha_text(
-                    pixels,
-                    w,
-                    h,
-                    up_rc,
-                    &up_text,
-                    net_font_px,
-                    FW_MEDIUM.0 as i32,
-                    pal.up_accent,
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-                );
-                draw_alpha_text(
-                    pixels,
-                    w,
-                    h,
-                    down_rc,
-                    &down_text,
-                    net_font_px,
-                    FW_MEDIUM.0 as i32,
-                    pal.down_accent,
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-                );
-            }
-            WidgetItemKind::Cpu => {
-                let text = format_cpu_percent(telemetry);
-                let color = percent_color(telemetry.cpu_percent, pal);
-                draw_alpha_text(
-                    pixels,
-                    w,
-                    h,
-                    RECT {
-                        left: slot.left,
-                        top: slot.top,
-                        right: slot.right,
-                        bottom: slot.bottom,
-                    },
-                    &text,
-                    metric_font_px,
-                    FW_SEMIBOLD.0 as i32,
-                    color,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-            }
-            WidgetItemKind::Memory => {
-                let text = format_memory_percent(telemetry);
-                let pct = if telemetry.mem_total_mb > 0 {
-                    (telemetry.mem_used_mb as f32 / telemetry.mem_total_mb as f32) * 100.0
-                } else {
-                    0.0
-                };
-                let color = percent_color(pct, pal);
-                draw_alpha_text(
-                    pixels,
-                    w,
-                    h,
-                    RECT {
-                        left: slot.left,
-                        top: slot.top,
-                        right: slot.right,
-                        bottom: slot.bottom,
-                    },
-                    &text,
-                    metric_font_px,
-                    FW_SEMIBOLD.0 as i32,
-                    color,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-            }
-            WidgetItemKind::Gpu => {
-                let text = format_gpu_percent(telemetry);
-                let color = match telemetry.gpu_percent {
-                    Some(v) => percent_color(v, pal),
-                    None => pal.muted,
-                };
-                draw_alpha_text(
-                    pixels,
-                    w,
-                    h,
-                    RECT {
-                        left: slot.left,
-                        top: slot.top,
-                        right: slot.right,
-                        bottom: slot.bottom,
-                    },
-                    &text,
-                    metric_font_px,
-                    FW_SEMIBOLD.0 as i32,
-                    color,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-            }
-            WidgetItemKind::ScreenshotAction => {
-                if hovered_screenshot {
-                    let inset_y = ((slot.bottom - slot.top) - (26.0 * scale).round() as i32)
-                        .max(0)
-                        / 2;
-                    fill_rounded_rect(
-                        pixels,
-                        w,
-                        h,
-                        slot.left,
-                        slot.top + inset_y,
-                        slot.right,
-                        slot.bottom - inset_y,
-                        (5.0 * scale) as f32,
-                        pal.hover_bg,
-                    );
-                }
-                draw_screenshot_icon(pixels, w, h, slot, scale, pal.icon);
-            }
+    for group in groups {
+        if group.items.len() == 1 {
+            let single_font_px = (spec.single_row_font_size as f64 * scale).round() as i32;
+            let center_y = (group.top + group.bottom) / 2;
+            let text_bottom = center_y + (single_font_px / 2) + (1.0 * scale).round() as i32;
+            let bar_h = (2.25 * scale).round().max(2.0) as i32;
+            let bar_bottom = (text_bottom + (2.0 * scale).round() as i32 + bar_h).min(group.bottom);
+            draw_item_row(
+                pixels,
+                w,
+                h,
+                group.left,
+                group.top,
+                group.right,
+                group.bottom,
+                Some(bar_bottom),
+                group.items[0],
+                false,
+                scale,
+                spec,
+                telemetry,
+                pal,
+                icons,
+            );
+        } else if group.items.len() >= 2 {
+            let lay = compute_double_row_vertical_layout(
+                group.top,
+                group.bottom,
+                scale,
+                spec.double_row_font_size,
+            );
+            draw_item_row(
+                pixels,
+                w,
+                h,
+                group.left,
+                lay.row1_top,
+                group.right,
+                lay.row1_bottom,
+                Some(lay.row1_bar_bottom),
+                group.items[0],
+                true,
+                scale,
+                spec,
+                telemetry,
+                pal,
+                icons,
+            );
+            draw_item_row(
+                pixels,
+                w,
+                h,
+                group.left,
+                lay.row2_top,
+                group.right,
+                lay.row2_bottom,
+                Some(lay.row2_bar_bottom),
+                group.items[1],
+                true,
+                scale,
+                spec,
+                telemetry,
+                pal,
+                icons,
+            );
         }
     }
 
@@ -1223,4 +1465,43 @@ unsafe fn render_layered_widget(
     let _ = DeleteObject(HGDIOBJ(bmp.0));
     let _ = DeleteDC(mem_dc);
     let _ = ReleaseDC(None, screen_dc);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capture_suspended_blocks_telemetry_redraws() {
+        let state = SharedWidgetState {
+            spec: Arc::new(Mutex::new(TaskbarWidgetSpec::default())),
+            telemetry: Arc::new(Mutex::new(TelemetryPoint::default())),
+            enabled: Arc::new(AtomicBool::new(true)),
+            capture_suspended: Arc::new(AtomicBool::new(false)),
+            hwnd: Arc::new(AtomicIsize::new(0)),
+            icon_provider: Arc::new(|_| TaskbarWidgetIconSet::default()),
+            events: EventBus::default(),
+        };
+
+        assert!(state.should_accept_telemetry_redraw());
+        state.capture_suspended.store(true, Ordering::Release);
+        assert!(!state.should_accept_telemetry_redraw());
+        state.capture_suspended.store(false, Ordering::Release);
+        assert!(state.should_accept_telemetry_redraw());
+    }
+
+    #[test]
+    fn bottom_progress_bar_draws_distinct_track_and_solid_fill() {
+        let mut dst = vec![0u8; 40 * 12 * 4];
+        let pal = widget_palette(false);
+        draw_bottom_progress_bar(&mut dst, 40, 12, 2, 11, 38, 1.0, 50.0, pal);
+        // 左侧填充区（x=8, y=9）与右侧底轨区（x=32, y=9）均非空，且填充区透明度显著高于底轨区。
+        let fill_alpha = dst[(9 * 40 + 8) * 4 + 3];
+        let track_alpha = dst[(9 * 40 + 32) * 4 + 3];
+        assert!(track_alpha >= 0x30, "expected visible track alpha, got {track_alpha}");
+        assert!(
+            fill_alpha > track_alpha + 0x60,
+            "expected fill alpha ({fill_alpha}) significantly higher than track alpha ({track_alpha})"
+        );
+    }
 }

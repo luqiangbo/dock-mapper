@@ -387,6 +387,8 @@ pub struct OverlaySnapshot {
     pub endpoint_handles: Option<([f32; 2], [f32; 2])>,
     /// 橡皮擦圆形预览光标（世界坐标圆心与逻辑半径）
     pub eraser_cursor: Option<([f32; 2], f32)>,
+    /// 水彩橡皮擦拖尾采样点：`(世界坐标, 半径, 归一化透明度 0.0..=1.0)`。
+    pub eraser_trail: Vec<([f32; 2], f32, f32)>,
     /// 悬停节点包围盒（文档世界坐标）
     pub hover_bounds: Option<RectF>,
     /// 引擎框选矩形（文档世界坐标）

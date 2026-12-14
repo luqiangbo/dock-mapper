@@ -26,10 +26,249 @@ impl Default for RecorderConfig {
         }
     }
 }
+/// 截图与录屏的无前缀动态文件命名格式（8 种）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FileNamingPattern {
+    /// `YYYYMMDD_HHMMSS`
+    #[default]
+    CompactDateTime,
+    /// `YYYY-MM-DD_HH-MM-SS`
+    HyphenDateTime,
+    /// `YYYYMMDD_HHMMSS_SSS`
+    DateTimeMillis,
+    /// 13 位 Unix 毫秒时间戳
+    UnixMillis,
+    /// 10 位 Unix 秒级时间戳
+    UnixSeconds,
+    /// 8 位小写字母数字随机串
+    ShortRandom8,
+    /// 标准 UUID v4 小写连字符格式
+    UuidV4,
+    /// `YYYYMMDD_HHMMSS_xxxx`
+    DateTimeShortRandom,
+}
+
+impl FileNamingPattern {
+    pub const ALL: &'static [Self] = &[
+        Self::CompactDateTime,
+        Self::HyphenDateTime,
+        Self::DateTimeMillis,
+        Self::UnixMillis,
+        Self::UnixSeconds,
+        Self::ShortRandom8,
+        Self::UuidV4,
+        Self::DateTimeShortRandom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CompactDateTime => "标准时间（紧凑）",
+            Self::HyphenDateTime => "标准时间（横杠分隔）",
+            Self::DateTimeMillis => "时间 + 毫秒",
+            Self::UnixMillis => "毫秒时间戳",
+            Self::UnixSeconds => "秒级时间戳",
+            Self::ShortRandom8 => "短随机值（8 位）",
+            Self::UuidV4 => "UUID 随机值",
+            Self::DateTimeShortRandom => "时间 + 短随机",
+        }
+    }
+
+    pub fn example(self, ext: &str) -> String {
+        let ext = ext.trim_start_matches('.');
+        let stem = match self {
+            Self::CompactDateTime => "20261214_082900",
+            Self::HyphenDateTime => "2026-12-14_08-29-00",
+            Self::DateTimeMillis => "20261214_082900_123",
+            Self::UnixMillis => "1797265740123",
+            Self::UnixSeconds => "1797265740",
+            Self::ShortRandom8 => "a8f3k92x",
+            Self::UuidV4 => "550e8400-e29b-41d4-a716-446655440000",
+            Self::DateTimeShortRandom => "20261214_082900_a8f3",
+        };
+        format!("{stem}.{ext}")
+    }
+}
+
+/// 默认输出目录：优先 `D:\`，若本机无 D 盘则安全回退系统图片目录。
+pub fn default_save_dir() -> PathBuf {
+    let d_drive = Path::new(r"D:\");
+    if d_drive.exists() {
+        return d_drive.to_path_buf();
+    }
+    if let Ok(profile) = std::env::var("USERPROFILE") {
+        let trimmed = profile.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("Pictures");
+        }
+    }
+    std::env::temp_dir()
+}
+
+fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year as i32, m as u32, d as u32)
+}
+
+fn format_utc_plus8_components(unix_secs: u64) -> (i32, u32, u32, u32, u32, u32) {
+    // Windows 个人环境默认使用东八区（UTC+8）避免引入额外时区 crate。
+    let local_secs = unix_secs as i64 + 8 * 3600;
+    let days = local_secs.div_euclid(86_400);
+    let secs_of_day = local_secs.rem_euclid(86_400) as u32;
+    let (year, month, day) = civil_from_days(days);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    (year, month, day, hour, minute, second)
+}
+
+fn next_random_u128() -> u128 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u128(now_nanos);
+    h1.write_u64(seq);
+    let hi = h1.finish();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(hi.rotate_left(17));
+    h2.write_u64(seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let lo = h2.finish();
+    ((hi as u128) << 64) | (lo as u128)
+}
+
+fn random_alnum_lower(len: usize) -> String {
+    const ALPHABET: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut entropy = next_random_u128();
+    let mut out = String::with_capacity(len);
+    for _ in 0..len {
+        if entropy < 36 {
+            entropy = next_random_u128();
+        }
+        let idx = (entropy % 36) as usize;
+        entropy /= 36;
+        out.push(ALPHABET[idx] as char);
+    }
+    out
+}
+
+fn random_uuid_v4() -> String {
+    let mut bytes = next_random_u128().to_be_bytes();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+/// 生成不含任何固定前缀的动态文件名（不含目录，含扩展名）。
+pub fn generate_filename(pattern: FileNamingPattern, ext: &str) -> String {
+    let clean_ext = ext.trim().trim_start_matches('.');
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs();
+    let millis = now.as_millis();
+    let subsec_ms = now.subsec_millis();
+    let (y, mo, d, h, mi, s) = format_utc_plus8_components(secs);
+    let stem = match pattern {
+        FileNamingPattern::CompactDateTime => format!("{y:04}{mo:02}{d:02}_{h:02}{mi:02}{s:02}"),
+        FileNamingPattern::HyphenDateTime => {
+            format!("{y:04}-{mo:02}-{d:02}_{h:02}-{mi:02}-{s:02}")
+        }
+        FileNamingPattern::DateTimeMillis => {
+            format!("{y:04}{mo:02}{d:02}_{h:02}{mi:02}{s:02}_{subsec_ms:03}")
+        }
+        FileNamingPattern::UnixMillis => format!("{millis}"),
+        FileNamingPattern::UnixSeconds => format!("{secs}"),
+        FileNamingPattern::ShortRandom8 => random_alnum_lower(8),
+        FileNamingPattern::UuidV4 => random_uuid_v4(),
+        FileNamingPattern::DateTimeShortRandom => {
+            format!(
+                "{y:04}{mo:02}{d:02}_{h:02}{mi:02}{s:02}_{}",
+                random_alnum_lower(4)
+            )
+        }
+    };
+    if clean_ext.is_empty() {
+        stem
+    } else {
+        format!("{stem}.{clean_ext}")
+    }
+}
+
+/// 在目标目录下解析不重名的输出路径：若已存在同名文件，自动在扩展名前追加 `_1`、`_2` 序号。
+pub fn unique_output_path_for_name(dir: &Path, filename: &str) -> PathBuf {
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path_ref = Path::new(filename);
+    let stem = path_ref
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(filename);
+    let ext = path_ref.extension().and_then(|e| e.to_str());
+    for idx in 1u32..=9999 {
+        let next_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem}_{idx}.{e}"),
+            _ => format!("{stem}_{idx}"),
+        };
+        let next = dir.join(next_name);
+        if !next.exists() {
+            return next;
+        }
+    }
+    dir.join(format!("{stem}_{}", random_alnum_lower(6)))
+}
+
+/// 确保目标目录存在并按当前命名规则返回不重名的完整输出文件路径。
+pub fn ensure_unique_output_path(
+    dir: &Path,
+    pattern: FileNamingPattern,
+    ext: &str,
+) -> Result<PathBuf, String> {
+    if !dir.exists() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建输出目录失败：{e}"))?;
+    }
+    let filename = generate_filename(pattern, ext);
+    Ok(unique_output_path_for_name(dir, &filename))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScreenshotConfig {
-    pub filename_prefix: String,
     pub shortcut: String,
     pub save_directory: Option<PathBuf>,
     pub pin_shortcut: String,
@@ -41,7 +280,6 @@ pub struct ScreenshotConfig {
 impl Default for ScreenshotConfig {
     fn default() -> Self {
         Self {
-            filename_prefix: "DockMapper".into(),
             shortcut: "Control+1".into(),
             pin_shortcut: "Control+2".into(),
             quick_ocr_shortcut: String::new(),
@@ -59,86 +297,331 @@ pub struct ColorPaletteConfig {
     pub favorites: Vec<String>,
 }
 
-/// 任务栏挂件可独立开关与排序的 5 个功能项。
+/// 任务栏挂件可自由组合的 8 个独立监控项。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskbarWidgetItemKind {
-    Network,
+    Upload,
+    Download,
     Cpu,
     Memory,
     Gpu,
-    ScreenshotAction,
+    Vram,
+    DiskRead,
+    DiskWrite,
 }
 
 impl TaskbarWidgetItemKind {
     pub const ALL: &'static [Self] = &[
-        Self::Network,
+        Self::Upload,
+        Self::Download,
         Self::Cpu,
         Self::Memory,
         Self::Gpu,
-        Self::ScreenshotAction,
+        Self::Vram,
+        Self::DiskRead,
+        Self::DiskWrite,
     ];
-}
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TaskbarWidgetItemConfig {
-    pub kind: TaskbarWidgetItemKind,
-    pub visible: bool,
-}
-
-impl Default for TaskbarWidgetItemConfig {
-    fn default() -> Self {
-        Self {
-            kind: TaskbarWidgetItemKind::Network,
-            visible: true,
+    fn from_kind_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "upload" => Some(Self::Upload),
+            "download" => Some(Self::Download),
+            "cpu" => Some(Self::Cpu),
+            "memory" => Some(Self::Memory),
+            "gpu" => Some(Self::Gpu),
+            "vram" => Some(Self::Vram),
+            "disk_read" | "diskread" => Some(Self::DiskRead),
+            "disk_write" | "diskwrite" => Some(Self::DiskWrite),
+            _ => None,
         }
     }
 }
 
-/// 任务栏挂件持久化配置（开关 + 有序显隐项列表）。
+/// 任务栏挂件中的单个分组（1 项按单行居中渲染，2 项按上下双行叠放渲染）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
+pub struct TaskbarWidgetGroup {
+    pub items: Vec<TaskbarWidgetItemKind>,
+}
+
+impl TaskbarWidgetGroup {
+    pub fn single(item: TaskbarWidgetItemKind) -> Self {
+        Self { items: vec![item] }
+    }
+
+    pub fn pair(top: TaskbarWidgetItemKind, bottom: TaskbarWidgetItemKind) -> Self {
+        Self {
+            items: vec![top, bottom],
+        }
+    }
+}
+
+/// 内存与显存的展示格式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryDisplayMode {
+    #[default]
+    Percent,
+    UsedGb,
+}
+
+/// 任务栏挂件一键排版预设。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskbarWidgetPreset {
+    CompactDoubleRow,
+    SingleRow,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub const FIXED_TASKBAR_FONT_FAMILY: &str = "Microsoft YaHei UI";
+
+fn default_single_row_font_size() -> f32 {
+    13.0
+}
+
+fn default_double_row_font_size() -> f32 {
+    10.5
+}
+
+fn default_font_weight() -> u16 {
+    500
+}
+
+fn default_group_gap() -> f32 {
+    6.0
+}
+
+fn default_taskbar_groups() -> Vec<TaskbarWidgetGroup> {
+    vec![
+        TaskbarWidgetGroup::pair(
+            TaskbarWidgetItemKind::Upload,
+            TaskbarWidgetItemKind::Download,
+        ),
+        TaskbarWidgetGroup::pair(TaskbarWidgetItemKind::Cpu, TaskbarWidgetItemKind::Memory),
+        TaskbarWidgetGroup::pair(TaskbarWidgetItemKind::Gpu, TaskbarWidgetItemKind::Vram),
+    ]
+}
+
+/// 任务栏挂件持久化配置（自由分组 + 全量固定宽度 + 微软雅黑字重 + 带底色底部进度条）。
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TaskbarWidgetConfig {
     pub enabled: bool,
-    pub items: Vec<TaskbarWidgetItemConfig>,
+    pub groups: Vec<TaskbarWidgetGroup>,
+    pub memory_display_mode: MemoryDisplayMode,
+    pub vram_display_mode: MemoryDisplayMode,
+    pub show_bottom_bar: bool,
+    pub dim_zero_speed: bool,
+    pub compact_units: bool,
+    pub single_row_font_size: f32,
+    pub double_row_font_size: f32,
+    pub font_weight: u16,
+    pub group_gap: f32,
+    pub horizontal_offset: i32,
 }
 
 impl Default for TaskbarWidgetConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            items: TaskbarWidgetItemKind::ALL
-                .iter()
-                .map(|&kind| TaskbarWidgetItemConfig {
-                    kind,
-                    visible: true,
-                })
-                .collect(),
+            groups: default_taskbar_groups(),
+            memory_display_mode: MemoryDisplayMode::Percent,
+            vram_display_mode: MemoryDisplayMode::Percent,
+            show_bottom_bar: true,
+            dim_zero_speed: true,
+            compact_units: true,
+            single_row_font_size: default_single_row_font_size(),
+            double_row_font_size: default_double_row_font_size(),
+            font_weight: default_font_weight(),
+            group_gap: default_group_gap(),
+            horizontal_offset: 0,
         }
     }
 }
 
+#[derive(Deserialize)]
+struct RawLegacyItem {
+    kind: String,
+    #[serde(default = "default_true")]
+    visible: bool,
+}
+
+#[derive(Deserialize)]
+struct RawGroup {
+    #[serde(default)]
+    items: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct RawTaskbarWidgetConfig {
+    enabled: bool,
+    groups: Option<Vec<RawGroup>>,
+    items: Option<Vec<RawLegacyItem>>,
+    memory_display_mode: MemoryDisplayMode,
+    vram_display_mode: MemoryDisplayMode,
+    show_bottom_bar: Option<bool>,
+    // 兼容旧配置字段（宽容反序列化，升级后自动迁移或忽略）
+    visual_indicator: Option<String>,
+    #[serde(rename = "width_mode")]
+    _legacy_width_mode: Option<String>,
+    #[serde(rename = "show_hover_pill")]
+    _legacy_show_hover_pill: Option<bool>,
+    #[serde(rename = "show_hover_flyout")]
+    _legacy_show_hover_flyout: Option<bool>,
+    #[serde(rename = "font_family")]
+    _legacy_font_family: Option<String>,
+    dim_zero_speed: bool,
+    compact_units: bool,
+    single_row_font_size: f32,
+    double_row_font_size: f32,
+    font_weight: u16,
+    group_gap: f32,
+    horizontal_offset: i32,
+}
+
+impl Default for RawTaskbarWidgetConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            groups: None,
+            items: None,
+            memory_display_mode: MemoryDisplayMode::Percent,
+            vram_display_mode: MemoryDisplayMode::Percent,
+            show_bottom_bar: None,
+            visual_indicator: None,
+            _legacy_width_mode: None,
+            _legacy_show_hover_pill: None,
+            _legacy_show_hover_flyout: None,
+            _legacy_font_family: None,
+            dim_zero_speed: true,
+            compact_units: true,
+            single_row_font_size: default_single_row_font_size(),
+            double_row_font_size: default_double_row_font_size(),
+            font_weight: default_font_weight(),
+            group_gap: default_group_gap(),
+            horizontal_offset: 0,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TaskbarWidgetConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawTaskbarWidgetConfig::deserialize(deserializer)?;
+        let groups = if let Some(raw_groups) = raw.groups {
+            raw_groups
+                .into_iter()
+                .filter_map(|g| {
+                    let parsed: Vec<TaskbarWidgetItemKind> = g
+                        .items
+                        .iter()
+                        .filter_map(|s| TaskbarWidgetItemKind::from_kind_str(s))
+                        .collect();
+                    (!parsed.is_empty()).then_some(TaskbarWidgetGroup { items: parsed })
+                })
+                .collect()
+        } else if let Some(legacy_items) = raw.items {
+            let mut migrated = Vec::new();
+            for item in legacy_items {
+                if !item.visible {
+                    continue;
+                }
+                match item.kind.trim().to_ascii_lowercase().as_str() {
+                    "network" => migrated.push(TaskbarWidgetGroup::pair(
+                        TaskbarWidgetItemKind::Upload,
+                        TaskbarWidgetItemKind::Download,
+                    )),
+                    other => {
+                        if let Some(kind) = TaskbarWidgetItemKind::from_kind_str(other) {
+                            migrated.push(TaskbarWidgetGroup::single(kind));
+                        }
+                    }
+                }
+            }
+            migrated
+        } else {
+            default_taskbar_groups()
+        };
+
+        let show_bottom_bar = match raw.show_bottom_bar {
+            Some(v) => v,
+            None => match raw.visual_indicator.as_deref() {
+                Some(s) if s.eq_ignore_ascii_case("none") => false,
+                _ => true,
+            },
+        };
+
+        let mut cfg = Self {
+            enabled: raw.enabled,
+            groups,
+            memory_display_mode: raw.memory_display_mode,
+            vram_display_mode: raw.vram_display_mode,
+            show_bottom_bar,
+            dim_zero_speed: raw.dim_zero_speed,
+            compact_units: raw.compact_units,
+            single_row_font_size: raw.single_row_font_size,
+            double_row_font_size: raw.double_row_font_size,
+            font_weight: raw.font_weight,
+            group_gap: raw.group_gap,
+            horizontal_offset: raw.horizontal_offset,
+        };
+        cfg.normalize();
+        Ok(cfg)
+    }
+}
+
 impl TaskbarWidgetConfig {
-    /// 去重并按默认顺序补齐缺失的挂件项（兼容旧配置升级）。
+    /// 规范化分组不变量（每组 1~2 项、全局去重、移除空组）并钳制排版参数范围。
     pub fn normalize(&mut self) {
         let mut seen = Vec::with_capacity(TaskbarWidgetItemKind::ALL.len());
-        let mut normalized = Vec::with_capacity(TaskbarWidgetItemKind::ALL.len());
-        for item in std::mem::take(&mut self.items) {
-            if !seen.contains(&item.kind) {
-                seen.push(item.kind);
-                normalized.push(item);
+        let mut normalized = Vec::new();
+        for group in std::mem::take(&mut self.groups) {
+            let mut valid = Vec::with_capacity(2);
+            for item in group.items {
+                if !seen.contains(&item) {
+                    seen.push(item);
+                    valid.push(item);
+                    if valid.len() == 2 {
+                        normalized.push(TaskbarWidgetGroup {
+                            items: std::mem::take(&mut valid),
+                        });
+                    }
+                }
+            }
+            if !valid.is_empty() {
+                normalized.push(TaskbarWidgetGroup { items: valid });
             }
         }
-        for &kind in TaskbarWidgetItemKind::ALL {
-            if !seen.contains(&kind) {
-                normalized.push(TaskbarWidgetItemConfig {
-                    kind,
-                    visible: true,
-                });
-            }
-        }
-        self.items = normalized;
+        self.groups = normalized;
+
+        self.single_row_font_size = if self.single_row_font_size.is_finite() {
+            self.single_row_font_size.clamp(10.0, 16.0)
+        } else {
+            default_single_row_font_size()
+        };
+        self.double_row_font_size = if self.double_row_font_size.is_finite() {
+            self.double_row_font_size.clamp(8.5, 13.0)
+        } else {
+            default_double_row_font_size()
+        };
+        self.font_weight = match self.font_weight {
+            0..=349 => 300,
+            350..=449 => 400,
+            450..=549 => 500,
+            550..=649 => 600,
+            _ => 700,
+        };
+        self.group_gap = if self.group_gap.is_finite() {
+            self.group_gap.clamp(2.0, 16.0)
+        } else {
+            default_group_gap()
+        };
+        self.horizontal_offset = self.horizontal_offset.clamp(-400, 400);
     }
 
     pub fn normalized(mut self) -> Self {
@@ -146,33 +629,230 @@ impl TaskbarWidgetConfig {
         self
     }
 
-    pub fn set_item_visible(&mut self, kind: TaskbarWidgetItemKind, visible: bool) -> bool {
+    pub fn active_item_count(&self) -> usize {
+        self.groups.iter().map(|g| g.items.len()).sum()
+    }
+
+    pub fn unused_items(&self) -> Vec<TaskbarWidgetItemKind> {
+        TaskbarWidgetItemKind::ALL
+            .iter()
+            .copied()
+            .filter(|kind| !self.groups.iter().any(|g| g.items.contains(kind)))
+            .collect()
+    }
+
+    pub fn move_group_left(&mut self, index: usize) -> bool {
         self.normalize();
-        if let Some(item) = self.items.iter_mut().find(|item| item.kind == kind) {
-            if item.visible != visible {
-                item.visible = visible;
-                return true;
-            }
+        if index == 0 || index >= self.groups.len() {
+            return false;
+        }
+        self.groups.swap(index - 1, index);
+        true
+    }
+
+    pub fn move_group_right(&mut self, index: usize) -> bool {
+        self.normalize();
+        if index + 1 >= self.groups.len() {
+            return false;
+        }
+        self.groups.swap(index, index + 1);
+        true
+    }
+
+    pub fn swap_group_items(&mut self, group_index: usize) -> bool {
+        self.normalize();
+        let Some(group) = self.groups.get_mut(group_index) else {
+            return false;
+        };
+        if group.items.len() != 2 {
+            return false;
+        }
+        group.items.swap(0, 1);
+        true
+    }
+
+    pub fn split_group(&mut self, group_index: usize) -> bool {
+        self.normalize();
+        let Some(group) = self.groups.get_mut(group_index) else {
+            return false;
+        };
+        if group.items.len() != 2 {
+            return false;
+        }
+        let second = group.items.pop().unwrap();
+        self.groups
+            .insert(group_index + 1, TaskbarWidgetGroup::single(second));
+        true
+    }
+
+    /// 将单行分组并入相邻的未满（1 项）分组，优先向左合并，否则向右合并。
+    pub fn merge_group_into_neighbor(&mut self, group_index: usize) -> bool {
+        self.normalize();
+        if self.groups.get(group_index).map(|g| g.items.len()) != Some(1) {
+            return false;
+        }
+        if group_index > 0 && self.groups[group_index - 1].items.len() == 1 {
+            let item = self.groups.remove(group_index).items[0];
+            self.groups[group_index - 1].items.push(item);
+            return true;
+        }
+        if group_index + 1 < self.groups.len() && self.groups[group_index + 1].items.len() == 1 {
+            let next_item = self.groups.remove(group_index + 1).items[0];
+            self.groups[group_index].items.push(next_item);
+            return true;
         }
         false
     }
 
-    pub fn move_item_up(&mut self, index: usize) -> bool {
-        self.normalize();
-        if index == 0 || index >= self.items.len() {
+    pub fn can_merge_group(&self, group_index: usize) -> bool {
+        if self.groups.get(group_index).map(|g| g.items.len()) != Some(1) {
             return false;
         }
-        self.items.swap(index - 1, index);
+        (group_index > 0 && self.groups[group_index - 1].items.len() == 1)
+            || (group_index + 1 < self.groups.len()
+                && self.groups[group_index + 1].items.len() == 1)
+    }
+
+    pub fn remove_item(&mut self, kind: TaskbarWidgetItemKind) -> bool {
+        self.normalize();
+        let mut removed = false;
+        for group in &mut self.groups {
+            if let Some(pos) = group.items.iter().position(|&k| k == kind) {
+                group.items.remove(pos);
+                removed = true;
+                break;
+            }
+        }
+        if removed {
+            self.groups.retain(|g| !g.items.is_empty());
+        }
+        removed
+    }
+
+    pub fn add_item_as_group(&mut self, kind: TaskbarWidgetItemKind) -> bool {
+        self.normalize();
+        if self.groups.iter().any(|g| g.items.contains(&kind)) {
+            return false;
+        }
+        self.groups.push(TaskbarWidgetGroup::single(kind));
         true
     }
 
-    pub fn move_item_down(&mut self, index: usize) -> bool {
+    pub fn add_item_to_group(&mut self, kind: TaskbarWidgetItemKind, group_index: usize) -> bool {
         self.normalize();
-        if index + 1 >= self.items.len() {
+        if self.groups.iter().any(|g| g.items.contains(&kind)) {
             return false;
         }
-        self.items.swap(index, index + 1);
+        let Some(group) = self.groups.get_mut(group_index) else {
+            return false;
+        };
+        if group.items.len() >= 2 {
+            return false;
+        }
+        group.items.push(kind);
         true
+    }
+
+    /// 拖拽指标到指定插入槽，拆分为独立单行分组（若已在某组中则先从原组移除）。
+    pub fn insert_item_as_new_group(
+        &mut self,
+        kind: TaskbarWidgetItemKind,
+        mut insert_index: usize,
+    ) -> bool {
+        self.normalize();
+        if let Some(src_g) = self.groups.iter().position(|g| g.items.contains(&kind)) {
+            let src_len = self.groups[src_g].items.len();
+            self.groups[src_g].items.retain(|&k| k != kind);
+            if src_len == 1 {
+                self.groups.remove(src_g);
+                if src_g < insert_index {
+                    insert_index = insert_index.saturating_sub(1);
+                }
+            }
+        }
+        let clamped = insert_index.min(self.groups.len());
+        self.groups
+            .insert(clamped, TaskbarWidgetGroup::single(kind));
+        true
+    }
+
+    /// 拖拽指标并入目标分组的上槽或下槽：
+    /// - 若目标组已有 2 个其他指标，拒绝并入返回 `false`；
+    /// - 若目标组含 1 项（且不是自身），按 `place_top` 合并为上下双行；
+    /// - 若目标组是自身所在的 2 项组，按 `place_top` 调整上下顺序。
+    pub fn drop_item_into_group(
+        &mut self,
+        kind: TaskbarWidgetItemKind,
+        mut target_group_index: usize,
+        place_top: bool,
+    ) -> bool {
+        self.normalize();
+        let Some(target_snapshot) = self.groups.get(target_group_index).cloned() else {
+            return false;
+        };
+        if target_snapshot.items.contains(&kind) {
+            if target_snapshot.items.len() == 2 {
+                let desired_pos = if place_top { 0 } else { 1 };
+                let cur_pos = target_snapshot
+                    .items
+                    .iter()
+                    .position(|&k| k == kind)
+                    .unwrap_or(0);
+                if cur_pos != desired_pos {
+                    self.groups[target_group_index].items.swap(0, 1);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if target_snapshot.items.len() >= 2 {
+            return false;
+        }
+        if let Some(src_g) = self.groups.iter().position(|g| g.items.contains(&kind)) {
+            let src_len = self.groups[src_g].items.len();
+            self.groups[src_g].items.retain(|&k| k != kind);
+            if src_len == 1 {
+                self.groups.remove(src_g);
+                if src_g < target_group_index {
+                    target_group_index = target_group_index.saturating_sub(1);
+                }
+            }
+        }
+        if let Some(group) = self.groups.get_mut(target_group_index) {
+            if place_top {
+                group.items.insert(0, kind);
+            } else {
+                group.items.push(kind);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// 拖拽整组到目标位置重排左右顺序。
+    pub fn move_group_to(&mut self, from_index: usize, to_index: usize) -> bool {
+        self.normalize();
+        if from_index >= self.groups.len() || to_index >= self.groups.len() || from_index == to_index
+        {
+            return false;
+        }
+        let group = self.groups.remove(from_index);
+        self.groups.insert(to_index, group);
+        true
+    }
+
+    pub fn apply_preset(&mut self, preset: TaskbarWidgetPreset) {
+        self.groups = match preset {
+            TaskbarWidgetPreset::CompactDoubleRow => default_taskbar_groups(),
+            TaskbarWidgetPreset::SingleRow => vec![
+                TaskbarWidgetGroup::single(TaskbarWidgetItemKind::Upload),
+                TaskbarWidgetGroup::single(TaskbarWidgetItemKind::Download),
+                TaskbarWidgetGroup::single(TaskbarWidgetItemKind::Cpu),
+                TaskbarWidgetGroup::single(TaskbarWidgetItemKind::Memory),
+                TaskbarWidgetGroup::single(TaskbarWidgetItemKind::Gpu),
+            ],
+        };
+        self.normalize();
     }
 }
 
@@ -197,6 +877,7 @@ pub struct AppConfig<T: Default = serde_json::Value> {
     pub recorder: RecorderConfig,
     pub clipboard: crate::clipboard::config::ClipboardConfig,
     pub taskbar_widget: TaskbarWidgetConfig,
+    pub file_naming_pattern: FileNamingPattern,
 }
 impl<T: Default> Default for AppConfig<T> {
     fn default() -> Self {
@@ -217,6 +898,7 @@ impl<T: Default> Default for AppConfig<T> {
             recorder: Default::default(),
             clipboard: Default::default(),
             taskbar_widget: Default::default(),
+            file_naming_pattern: FileNamingPattern::default(),
         }
     }
 }
@@ -330,74 +1012,171 @@ mod tests {
         assert!(cfg.key_mappings.is_empty());
         assert!(!cfg.key_mapping_enabled);
         assert!(cfg.taskbar_widget.enabled);
-        assert_eq!(cfg.taskbar_widget.items.len(), 5);
+        assert_eq!(cfg.taskbar_widget.groups.len(), 3);
+        assert_eq!(cfg.taskbar_widget.active_item_count(), 6);
     }
 
     #[test]
-    fn taskbar_widget_config_defaults_normalize_toggle_reorder_and_roundtrip() {
+    fn taskbar_widget_config_groups_invariants_operations_and_legacy_migration() {
         let mut cfg = TaskbarWidgetConfig::default();
         assert!(cfg.enabled);
+        assert_eq!(cfg.groups.len(), 3);
         assert_eq!(
-            cfg.items.iter().map(|i| i.kind).collect::<Vec<_>>(),
+            cfg.groups[0].items,
             vec![
-                TaskbarWidgetItemKind::Network,
-                TaskbarWidgetItemKind::Cpu,
-                TaskbarWidgetItemKind::Memory,
-                TaskbarWidgetItemKind::Gpu,
-                TaskbarWidgetItemKind::ScreenshotAction,
+                TaskbarWidgetItemKind::Upload,
+                TaskbarWidgetItemKind::Download
             ]
         );
-        assert!(cfg.items.iter().all(|i| i.visible));
+        assert_eq!(
+            cfg.groups[1].items,
+            vec![TaskbarWidgetItemKind::Cpu, TaskbarWidgetItemKind::Memory]
+        );
+        assert_eq!(
+            cfg.groups[2].items,
+            vec![TaskbarWidgetItemKind::Gpu, TaskbarWidgetItemKind::Vram]
+        );
+        assert_eq!(
+            cfg.unused_items(),
+            vec![
+                TaskbarWidgetItemKind::DiskRead,
+                TaskbarWidgetItemKind::DiskWrite,
+            ]
+        );
 
-        // 边界：首项不可上移，末项不可下移
-        assert!(!cfg.move_item_up(0));
-        assert!(!cfg.move_item_down(4));
-        assert!(!cfg.move_item_up(10));
-        assert!(!cfg.move_item_down(10));
+        // 组间移动
+        assert!(!cfg.move_group_left(0));
+        assert!(!cfg.move_group_right(2));
+        assert!(cfg.move_group_right(0));
+        assert_eq!(cfg.groups[0].items[0], TaskbarWidgetItemKind::Cpu);
+        assert!(cfg.move_group_left(1));
+        assert_eq!(cfg.groups[0].items[0], TaskbarWidgetItemKind::Upload);
 
-        // 合法上移与下移
-        assert!(cfg.move_item_down(0));
-        assert_eq!(cfg.items[0].kind, TaskbarWidgetItemKind::Cpu);
-        assert_eq!(cfg.items[1].kind, TaskbarWidgetItemKind::Network);
-        assert!(cfg.move_item_up(4));
-        assert_eq!(cfg.items[3].kind, TaskbarWidgetItemKind::ScreenshotAction);
-        assert_eq!(cfg.items[4].kind, TaskbarWidgetItemKind::Gpu);
+        // 组内交换
+        assert!(cfg.swap_group_items(0));
+        assert_eq!(
+            cfg.groups[0].items,
+            vec![
+                TaskbarWidgetItemKind::Download,
+                TaskbarWidgetItemKind::Upload
+            ]
+        );
 
-        // 显隐切换
-        assert!(cfg.set_item_visible(TaskbarWidgetItemKind::Gpu, false));
-        assert!(!cfg.set_item_visible(TaskbarWidgetItemKind::Gpu, false));
-        assert!(!cfg.items[4].visible);
+        // 拆分与合并
+        assert!(cfg.split_group(1)); // [Cpu, Memory] -> [Cpu], [Memory]
+        assert_eq!(cfg.groups.len(), 4);
+        assert!(cfg.can_merge_group(2));
+        assert!(cfg.merge_group_into_neighbor(2)); // 合并回 [Cpu, Memory]
+        assert_eq!(cfg.groups.len(), 3);
+
+        // 预设切换
+        cfg.apply_preset(TaskbarWidgetPreset::SingleRow);
+        assert_eq!(cfg.groups.len(), 5);
+        assert!(cfg.groups.iter().all(|g| g.items.len() == 1));
+        cfg.apply_preset(TaskbarWidgetPreset::CompactDoubleRow);
+        assert_eq!(cfg.groups.len(), 3);
+        assert_eq!(
+            cfg.groups[2].items,
+            vec![TaskbarWidgetItemKind::Gpu, TaskbarWidgetItemKind::Vram]
+        );
 
         // 序列化往返
         let json = serde_json::to_string(&cfg).unwrap();
         let parsed: TaskbarWidgetConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, cfg);
 
-        // 缺失项与重复项自动补齐
-        let mut partial: TaskbarWidgetConfig = serde_json::from_str(
-            r#"{"enabled": false, "items": [{"kind": "gpu", "visible": false}, {"kind": "gpu", "visible": true}]}"#,
+        // 旧版 width_mode / show_hover_flyout / show_hover_pill / visual_indicator 平滑兼容
+        let migrated_legacy: TaskbarWidgetConfig = serde_json::from_str(
+            r#"{"width_mode": "compact", "show_hover_flyout": true, "show_hover_pill": true, "font_family": "Consolas", "visual_indicator": "sparkline", "font_weight": 310}"#,
         )
         .unwrap();
-        partial.normalize();
-        assert!(!partial.enabled);
-        assert_eq!(partial.items.len(), 5);
-        assert_eq!(partial.items[0].kind, TaskbarWidgetItemKind::Gpu);
-        assert!(!partial.items[0].visible);
-        assert_eq!(partial.items[1].kind, TaskbarWidgetItemKind::Network);
-        assert!(partial.items[1].visible);
-        assert_eq!(partial.items[2].kind, TaskbarWidgetItemKind::Cpu);
-        assert_eq!(partial.items[3].kind, TaskbarWidgetItemKind::Memory);
-        assert_eq!(
-            partial.items[4].kind,
-            TaskbarWidgetItemKind::ScreenshotAction
-        );
+        assert!(migrated_legacy.show_bottom_bar);
+        assert_eq!(migrated_legacy.font_weight, 300);
 
-        // 旧配置文件缺少 taskbar_widget 字段时自动按默认补齐
-        let dir = crate::test_support::temporary_directory("dockmapper-taskbar-legacy");
-        let path = dir.join("config.json");
-        std::fs::write(&path, r#"{"theme": "dark"}"#).unwrap();
-        let loaded = load::<serde_json::Value>(&path).unwrap();
-        assert_eq!(loaded.taskbar_widget, TaskbarWidgetConfig::default());
-        let _ = std::fs::remove_dir_all(dir);
+        // 原生拖拽分组纯函数校验
+        let mut dnd = TaskbarWidgetConfig::default();
+        assert!(!dnd.drop_item_into_group(TaskbarWidgetItemKind::DiskRead, 0, true));
+        assert!(dnd.insert_item_as_new_group(TaskbarWidgetItemKind::DiskRead, 0));
+        assert_eq!(dnd.groups[0].items, vec![TaskbarWidgetItemKind::DiskRead]);
+        assert!(dnd.drop_item_into_group(TaskbarWidgetItemKind::DiskWrite, 0, false));
+        assert_eq!(
+            dnd.groups[0].items,
+            vec![
+                TaskbarWidgetItemKind::DiskRead,
+                TaskbarWidgetItemKind::DiskWrite
+            ]
+        );
+        assert!(dnd.move_group_to(0, 3));
+        assert!(dnd.remove_item(TaskbarWidgetItemKind::DiskRead));
+    }
+
+    #[test]
+    fn file_naming_patterns_have_no_fixed_prefix_and_dedupe_duplicates() {
+        for &pattern in FileNamingPattern::ALL {
+            let name = generate_filename(pattern, "png");
+            assert!(name.ends_with(".png"), "expected .png suffix, got {name}");
+            assert!(
+                !name.starts_with("DockMapper_") && !name.starts_with("Capture_"),
+                "must not contain fixed prefix: {name}"
+            );
+            let stem = name.strip_suffix(".png").unwrap();
+            match pattern {
+                FileNamingPattern::CompactDateTime => {
+                    assert_eq!(stem.len(), 15, "YYYYMMDD_HHMMSS: {stem}");
+                    assert_eq!(stem.as_bytes()[8], b'_');
+                }
+                FileNamingPattern::HyphenDateTime => {
+                    assert_eq!(stem.len(), 19, "YYYY-MM-DD_HH-MM-SS: {stem}");
+                    assert_eq!(stem.as_bytes()[10], b'_');
+                }
+                FileNamingPattern::DateTimeMillis => {
+                    assert_eq!(stem.len(), 19, "YYYYMMDD_HHMMSS_SSS: {stem}");
+                }
+                FileNamingPattern::UnixMillis => {
+                    assert!(stem.len() >= 13 && stem.chars().all(|c| c.is_ascii_digit()));
+                }
+                FileNamingPattern::UnixSeconds => {
+                    assert!(stem.len() >= 10 && stem.chars().all(|c| c.is_ascii_digit()));
+                }
+                FileNamingPattern::ShortRandom8 => {
+                    assert_eq!(stem.len(), 8);
+                    assert!(stem.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+                }
+                FileNamingPattern::UuidV4 => {
+                    assert_eq!(stem.len(), 36);
+                    assert_eq!(stem.as_bytes()[14], b'4');
+                }
+                FileNamingPattern::DateTimeShortRandom => {
+                    assert_eq!(stem.len(), 20, "YYYYMMDD_HHMMSS_xxxx: {stem}");
+                }
+            }
+        }
+
+        // 旧配置中残留 file_prefix / filename_prefix 时宽容反序列化不报错
+        let legacy: AppConfig = serde_json::from_str(
+            r#"{"screenshot_config": {"filename_prefix": "DockMapper", "file_prefix": "Capture"}}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.file_naming_pattern, FileNamingPattern::CompactDateTime);
+
+        // 同名文件自动追加 _1 / _2 序号防覆盖
+        let dir = crate::test_support::temporary_directory("dockmapper-unique-name");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p0 = unique_output_path_for_name(&dir, "20261214_082900.png");
+        assert_eq!(p0.file_name().unwrap(), "20261214_082900.png");
+        std::fs::write(&p0, b"a").unwrap();
+        let p1 = unique_output_path_for_name(&dir, "20261214_082900.png");
+        assert_eq!(p1.file_name().unwrap(), "20261214_082900_1.png");
+        std::fs::write(&p1, b"b").unwrap();
+        let p2 = unique_output_path_for_name(&dir, "20261214_082900.png");
+        assert_eq!(p2.file_name().unwrap(), "20261214_082900_2.png");
+
+        // 默认输出目录在存在 D:\ 时返回 D:\
+        let def_dir = default_save_dir();
+        if Path::new(r"D:\").exists() {
+            assert_eq!(def_dir, PathBuf::from(r"D:\"));
+        } else {
+            assert!(!def_dir.as_os_str().is_empty());
+        }
     }
 }

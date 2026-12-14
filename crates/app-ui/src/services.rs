@@ -231,7 +231,7 @@ pub struct GeneralSettingsSnapshot {
     pub quick_pin_shortcut: String,
     pub quick_paste_shortcut: String,
     pub save_directory: PathBuf,
-    pub filename_prefix: String,
+    pub file_naming_pattern: storage::config::FileNamingPattern,
     pub record_format: RecordOutputFormat,
     pub record_fps: u32,
     pub record_quality: f32,
@@ -483,7 +483,7 @@ pub struct AppServices {
     pub live: Arc<LiveStateHub>,
     pub router: Arc<dyn HostRouter>,
     pub save_dir: PathBuf,
-    pub filename_prefix: String,
+    pub file_naming_pattern: storage::config::FileNamingPattern,
     pub record_fps: u32,
     pub record_format: RecordOutputFormat,
     pub record_include_cursor: bool,
@@ -495,8 +495,8 @@ impl AppServices {
         self.settings.load_settings().save_directory
     }
 
-    pub fn current_filename_prefix(&self) -> String {
-        self.settings.load_settings().filename_prefix
+    pub fn current_file_naming_pattern(&self) -> storage::config::FileNamingPattern {
+        self.settings.load_settings().file_naming_pattern
     }
 
     /// 写入结构化运行日志并触发日志页增量刷新。
@@ -626,17 +626,8 @@ pub fn adaptive_mp4_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
     (pixels_per_sec / 7).clamp(2_000_000, 18_000_000) as u32
 }
 
-pub fn timestamped_filename(prefix: &str, ext: &str) -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let safe_prefix = if prefix.trim().is_empty() {
-        "DockMapper"
-    } else {
-        prefix.trim()
-    };
-    format!("{safe_prefix}_{millis}.{ext}")
+pub fn timestamped_filename(_prefix: &str, ext: &str) -> String {
+    storage::config::generate_filename(storage::config::FileNamingPattern::default(), ext)
 }
 
 /// 将字节数格式化为人类可读的 `B / KB / MB / GB`。
@@ -674,6 +665,7 @@ mod tests {
             gpu_percent: Some(cpu * 0.5),
             net_rx_bytes_per_sec: 1024,
             net_tx_bytes_per_sec: 512,
+            ..Default::default()
         }
     }
 

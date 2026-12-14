@@ -5,7 +5,7 @@ use std::{
 };
 use windows::Win32::{NetworkManagement::IpHelper::*, Networking::WinSock::AF_UNSPEC};
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Interface {
     id: u64,
     index: u32,
@@ -15,6 +15,41 @@ struct Interface {
     media_connected: bool,
     up: bool,
     kind: u32,
+    name: String,
+}
+
+/// 识别常见虚拟桥接/过滤/捕获/蓝牙/Hyper-V/代理适配器，避免与主物理网卡重复叠加计费。
+fn is_excluded_virtual_adapter(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    const EXCLUDED_TOKENS: &[&str] = &[
+        "npcap",
+        "winpcap",
+        "wfp ",
+        "qos ",
+        "hyper-v",
+        "vethernet",
+        "wi-fi direct",
+        "microsoft wi-fi direct",
+        "bluetooth",
+        "loopback",
+        "teredo",
+        "isatap",
+        "6to4",
+        "wan miniport",
+        "kernel debug",
+        "virtualbox",
+        "vmware",
+        "tap-windows",
+        "wintun",
+        "tailscale",
+        "zerotier",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "wireguard",
+        "filter",
+    ];
+    EXCLUDED_TOKENS.iter().any(|tok| lower.contains(tok))
 }
 
 fn is_physical_link(i: &Interface) -> bool {
@@ -24,22 +59,23 @@ fn is_physical_link(i: &Interface) -> bool {
         && i.media_connected
         && i.kind != 24
         && i.kind != 131
+        && !is_excluded_virtual_adapter(&i.name)
 }
 
 fn select(interfaces: &[Interface], fallback: Option<u32>) -> Vec<Interface> {
     let physical: Vec<_> = interfaces
         .iter()
-        .copied()
-        .filter(is_physical_link)
+        .filter(|i| is_physical_link(i))
+        .cloned()
         .collect();
     if !physical.is_empty() {
         return physical;
     }
     interfaces
         .iter()
-        .copied()
         .filter(|i| i.up && !i.filter && i.kind != 24 && Some(i.index) == fallback)
         .take(1)
+        .cloned()
         .collect()
 }
 
@@ -97,6 +133,18 @@ impl NetworkMonitor {
                 .iter()
                 .map(|r| {
                     let flags = r.InterfaceAndOperStatusFlags._bitfield;
+                    let desc_len = r
+                        .Description
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(r.Description.len());
+                    let alias_len = r
+                        .Alias
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(r.Alias.len());
+                    let desc = String::from_utf16_lossy(&r.Description[..desc_len]);
+                    let alias = String::from_utf16_lossy(&r.Alias[..alias_len]);
                     Interface {
                         id: r.InterfaceLuid.Value,
                         index: r.InterfaceIndex,
@@ -106,6 +154,7 @@ impl NetworkMonitor {
                         media_connected: flags & 16 == 0,
                         up: r.OperStatus.0 == 1,
                         kind: r.Type,
+                        name: format!("{alias} {desc}"),
                     }
                 })
                 .collect();
@@ -198,11 +247,29 @@ mod tests {
             media_connected: true,
             up: true,
             kind: 6,
+            name: format!("Ethernet {id}"),
         }
     }
     #[test]
     fn physical_links_are_summed_once_without_adding_the_vpn_tunnel() {
-        let interfaces = [interface(1, true), interface(2, true), interface(3, false)];
+        let mut virtual_hw = interface(4, true);
+        virtual_hw.name = "vEthernet (Default Switch) Hyper-V Virtual Ethernet Adapter".into();
+        let mut filter_if = interface(5, true);
+        filter_if.filter = true;
+        let mut loopback_if = interface(6, true);
+        loopback_if.kind = 24;
+        let mut tunnel_if = interface(7, true);
+        tunnel_if.kind = 131;
+
+        let interfaces = [
+            interface(1, true),
+            interface(2, true),
+            interface(3, false),
+            virtual_hw,
+            filter_if,
+            loopback_if,
+            tunnel_if,
+        ];
         let selected = select(&interfaces, Some(3));
         assert_eq!(
             selected.iter().map(|i| i.index).collect::<Vec<_>>(),

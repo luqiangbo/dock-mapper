@@ -73,12 +73,19 @@ pub fn start_sys_monitor(
             let mut networks = crate::network_monitor::NetworkMonitor::default();
             let mut hardware = crate::hardware_telemetry::HardwareSampler::default();
             let mut cpu_baseline = false;
+            let mut last_sample_at: Option<Instant> = None;
+            let mut session_upload_bytes: u64 = 0;
+            let mut session_download_bytes: u64 = 0;
             loop {
                 let current = settings.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if current.shutdown {
                     break;
                 }
                 let started = Instant::now();
+                let dt_secs = last_sample_at
+                    .map(|prev| started.saturating_duration_since(prev).as_secs_f64().clamp(0.0, 10.0))
+                    .unwrap_or(0.0);
+                last_sample_at = Some(started);
                 let (upload, download, _) = match networks.sample(started) {
                     Ok(sample) => sample,
                     Err(error) => {
@@ -86,9 +93,23 @@ pub fn start_sys_monitor(
                         (0.0, 0.0, false)
                     }
                 };
+                if dt_secs > 0.0 {
+                    session_upload_bytes = session_upload_bytes
+                        .saturating_add((upload.max(0.0) * dt_secs).round() as u64);
+                    session_download_bytes = session_download_bytes
+                        .saturating_add((download.max(0.0) * dt_secs).round() as u64);
+                }
                 sys.refresh_memory();
                 sys.refresh_cpu_usage();
                 let hw = hardware.sample();
+                let mem_used_bytes = sys.used_memory();
+                let mem_total_bytes = sys.total_memory();
+                let mem_percent = if mem_total_bytes > 0 {
+                    ((mem_used_bytes as f64 / mem_total_bytes as f64) * 100.0).clamp(0.0, 100.0)
+                        as f32
+                } else {
+                    0.0
+                };
                 events.send(AppEvent::TelemetrySample(TelemetryPoint {
                     timestamp_ms: std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -99,11 +120,21 @@ pub fn start_sys_monitor(
                     } else {
                         0.0
                     },
-                    mem_used_mb: sys.used_memory() / 1_048_576,
-                    mem_total_mb: sys.total_memory() / 1_048_576,
+                    mem_used_mb: mem_used_bytes / 1_048_576,
+                    mem_total_mb: mem_total_bytes / 1_048_576,
+                    memory_used_bytes: mem_used_bytes,
+                    memory_total_bytes: mem_total_bytes,
+                    memory_percent: mem_percent,
                     gpu_percent: hw.gpu_usage,
+                    vram_used_bytes: hw.vram_used_bytes,
+                    vram_total_bytes: hw.vram_total_bytes,
+                    vram_percent: hw.gpu_vram_percent,
                     net_rx_bytes_per_sec: download.max(0.0) as u64,
                     net_tx_bytes_per_sec: upload.max(0.0) as u64,
+                    session_upload_bytes,
+                    session_download_bytes,
+                    disk_read_bytes_per_sec: hw.disk_read_bytes_per_sec,
+                    disk_write_bytes_per_sec: hw.disk_write_bytes_per_sec,
                 }));
                 cpu_baseline = true;
                 metrics.record(started.elapsed());

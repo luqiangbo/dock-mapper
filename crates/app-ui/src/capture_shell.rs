@@ -1,4 +1,5 @@
 use crate::hud_theme;
+use std::time::{Duration, Instant};
 use crate::icons::{ActionIcon, icon};
 use crate::services::{
     AppServices, OcrRecognizedBlock, RecordLaunchRequest, make_valid_pin_id, timestamped_filename,
@@ -665,6 +666,10 @@ pub struct CaptureShell {
     eraser_dragging: bool,
     eraser_path: Vec<[f32; 2]>,
     eraser_hit_ids: Vec<u64>,
+    eraser_trail_samples: Vec<([f32; 2], f32, Instant)>,
+    eraser_trail_animating: bool,
+    undo_pulse_until: Option<Instant>,
+    redo_pulse_until: Option<Instant>,
     cursor_screen: Option<[f32; 2]>,
     loupe_rgb_mode: bool,
     loupe_hex_upper: bool,
@@ -830,6 +835,10 @@ impl CaptureShell {
             eraser_dragging: false,
             eraser_path: Vec::new(),
             eraser_hit_ids: Vec::new(),
+            eraser_trail_samples: Vec::new(),
+            eraser_trail_animating: false,
+            undo_pulse_until: None,
+            redo_pulse_until: None,
             cursor_screen: None,
             loupe_rgb_mode: false,
             loupe_hex_upper: true,
@@ -1454,6 +1463,7 @@ impl CaptureShell {
                 self.eraser_dragging = true;
                 self.eraser_path.clear();
                 self.eraser_path.push(world_pos);
+                self.push_eraser_trail_sample(world_pos, radius, cx);
                 let _ = self
                     .session
                     .update_overlay(|o| o.eraser_cursor = Some((world_pos, radius)));
@@ -1480,6 +1490,7 @@ impl CaptureShell {
                     });
                     if push {
                         self.eraser_path.push(world_pos);
+                        self.push_eraser_trail_sample(world_pos, radius, cx);
                     }
                     if let Ok(hits) = self
                         .session
@@ -2020,6 +2031,58 @@ impl CaptureShell {
         cx.notify();
     }
 
+    fn push_eraser_trail_sample(&mut self, world_pos: [f32; 2], radius: f32, cx: &mut Context<Self>) {
+        self.eraser_trail_samples.push((world_pos, radius, Instant::now()));
+        if self.eraser_trail_samples.len() > 96 {
+            let drain = self.eraser_trail_samples.len() - 96;
+            self.eraser_trail_samples.drain(0..drain);
+        }
+        self.sync_eraser_trail_overlay(cx);
+        if !self.eraser_trail_animating {
+            self.eraser_trail_animating = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(16))
+                        .await;
+                    let keep_going = this
+                        .update(cx, |view, cx| {
+                            view.sync_eraser_trail_overlay(cx);
+                            if view.eraser_trail_samples.is_empty() {
+                                view.eraser_trail_animating = false;
+                                false
+                            } else {
+                                true
+                            }
+                        })
+                        .unwrap_or(false);
+                    if !keep_going {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn sync_eraser_trail_overlay(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        self.eraser_trail_samples.retain(|(_, _, t)| {
+            now.saturating_duration_since(*t).as_secs_f32() * 1000.0
+                < canvas_bridge::overlay::ERASER_TRAIL_FADE_MS
+        });
+        let trail: Vec<([f32; 2], f32, f32)> = self
+            .eraser_trail_samples
+            .iter()
+            .map(|&(pos, radius, t)| {
+                let age_ms = now.saturating_duration_since(t).as_secs_f32() * 1000.0;
+                (pos, radius, canvas_bridge::overlay::watercolor_trail_alpha(age_ms))
+            })
+            .collect();
+        let _ = self.session.update_overlay(|o| o.eraser_trail = trail);
+        self.canvas.update(cx, |_, cx| cx.notify());
+    }
+
     fn run_undo_redo(&mut self, redo: bool, cx: &mut Context<Self>) {
         if self.export_busy {
             return;
@@ -2027,8 +2090,32 @@ impl CaptureShell {
         let cmd = if redo { "edit.redo" } else { "edit.undo" };
         self.enter_engine_if_needed(cx);
         if let Err(err) = self.session.run_command(cmd, "{}") {
+            self.status_is_error = true;
             self.status_message = Some(format!("{}失败：{err}", if redo { "重做" } else { "撤销" }));
         } else {
+            let pulse_until = Instant::now() + Duration::from_millis(220);
+            if redo {
+                self.redo_pulse_until = Some(pulse_until);
+            } else {
+                self.undo_pulse_until = Some(pulse_until);
+            }
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(230))
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    let now = Instant::now();
+                    if view.undo_pulse_until.is_some_and(|t| now >= t) {
+                        view.undo_pulse_until = None;
+                    }
+                    if view.redo_pulse_until.is_some_and(|t| now >= t) {
+                        view.redo_pulse_until = None;
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            self.status_is_error = false;
             self.canvas
                 .update(cx, |c, cx| c.notify_document_changed(cx));
             self.status_message = Some(if redo { "已重做" } else { "已撤销" }.into());
@@ -2381,9 +2468,11 @@ impl CaptureShell {
                         1 => {
                             let png = session.export_crop_png_bytes(crop, scale as f64)?;
                             let cfg = services.settings.load_settings();
-                            let target = cfg
-                                .save_directory
-                                .join(timestamped_filename(&cfg.filename_prefix, "png"));
+                            let target = storage::config::ensure_unique_output_path(
+                                &cfg.save_directory,
+                                cfg.file_naming_pattern,
+                                "png",
+                            )?;
                             storage::paths::write_atomic(&target, &png)?;
                             services.record_log(
                                 storage::runtime_logs::LogLevel::Info,
@@ -3200,9 +3289,10 @@ impl Render for CaptureShell {
                         .left(px(left))
                         .top(px(top))
                         .w(px(card_w))
-                        .p(px(6.0))
-                        .gap(px(5.0))
-                        .rounded(px(8.0))
+                        .p(px(7.0))
+                        .gap(px(6.0))
+                        .rounded_lg()
+                        .shadow_lg()
                         .bg(hud_surface)
                         .border_1()
                         .border_color(hud_border)
@@ -3211,16 +3301,16 @@ impl Render for CaptureShell {
                             h_flex()
                                 .items_center()
                                 .justify_between()
-                                .gap_1()
+                                .gap_1p5()
                                 .child(
                                     h_flex()
                                         .items_center()
-                                        .gap_1()
+                                        .gap_1p5()
                                         .child(
                                             div()
-                                                .w(px(12.0))
-                                                .h(px(12.0))
-                                                .rounded(px(3.0))
+                                                .w(px(14.0))
+                                                .h(px(14.0))
+                                                .rounded(px(4.0))
                                                 .bg(rgb(color_hex_u32))
                                                 .border_1()
                                                 .border_color(hud_border),
@@ -3239,14 +3329,14 @@ impl Render for CaptureShell {
                                         .font_family("Consolas")
                                         .text_size(px(10.0))
                                         .text_color(hud_muted)
-                                        .child(format!("{phys_x},{phys_y}")),
+                                        .child(format!("({phys_x}, {phys_y})")),
                                 ),
                         )
                         .child(
                             div()
                                 .text_size(px(10.0))
                                 .text_color(hud_secondary)
-                                .child("C 复制 · Shift 格式 · ↑↓←→ 1px"),
+                                .child("↑↓←→ 1px 微调 · C 复制 · Shift 切换"),
                         );
                     root = root.child(loupe);
                 }
@@ -3283,25 +3373,19 @@ impl Render for CaptureShell {
             let badge_rect = size_badge.as_ref().map(|(l, t, w, h, _)| (*l, *t, *w, *h));
             let pill_layout = compute_status_pill_layout(crop, badge_rect, pill_h, win_w, win_h);
 
+            // 默认 OCR 识别完成与常规状态提示：无背景色、无边框的干净纯文字（带深色柔光阴影确保深浅壁纸均清晰可读）
             let mut pill_box = h_flex()
                 .absolute()
-                .px_2p5()
-                .py(px(3.0))
+                .px_1()
+                .py(px(2.0))
                 .gap_1p5()
                 .items_center()
-                .rounded(px(6.0))
-                .bg(hud_surface)
-                .border_1()
-                .border_color(if is_error {
-                    hud_theme::danger()
-                } else {
-                    hud_subtle
-                })
                 .text_xs()
+                .font_medium()
                 .text_color(if is_error {
                     hud_theme::danger()
                 } else {
-                    hud_text
+                    rgb(0xF8FAFC).into()
                 });
 
             let right_aligned = match pill_layout {
@@ -3598,21 +3682,55 @@ impl Render for CaptureShell {
                 })),
             )
             .child(make_sep())
-            // 2. 撤销组：撤销 → 重做
-            .child(
-                make_tool_btn("cap-undo", ActionIcon::Undo, "撤销 (Ctrl+Z)", false, false)
+            // 2. 撤销组：撤销 → 重做（不可用暗灰低透明，可用亮色高亮，点击时短暂主色脉冲）
+            .child({
+                let can_undo = self
+                    .session
+                    .document_overview()
+                    .map(|s| s.can_undo)
+                    .unwrap_or(false)
+                    && !is_busy;
+                let pulsing = self
+                    .undo_pulse_until
+                    .is_some_and(|until| Instant::now() < until);
+                Button::new("cap-undo")
+                    .with_size(Size::XSmall)
+                    .compact()
+                    .custom(if pulsing { hud_active } else { hud_ghost })
+                    .disabled(!can_undo)
+                    .when(!can_undo, |b| b.opacity(0.35).text_color(hud_muted))
+                    .when(can_undo && !pulsing, |b| b.text_color(rgb(0xFFFFFF)))
+                    .icon(icon(ActionIcon::Undo))
+                    .tooltip("撤销 (Ctrl+Z)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.run_undo_redo(false, cx);
                         window.focus(&this.focus_handle, cx);
-                    })),
-            )
-            .child(
-                make_tool_btn("cap-redo", ActionIcon::Redo, "重做 (Ctrl+Y)", false, false)
+                    }))
+            })
+            .child({
+                let can_redo = self
+                    .session
+                    .document_overview()
+                    .map(|s| s.can_redo)
+                    .unwrap_or(false)
+                    && !is_busy;
+                let pulsing = self
+                    .redo_pulse_until
+                    .is_some_and(|until| Instant::now() < until);
+                Button::new("cap-redo")
+                    .with_size(Size::XSmall)
+                    .compact()
+                    .custom(if pulsing { hud_active } else { hud_ghost })
+                    .disabled(!can_redo)
+                    .when(!can_redo, |b| b.opacity(0.35).text_color(hud_muted))
+                    .when(can_redo && !pulsing, |b| b.text_color(rgb(0xFFFFFF)))
+                    .icon(icon(ActionIcon::Redo))
+                    .tooltip("重做 (Ctrl+Y)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.run_undo_redo(true, cx);
                         window.focus(&this.focus_handle, cx);
-                    })),
-            )
+                    }))
+            })
             .child(make_sep())
             // 3. 扩展功能组：原位译图 → 二维码 → 区域录屏 → 转入工作台
             .child(

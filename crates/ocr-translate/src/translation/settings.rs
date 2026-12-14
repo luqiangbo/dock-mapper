@@ -652,3 +652,44 @@ pub(super) fn verified(config: &TranslationConfig, provider: Provider) -> bool {
         Provider::Openai => config.openai_verified,
     }
 }
+
+pub(super) fn has_credentials(config: &TranslationConfig, provider: Provider) -> bool {
+    match provider {
+        Provider::Baidu => {
+            !config.baidu_app_id.trim().is_empty()
+                && config
+                    .baidu_key
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty())
+        }
+        Provider::Deepl => config
+            .deepl_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty()),
+        Provider::Openai => {
+            !config.openai_base_url.trim().is_empty()
+                && !config.openai_model.trim().is_empty()
+                && config
+                    .openai_key
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty())
+        }
+    }
+}
+
+pub(super) fn is_ready(config: &TranslationConfig, provider: Provider) -> bool {
+    verified(config, provider) || has_credentials(config, provider)
+}
+
+pub(super) fn mark_verified(config: &mut TranslationConfig, provider: Provider) {
+    match provider {
+        Provider::Baidu => config.baidu_verified = true,
+        Provider::Deepl => config.deepl_verified = true,
+        Provider::Openai => {
+            config.openai_verified = true;
+            if let Some(profile) = config.openai_profiles.get_mut(&config.active_openai_preset) {
+                profile.verified = true;
+            }
+        }
+    }
+}

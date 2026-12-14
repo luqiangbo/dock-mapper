@@ -52,7 +52,8 @@ fn saving_an_untested_service_preserves_the_active_service_and_credentials() {
     update.provider = Provider::Deepl;
     update.deepl_key = Some("saved-but-not-tested-key".into());
     let saved = save_settings(&state, update).unwrap();
-    assert_eq!(saved.provider, Provider::Baidu);
+    // Batch 18: 切换并保存翻译引擎时保留用户选择的 provider，不再静默回退到旧引擎
+    assert_eq!(saved.provider, Provider::Deepl);
     assert!(saved.deepl_key_configured);
     assert!(!saved.deepl_verified);
     std::fs::remove_dir_all(root).unwrap();
@@ -71,11 +72,11 @@ fn directory() -> std::path::PathBuf {
 #[test]
 fn old_provider_choices_migrate_to_official_baidu_without_resetting_other_preferences() {
     for old in ["bing", "google", "tencent", "mymemory", "microsoft"] {
-        let mut config: crate::config::AppConfig = serde_json::from_value(json!({"screenshot_config":{"filename_prefix":"Keep"},"translation_config":{"provider":old,"source":"ja","target":"zh"}})).unwrap();
+        let mut config: crate::config::AppConfig = serde_json::from_value(json!({"screenshot_config":{"filename_prefix":"Keep","shortcut":"Alt+Q"},"translation_config":{"provider":old,"source":"ja","target":"zh"}})).unwrap();
         crate::config::normalize_loaded_config(&mut config);
         assert_eq!(config.translation_config.provider, Provider::Baidu);
         assert_eq!(config.translation_config.source, Language::Ja);
-        assert_eq!(config.screenshot_config.filename_prefix, "Keep");
+        assert_eq!(config.screenshot_config.shortcut, "Alt+Q");
     }
     assert_eq!(TranslationConfig::default().provider, Provider::Baidu);
     let invalid_draft =

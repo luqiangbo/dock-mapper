@@ -33,9 +33,9 @@ use platform_win32::events::{AppEvent, EventBus, PinEvent};
 use platform_win32::pin::native_pin;
 use platform_win32::taskbar_widget::TaskbarWidgetService;
 use platform_win32::window_style::{
-    apply_capture_overlay, bring_to_front, clamp_popup_rect, cursor_screen_pos, flush_dwm_frame,
-    hide_window, is_window_active_on_desktop, is_window_visible_on_screen, monitor_work_area_at,
-    position_tool_window, set_window_icon,
+    apply_capture_overlay, bring_to_front, clamp_popup_rect, cursor_screen_pos, flush_dwm_frames,
+    hide_window, hide_window_instant, is_window_active_on_desktop, is_window_visible_on_screen,
+    monitor_work_area_at, position_tool_window, set_window_icon,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
@@ -181,6 +181,7 @@ pub struct WindowRouter {
     services: AppServices,
     cmd_tx: async_channel::Sender<RouterCommand>,
     minimize_to_tray: Arc<AtomicBool>,
+    taskbar_widget: Arc<Mutex<Option<TaskbarWidgetService>>>,
     quitting: Arc<AtomicBool>,
     main_window: Option<(AnyWindowHandle, Entity<MainShell>)>,
     main_hidden_for_capture: bool,
@@ -201,11 +202,13 @@ impl WindowRouter {
         services: AppServices,
         cmd_tx: async_channel::Sender<RouterCommand>,
         minimize_to_tray: Arc<AtomicBool>,
+        taskbar_widget: Arc<Mutex<Option<TaskbarWidgetService>>>,
     ) -> Self {
         Self {
             services,
             cmd_tx,
             minimize_to_tray,
+            taskbar_widget,
             quitting: Arc::new(AtomicBool::new(false)),
             main_window: None,
             main_hidden_for_capture: false,
@@ -264,6 +267,7 @@ impl WindowRouter {
                 }
                 RouterCommand::OpenSessionInStudio { title, session } => {
                     self.main_hidden_for_capture = false;
+                    self.set_taskbar_widget_capture_suspended(false);
                     self.open_or_focus_studio(
                         cx,
                         Some(Box::new(move |shell, window, cx| {
@@ -286,6 +290,7 @@ impl WindowRouter {
                 }
                 RouterCommand::CaptureWindowClosed => {
                     self.capture_window = None;
+                    self.set_taskbar_widget_capture_suspended(false);
                     if self.main_hidden_for_capture {
                         self.main_hidden_for_capture = false;
                         self.restore_main_window_if_alive(cx);
@@ -296,6 +301,7 @@ impl WindowRouter {
                 }
                 RouterCommand::StartRegionRecording(req) => {
                     self.main_hidden_for_capture = false;
+                    self.set_taskbar_widget_capture_suspended(false);
                     self.open_record_capsule(req, cx).await;
                 }
                 RouterCommand::OpenQuickPaste { use_tray_origin } => {
@@ -550,6 +556,14 @@ impl WindowRouter {
         }
     }
 
+    fn set_taskbar_widget_capture_suspended(&self, suspended: bool) {
+        if let Ok(guard) = self.taskbar_widget.lock() {
+            if let Some(svc) = guard.as_ref() {
+                svc.set_capture_suspended(suspended);
+            }
+        }
+    }
+
     fn restore_main_window_if_alive(&mut self, cx: &mut AsyncApp) {
         if let Some((handle, _)) = self.main_window.clone() {
             let hwnd = cx.update(|cx| {
@@ -576,10 +590,17 @@ impl WindowRouter {
             });
         }
 
-        // 抓屏前先关闭托盘右键菜单浮窗并隐藏当前可见的主窗口，避免本应用界面出现在截图底图中。
-        let mut hid_any_app_window = false;
+        // 抓屏前必须按严格同步顺序：
+        // 1) 挂起并瞬时隐藏任务栏挂件（防止 HWND_TOPMOST 重绘或出现在截图底图）；
+        // 2) 瞬时隐藏并关闭托盘右键菜单浮窗；
+        // 3) 瞬时隐藏可见的主窗口（DWMWA_CLOAK + DWMWA_TRANSITIONS_FORCEDISABLED + SW_HIDE，彻底跳过 ~150ms 系统淡出动画）；
+        // 4) 连续执行至少 2 次 DwmFlush() 确保 DWM 合成完干净桌面帧后，再启动 DXGI 抓屏。
+        self.set_taskbar_widget_capture_suspended(true);
+        let mut hid_any_app_window = true;
+        if let Some(tray_hwnd) = self.tray_menu_hwnd.take() {
+            let _ = hide_window_instant(tray_hwnd);
+        }
         if let Some(tray_win) = self.tray_menu_window.take() {
-            self.tray_menu_hwnd = None;
             hid_any_app_window = true;
             cx.update(|cx| {
                 if let Err(e) = tray_win.update(cx, |_, window, _| window.remove_window()) {
@@ -596,8 +617,8 @@ impl WindowRouter {
             });
             if let Some(hwnd) = main_hwnd {
                 if is_window_visible_on_screen(hwnd) {
-                    if let Err(err) = hide_window(hwnd) {
-                        tracing::warn!("截图前隐藏主窗口失败：{err}");
+                    if let Err(err) = hide_window_instant(hwnd) {
+                        tracing::warn!("截图前瞬时隐藏主窗口失败：{err}");
                     } else {
                         self.main_hidden_for_capture = true;
                         hid_any_app_window = true;
@@ -606,12 +627,10 @@ impl WindowRouter {
             }
         }
         if hid_any_app_window {
-            // 等待 DWM 完成桌面合成刷新，确保主窗与托盘弹窗完全退出画面后再抓屏。
+            // 同步等待 DWM 完成至少 3 帧桌面合成刷新，确保主窗、托盘弹窗与任务栏挂件零残影退出画面后再抓屏。
             cx.background_executor()
                 .spawn(async move {
-                    flush_dwm_frame();
-                    std::thread::sleep(std::time::Duration::from_millis(45));
-                    flush_dwm_frame();
+                    flush_dwm_frames(3);
                 })
                 .await;
         }
@@ -631,6 +650,7 @@ impl WindowRouter {
         let raw = match captured {
             Ok(r) => r,
             Err(err) => {
+                self.set_taskbar_widget_capture_suspended(false);
                 if self.main_hidden_for_capture {
                     self.main_hidden_for_capture = false;
                     self.restore_main_window_if_alive(cx);
@@ -660,6 +680,11 @@ impl WindowRouter {
         let (session, raw_source) = match canvas_bridge::fast_capture_session_from_bgra(raw.frame, scale) {
             Ok(pair) => pair,
             Err(err) => {
+                self.set_taskbar_widget_capture_suspended(false);
+                if self.main_hidden_for_capture {
+                    self.main_hidden_for_capture = false;
+                    self.restore_main_window_if_alive(cx);
+                }
                 tracing::error!("初始化截图 Session 失败：{err}");
                 return;
             }
@@ -755,6 +780,11 @@ impl WindowRouter {
                 );
             }
             Err(err) => {
+                self.set_taskbar_widget_capture_suspended(false);
+                if self.main_hidden_for_capture {
+                    self.main_hidden_for_capture = false;
+                    self.restore_main_window_if_alive(cx);
+                }
                 tracing::error!("等待截图遮罩窗打开失败：{err}");
             }
         }
@@ -1376,17 +1406,15 @@ pub fn spawn_event_bridge(
                 Ok(AppEvent::TrayMenuRequested { screen_x, screen_y }) => {
                     send_router(&cmd_tx, RouterCommand::OpenTrayMenu { screen_x, screen_y });
                 }
-                Ok(AppEvent::TaskbarWidgetScreenshot) => {
+                Ok(AppEvent::TaskbarWidgetVisibilityChanged { visible, reason }) => {
                     record_log(
                         &services.storage,
                         &services.live,
                         LogLevel::Info,
-                        LogSource::Screenshot,
-                        "收到任务栏挂件截图快捷图标点击事件，准备呼出极速截图窗口",
-                    );
-                    send_router(
-                        &cmd_tx,
-                        RouterCommand::TriggerCapture(CaptureIntent::Normal),
+                        LogSource::Monitor,
+                        &format!(
+                            "任务栏挂件状态变更：visible={visible}，reason={reason}"
+                        ),
                     );
                 }
                 Ok(AppEvent::TrayQuit) => {
@@ -1434,9 +1462,15 @@ pub fn spawn_event_bridge(
                 Ok(AppEvent::PinAction(PinEvent::SaveRequested { pin_id, png })) => {
                     let cfg = services.settings.load_settings();
                     let dir = cfg.save_directory;
-                    let prefix = cfg.filename_prefix;
+                    let pattern = cfg.file_naming_pattern;
                     std::thread::spawn(move || {
-                        let path = dir.join(timestamped_filename(&prefix, "png"));
+                        let path = match storage::config::ensure_unique_output_path(&dir, pattern, "png") {
+                            Ok(p) => p,
+                            Err(err) => {
+                                native_pin::show_toast(&pin_id, format!("保存失败：{err}"));
+                                return;
+                            }
+                        };
                         match storage::paths::write_atomic(&path, &png) {
                             Ok(()) => native_pin::show_toast(&pin_id, "贴图已保存"),
                             Err(err) => native_pin::show_toast(&pin_id, format!("保存失败：{err}")),

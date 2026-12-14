@@ -19,7 +19,10 @@ pub enum AppEvent {
         screen_x: i32,
         screen_y: i32,
     },
-    TaskbarWidgetScreenshot,
+    TaskbarWidgetVisibilityChanged {
+        visible: bool,
+        reason: String,
+    },
     TrayToggleMainWindow,
     TrayOpenStudio,
     TrayQuit,
@@ -56,15 +59,25 @@ pub enum PinEvent {
         png: std::sync::Arc<[u8]>,
     },
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct TelemetryPoint {
     pub timestamp_ms: i64,
     pub cpu_percent: f32,
     pub mem_used_mb: u64,
     pub mem_total_mb: u64,
+    pub memory_used_bytes: u64,
+    pub memory_total_bytes: u64,
+    pub memory_percent: f32,
     pub gpu_percent: Option<f32>,
+    pub vram_used_bytes: Option<u64>,
+    pub vram_total_bytes: Option<u64>,
+    pub vram_percent: Option<f32>,
     pub net_rx_bytes_per_sec: u64,
     pub net_tx_bytes_per_sec: u64,
+    pub session_upload_bytes: u64,
+    pub session_download_bytes: u64,
+    pub disk_read_bytes_per_sec: f64,
+    pub disk_write_bytes_per_sec: f64,
 }
 #[derive(Clone)]
 pub struct EventBus(broadcast::Sender<AppEvent>);

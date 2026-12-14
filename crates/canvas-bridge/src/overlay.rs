@@ -145,6 +145,38 @@ pub fn paint_overlay(
         paint_draft_preview(window, canvas_bounds, viewport, preview);
     }
 
+    // 6.5. 水彩橡皮擦渐隐拖尾（多层半透明羽化水彩层次，500ms 平滑淡出）
+    for &(pt_w, radius, alpha) in &snapshot.eraser_trail {
+        let a = alpha.clamp(0.0, 1.0);
+        if a <= 0.005 {
+            continue;
+        }
+        let cx = world_x_to_screen(canvas_bounds, viewport, pt_w[0]);
+        let cy = world_y_to_screen(canvas_bounds, viewport, pt_w[1]);
+        let base_r = (radius * viewport.zoom).clamp(4.0, 96.0);
+        let layers: [(f32, u32, f32); 3] = [
+            (base_r * 1.38, 0xFB7185, 0.14 * a), // 外层柔和浅玫红水彩扩散
+            (base_r * 1.05, 0xF43F5E, 0.24 * a), // 中层主水彩笔触
+            (base_r * 0.68, 0xFFE4E6, 0.28 * a), // 内层柔光核心
+        ];
+        for (r, hex, layer_a) in layers {
+            let alpha_u8 = (layer_a * 255.0).round().clamp(0.0, 255.0) as u32;
+            if alpha_u8 == 0 {
+                continue;
+            }
+            let color = rgba((hex << 8) | alpha_u8);
+            let b = Bounds::new(point(px(cx - r), px(cy - r)), size(px(r * 2.0), px(r * 2.0)));
+            window.paint_quad(quad(
+                b,
+                Corners::all(px(r)),
+                color,
+                Edges::all(px(0.0)),
+                rgba(0x0000_0000),
+                BorderStyle::Solid,
+            ));
+        }
+    }
+
     // 7. 滑动橡皮擦圆形预览光标
     if let Some((center_w, radius)) = snapshot.eraser_cursor {
         let cx = world_x_to_screen(canvas_bounds, viewport, center_w[0]);
@@ -545,6 +577,21 @@ fn paint_ellipse_preview(
     }
 }
 
+/// 水彩橡皮擦拖尾渐隐时长（毫秒）。
+pub const ERASER_TRAIL_FADE_MS: f32 = 500.0;
+
+/// 按采样点存活时间（毫秒）计算水彩拖尾归一化透明度（0.0..=1.0），在 500ms 内平滑衰减至 0。
+pub fn watercolor_trail_alpha(age_ms: f32) -> f32 {
+    if age_ms <= 0.0 {
+        return 1.0;
+    }
+    if age_ms >= ERASER_TRAIL_FADE_MS {
+        return 0.0;
+    }
+    let remaining = 1.0 - (age_ms / ERASER_TRAIL_FADE_MS);
+    remaining * remaining
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -606,5 +653,15 @@ mod tests {
         // 退化尺寸返回 None
         assert!(build_ellipse_bezier_path(0.0, 0.0, 0.0, 40.0).is_none());
         assert!(build_ellipse_bezier_path(0.0, 0.0, 40.0, 0.1).is_none());
+    }
+
+    #[test]
+    fn watercolor_trail_alpha_fades_smoothly_over_500ms() {
+        assert!((watercolor_trail_alpha(0.0) - 1.0).abs() < 1e-6);
+        let mid = watercolor_trail_alpha(250.0);
+        assert!(mid > 0.2 && mid < 0.3, "expected smooth quadratic decay at 250ms, got {mid}");
+        assert!(watercolor_trail_alpha(499.0) > 0.0);
+        assert_eq!(watercolor_trail_alpha(500.0), 0.0);
+        assert_eq!(watercolor_trail_alpha(750.0), 0.0);
     }
 }

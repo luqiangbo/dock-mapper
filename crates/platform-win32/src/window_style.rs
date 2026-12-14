@@ -1,7 +1,9 @@
 use std::os::windows::ffi::OsStrExt;
 use std::sync::OnceLock;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::DwmFlush;
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAK, DWMWA_TRANSITIONS_FORCEDISABLED, DwmFlush, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
@@ -172,6 +174,52 @@ pub fn hide_window(hwnd_raw: isize) -> Result<(), String> {
     Ok(())
 }
 
+/// 瞬时隐藏窗口（先通过 `DWMWA_TRANSITIONS_FORCEDISABLED` 与 `DWMWA_CLOAK` 在 DWM 合成层瞬间抹除，
+/// 彻底跳过 Windows ~150ms 淡出过渡动画，再执行 `SW_HIDE`）。
+///
+/// 后续重新显示该窗口前必须调用 `uncloak_window` 或 `bring_to_front` 复位 `DWMWA_CLOAK = 0`。
+pub fn hide_window_instant(hwnd_raw: isize) -> Result<(), String> {
+    let hwnd = hwnd_from_raw(hwnd_raw)?;
+    unsafe {
+        let one: u32 = 1;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &one as *const u32 as *const std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &one as *const u32 as *const std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _prev = ShowWindow(hwnd, SW_HIDE);
+    }
+    Ok(())
+}
+
+/// 解除窗口的 DWM Cloak 与禁用过渡标记，确保窗口重新显示时正常可见。
+pub fn uncloak_window(hwnd_raw: isize) -> Result<(), String> {
+    let hwnd = hwnd_from_raw(hwnd_raw)?;
+    unsafe {
+        let zero: u32 = 0;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            &zero as *const u32 as *const std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            &zero as *const u32 as *const std::ffi::c_void,
+            std::mem::size_of::<u32>() as u32,
+        );
+    }
+    Ok(())
+}
+
 /// 检查窗口当前是否处于可见且未最小化状态。
 pub fn is_window_visible_on_screen(hwnd_raw: isize) -> bool {
     let Ok(hwnd) = hwnd_from_raw(hwnd_raw) else {
@@ -187,7 +235,15 @@ pub fn flush_dwm_frame() {
     }
 }
 
-/// 使用系统默认浏览器打开 `http://` 或 `https://` 外部链接（Win32 `ShellExecuteW`）。
+/// 连续等待多次 DWM 桌面合成刷新（至少 2 次），确保被瞬间隐藏的窗口完全退出桌面合成帧。
+pub fn flush_dwm_frames(count: usize) {
+    for _ in 0..count.max(1) {
+        flush_dwm_frame();
+    }
+}
+
+/// 使用系统默认浏览器异步打开 `http://` 或 `https://` 外部链接（独立后台线程调用 Win32 `ShellExecuteW`，
+/// 避免在 GPUI UI 线程同步运行 COM/DDE 嵌套消息泵导致 `RefCell already borrowed` 崩溃）。
 pub fn open_external_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
@@ -197,19 +253,29 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
         return Err("网址包含非法控制字符".into());
     }
     let wide = wide_z(trimmed);
-    let ret = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(wide.as_ptr()),
-            None,
-            None,
-            SW_SHOWNORMAL,
-        )
-    };
-    if (ret.0 as usize) <= 32 {
-        return Err(format!("打开系统浏览器失败（错误码 {}）", ret.0 as usize));
-    }
+    let url_owned = trimmed.to_string();
+    std::thread::Builder::new()
+        .name("dockmapper-open-url".into())
+        .spawn(move || {
+            let ret = unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    None,
+                    SW_SHOWNORMAL,
+                )
+            };
+            if (ret.0 as usize) <= 32 {
+                tracing::warn!(
+                    url = %url_owned,
+                    code = ret.0 as usize,
+                    "后台线程调用 ShellExecuteW 打开系统浏览器失败"
+                );
+            }
+        })
+        .map_err(|e| format!("创建打开浏览器后台线程失败：{e}"))?;
     Ok(())
 }
 
@@ -227,9 +293,10 @@ pub fn set_cursor_size_all() {
     }
 }
 
-/// 显示（必要时取消最小化）并前置唤醒指定窗口。
+/// 显示（必要时取消最小化并解除 DWM Cloak）并前置唤醒指定窗口。
 pub fn bring_to_front(hwnd_raw: isize) -> Result<(), String> {
     let hwnd = hwnd_from_raw(hwnd_raw)?;
+    let _ = uncloak_window(hwnd_raw);
     unsafe {
         let cmd = if IsIconic(hwnd).as_bool() {
             SW_RESTORE
@@ -766,6 +833,13 @@ mod tests {
             scale_factor: 1.0,
         };
         assert_eq!(clamp_popup_rect(0, 0, 100, 100, tiny), (0, 0, 1, 1));
+    }
+
+    #[test]
+    fn open_external_url_rejects_invalid_schemes_without_blocking() {
+        assert!(open_external_url("javascript:alert(1)").is_err());
+        assert!(open_external_url("file:///C:/Windows/win.ini").is_err());
+        assert!(open_external_url("https://example.com\nfoo").is_err());
     }
 
     #[test]

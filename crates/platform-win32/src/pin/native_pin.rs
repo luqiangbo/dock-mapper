@@ -22,6 +22,47 @@ const PASSTHROUGH_ALT_POLL_MS: u32 = 80;
 const THUMBNAIL_SIZE: u32 = 56;
 const PEEK_OPACITY_ALPHA: u8 = 64;
 
+use crate::taskbar_widget::MonochromeGlyphMask;
+
+/// 原生贴图悬浮工具栏使用的 `gpui-kit` 同源 Lucide 单色抗锯齿图标蒙版集合。
+#[derive(Clone, Default)]
+pub struct PinToolbarIconSet {
+    pub thumbnail: Option<MonochromeGlyphMask>,
+    pub opacity: Option<MonochromeGlyphMask>,
+    pub lock: Option<MonochromeGlyphMask>,
+    pub unlock: Option<MonochromeGlyphMask>,
+    pub passthrough: Option<MonochromeGlyphMask>,
+    pub copy: Option<MonochromeGlyphMask>,
+    pub ocr: Option<MonochromeGlyphMask>,
+    pub close: Option<MonochromeGlyphMask>,
+}
+
+static PIN_TOOLBAR_ICONS: OnceLock<PinToolbarIconSet> = OnceLock::new();
+
+/// 注册由宿主从 `gpui_kit::assets::AllAssets` 光栅化的贴图工具栏图标蒙版。
+pub fn register_pin_toolbar_icons(icons: PinToolbarIconSet) {
+    let _ = PIN_TOOLBAR_ICONS.set(icons);
+}
+
+fn pin_toolbar_icon_mask(btn: ToolbarBtn, opts: PinOptions) -> Option<&'static MonochromeGlyphMask> {
+    let set = PIN_TOOLBAR_ICONS.get()?;
+    match btn {
+        ToolbarBtn::Thumbnail => set.thumbnail.as_ref(),
+        ToolbarBtn::Opacity => set.opacity.as_ref(),
+        ToolbarBtn::Lock => {
+            if opts.locked {
+                set.lock.as_ref()
+            } else {
+                set.unlock.as_ref().or(set.lock.as_ref())
+            }
+        }
+        ToolbarBtn::Passthrough => set.passthrough.as_ref(),
+        ToolbarBtn::Copy => set.copy.as_ref(),
+        ToolbarBtn::Ocr => set.ocr.as_ref(),
+        ToolbarBtn::Close => set.close.as_ref(),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolbarBtn {
     Thumbnail,
@@ -1557,15 +1598,19 @@ mod win {
                         if let Some(rgba) = btn_bg {
                             blend_rounded_rect(hdc, rc, 6.0, rgba, None);
                         }
-                        SetTextColor(hdc, COLORREF(0x00FFFFFF));
-                        let mut wg = wide_null(btn.fluent_glyph(entry.options));
-                        let glen = wg.len().saturating_sub(1);
-                        DrawTextW(
-                            hdc,
-                            &mut wg[..glen],
-                            &mut rc,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                        );
+                        if let Some(mask) = pin_toolbar_icon_mask(btn, entry.options) {
+                            blend_glyph_mask(hdc, rc, mask, (255, 255, 255));
+                        } else {
+                            SetTextColor(hdc, COLORREF(0x00FFFFFF));
+                            let mut wg = wide_null(btn.fluent_glyph(entry.options));
+                            let glen = wg.len().saturating_sub(1);
+                            DrawTextW(
+                                hdc,
+                                &mut wg[..glen],
+                                &mut rc,
+                                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                            );
+                        }
                     }
                     if let Some(prev) = prev_icon_font {
                         SelectObject(hdc, prev);
@@ -1661,6 +1706,66 @@ mod win {
                 tracing::warn!("EndPaint failed");
             }
         }
+    }
+
+    unsafe fn blend_glyph_mask(
+        hdc: HDC,
+        rc: RECT,
+        mask: &MonochromeGlyphMask,
+        rgb: (u8, u8, u8),
+    ) {
+        let w = mask.width as i32;
+        let h = mask.height as i32;
+        if w <= 0 || h <= 0 || mask.alpha.len() < (w * h) as usize {
+            return;
+        }
+        let dst_x = rc.left + ((rc.right - rc.left) - w) / 2;
+        let dst_y = rc.top + ((rc.bottom - rc.top) - h) / 2;
+        let mem_dc = CreateCompatibleDC(Some(hdc));
+        if mem_dc.is_invalid() {
+            return;
+        }
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(dib) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        else {
+            let _ = DeleteDC(mem_dc);
+            return;
+        };
+        if !bits.is_null() {
+            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+            let (r, g, b) = (rgb.0 as u32, rgb.1 as u32, rgb.2 as u32);
+            for i in 0..(w * h) as usize {
+                let a = mask.alpha[i] as u32;
+                let off = i * 4;
+                dst[off] = ((b * a + 127) / 255) as u8;
+                dst[off + 1] = ((g * a + 127) / 255) as u8;
+                dst[off + 2] = ((r * a + 127) / 255) as u8;
+                dst[off + 3] = a as u8;
+            }
+            let prev = SelectObject(mem_dc, HGDIOBJ(dib.0));
+            let bf = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            let _ = GdiAlphaBlend(hdc, dst_x, dst_y, w, h, mem_dc, 0, 0, w, h, bf);
+            SelectObject(mem_dc, prev);
+        }
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(mem_dc);
     }
 
     unsafe extern "system" fn wnd_proc(

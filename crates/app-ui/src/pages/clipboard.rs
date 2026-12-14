@@ -1,3 +1,4 @@
+use crate::components::autosave::{AUTOSAVE_DEBOUNCE_MS, AutoSaveTracker};
 use crate::components::hotkey_picker::{
     HotkeyPicker, HotkeyPickerEvent, canonicalize_hotkey,
 };
@@ -257,6 +258,8 @@ pub struct ClipboardPage {
     settings_saved: GeneralSettingsSnapshot,
     paste_hotkey: Entity<HotkeyPicker>,
     hotkey_warnings: Vec<String>,
+    settings_autosave: AutoSaveTracker,
+    syncing_settings: bool,
     focus_handle: FocusHandle,
     last_clipboard_rev: u64,
     _subs: Vec<Subscription>,
@@ -274,9 +277,13 @@ impl ClipboardPage {
                 cx,
             )
         });
-        let hotkey_sub = cx.subscribe(&paste_hotkey, |_, _, _: &HotkeyPickerEvent, cx| {
-            cx.notify();
-        });
+        let hotkey_sub = cx.subscribe_in(
+            &paste_hotkey,
+            window,
+            |this, _, _: &HotkeyPickerEvent, window, cx| {
+                this.schedule_settings_autosave(window, cx);
+            },
+        );
         let search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索文本、代码或来源应用..."));
         let search_sub = cx.subscribe_in(&search_input, window, |this, _, ev, _, cx| {
@@ -335,6 +342,8 @@ impl ClipboardPage {
             settings_draft,
             paste_hotkey,
             hotkey_warnings: Vec::new(),
+            settings_autosave: AutoSaveTracker::default(),
+            syncing_settings: false,
             focus_handle: cx.focus_handle(),
             last_clipboard_rev: init_rev,
             _subs: vec![search_sub, hotkey_sub],
@@ -384,28 +393,67 @@ impl ClipboardPage {
         self.collect_clipboard_settings(&baseline, cx) != baseline
     }
 
-    fn save_clipboard_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn schedule_settings_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.syncing_settings {
+            return;
+        }
+        let generation = self.settings_autosave.mark_pending();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(AUTOSAVE_DEBOUNCE_MS))
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if !view.settings_autosave.accepts(generation) {
+                    return;
+                }
+                view.commit_settings_autosave(generation, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn commit_settings_autosave(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
         let latest = self.services.settings.load_settings();
         let next = self.collect_clipboard_settings(&latest, cx);
         match self.services.settings.save_settings(next) {
             Ok((saved, warnings)) => {
                 self.hotkey_warnings = warnings.clone();
-                self.sync_settings_from_snapshot(saved, window, cx);
+                self.settings_saved = saved.clone();
+                self.settings_draft = saved;
                 if warnings.is_empty() {
-                    window.push_notification(Notification::success("剪贴板设置已保存并立即生效"), cx);
+                    self.settings_autosave.mark_saved(generation);
                 } else {
-                    window.push_notification(
-                        Notification::warning(format!(
-                            "已保存，热键冲突：{}",
-                            warnings.join("；")
-                        )),
-                        cx,
-                    );
+                    self.settings_autosave.mark_conflict(generation, warnings.join("；"));
                 }
+                cx.notify();
+            }
+            Err(err) => {
+                self.settings_autosave.mark_conflict(generation, err.clone());
+                window.push_notification(
+                    Notification::error(format!("自动保存剪贴板设置失败：{err}")),
+                    cx,
+                );
+                cx.notify();
+            }
+        }
+    }
+
+    fn reset_clipboard_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut next = self.services.settings.load_settings();
+        next.quick_paste_shortcut = "Control+Shift+V".into();
+        next.clipboard_enabled = true;
+        next.clipboard_record_images = true;
+        match self.services.settings.save_settings(next) {
+            Ok((saved, warnings)) => {
+                self.hotkey_warnings = warnings;
+                self.settings_autosave.reset_saved();
+                self.sync_settings_from_snapshot(saved, window, cx);
+                window.push_notification(Notification::success("已恢复剪贴板默认设置"), cx);
             }
             Err(err) => {
                 window.push_notification(
-                    Notification::error(format!("保存剪贴板设置失败：{err}")),
+                    Notification::error(format!("恢复默认失败：{err}")),
                     cx,
                 );
             }
@@ -472,9 +520,9 @@ impl ClipboardPage {
                                 Switch::new("clip-cfg-enabled")
                                     .with_size(Size::Small)
                                     .checked(self.settings_draft.clipboard_enabled)
-                                    .on_change(cx.listener(|this, value, _, cx| {
+                                    .on_change(cx.listener(|this, value, window, cx| {
                                         this.settings_draft.clipboard_enabled = *value;
-                                        cx.notify();
+                                        this.schedule_settings_autosave(window, cx);
                                     })),
                             ),
                     )
@@ -500,9 +548,9 @@ impl ClipboardPage {
                                     .with_size(Size::Small)
                                     .disabled(!self.settings_draft.clipboard_enabled)
                                     .checked(self.settings_draft.clipboard_record_images)
-                                    .on_change(cx.listener(|this, value, _, cx| {
+                                    .on_change(cx.listener(|this, value, window, cx| {
                                         this.settings_draft.clipboard_record_images = *value;
-                                        cx.notify();
+                                        this.schedule_settings_autosave(window, cx);
                                     })),
                             ),
                     ),
@@ -1031,31 +1079,16 @@ impl Render for ClipboardPage {
                 .gap_2()
                 .flex_wrap()
                 .items_center()
-                .when(settings_dirty, |e| {
-                    e.child(Tag::warning().small().child("未保存"))
-                })
+                .child(self.settings_autosave.status_tag().small())
                 .child(
-                    Button::new("clip-cfg-discard")
+                    Button::new("clip-cfg-reset")
                         .with_size(Size::Small)
                         .ghost()
-                        .disabled(!settings_dirty)
                         .icon(icon(ActionIcon::Reset))
-                        .label("放弃更改")
-                        .tooltip("恢复已保存的剪贴板设置")
+                        .label("恢复默认")
+                        .tooltip("恢复剪贴板默认设置")
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.reload_settings_from_store(window, cx);
-                        })),
-                )
-                .child(
-                    Button::new("clip-cfg-save")
-                        .with_size(Size::Small)
-                        .primary()
-                        .disabled(!settings_dirty)
-                        .icon(icon(ActionIcon::Save))
-                        .label("保存设置")
-                        .tooltip("保存剪贴板设置并热重载快捷粘贴热键")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.save_clipboard_settings(window, cx);
+                            this.reset_clipboard_settings(window, cx);
                         })),
                 )
                 .into_any_element()

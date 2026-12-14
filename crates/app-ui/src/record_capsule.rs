@@ -194,7 +194,15 @@ impl RecordCapsuleView {
         cx.notify();
 
         let output_dir = self.req.save_dir.clone();
-        let filename = timestamped_filename("DockMapper_Rec", self.format.extension());
+        let naming = self.services.current_file_naming_pattern();
+        let filename = storage::config::ensure_unique_output_path(
+            &output_dir,
+            naming,
+            self.format.extension(),
+        )
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| storage::config::generate_filename(naming, self.format.extension()));
         let format = match self.format {
             RecordOutputFormat::Mp4H264 => RecordFormat::Mp4H264 {
                 bitrate_bps: self.bitrate_bps(),
