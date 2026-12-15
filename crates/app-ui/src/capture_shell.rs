@@ -2,7 +2,7 @@ use crate::hud_theme;
 use std::time::{Duration, Instant};
 use crate::icons::{ActionIcon, icon};
 use crate::services::{
-    AppServices, OcrRecognizedBlock, RecordLaunchRequest, make_valid_pin_id, timestamped_filename,
+    AppServices, OcrRecognizedBlock, RecordLaunchRequest, make_valid_pin_id,
 };
 use canvas_bridge::protocol::{
     CanvasMode, CanvasPointerEvent, CanvasViewEvent, DraftPreview, FrameSource, OcrOverlayBlock,

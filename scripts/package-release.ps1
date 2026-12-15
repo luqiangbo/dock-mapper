@@ -13,6 +13,9 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+$makensisExe = if ($Nsis) {
+    & (Join-Path $PSScriptRoot 'resolve-makensis.ps1')
+}
 Push-Location $repoRoot
 try {
     if ($KillRunning) {
@@ -98,17 +101,6 @@ try {
     }
 
     if ($Nsis) {
-        $makensisCmd = Get-Command makensis -ErrorAction SilentlyContinue
-        if ($makensisCmd) {
-            $makensisExe = $makensisCmd.Source
-        } else {
-            $defaultNsis = 'C:\Program Files (x86)\NSIS\makensis.exe'
-            if (Test-Path $defaultNsis) {
-                $makensisExe = $defaultNsis
-            } else {
-                throw "makensis.exe not found in PATH or '$defaultNsis'"
-            }
-        }
         $nsisScript = Join-Path $repoRoot 'scripts/installer.nsi'
         $iconPath = Join-Path $repoRoot 'resources/icons/icon.ico'
         $installerPath = Join-Path $repoRoot "dock-mapper_${resolvedVersion}_x64-setup.exe"

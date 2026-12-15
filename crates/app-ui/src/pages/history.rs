@@ -1,7 +1,7 @@
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
-use crate::services::{AppServices, QrDecodedItem, format_bytes, timestamped_filename};
+use crate::services::{AppServices, QrDecodedItem, format_bytes};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;

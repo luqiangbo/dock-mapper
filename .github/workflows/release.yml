@@ -38,6 +38,21 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Ensure NSIS is available before building
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $makensisExe = & ./scripts/resolve-makensis.ps1 -AllowMissing
+          if (-not $makensisExe) {
+            $choco = Get-Command choco.exe -CommandType Application -ErrorAction Stop
+            & $choco.Source install nsis --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "NSIS installation failed with exit code $LASTEXITCODE" }
+            $makensisExe = & ./scripts/resolve-makensis.ps1
+          }
+          Write-Host "NSIS compiler: $makensisExe"
+          & $makensisExe /VERSION
+          if ($LASTEXITCODE -ne 0) { throw "NSIS compiler check failed with exit code $LASTEXITCODE" }
+
       - name: Exclude build directories from Windows Defender
         shell: pwsh
         run: |

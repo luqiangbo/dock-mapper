@@ -1,8 +1,7 @@
 use crate::hud_theme;
 use crate::icons::{ActionIcon, icon};
 use crate::services::{
-    AppServices, RecordLaunchRequest, RecordOutputFormat, UserNoticeLevel,
-    adaptive_mp4_bitrate_bps, timestamped_filename,
+    AppServices, RecordLaunchRequest, RecordOutputFormat, UserNoticeLevel, adaptive_mp4_bitrate_bps,
 };
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::spinner::Spinner;

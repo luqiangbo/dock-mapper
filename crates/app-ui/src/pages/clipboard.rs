@@ -1073,7 +1073,6 @@ impl Render for ClipboardPage {
                 cx.notify();
             }));
 
-        let settings_dirty = self.settings_dirty(cx);
         let header_actions = if self.active_tab == ClipboardTab::Settings {
             h_flex()
                 .gap_2()

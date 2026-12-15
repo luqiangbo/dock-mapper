@@ -20,7 +20,6 @@ use gpui_kit::component::{
     VirtualListScrollHandle, WindowExt as _, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::component::{
-    Disableable as _,
     empty::{Empty, EmptyHeader, EmptyTitle},
     group_box::{GroupBox, GroupBoxVariants as _},
     separator::Separator,
@@ -1122,7 +1121,6 @@ impl Render for SettingsAndLogsPage {
                 }
                 cx.notify();
             }));
-        let dirty = self.collect_general_fields(&self.saved_snapshot, cx) != self.saved_snapshot;
         let header_actions = (self.active_tab == SettingsTab::General).then(|| {
             h_flex()
                 .gap_2()

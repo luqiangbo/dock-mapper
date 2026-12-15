@@ -8,7 +8,7 @@ use app_ui::record_capsule::{
 };
 use app_ui::services::{
     AppServices, HistoryPinCursor, HostRouter, RecordLaunchRequest, SmartQuickPinChoice,
-    SmartQuickPinTracker, UserNoticeLevel, make_valid_pin_id, timestamped_filename,
+    SmartQuickPinTracker, UserNoticeLevel, make_valid_pin_id,
 };
 use app_ui::tray_menu_popup::TrayMenuPopup;
 use core_session::CoreSession;

@@ -19,7 +19,6 @@ use gpui_kit::component::{
     group_box::{GroupBox, GroupBoxVariants as _},
     h_flex,
     separator::Separator,
-    tag::Tag,
     v_flex,
 };
 use gpui_kit::gpui::{
@@ -337,17 +336,6 @@ impl CaptureSettingsPage {
         next
     }
 
-    fn is_dirty(&self, cx: &Context<Self>) -> bool {
-        let mut baseline = self.saved_snapshot.clone();
-        baseline.screenshot_shortcut =
-            canonicalize_hotkey(&baseline.screenshot_shortcut, DEFAULT_SHOT_HOTKEY);
-        baseline.quick_pin_shortcut =
-            canonicalize_hotkey(&baseline.quick_pin_shortcut, DEFAULT_PIN_HOTKEY);
-        baseline.record_quality = baseline.record_quality.clamp(40.0, 100.0).round();
-        let current = self.collect_capture_fields(&baseline, cx);
-        current != baseline
-    }
-
     fn sync_inputs_from_draft(
         &mut self,
         snap: GeneralSettingsSnapshot,
@@ -496,7 +484,6 @@ impl Render for CaptureSettingsPage {
         let expanded = win_w >= 1280.0;
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
-        let dirty = self.is_dirty(cx);
         let webp = self.draft.record_format == RecordOutputFormat::AnimatedWebp;
 
         let field = |label: &'static str, input: &Entity<InputState>| {

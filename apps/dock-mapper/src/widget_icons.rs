@@ -61,6 +61,7 @@ pub fn rasterize_pin_toolbar_icons(px_size: u32) -> platform_win32::pin::native_
 }
 
 /// 从 `gpui-kit` 光栅化橡皮擦指针蒙版（供高 DPI 橡皮擦鼠标指针使用）。
+#[cfg(test)]
 pub fn rasterize_eraser_cursor_mask(px_size: u32) -> Option<MonochromeGlyphMask> {
     rasterize_lucide_icon(IconName::Eraser, px_size.clamp(16, 64))
 }
