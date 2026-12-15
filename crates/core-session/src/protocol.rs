@@ -452,6 +452,25 @@ pub enum CanvasPointerEvent {
     },
 }
 
+/// 只读截图原位译文覆盖块（完全独立于 `figcraft-doc`，不产生任何节点或控制框）
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranslationOverlayBlock {
+    /// 世界坐标（逻辑像素）下的遮罩/排版矩形
+    pub bounds_world: RectF,
+    /// 译文内容
+    pub translated: String,
+    /// 原文内容
+    pub original: String,
+    /// 统一归一化后的字号（逻辑像素）
+    pub font_size_px: f32,
+    /// 是否归入标题档
+    pub is_heading: bool,
+    /// 边缘采样得到的背景遮罩色（RGBA 0..255）
+    pub bg_rgba: [u8; 4],
+    /// 高对比文字色（RGBA 0..255）
+    pub text_rgba: [u8; 4],
+}
+
 /// 引擎对外唯一窄接口（core-session 实现，canvas-bridge 与 app-ui 消费）
 pub trait SessionPort: Send + Sync {
     fn run_command(&self, cmd_id: &str, params_json: &str) -> Result<(), String>;

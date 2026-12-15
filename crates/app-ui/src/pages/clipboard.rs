@@ -984,6 +984,8 @@ impl ClipboardPage {
                 .title("删除条目")
                 .description("删除后无法恢复，确认继续？")
                 .show_cancel(true)
+                .cancel_text("取消")
+                .ok_text("删除")
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| {
                         this.delete_item_confirmed(id.clone(), window, cx)
@@ -1015,6 +1017,8 @@ impl ClipboardPage {
                 .title("清空未收藏记录")
                 .description("将清理所有未收藏的文本与图片，收藏项保留。确认继续？")
                 .show_cancel(true)
+                .cancel_text("取消")
+                .ok_text("清空")
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| {
                         let dir = this.media_dir();

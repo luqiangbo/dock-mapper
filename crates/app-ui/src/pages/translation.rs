@@ -858,6 +858,8 @@ impl TranslationSettingsPage {
                     "将清空已保存的翻译 API 密钥、接口地址和术语表并恢复默认值。确认继续吗？",
                 )
                 .show_cancel(true)
+                .cancel_text("取消")
+                .ok_text("确认重置")
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| {
                         match this.services.translation.reset_settings() {

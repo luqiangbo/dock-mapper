@@ -6,8 +6,12 @@ use reqwest::{Client, RequestBuilder, Response};
 use serde_json::Value;
 use std::{sync::OnceLock, time::Duration};
 static CRYPTO_INIT: OnceLock<bool> = OnceLock::new();
+static SHARED_CLIENT: OnceLock<Client> = OnceLock::new();
 
 pub(super) fn client() -> Result<Client, String> {
+    if let Some(cached) = SHARED_CLIENT.get() {
+        return Ok(cached.clone());
+    }
     let ok = *CRYPTO_INIT.get_or_init(|| {
         if rustls::crypto::CryptoProvider::get_default().is_none() {
             // Preserve the explicitly selected ring provider; competing initialization is harmless.
@@ -22,12 +26,16 @@ pub(super) fn client() -> Result<Client, String> {
     if !ok {
         return Err("无法初始化翻译 TLS 服务".into());
     }
-    Client::builder()
+    let built = Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(45))
+        .pool_idle_timeout(Duration::from_secs(90))
+        .tcp_keepalive(Duration::from_secs(60))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|_| "无法初始化翻译网络服务".into())
+        .map_err(|_| "无法初始化翻译网络服务".to_string())?;
+    let _ = SHARED_CLIENT.set(built.clone());
+    Ok(SHARED_CLIENT.get().cloned().unwrap_or(built))
 }
 
 pub(super) fn language_code(provider: Provider, language: Language, target: bool) -> &'static str {

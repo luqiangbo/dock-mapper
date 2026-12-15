@@ -1693,7 +1693,7 @@ impl StudioShell {
                     }
                     cx.notify();
                 }
-                CanvasViewEvent::Pointer { .. } => {}
+                CanvasViewEvent::Pointer { .. } | CanvasViewEvent::FrameCommitted => {}
             }
         });
         self.tabs.push(StudioTab {

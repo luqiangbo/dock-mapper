@@ -346,6 +346,7 @@ fn main() {
         .with_assets(DockMapperAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            gpui_kit::component::set_locale("zh-CN");
             apply_theme_and_font_to_app(
                 &initial_theme,
                 &initial_light_theme,

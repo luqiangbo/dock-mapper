@@ -530,6 +530,8 @@ impl SettingsAndLogsPage {
                 .title("一键重置全应用默认设置")
                 .description("将把全局快捷键（Ctrl+1 / Ctrl+2 / Ctrl+Shift+V）、截图与录屏参数、剪贴板设置、翻译引擎与语言预设、按键映射本地规则、外观模式（跟随系统）及默认主题（GitHub Light / GitHub Dark）与字体一次性恢复默认（保留截图与剪贴板历史）。确认继续吗？")
                 .show_cancel(true)
+                .cancel_text("取消")
+                .ok_text("确认重置")
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| match this.services.settings.reset_defaults() {
                         Ok((saved, warnings)) => {
@@ -592,6 +594,8 @@ impl SettingsAndLogsPage {
                 .title("清空运行日志")
                 .description("清空后无法恢复，是否继续？")
                 .show_cancel(true)
+                .cancel_text("取消")
+                .ok_text("确认清空")
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| this.clear_logs(window, cx));
                     true

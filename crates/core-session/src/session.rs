@@ -621,6 +621,122 @@ impl CoreSession {
         Ok(buf.into_inner())
     }
 
+    /// 导出选区 RGBA 并在有只读译文覆盖层时将其平滑合成到输出图像（绝不修改文档树）。
+    pub fn export_crop_rgba_with_translations(
+        &self,
+        crop_world: RectF,
+        scale: f64,
+        overlays: &[crate::protocol::TranslationOverlayBlock],
+    ) -> Result<image::RgbaImage, String> {
+        let mut base = self.export_crop_rgba(crop_world, scale)?;
+        if overlays.is_empty() {
+            return Ok(base);
+        }
+        ensure_system_fonts_scanned();
+        let mut temp = Session::new();
+        let page = temp.page().map_err(|e| e.to_string())?;
+        for blk in overlays {
+            let bg_hex = format!(
+                "#{:02X}{:02X}{:02X}",
+                blk.bg_rgba[0], blk.bg_rgba[1], blk.bg_rgba[2]
+            );
+            let fg_hex = format!(
+                "#{:02X}{:02X}{:02X}",
+                blk.text_rgba[0], blk.text_rgba[1], blk.text_rgba[2]
+            );
+            let bg_alpha = blk.bg_rgba[3] as f64 / 255.0;
+            let _ = temp.execute(
+                "shape.rect",
+                &json!({
+                    "parent": page,
+                    "x": blk.bounds_world.x as f64,
+                    "y": blk.bounds_world.y as f64,
+                    "width": blk.bounds_world.w.max(4.0) as f64,
+                    "height": blk.bounds_world.h.max(4.0) as f64,
+                    "fill": bg_hex,
+                    "opacity": bg_alpha,
+                    "cornerRadius": 4.0,
+                }),
+            );
+            let pad = 3.0_f64;
+            let _ = temp.execute(
+                "text.create",
+                &json!({
+                    "parent": page,
+                    "x": blk.bounds_world.x as f64 + pad,
+                    "y": blk.bounds_world.y as f64 + 2.0,
+                    "width": (blk.bounds_world.w as f64 - pad * 2.0).max(8.0),
+                    "height": (blk.bounds_world.h as f64 - 4.0).max(8.0),
+                    "characters": blk.translated,
+                    "fontSize": blk.font_size_px.max(11.0) as f64,
+                    "fontFamily": "Microsoft YaHei UI",
+                    "fontStyle": if blk.is_heading { "Bold" } else { "Regular" },
+                    "fill": fg_hex,
+                    "autoResize": "none",
+                }),
+            );
+        }
+        let doc = temp.doc().map_err(|e| e.to_string())?;
+        let view = figcraft_render::View {
+            origin: (crop_world.x as f64, crop_world.y as f64),
+            scale,
+            width: base.width(),
+            height: base.height(),
+        };
+        let opts = figcraft_render::Options {
+            background: None,
+            lod: false,
+            ..Default::default()
+        };
+        if let Some(mut pix) = figcraft_render::render_view(&doc, page, &view, &opts) {
+            figcraft_render::to_srgb(&mut pix, doc.color_profile);
+            let src = pix.data();
+            let bw = base.width() as usize;
+            let bh = base.height() as usize;
+            let raw = base.as_mut();
+            for y in 0..bh {
+                for x in 0..bw {
+                    let idx = (y * bw + x) * 4;
+                    let src_px = &src[idx..idx + 4];
+                    let a = src_px[3] as u32;
+                    if a == 0 {
+                        continue;
+                    }
+                    let dst = &mut raw[idx..idx + 4];
+                    if a == 255 {
+                        dst[0] = src_px[0];
+                        dst[1] = src_px[1];
+                        dst[2] = src_px[2];
+                        dst[3] = 255;
+                    } else {
+                        let inv_a = 255 - a;
+                        dst[0] =
+                            (src_px[0] as u32 + (dst[0] as u32 * inv_a + 127) / 255).min(255) as u8;
+                        dst[1] =
+                            (src_px[1] as u32 + (dst[1] as u32 * inv_a + 127) / 255).min(255) as u8;
+                        dst[2] =
+                            (src_px[2] as u32 + (dst[2] as u32 * inv_a + 127) / 255).min(255) as u8;
+                        dst[3] = 255;
+                    }
+                }
+            }
+        }
+        Ok(base)
+    }
+
+    pub fn export_crop_png_bytes_with_translations(
+        &self,
+        crop_world: RectF,
+        scale: f64,
+        overlays: &[crate::protocol::TranslationOverlayBlock],
+    ) -> Result<Vec<u8>, String> {
+        let rgba = self.export_crop_rgba_with_translations(crop_world, scale, overlays)?;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        rgba.write_to(&mut buf, image::ImageFormat::Png)
+            .map_err(|e| format!("编码 PNG 失败：{e}"))?;
+        Ok(buf.into_inner())
+    }
+
     /// 同一 sRGB、straight RGBA 输出可交给平台剪贴板；不反向依赖 Win32。
     pub fn copy_to_clipboard(
         &self,

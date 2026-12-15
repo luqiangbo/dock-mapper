@@ -109,6 +109,7 @@ impl FigCanvasView {
                                     cx,
                                 );
                                 view.error = None;
+                                cx.emit(CanvasViewEvent::FrameCommitted);
                             }
                         }
                         Ok(Some(Err(e))) | Err(e) => view.error = Some(e),

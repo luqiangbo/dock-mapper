@@ -1,3 +1,6 @@
+use crate::capture_translate_layout::{
+    TranslationOverlayState, build_translation_overlay_blocks, cluster_ocr_blocks,
+};
 use crate::hud_theme;
 use std::time::{Duration, Instant};
 use crate::icons::{ActionIcon, icon};
@@ -62,6 +65,7 @@ enum CaptureTool {
     Eraser,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CaptureKeyAction {
     None,
@@ -89,26 +93,14 @@ pub(crate) fn decide_capture_key_action(
     key: &str,
     ctrl: bool,
     shift: bool,
-    has_pending_text: bool,
-    has_ocr_or_qr: bool,
-    in_annotation_tool: bool,
+    _has_pending_text: bool,
+    _has_ocr_or_qr: bool,
+    _in_annotation_tool: bool,
     has_selected_node: bool,
-    has_crop: bool,
+    _has_crop: bool,
     crop_confirmed: bool,
 ) -> CaptureKeyAction {
     if key == "escape" {
-        if has_pending_text {
-            return CaptureKeyAction::CancelInlineText;
-        }
-        if in_annotation_tool || has_selected_node {
-            return CaptureKeyAction::ExitAnnotationToolOrSelection;
-        }
-        if has_ocr_or_qr {
-            return CaptureKeyAction::ClearOcrOrQr;
-        }
-        if has_crop {
-            return CaptureKeyAction::ClearCrop;
-        }
         return CaptureKeyAction::CloseWindow;
     }
     if ctrl {
@@ -692,6 +684,10 @@ pub struct CaptureShell {
     selected_ocr: HashSet<usize>,
     hovered_ocr: Option<usize>,
 
+    selection_generation: u64,
+    translation_overlay: TranslationOverlayState,
+    pending_draft_awaiting_frame: bool,
+
     qr_results: Vec<String>,
     status_message: Option<String>,
     status_is_error: bool,
@@ -746,8 +742,17 @@ impl CaptureShell {
         let mut subs = Vec::new();
         subs.push(
             cx.subscribe_in(&canvas, window, |this, _, event, window, cx| {
-                if let CanvasViewEvent::Pointer { event, viewport } = event {
-                    this.handle_overlay_pointer(event.clone(), *viewport, window, cx);
+                match event {
+                    CanvasViewEvent::Pointer { event, viewport } => {
+                        this.handle_overlay_pointer(event.clone(), *viewport, window, cx);
+                    }
+                    CanvasViewEvent::FrameCommitted => {
+                        if this.pending_draft_awaiting_frame {
+                            this.pending_draft_awaiting_frame = false;
+                            this.clear_draft_preview(cx);
+                        }
+                    }
+                    _ => {}
                 }
             }),
         );
@@ -857,6 +862,9 @@ impl CaptureShell {
             ocr_blocks: Vec::new(),
             selected_ocr: HashSet::new(),
             hovered_ocr: None,
+            selection_generation: 0,
+            translation_overlay: TranslationOverlayState::default(),
+            pending_draft_awaiting_frame: false,
             qr_results: Vec::new(),
             status_message: Some(initial_hint.into()),
             status_is_error: false,
@@ -1059,9 +1067,8 @@ impl CaptureShell {
             return;
         };
         let t0 = std::time::Instant::now();
-        if let Err(err) = self.session.update_overlay(|o| o.draft_preview = None) {
-            tracing::warn!("清除交互预览失败：{err}");
-        }
+        // 松手提交期间保留 Overlay 草稿预览（Pending Draft），待后台 figcraft-render 新帧返回后再原子撤除，
+        // 彻底消除“松手先消失空白一下再出现”的延迟闪烁。
 
         let color = self.annotation_color.clone();
         let sw = self.stroke_width;
@@ -1078,6 +1085,7 @@ impl CaptureShell {
                     points.push(end_world);
                 }
                 if points.len() < 2 {
+                    self.clear_draft_preview(cx);
                     self.canvas.update(cx, |_, cx| cx.notify());
                     return;
                 }
@@ -1104,6 +1112,7 @@ impl CaptureShell {
                 let dx = (effective_end[0] - start_world[0]).abs();
                 let dy = (effective_end[1] - start_world[1]).abs();
                 if tool != CaptureTool::Mosaic && dx < 2.0 && dy < 2.0 {
+                    self.clear_draft_preview(cx);
                     self.canvas.update(cx, |_, cx| cx.notify());
                     return;
                 }
@@ -1200,10 +1209,13 @@ impl CaptureShell {
         );
         match res {
             Ok(()) => {
+                self.pending_draft_awaiting_frame = true;
                 self.canvas
                     .update(cx, |c, cx| c.notify_document_changed(cx));
             }
             Err(err) => {
+                self.pending_draft_awaiting_frame = false;
+                self.clear_draft_preview(cx);
                 self.status_message = Some(format!("提交标注失败：{err}"));
             }
         }
@@ -1485,12 +1497,15 @@ impl CaptureShell {
                     .session
                     .update_overlay(|o| o.eraser_cursor = Some((world_pos, radius)));
                 if self.eraser_dragging {
-                    let push = self.eraser_path.last().is_none_or(|last| {
-                        (world_pos[0] - last[0]).hypot(world_pos[1] - last[1]) >= 2.0
-                    });
-                    if push {
-                        self.eraser_path.push(world_pos);
-                        self.push_eraser_trail_sample(world_pos, radius, cx);
+                    let prev = self.eraser_path.last().copied();
+                    let pts = if let Some(p0) = prev {
+                        interpolate_eraser_segment(p0, world_pos, radius)
+                    } else {
+                        vec![world_pos]
+                    };
+                    for pt in pts {
+                        self.eraser_path.push(pt);
+                        self.push_eraser_trail_sample(pt, radius, cx);
                     }
                     if let Ok(hits) = self
                         .session
@@ -1859,6 +1874,9 @@ impl CaptureShell {
         self.ocr_blocks.clear();
         self.selected_ocr.clear();
         self.hovered_ocr = None;
+        self.selection_generation = self.selection_generation.wrapping_add(1);
+        self.translation_overlay
+            .invalidate_if_generation_changed(self.selection_generation);
         self.qr_results.clear();
         self.status_is_error = false;
         if matches!(
@@ -2033,8 +2051,8 @@ impl CaptureShell {
 
     fn push_eraser_trail_sample(&mut self, world_pos: [f32; 2], radius: f32, cx: &mut Context<Self>) {
         self.eraser_trail_samples.push((world_pos, radius, Instant::now()));
-        if self.eraser_trail_samples.len() > 96 {
-            let drain = self.eraser_trail_samples.len() - 96;
+        if self.eraser_trail_samples.len() > 256 {
+            let drain = self.eraser_trail_samples.len() - 256;
             self.eraser_trail_samples.drain(0..drain);
         }
         self.sync_eraser_trail_overlay(cx);
@@ -2219,9 +2237,29 @@ impl CaptureShell {
         if self.ocr_busy || self.export_busy {
             return;
         }
-        self.enter_engine_if_needed(cx);
+        // 已有当前选区代际的译文缓存：零网络延迟直接在「译文 ↔ 原图」之间来回切换
+        if self
+            .translation_overlay
+            .try_toggle_cached(self.selection_generation)
+        {
+            self.status_is_error = false;
+            if self.translation_overlay.visible {
+                self.ocr_enabled = false;
+                self.sync_ocr_overlay(cx);
+                self.status_message = Some(format!(
+                    "已显示 {} 处译文（再次点击恢复原图）",
+                    self.translation_overlay.blocks.len()
+                ));
+            } else {
+                self.status_message = Some("已恢复原图（再次点击可重新显示译文）".into());
+            }
+            cx.notify();
+            return;
+        }
+
         self.request_generation.advance();
         let generation = self.request_generation.0;
+        let sel_gen = self.selection_generation;
         let crop = self.effective_crop_logical();
         let existing_blocks = self.ocr_blocks.clone();
         let existing_origin = self.ocr_origin_world;
@@ -2239,37 +2277,37 @@ impl CaptureShell {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let frame_id = session.ensure_screenshot_injected()?;
-                    let (blocks, origin_world) = if existing_blocks.is_empty() {
+                    let t_total = Instant::now();
+                    let t_ocr = Instant::now();
+                    let (raw_blocks, origin_world) = if existing_blocks.is_empty() {
                         let png = session.export_crop_png_bytes(crop, scale as f64)?;
                         (ocr.recognize_png(png)?.blocks, [crop.x, crop.y])
                     } else {
                         (existing_blocks, existing_origin)
                     };
-                    if blocks.is_empty() {
+                    let ocr_ms = t_ocr.elapsed().as_millis();
+                    if raw_blocks.is_empty() {
                         return Err("未识别到可翻译文本".into());
                     }
-                    let translated = ocr.translate_blocks(blocks)?;
-                    let offset_px_x = origin_world[0] * scale;
-                    let offset_px_y = origin_world[1] * scale;
-                    let payload_blocks: Vec<serde_json::Value> = translated
-                        .into_iter()
-                        .map(|t| {
-                            json!({
-                                "rect_px": [
-                                    (t.rect_px[0] + offset_px_x).max(0.0),
-                                    (t.rect_px[1] + offset_px_y).max(0.0),
-                                    t.rect_px[2],
-                                    t.rect_px[3]
-                                ],
-                                "original": t.original,
-                                "translated": t.translated
-                            })
-                        })
-                        .collect();
-                    Ok::<_, String>(
-                        json!({ "frame": frame_id, "scale_factor": scale, "blocks": payload_blocks }),
-                    )
+                    let raw_heights_px: Vec<f32> = raw_blocks.iter().map(|b| b.height).collect();
+                    let clustered = cluster_ocr_blocks(&raw_blocks);
+                    let batch_count = clustered.len();
+
+                    let t_req = Instant::now();
+                    let translated = ocr.translate_blocks(clustered)?;
+                    let request_ms = t_req.elapsed().as_millis();
+
+                    let crop_rgba = session.export_crop_rgba(crop, scale as f64).ok();
+                    let overlay_blocks = build_translation_overlay_blocks(
+                        &translated,
+                        &raw_heights_px,
+                        origin_world,
+                        crop,
+                        scale,
+                        crop_rgba.as_ref(),
+                    );
+                    let total_ms = t_total.elapsed().as_millis();
+                    Ok::<_, String>((overlay_blocks, ocr_ms, request_ms, total_ms, batch_count))
                 })
                 .await;
 
@@ -2282,35 +2320,20 @@ impl CaptureShell {
                     view.active_async_op = None;
                 }
                 match result {
-                    Ok(payload) => {
-                        let count = payload["blocks"].as_array().map_or(0, Vec::len);
-                        if let Err(err) = view
-                            .session
-                            .run_command("capture.translate", &payload.to_string())
-                        {
-                            services_log.record_log(
-                                storage::runtime_logs::LogLevel::Error,
-                                storage::runtime_logs::LogSource::Ocr,
-                                format!("截图原位译图写入图层失败：{err}"),
-                            );
-                            view.status_is_error = true;
-                            view.status_message = Some(format!("原位翻译失败：{err}"));
-                            cx.notify();
-                            return;
-                        }
+                    Ok((overlay_blocks, ocr_ms, request_ms, total_ms, batch_count)) => {
+                        let count = overlay_blocks.len();
+                        view.translation_overlay.store_and_show(sel_gen, overlay_blocks);
                         services_log.record_log(
                             storage::runtime_logs::LogLevel::Info,
                             storage::runtime_logs::LogSource::Ocr,
-                            format!("截图原位译图完成：已生成 {count} 个译文图层"),
+                            format!(
+                                "截图原位译图完成：{count} 处只读译文（批量 {batch_count} 块，ocr_ms={ocr_ms}, request_ms={request_ms}, total_ms={total_ms}）"
+                            ),
                         );
                         view.status_is_error = false;
                         view.ocr_enabled = false;
                         view.sync_ocr_overlay(cx);
-                        view.canvas.update(cx, |c, cx| {
-                            c.set_forward_pointer_to_session(true);
-                            c.notify_document_changed(cx);
-                        });
-                        view.status_message = Some(format!("已生成 {count} 个译文图层"));
+                        view.status_message = Some(format!("已显示 {count} 处译文（再次点击恢复原图）"));
                     }
                     Err(e) => {
                         services_log.record_log(
@@ -2446,6 +2469,7 @@ impl CaptureShell {
         let services = self.services.clone();
         let services_log = self.services.clone();
         let origin = (self.screen.physical_origin_x, self.screen.physical_origin_y);
+        let translation_overlays = self.translation_overlay.active_blocks().to_vec();
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -2453,7 +2477,11 @@ impl CaptureShell {
                 .spawn(async move {
                     match action {
                         0 => {
-                            let img = session.export_crop_rgba(crop, scale as f64)?;
+                            let img = session.export_crop_rgba_with_translations(
+                                crop,
+                                scale as f64,
+                                &translation_overlays,
+                            )?;
                             platform_win32::capture::clipboard::write_rgba(
                                 img.width(),
                                 img.height(),
@@ -2466,7 +2494,11 @@ impl CaptureShell {
                             );
                         }
                         1 => {
-                            let png = session.export_crop_png_bytes(crop, scale as f64)?;
+                            let png = session.export_crop_png_bytes_with_translations(
+                                crop,
+                                scale as f64,
+                                &translation_overlays,
+                            )?;
                             let cfg = services.settings.load_settings();
                             let target = storage::config::ensure_unique_output_path(
                                 &cfg.save_directory,
@@ -2493,7 +2525,11 @@ impl CaptureShell {
                             services.live.bump_history();
                         }
                         _ => {
-                            let png = session.export_crop_png_bytes(crop, scale as f64)?;
+                            let png = session.export_crop_png_bytes_with_translations(
+                                crop,
+                                scale as f64,
+                                &translation_overlays,
+                            )?;
                             let seq = PIN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
                             let id = make_valid_pin_id("capture", seq);
                             let geometry = PinWindowGeometry {
@@ -2700,6 +2736,9 @@ impl CaptureShell {
                 InlineTextKeyAction::Cancel => {
                     cx.stop_propagation();
                     self.cancel_pending_text(window, cx);
+                    if !self.export_busy {
+                        window.remove_window();
+                    }
                     return;
                 }
             }
@@ -3231,16 +3270,49 @@ impl Render for CaptureShell {
             )
             .child(self.canvas.clone());
 
+        // 只读原位译文覆盖层（独立于 figcraft-doc，绝不产生任何选中包围盒或 8 向控制框）
+        if !self.translation_overlay.active_blocks().is_empty() {
+            for (idx, blk) in self.translation_overlay.active_blocks().iter().enumerate() {
+                let bg_u32 = ((blk.bg_rgba[0] as u32) << 24)
+                    | ((blk.bg_rgba[1] as u32) << 16)
+                    | ((blk.bg_rgba[2] as u32) << 8)
+                    | (blk.bg_rgba[3] as u32);
+                let fg_u32 = ((blk.text_rgba[0] as u32) << 24)
+                    | ((blk.text_rgba[1] as u32) << 16)
+                    | ((blk.text_rgba[2] as u32) << 8)
+                    | (blk.text_rgba[3] as u32);
+                root = root.child(
+                    div()
+                        .id(("cap-trans-overlay", idx))
+                        .absolute()
+                        .left(px(blk.bounds_world.x))
+                        .top(px(blk.bounds_world.y))
+                        .w(px(blk.bounds_world.w))
+                        .min_h(px(blk.bounds_world.h))
+                        .px(px(3.0))
+                        .py(px(1.5))
+                        .rounded(px(4.0))
+                        .bg(rgba(bg_u32))
+                        .text_color(rgba(fg_u32))
+                        .text_size(px(blk.font_size_px))
+                        .line_height(px(blk.font_size_px * 1.32))
+                        .when(blk.is_heading, |el| el.font_semibold())
+                        .overflow_hidden()
+                        .child(blk.translated.clone()),
+                );
+            }
+        }
+
         // 截图预选阶段：指针旁紧凑高对比取色放大镜（11×11 像素格 + 中心红框十字准星 + 坐标/HEX/RGB + 快捷提示）
         if !self.crop_confirmed && self.crop_interaction.is_none() {
             if let (Some(cur), Some((rgb_px, phys_x, phys_y))) =
                 (self.cursor_screen, self.current_loupe_pixel())
             {
                 if let Some(patch) = self.session.sample_capture_patch(phys_x, phys_y, 5) {
-                    let cell_px = 11.0_f32;
-                    let grid_px = cell_px * 11.0;
-                    let card_w = grid_px + 14.0;
-                    let card_h = grid_px + 54.0;
+                    let cell_px = 12.0_f32;
+                    let grid_px = cell_px * 11.0; // 132px
+                    let card_w = grid_px + 20.0; // 152px
+                    let card_h = grid_px + 58.0;
                     let offset = 18.0_f32;
                     let left = if cur[0] + offset + card_w + HUD_MARGIN <= win_w {
                         cur[0] + offset
@@ -3264,7 +3336,7 @@ impl Render for CaptureShell {
                         .rounded(px(4.0))
                         .overflow_hidden()
                         .border_1()
-                        .border_color(hud_border);
+                        .border_color(rgba(0xFFFF_FF24));
                     for row in 0..11usize {
                         let mut row_el = h_flex().w(px(grid_px)).h(px(cell_px));
                         for col in 0..11usize {
@@ -3275,9 +3347,19 @@ impl Render for CaptureShell {
                             let is_center = row == 5 && col == 5;
                             let mut cell = div().w(px(cell_px)).h(px(cell_px)).bg(rgb(u32_rgb));
                             if is_center {
-                                cell = cell.border_2().border_color(rgb(0xEF4444));
+                                cell = cell
+                                    .border_1()
+                                    .border_color(rgb(0xFFFFFF))
+                                    .child(
+                                        div()
+                                            .size_full()
+                                            .border_1()
+                                            .border_color(rgb(0xEF4444)),
+                                    );
                             } else if row == 5 || col == 5 {
-                                cell = cell.border_1().border_color(rgba(0xEF44_4444));
+                                cell = cell.border_1().border_color(rgba(0xEF44_4455));
+                            } else {
+                                cell = cell.border_1().border_color(rgba(0xFFFF_FF12));
                             }
                             row_el = row_el.child(cell);
                         }
@@ -3289,13 +3371,13 @@ impl Render for CaptureShell {
                         .left(px(left))
                         .top(px(top))
                         .w(px(card_w))
-                        .p(px(7.0))
+                        .p(px(9.0))
                         .gap(px(6.0))
                         .rounded_lg()
                         .shadow_lg()
-                        .bg(hud_surface)
+                        .bg(rgb(0x181A1F))
                         .border_1()
-                        .border_color(hud_border)
+                        .border_color(rgba(0xFFFF_FF24))
                         .child(grid)
                         .child(
                             h_flex()
@@ -3313,14 +3395,14 @@ impl Render for CaptureShell {
                                                 .rounded(px(4.0))
                                                 .bg(rgb(color_hex_u32))
                                                 .border_1()
-                                                .border_color(hud_border),
+                                                .border_color(rgba(0xFFFF_FF30)),
                                         )
                                         .child(
                                             div()
                                                 .font_family("Consolas")
-                                                .text_size(px(11.0))
+                                                .text_size(px(11.5))
                                                 .font_semibold()
-                                                .text_color(hud_text)
+                                                .text_color(rgb(0xF3F4F6))
                                                 .child(color_label),
                                         ),
                                 )
@@ -3328,15 +3410,15 @@ impl Render for CaptureShell {
                                     div()
                                         .font_family("Consolas")
                                         .text_size(px(10.0))
-                                        .text_color(hud_muted)
-                                        .child(format!("({phys_x}, {phys_y})")),
+                                        .text_color(rgb(0x9CA3AF))
+                                        .child(format!("({phys_x},{phys_y})")),
                                 ),
                         )
                         .child(
                             div()
                                 .text_size(px(10.0))
-                                .text_color(hud_secondary)
-                                .child("↑↓←→ 1px 微调 · C 复制 · Shift 切换"),
+                                .text_color(rgb(0x9CA3AF))
+                                .child("C 复制 · ↑↓←→ 微调"),
                         );
                     root = root.child(loupe);
                 }
@@ -3733,19 +3815,29 @@ impl Render for CaptureShell {
             })
             .child(make_sep())
             // 3. 扩展功能组：原位译图 → 二维码 → 区域录屏 → 转入工作台
-            .child(
+            .child({
+                let translate_tip = if self.translation_overlay.visible {
+                    "当前已显示译文，再次点击恢复原图"
+                } else if self
+                    .translation_overlay
+                    .has_valid_cache(self.selection_generation)
+                {
+                    "点击重新显示译文"
+                } else {
+                    "原位译图"
+                };
                 make_tool_btn(
                     "cap-translate",
                     ActionIcon::Translation,
-                    "原位译图",
-                    false,
+                    translate_tip,
+                    self.translation_overlay.visible,
                     self.active_async_op == Some(CaptureAsyncOp::Translate),
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.run_inline_translate(cx);
                     window.focus(&this.focus_handle, cx);
-                })),
-            )
+                }))
+            })
             .child(
                 make_tool_btn(
                     "cap-qr",
@@ -3929,6 +4021,83 @@ fn build_draft_preview(
         }),
         CaptureTool::Mosaic => Some(DraftPreview::Blur { rect }),
         _ => None,
+    }
+}
+
+/// 橡皮擦移动轨迹密集插值：按 `max(3.0, radius * 0.3)` 步长生成连续采样点，防止高速拖动断续与漏擦。
+pub(crate) fn interpolate_eraser_segment(p0: [f32; 2], p1: [f32; 2], radius: f32) -> Vec<[f32; 2]> {
+    let dx = p1[0] - p0[0];
+    let dy = p1[1] - p0[1];
+    let dist = dx.hypot(dy);
+    if dist < 1.5 {
+        return Vec::new();
+    }
+    let step = (radius * 0.3).max(3.0);
+    let steps = (dist / step).ceil().clamp(1.0, 64.0) as usize;
+    let mut out = Vec::with_capacity(steps);
+    for i in 1..=steps {
+        let t = i as f32 / steps as f32;
+        out.push([p0[0] + dx * t, p0[1] + dy * t]);
+    }
+    out
+}
+
+/// 点到线段的最短距离。
+#[cfg(test)]
+fn point_to_segment_distance(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let abx = b[0] - a[0];
+    let aby = b[1] - a[1];
+    let len_sq = abx * abx + aby * aby;
+    if len_sq <= 1e-6 {
+        return (p[0] - a[0]).hypot(p[1] - a[1]);
+    }
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * aby) / len_sq).clamp(0.0, 1.0);
+    let proj_x = a[0] + abx * t;
+    let proj_y = a[1] + aby * t;
+    (p[0] - proj_x).hypot(p[1] - proj_y)
+}
+
+/// 线段-胶囊体碰撞判定：判断橡皮擦移动线段 `(p0, p1)`（半径 `radius`）是否扫过目标细线段 `(seg_a, seg_b)`。
+#[cfg(test)]
+pub(crate) fn capsule_hits_segment(
+    p0: [f32; 2],
+    p1: [f32; 2],
+    radius: f32,
+    seg_a: [f32; 2],
+    seg_b: [f32; 2],
+) -> bool {
+    let pts = interpolate_eraser_segment(p0, p1, radius);
+    if point_to_segment_distance(p0, seg_a, seg_b) <= radius {
+        return true;
+    }
+    pts.iter()
+        .any(|&pt| point_to_segment_distance(pt, seg_a, seg_b) <= radius)
+}
+
+/// Pending Draft 状态机：松手提交后保持草稿可见，直到后台渲染帧返回后再原子清除。
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct PendingDraftState {
+    draft_visible: bool,
+    awaiting_frame: bool,
+}
+
+#[cfg(test)]
+impl PendingDraftState {
+    fn begin_drag(&mut self) {
+        self.draft_visible = true;
+        self.awaiting_frame = false;
+    }
+
+    fn commit_drag(&mut self) {
+        self.awaiting_frame = true;
+    }
+
+    fn on_frame_committed(&mut self) {
+        if self.awaiting_frame {
+            self.awaiting_frame = false;
+            self.draft_visible = false;
+        }
     }
 }
 
@@ -4322,26 +4491,26 @@ mod tests {
 
     #[test]
     fn capture_key_routing_esc_layers_and_backspace_delete() {
-        // 1. Esc 分层：原位文字 -> 标注工具/选中标注 -> OCR/QR -> 已确认选区 -> 关闭窗口
+        // 1. Esc 在任意非 IME 组合态下均直接等同于点击 × 关闭截图窗口（不再退回取色）
         assert_eq!(
             decide_capture_key_action("escape", false, false, true, false, true, true, true, true),
-            CaptureKeyAction::CancelInlineText
+            CaptureKeyAction::CloseWindow
         );
         assert_eq!(
             decide_capture_key_action("escape", false, false, false, false, true, false, true, true),
-            CaptureKeyAction::ExitAnnotationToolOrSelection
+            CaptureKeyAction::CloseWindow
         );
         assert_eq!(
             decide_capture_key_action("escape", false, false, false, false, false, true, true, true),
-            CaptureKeyAction::ExitAnnotationToolOrSelection
+            CaptureKeyAction::CloseWindow
         );
         assert_eq!(
             decide_capture_key_action("escape", false, false, false, true, false, false, true, true),
-            CaptureKeyAction::ClearOcrOrQr
+            CaptureKeyAction::CloseWindow
         );
         assert_eq!(
             decide_capture_key_action("escape", false, false, false, false, false, false, true, true),
-            CaptureKeyAction::ClearCrop
+            CaptureKeyAction::CloseWindow
         );
         assert_eq!(
             decide_capture_key_action("escape", false, false, false, false, false, false, false, false),
@@ -4371,5 +4540,43 @@ mod tests {
             decide_capture_key_action("c", false, false, false, false, false, false, false, false),
             CaptureKeyAction::CopyLoupeColor
         );
+    }
+
+    #[test]
+    fn eraser_segment_interpolation_and_capsule_hit_on_fast_sweep() {
+        let pts = interpolate_eraser_segment([0.0, 50.0], [100.0, 50.0], 10.0);
+        // step = max(3.0, 10.0 * 0.3) = 3.0 -> ceil(100 / 3) = 34 points
+        assert!(pts.len() >= 30);
+        assert_eq!(pts.last().copied(), Some([100.0, 50.0]));
+
+        // 高速横向扫过一条位于 x=50 的竖直细直线，离散端点都不命中，但胶囊体插值必须命中
+        assert!(capsule_hits_segment(
+            [0.0, 50.0],
+            [100.0, 50.0],
+            6.0,
+            [50.0, 10.0],
+            [50.0, 90.0]
+        ));
+        assert!(!capsule_hits_segment(
+            [0.0, 50.0],
+            [100.0, 50.0],
+            6.0,
+            [50.0, 70.0],
+            [50.0, 90.0]
+        ));
+    }
+
+    #[test]
+    fn pending_draft_stays_visible_until_frame_committed() {
+        let mut st = PendingDraftState::default();
+        st.begin_drag();
+        assert!(st.draft_visible);
+        st.commit_drag();
+        // 渲染帧尚未返回前必须保持草稿可见，避免松手空白闪烁
+        assert!(st.draft_visible);
+        assert!(st.awaiting_frame);
+        st.on_frame_committed();
+        assert!(!st.draft_visible);
+        assert!(!st.awaiting_frame);
     }
 }

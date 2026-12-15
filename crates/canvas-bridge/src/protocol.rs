@@ -44,6 +44,8 @@ pub enum FrameSource {
 pub enum CanvasViewEvent {
     /// 文档、选区或引擎状态可能已更新（供 Studio 图层树与右侧检查器刷新只读快照）
     DocumentChanged,
+    /// 后台 `figcraft-render` 新帧已渲染并上传 GPU（用于原子撤除 Pending Draft 草稿预览）
+    FrameCommitted,
     /// 画布缩放或视口变化
     ViewportChanged { zoom: f32 },
     /// 当画布未将指针事件交给 FigCraft 引擎时（例如极速截图拉框阶段），转发给宿主壳层处理

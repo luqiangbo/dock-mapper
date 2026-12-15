@@ -186,9 +186,9 @@ pub fn paint_overlay(
         window.paint_quad(quad(
             outer,
             Corners::all(px(r)),
-            rgba(0xFFFF_FF24),
-            Edges::all(px(1.5)),
-            rgba(0xEF44_44EE),
+            rgba(0xEF44_4424),
+            Edges::all(px(1.8)),
+            rgba(0xEF44_44FF),
             BorderStyle::Solid,
         ));
     }

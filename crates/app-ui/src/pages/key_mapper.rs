@@ -458,6 +458,8 @@ impl KeyMapperPage {
                 .title("写入 Windows 注册表 Scancode Map")
                 .description("将通过 UAC 管理员助手把当前启用的按键映射写入 HKLM Keyboard Layout\\Scancode Map（自动备份原值），重启或重新登录系统后生效。确认继续吗？")
                 .show_cancel(true)
+                .cancel_text("取消")
+                .ok_text("确认写入")
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| {
                         this.run_scancode_apply(rules_clone.clone(), window, cx);
@@ -522,6 +524,8 @@ impl KeyMapperPage {
                 .title("清除并还原 Windows Scancode Map")
                 .description("将通过 UAC 管理员助手删除注册表中的 Scancode Map 项并备份当前状态，重启后恢复系统默认键位。确认继续吗？")
                 .show_cancel(true)
+                .cancel_text("取消")
+                .ok_text("确认还原")
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| {
                         this.run_scancode_restore(window, cx);

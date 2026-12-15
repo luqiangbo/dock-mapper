@@ -3,6 +3,7 @@
 //! 严格依赖约束：本 crate 禁止直接依赖任何 `figcraft-*` 或 `figcraft-render`。
 
 pub mod capture_shell;
+pub mod capture_translate_layout;
 pub mod main_shell;
 pub mod pages;
 pub mod quick_paste_popup;

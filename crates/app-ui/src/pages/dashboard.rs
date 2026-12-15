@@ -2,11 +2,11 @@ use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
 use crate::services::{AppServices, TelemetryEntry, format_rate};
-use gpui_kit::component::chart::{AreaChart, LineChart};
-use gpui_kit::component::description_list::{DescriptionItem, DescriptionList};
+use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::progress::{Progress, ProgressCircle};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::skeleton::Skeleton;
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
 use gpui_kit::component::{
     Icon,
@@ -19,17 +19,20 @@ use gpui_kit::gpui::{
 use std::rc::Rc;
 use std::time::Duration;
 
-/// 仪表盘（系统监控 + 快捷入口）：接入 `platform-win32` 后台遥测 `TelemetryPoint` 环形缓冲，
-/// 使用 `gpui-kit` `AreaChart` / `LineChart` 实时绘制 CPU、GPU、内存、网络上下行曲线。
-// Derived once per accepted telemetry revision. Charts own only cheap Rc handles.
+/// 仪表盘（系统监控）：接入 `platform-win32` 后台遥测 `TelemetryPoint` 环形缓冲，
+/// 顶行 4 张等高指标卡 + 下方 2×2 多维实时可视化趋势图（CPU/内存、网络双轨、GPU/VRAM、磁盘读写）。
 struct ChartSample {
     label: gpui_kit::gpui::SharedString,
     cpu: f64,
     gpu: f64,
+    vram: f64,
     memory: f64,
     rx: f64,
     tx: f64,
+    disk_read: f64,
+    disk_write: f64,
 }
+
 impl From<&TelemetryEntry> for ChartSample {
     fn from(entry: &TelemetryEntry) -> Self {
         let p = &entry.point;
@@ -37,6 +40,7 @@ impl From<&TelemetryEntry> for ChartSample {
             label: entry.label.clone().into(),
             cpu: p.cpu_percent as f64,
             gpu: p.gpu_percent.unwrap_or(0.0) as f64,
+            vram: p.vram_percent.unwrap_or(0.0) as f64,
             memory: if p.mem_total_mb > 0 {
                 p.mem_used_mb as f64 / p.mem_total_mb as f64 * 100.0
             } else {
@@ -44,7 +48,33 @@ impl From<&TelemetryEntry> for ChartSample {
             },
             rx: p.net_rx_bytes_per_sec as f64 / 1024.0,
             tx: p.net_tx_bytes_per_sec as f64 / 1024.0,
+            disk_read: p.disk_read_bytes_per_sec.max(0.0) / 1024.0,
+            disk_write: p.disk_write_bytes_per_sec.max(0.0) / 1024.0,
         }
+    }
+}
+
+fn format_bytes_total(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_kb_tick(v_kb: f64) -> String {
+    if v_kb >= 1024.0 {
+        format!("{:.1}M", v_kb / 1024.0)
+    } else {
+        format!("{v_kb:.0}K")
     }
 }
 
@@ -109,7 +139,11 @@ impl DashboardPage {
         self.active = active;
     }
 
-    fn threshold_color(percent: f32, base: gpui_kit::gpui::Hsla, cx: &Context<Self>) -> gpui_kit::gpui::Hsla {
+    fn threshold_color(
+        percent: f32,
+        base: gpui_kit::gpui::Hsla,
+        cx: &Context<Self>,
+    ) -> gpui_kit::gpui::Hsla {
         if percent >= 85.0 {
             cx.theme().danger
         } else if percent >= 65.0 {
@@ -140,10 +174,11 @@ impl DashboardPage {
         let mut card = GroupBox::new()
             .id(title)
             .fill()
-            .flex_1()
+            .h_full()
             .min_w_0()
             .child(
                 h_flex()
+                    .h(px(24.0))
                     .items_center()
                     .justify_between()
                     .child(
@@ -166,8 +201,8 @@ impl DashboardPage {
                             .accessibility_label(format!("{title} {p:.0}%"))
                             .into_any_element(),
                         (false, None) => div()
-                            .w(px(8.0))
-                            .h(px(8.0))
+                            .w(px(10.0))
+                            .h(px(10.0))
                             .rounded_full()
                             .bg(semantic_color)
                             .into_any_element(),
@@ -176,7 +211,7 @@ impl DashboardPage {
 
         if loading {
             card = card
-                .child(Skeleton::new().w(px(96.0)).h(px(24.0)).rounded(cx.theme().radius))
+                .child(Skeleton::new().w(px(96.0)).h(px(26.0)).rounded(cx.theme().radius))
                 .child(Skeleton::new().w_full().h(px(8.0)).rounded_full())
                 .child(
                     Skeleton::new()
@@ -186,29 +221,44 @@ impl DashboardPage {
                         .rounded(cx.theme().radius),
                 );
         } else {
-            card = card.child(
-                div()
-                    .text_xl()
-                    .font_semibold()
-                    .font_family(mono.clone())
-                    .child(value),
-            );
-            if let Some(p) = percent {
-                card = card.child(
-                    Progress::new((id, 1usize))
-                        .with_size(Size::Small)
-                        .value(p)
-                        .color(semantic_color)
-                        .accessibility_label(format!("{title} 负载进度")),
+            card = card
+                .child(
+                    div()
+                        .h(px(28.0))
+                        .flex()
+                        .items_center()
+                        .text_xl()
+                        .font_semibold()
+                        .font_family(mono.clone())
+                        .child(value),
+                )
+                .child(
+                    div().h(px(8.0)).flex().items_center().child(
+                        if let Some(p) = percent {
+                            Progress::new((id, 1usize))
+                                .with_size(Size::Small)
+                                .value(p)
+                                .color(semantic_color)
+                                .accessibility_label(format!("{title} 负载进度"))
+                                .into_any_element()
+                        } else {
+                            div()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(semantic_color.opacity(0.22))
+                                .into_any_element()
+                        },
+                    ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family(mono)
+                        .text_color(muted)
+                        .truncate()
+                        .child(subtitle),
                 );
-            }
-            card = card.child(
-                div()
-                    .text_xs()
-                    .font_family(mono)
-                    .text_color(muted)
-                    .child(subtitle),
-            );
         }
         card
     }
@@ -218,16 +268,22 @@ impl Render for DashboardPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let c_cpu = cx.theme().chart_1;
-        let c_gpu = cx.theme().chart_3;
         let c_mem = cx.theme().chart_2;
+        let c_gpu = cx.theme().chart_3;
         let c_rx = cx.theme().chart_4;
         let c_tx = cx.theme().chart_5;
+        let mono = cx.theme().mono_font_family.clone();
 
         let latest = self.samples.last().map(|e| &e.point);
         let cpu_val = latest.map_or(0.0, |p| p.cpu_percent);
         let gpu_val = latest.and_then(|p| p.gpu_percent);
+        let vram_pct = latest.and_then(|p| p.vram_percent);
+        let vram_used_b = latest.and_then(|p| p.vram_used_bytes);
+        let vram_total_b = latest.and_then(|p| p.vram_total_bytes);
+
         let (mem_used_mb, mem_total_mb) =
             latest.map_or((0, 0), |p| (p.mem_used_mb, p.mem_total_mb));
+        let mem_avail_mb = mem_total_mb.saturating_sub(mem_used_mb);
         let mem_pct = if mem_total_mb > 0 {
             (mem_used_mb as f64 / mem_total_mb as f64) * 100.0
         } else {
@@ -235,11 +291,41 @@ impl Render for DashboardPage {
         };
         let rx_bps = latest.map_or(0, |p| p.net_rx_bytes_per_sec);
         let tx_bps = latest.map_or(0, |p| p.net_tx_bytes_per_sec);
+        let session_rx = latest.map_or(0, |p| p.session_download_bytes);
+        let session_tx = latest.map_or(0, |p| p.session_upload_bytes);
+        let disk_read_bps = latest.map_or(0.0, |p| p.disk_read_bytes_per_sec.max(0.0));
+        let disk_write_bps = latest.map_or(0.0, |p| p.disk_write_bytes_per_sec.max(0.0));
+
+        let peak_rx_bps = self
+            .samples
+            .iter()
+            .map(|e| e.point.net_rx_bytes_per_sec)
+            .max()
+            .unwrap_or(0);
+        let peak_tx_bps = self
+            .samples
+            .iter()
+            .map(|e| e.point.net_tx_bytes_per_sec)
+            .max()
+            .unwrap_or(0);
+        let peak_disk_read = self
+            .samples
+            .iter()
+            .map(|e| e.point.disk_read_bytes_per_sec.max(0.0))
+            .fold(0.0_f64, f64::max);
+        let peak_disk_write = self
+            .samples
+            .iter()
+            .map(|e| e.point.disk_write_bytes_per_sec.max(0.0))
+            .fold(0.0_f64, f64::max);
 
         let breakpoint = Breakpoint::from_window(window);
         let loading = self.samples.is_empty();
+
+        // 顶行 4 张等高指标卡（items_stretch + h_full + 统一三段垂直排布）
         let kpi_row = div()
             .grid()
+            .items_stretch()
             .gap_3()
             .min_w_0()
             .grid_cols(match breakpoint {
@@ -300,51 +386,14 @@ impl Render for DashboardPage {
                 cx,
             ));
 
-        let hw_overview = GroupBox::new()
-            .id("dash-hw-overview")
-            .fill()
-            .title("系统概览")
-            .child(
-                DescriptionList::horizontal()
-                    .with_size(Size::Small)
-                    .columns(match breakpoint {
-                        Breakpoint::Compact => 1,
-                        Breakpoint::Medium => 2,
-                        Breakpoint::Expanded => 4,
-                    })
-                    .label_width(px(88.0))
-                    .child(
-                        DescriptionItem::new("运行平台")
-                            .value(format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH)),
-                    )
-                    .child(DescriptionItem::new("物理内存").value(if mem_total_mb > 0 {
-                        format!(
-                            "{:.1} / {:.1} GB",
-                            mem_used_mb as f64 / 1024.0,
-                            mem_total_mb as f64 / 1024.0
-                        )
-                    } else {
-                        "加载中…".into()
-                    }))
-                    .child(DescriptionItem::new("GPU 计数器").value(if gpu_val.is_some() {
-                        "已就绪（D3D / PDH）"
-                    } else if loading {
-                        "探测中…"
-                    } else {
-                        "未检测到"
-                    }))
-                    .child(
-                        DescriptionItem::new("网络吞吐")
-                            .value(format!("↓ {} · ↑ {}", format_rate(rx_bps), format_rate(tx_bps))),
-                    ),
-            );
-
         let chart_data = &self.chart_samples;
         let cap = self.capacity;
 
-        let cpu_gpu_card = GroupBox::new()
-            .id("cpu_gpu_card")
+        // 1. CPU 与内存实时趋势图 + 底部内存占用细分条
+        let cpu_mem_card = GroupBox::new()
+            .id("dash-cpu-mem-card")
             .fill()
+            .h_full()
             .min_w_0()
             .child(
                 h_flex()
@@ -354,133 +403,94 @@ impl Render for DashboardPage {
                     .justify_between()
                     .items_center()
                     .child(
-                        div().text_sm().font_semibold().child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Icon::new(icon(ActionIcon::Cpu)).small())
-                                .child("CPU & GPU 实时负载 (%)"),
-                        ),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .font_semibold()
+                            .child(Icon::new(icon(ActionIcon::Cpu)).small().text_color(c_cpu))
+                            .child("CPU 与内存实时趋势"),
                     )
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_1p5()
                             .flex_wrap()
-                            .font_family("Consolas")
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("CPU {cpu_val:.1}%"))
-                            .child(format!(
-                                "GPU {}",
-                                gpu_val.map_or_else(|| "不可用".into(), |g| format!("{g:.1}%"))
-                            )),
+                            .child(
+                                Tag::secondary()
+                                    .xsmall()
+                                    .child(format!("CPU {cpu_val:.1}%")),
+                            )
+                            .child(
+                                Tag::secondary()
+                                    .xsmall()
+                                    .child(format!("内存 {mem_pct:.1}%")),
+                            ),
                     ),
             )
             .child(if chart_data.len() < 2 {
                 v_flex()
-                    .h(px(200.0))
+                    .h(px(196.0))
                     .justify_center()
                     .gap_2p5()
                     .px_2()
                     .child(Skeleton::new().w_full().h(px(120.0)).rounded(cx.theme().radius))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("正在采集系统遥测样本…"),
-                    )
+                    .child(div().text_xs().text_color(muted).child("正在采集系统遥测样本…"))
                     .into_any_element()
             } else {
                 div()
-                    .h(px(200.0))
+                    .h(px(196.0))
                     .w_full()
                     .child(
                         AreaChart::new(chart_data.iter().cloned())
-                            .id("dashboard-cpu-gpu-chart")
+                            .id("dashboard-cpu-mem-chart")
                             .x(|d: &Rc<ChartSample>| d.label.clone())
                             .y(|d: &Rc<ChartSample>| d.cpu)
                             .stroke(c_cpu)
                             .fill(c_cpu.opacity(0.22))
                             .name("CPU %")
                             .natural()
-                            .y(|d: &Rc<ChartSample>| d.gpu)
-                            .stroke(c_gpu)
-                            .fill(c_gpu.opacity(0.16))
-                            .name("GPU %")
-                            .natural()
-                            .y_domain(0.0, 100.0)
-                            .point_count(cap)
-                            .y_axis(true)
-                            .y_tick_count(5)
-                            .y_tick_format(|v| format!("{v:.0}%"))
-                            .x_tick_count(4)
-                            .appear(false),
-                    )
-                    .into_any_element()
-            });
-
-        let mem_card = GroupBox::new()
-            .id("mem_card")
-            .fill()
-            .min_w_0()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .min_w_0()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div().text_sm().font_semibold().child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Icon::new(icon(ActionIcon::Memory)).small())
-                                .child("内存占用趋势 (%)"),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{mem_used_mb} / {mem_total_mb} MB")),
-                    ),
-            )
-            .child(if chart_data.len() < 2 {
-                v_flex()
-                    .h(px(200.0))
-                    .justify_center()
-                    .gap_2p5()
-                    .px_2()
-                    .child(Skeleton::new().w_full().h(px(120.0)).rounded(cx.theme().radius))
-                    .child(div().text_xs().text_color(muted).child("正在采集内存样本…"))
-                    .into_any_element()
-            } else {
-                div()
-                    .h(px(200.0))
-                    .w_full()
-                    .child(
-                        LineChart::new(chart_data.iter().cloned())
-                            .id("dashboard-mem-chart")
-                            .x(|d: &Rc<ChartSample>| d.label.clone())
                             .y(|d: &Rc<ChartSample>| d.memory)
                             .stroke(c_mem)
+                            .fill(c_mem.opacity(0.16))
                             .name("内存 %")
                             .natural()
                             .y_domain(0.0, 100.0)
                             .point_count(cap)
                             .y_axis(true)
-                            .y_tick_count(5)
+                            .y_tick_count(3)
                             .y_tick_format(|v| format!("{v:.0}%"))
                             .x_tick_count(4)
                             .appear(false),
                     )
                     .into_any_element()
-            });
+            })
+            .child(
+                v_flex()
+                    .gap_1()
+                    .pt_1()
+                    .child(
+                        Progress::new("dash-mem-breakdown")
+                            .with_size(Size::Small)
+                            .value(mem_pct as f32)
+                            .color(c_mem),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .child(format!("已用 {:.1} GB", mem_used_mb as f64 / 1024.0))
+                            .child(format!("可用 {:.1} GB", mem_avail_mb as f64 / 1024.0))
+                            .child(format!("总量 {:.1} GB", mem_total_mb as f64 / 1024.0)),
+                    ),
+            );
 
+        // 2. 网络上传与下载双轨吞吐图
         let net_card = GroupBox::new()
-            .id("net_card")
+            .id("dash-net-card")
             .fill()
+            .h_full()
             .min_w_0()
             .child(
                 h_flex()
@@ -490,42 +500,42 @@ impl Render for DashboardPage {
                     .justify_between()
                     .items_center()
                     .child(
-                        div().text_sm().font_semibold().child(
-                            h_flex()
-                                .items_center()
-                                .gap_2()
-                                .child(Icon::new(icon(ActionIcon::Network)).small())
-                                .child("网络上下行速率 (KB/s)"),
-                        ),
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .font_semibold()
+                            .child(Icon::new(icon(ActionIcon::Network)).small().text_color(c_rx))
+                            .child("网络上传与下载吞吐"),
                     )
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_1p5()
                             .flex_wrap()
-                            .font_family("Consolas")
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("下行 ↓ {}", format_rate(rx_bps)))
-                            .child(format!("上行 ↑ {}", format_rate(tx_bps))),
+                            .child(
+                                Tag::secondary()
+                                    .xsmall()
+                                    .child(format!("↓ {}", format_rate(rx_bps))),
+                            )
+                            .child(
+                                Tag::secondary()
+                                    .xsmall()
+                                    .child(format!("↑ {}", format_rate(tx_bps))),
+                            ),
                     ),
             )
             .child(if chart_data.len() < 2 {
                 v_flex()
-                    .h(px(190.0))
+                    .h(px(196.0))
                     .justify_center()
                     .gap_2p5()
                     .px_2()
-                    .child(Skeleton::new().w_full().h(px(110.0)).rounded(cx.theme().radius))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("正在采集网络流量样本…"),
-                    )
+                    .child(Skeleton::new().w_full().h(px(120.0)).rounded(cx.theme().radius))
+                    .child(div().text_xs().text_color(muted).child("正在采集网络流量样本…"))
                     .into_any_element()
             } else {
                 div()
-                    .h(px(190.0))
+                    .h(px(196.0))
                     .w_full()
                     .child(
                         AreaChart::new(chart_data.iter().cloned())
@@ -534,28 +544,253 @@ impl Render for DashboardPage {
                             .y(|d: &Rc<ChartSample>| d.rx)
                             .stroke(c_rx)
                             .fill(c_rx.opacity(0.22))
-                            .name("下行 KB/s")
+                            .name("下载")
                             .natural()
                             .y(|d: &Rc<ChartSample>| d.tx)
                             .stroke(c_tx)
                             .fill(c_tx.opacity(0.18))
-                            .name("上行 KB/s")
+                            .name("上传")
                             .natural()
                             .point_count(cap)
                             .y_axis(true)
                             .y_tick_count(4)
-                            .y_tick_format(|v| {
-                                if v >= 1024.0 {
-                                    format!("{:.1}M", v / 1024.0)
-                                } else {
-                                    format!("{v:.0}K")
-                                }
-                            })
-                            .x_tick_count(5)
+                            .y_tick_format(format_kb_tick)
+                            .x_tick_count(4)
                             .appear(false),
                     )
                     .into_any_element()
-            });
+            })
+            .child(
+                h_flex()
+                    .pt_1()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .text_xs()
+                    .font_family(mono.clone())
+                    .text_color(muted)
+                    .child(format!(
+                        "累计 ↓ {} · ↑ {}",
+                        format_bytes_total(session_rx),
+                        format_bytes_total(session_tx)
+                    ))
+                    .child(format!(
+                        "峰值 ↓ {} · ↑ {}",
+                        format_rate(peak_rx_bps),
+                        format_rate(peak_tx_bps)
+                    )),
+            );
+
+        // 3. GPU 核心与显存（VRAM）趋势图
+        let gpu_vram_card = GroupBox::new()
+            .id("dash-gpu-vram-card")
+            .fill()
+            .h_full()
+            .min_w_0()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .font_semibold()
+                            .child(Icon::new(icon(ActionIcon::Gpu)).small().text_color(c_gpu))
+                            .child("GPU 核心与显存（VRAM）"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(Tag::secondary().xsmall().child(format!(
+                                "GPU {}",
+                                gpu_val.map_or_else(|| "不可用".into(), |g| format!("{g:.1}%"))
+                            )))
+                            .child(Tag::secondary().xsmall().child(format!(
+                                "VRAM {}",
+                                vram_pct.map_or_else(|| "不可用".into(), |v| format!("{v:.1}%"))
+                            ))),
+                    ),
+            )
+            .child(if chart_data.len() < 2 {
+                v_flex()
+                    .h(px(196.0))
+                    .justify_center()
+                    .gap_2p5()
+                    .px_2()
+                    .child(Skeleton::new().w_full().h(px(120.0)).rounded(cx.theme().radius))
+                    .child(div().text_xs().text_color(muted).child("正在探测 GPU 计数器…"))
+                    .into_any_element()
+            } else if gpu_val.is_none() && vram_pct.is_none() {
+                v_flex()
+                    .h(px(196.0))
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(Icon::new(icon(ActionIcon::Gpu)).large().text_color(muted))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child("当前设备未暴露 GPU / VRAM 性能计数器"),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .h(px(196.0))
+                    .w_full()
+                    .child(
+                        AreaChart::new(chart_data.iter().cloned())
+                            .id("dashboard-gpu-vram-chart")
+                            .x(|d: &Rc<ChartSample>| d.label.clone())
+                            .y(|d: &Rc<ChartSample>| d.gpu)
+                            .stroke(c_gpu)
+                            .fill(c_gpu.opacity(0.22))
+                            .name("GPU %")
+                            .natural()
+                            .y(|d: &Rc<ChartSample>| d.vram)
+                            .stroke(c_tx)
+                            .fill(c_tx.opacity(0.16))
+                            .name("VRAM %")
+                            .natural()
+                            .y_domain(0.0, 100.0)
+                            .point_count(cap)
+                            .y_axis(true)
+                            .y_tick_count(3)
+                            .y_tick_format(|v| format!("{v:.0}%"))
+                            .x_tick_count(4)
+                            .appear(false),
+                    )
+                    .into_any_element()
+            })
+            .child(
+                v_flex()
+                    .gap_1()
+                    .pt_1()
+                    .child(
+                        Progress::new("dash-vram-breakdown")
+                            .with_size(Size::Small)
+                            .value(vram_pct.unwrap_or(0.0))
+                            .color(c_gpu),
+                    )
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .child(match (vram_used_b, vram_total_b) {
+                                (Some(u), Some(t)) if t > 0 => format!(
+                                    "显存 {} / {}",
+                                    format_bytes_total(u),
+                                    format_bytes_total(t)
+                                ),
+                                _ => "显存计数暂不可用".into(),
+                            })
+                            .child(
+                                vram_pct.map_or_else(
+                                    || "--".into(),
+                                    |v| format!("占用 {v:.1}%"),
+                                ),
+                            ),
+                    ),
+            );
+
+        // 4. 磁盘实时读写速率趋势图
+        let disk_card = GroupBox::new()
+            .id("dash-disk-card")
+            .fill()
+            .h_full()
+            .min_w_0()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_wrap()
+                    .min_w_0()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .text_sm()
+                            .font_semibold()
+                            .child(Icon::new(icon(ActionIcon::Memory)).small().text_color(c_mem))
+                            .child("磁盘实时读写速率"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .flex_wrap()
+                            .child(Tag::secondary().xsmall().child(format!(
+                                "读 {}",
+                                format_rate(disk_read_bps.round() as u64)
+                            )))
+                            .child(Tag::secondary().xsmall().child(format!(
+                                "写 {}",
+                                format_rate(disk_write_bps.round() as u64)
+                            ))),
+                    ),
+            )
+            .child(if chart_data.len() < 2 {
+                v_flex()
+                    .h(px(196.0))
+                    .justify_center()
+                    .gap_2p5()
+                    .px_2()
+                    .child(Skeleton::new().w_full().h(px(120.0)).rounded(cx.theme().radius))
+                    .child(div().text_xs().text_color(muted).child("正在采集磁盘读写样本…"))
+                    .into_any_element()
+            } else {
+                div()
+                    .h(px(196.0))
+                    .w_full()
+                    .child(
+                        AreaChart::new(chart_data.iter().cloned())
+                            .id("dashboard-disk-chart")
+                            .x(|d: &Rc<ChartSample>| d.label.clone())
+                            .y(|d: &Rc<ChartSample>| d.disk_read)
+                            .stroke(c_mem)
+                            .fill(c_mem.opacity(0.22))
+                            .name("读取")
+                            .natural()
+                            .y(|d: &Rc<ChartSample>| d.disk_write)
+                            .stroke(c_cpu)
+                            .fill(c_cpu.opacity(0.18))
+                            .name("写入")
+                            .natural()
+                            .point_count(cap)
+                            .y_axis(true)
+                            .y_tick_count(4)
+                            .y_tick_format(format_kb_tick)
+                            .x_tick_count(4)
+                            .appear(false),
+                    )
+                    .into_any_element()
+            })
+            .child(
+                h_flex()
+                    .pt_1()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .text_xs()
+                    .font_family(mono)
+                    .text_color(muted)
+                    .child(format!(
+                        "峰值读取 {}",
+                        format_rate(peak_disk_read.round() as u64)
+                    ))
+                    .child(format!(
+                        "峰值写入 {}",
+                        format_rate(peak_disk_write.round() as u64)
+                    )),
+            );
 
         let body = v_flex()
             .id("dashboard-page-scroll")
@@ -566,37 +801,30 @@ impl Render for DashboardPage {
             .p_5()
             .gap_4()
             .child(kpi_row)
-            .child(hw_overview)
             .child(
                 div()
                     .grid()
+                    .items_stretch()
                     .gap_3()
                     .min_w_0()
-                    .grid_cols(match breakpoint {
-                        Breakpoint::Compact => 1,
-                        Breakpoint::Medium => 2,
-                        Breakpoint::Expanded => 3,
+                    .grid_cols(if breakpoint == Breakpoint::Compact {
+                        1
+                    } else {
+                        2
                     })
-                    .child(cpu_gpu_card)
-                    .child(mem_card)
-                    .child(
-                        div()
-                            .min_w_0()
-                            .col_span(if breakpoint == Breakpoint::Medium {
-                                2
-                            } else {
-                                1
-                            })
-                            .child(net_card),
-                    ),
+                    .child(cpu_mem_card)
+                    .child(net_card)
+                    .child(gpu_vram_card)
+                    .child(disk_card),
             );
+
         v_flex()
             .size_full()
             .min_w_0()
             .overflow_hidden()
             .child(page_header(
                 "系统监控",
-                Some("CPU、GPU、内存与网络硬件监控".into()),
+                Some("CPU、内存、GPU / VRAM、网络与磁盘实时监控".into()),
                 None,
                 None,
                 None,
@@ -609,6 +837,7 @@ impl Render for DashboardPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn derived_chart_samples_handle_missing_counters_and_convert_rates() {
         let mut entry = TelemetryEntry {
@@ -618,10 +847,13 @@ mod tests {
                 timestamp_ms: 0,
                 cpu_percent: 25.0,
                 gpu_percent: None,
+                vram_percent: None,
                 mem_used_mb: 0,
                 mem_total_mb: 0,
                 net_rx_bytes_per_sec: 2048,
                 net_tx_bytes_per_sec: 1024,
+                disk_read_bytes_per_sec: 4096.0,
+                disk_write_bytes_per_sec: 1024.0,
                 ..Default::default()
             },
         };
@@ -630,17 +862,21 @@ mod tests {
             (
                 derived.cpu,
                 derived.gpu,
+                derived.vram,
                 derived.memory,
                 derived.rx,
-                derived.tx
+                derived.tx,
+                derived.disk_read,
+                derived.disk_write,
             ),
-            (25.0, 0.0, 0.0, 2.0, 1.0)
+            (25.0, 0.0, 0.0, 0.0, 2.0, 1.0, 4.0, 1.0)
         );
         entry.point.mem_used_mb = 1024;
         entry.point.mem_total_mb = 4096;
         entry.point.gpu_percent = Some(40.0);
+        entry.point.vram_percent = Some(55.0);
         let updated = ChartSample::from(&entry);
-        assert_eq!((updated.memory, updated.gpu), (25.0, 40.0));
-        assert_eq!(derived.memory, 0.0); // The previous revision remains immutable.
+        assert_eq!((updated.memory, updated.gpu, updated.vram), (25.0, 40.0, 55.0));
+        assert_eq!(derived.memory, 0.0);
     }
 }

@@ -591,6 +591,8 @@ impl HistoryPage {
                 .title("删除截图")
                 .description("删除后无法恢复，确认继续？")
                 .show_cancel(true)
+                .cancel_text("取消")
+                .ok_text("删除")
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |view, cx| view.delete_confirmed(id.clone(), window, cx));
                     true
@@ -619,6 +621,8 @@ impl HistoryPage {
                 .title("清空未收藏截图")
                 .description("将永久删除所有未收藏截图，收藏项保留。确认继续？")
                 .show_cancel(true)
+                .cancel_text("取消")
+                .ok_text("清空")
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| {
                         match this.services.storage.history.clear_unfavorited() {
