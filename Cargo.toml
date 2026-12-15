@@ -48,7 +48,8 @@ krilla = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adc
 [profile.release]
 opt-level = 3
 lto = "thin"
-codegen-units = 1
+# 允许 crate 内并行代码生成，降低 CI release 编译耗时。
+codegen-units = 16
 strip = "symbols"
 
 # 改善日常 `cargo run` 截图光栅化与像素转换延迟（不动 Cargo.lock）

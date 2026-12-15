@@ -105,6 +105,13 @@ jobs:
           $ErrorActionPreference = 'Stop'
           ./scripts/package-release.ps1 -Zip -Nsis -Version "${{ steps.version.outputs.version }}"
 
+      - name: Upload release build timings
+        uses: actions/upload-artifact@v7
+        with:
+          name: cargo-timings-release
+          if-no-files-found: error
+          path: target/cargo-timings/cargo-timing.html
+
       - name: Generate SHA256SUMS.txt
         shell: pwsh
         run: |

@@ -41,10 +41,10 @@ try {
         }
     }
 
-    Write-Host "Building dock-mapper release binary (--locked)..."
-    & cargo build -p dock-mapper --release --locked
+    Write-Host "Building dock-mapper release binary (--locked, --timings)..."
+    & cargo build -p dock-mapper --release --locked --timings
     if ($LASTEXITCODE -ne 0) {
-        throw "cargo build -p dock-mapper --release --locked failed with exit code $LASTEXITCODE"
+        throw "cargo build -p dock-mapper --release --locked --timings failed with exit code $LASTEXITCODE"
     }
 
     $exeSrc = Join-Path $repoRoot 'target/release/dock-mapper.exe'
