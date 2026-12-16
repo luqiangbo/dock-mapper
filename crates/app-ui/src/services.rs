@@ -45,9 +45,12 @@ pub struct QrDecodedItem {
 /// 由 `apps/dock-mapper` 注入的 OCR / 块级翻译 / 二维码服务窄接口。
 pub trait CaptureBridge: Send + Sync {
     fn recognize_png(&self, png: Vec<u8>) -> Result<OcrOutput, String>;
+    /// 直接识别冻结底图裁剪，避免 PNG 编解码和标注污染。
+    fn recognize_rgba(&self, image: image::RgbaImage) -> Result<OcrOutput, String>;
     fn translate_blocks(
         &self,
         blocks: Vec<OcrRecognizedBlock>,
+        target: TranslationLangKind,
     ) -> Result<Vec<TranslatedBlockItem>, String>;
     fn decode_qr_png(&self, png: &[u8]) -> Result<Vec<QrDecodedItem>, String>;
 }
@@ -227,6 +230,7 @@ pub trait KeyMapperBridge: Send + Sync {
 /// 常规设置快照（持久化在 `config.json` 并热同步到各后台服务）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneralSettingsSnapshot {
+    pub auto_translate_after_ocr: bool,
     pub screenshot_shortcut: String,
     pub quick_pin_shortcut: String,
     pub quick_paste_shortcut: String,
@@ -375,6 +379,7 @@ pub struct LiveStateHub {
     clipboard_rev: AtomicU64,
     history_rev: AtomicU64,
     log_rev: AtomicU64,
+    translation_rev: AtomicU64,
 }
 
 impl LiveStateHub {
@@ -385,6 +390,7 @@ impl LiveStateHub {
             clipboard_rev: AtomicU64::new(0),
             history_rev: AtomicU64::new(0),
             log_rev: AtomicU64::new(0),
+            translation_rev: AtomicU64::new(0),
         }
     }
 
@@ -429,6 +435,14 @@ impl LiveStateHub {
 
     pub fn log_rev(&self) -> u64 {
         self.log_rev.load(Ordering::Acquire)
+    }
+
+    pub fn bump_translation(&self) {
+        self.translation_rev.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn translation_rev(&self) -> u64 {
+        self.translation_rev.load(Ordering::Acquire)
     }
 }
 

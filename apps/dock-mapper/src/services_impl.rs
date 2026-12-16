@@ -9,8 +9,8 @@ use ocr_translate::TranslationService;
 use ocr_translate::ocr::{OcrService, decode_qr};
 use ocr_translate::translation::settings::{Language, Provider, SettingsDraft, SettingsView};
 use ocr_translate::translation::{
-    BlockTranslationRequest, TranslationBlock, get_translation_settings, test_translation_service,
-    translate_ocr_blocks, update_translation_settings,
+    TranslationBlock, get_translation_settings, test_translation_service,
+    update_translation_settings,
 };
 use platform_win32::capture::shortcut::{HotkeyBinding, HotkeyService};
 use platform_win32::clipboard::config::ClipboardConfig as PlatformClipboardConfig;
@@ -38,9 +38,7 @@ use storage::settings::LocalStorage;
 
 pub const AUTOSTART_APP_NAME: &str = "DockMapper";
 
-pub fn to_platform_widget_spec(
-    cfg: &storage::config::TaskbarWidgetConfig,
-) -> TaskbarWidgetSpec {
+pub fn to_platform_widget_spec(cfg: &storage::config::TaskbarWidgetConfig) -> TaskbarWidgetSpec {
     let normalized = cfg.clone().normalized();
     let map_kind = |k: storage::config::TaskbarWidgetItemKind| match k {
         storage::config::TaskbarWidgetItemKind::Upload => WidgetItemKind::Upload,
@@ -298,58 +296,77 @@ impl CaptureBridge for LocalCaptureBridge {
         })
     }
 
+    fn recognize_rgba(&self, image: image::RgbaImage) -> Result<OcrOutput, String> {
+        let ocr = self
+            .ocr
+            .as_ref()
+            .map_err(|e| format!("PP-OCRv6 服务未就绪：{e}"))?
+            .clone();
+        let result = self.runtime.block_on(async move {
+            ocr.recognize_image(image::DynamicImage::ImageRgba8(image))
+                .await
+        })?;
+        Ok(OcrOutput {
+            text: result.text,
+            blocks: result
+                .blocks
+                .into_iter()
+                .map(|b| OcrRecognizedBlock {
+                    text: b.text,
+                    confidence: b.confidence,
+                    x: b.x,
+                    y: b.y,
+                    width: b.width,
+                    height: b.height,
+                })
+                .collect(),
+        })
+    }
+
     fn translate_blocks(
         &self,
         blocks: Vec<OcrRecognizedBlock>,
+        target: TranslationLangKind,
     ) -> Result<Vec<TranslatedBlockItem>, String> {
-        let (provider, source, target) = {
-            let cfg = self
-                .translation
-                .config
-                .lock()
-                .map_err(|_| "翻译配置锁损坏".to_string())?;
-            (
-                cfg.translation_config.provider,
-                cfg.translation_config.source,
-                cfg.translation_config.target,
-            )
-        };
-        let req_blocks: Vec<TranslationBlock> = blocks
+        let config = self
+            .translation
+            .config
+            .lock()
+            .map_err(|_| "翻译配置锁损坏")?
+            .translation_config
+            .clone();
+        let request = blocks
             .iter()
             .enumerate()
-            .filter(|(_, b)| !b.text.trim().is_empty())
-            .map(|(idx, b)| TranslationBlock {
-                id: idx as u32,
-                text: b.text.trim().to_string(),
+            .map(|(id, b)| TranslationBlock {
+                id: id as u32,
+                text: b.text.clone(),
                 fixed_source: None,
             })
             .collect();
-        if req_blocks.is_empty() {
-            return Err("未识别到可翻译文本".into());
-        }
-        let req = BlockTranslationRequest {
-            blocks: req_blocks,
-            provider,
-            source,
-            target,
-        };
-        let state = self.translation.clone();
-        let translated = self
-            .runtime
-            .block_on(async move { translate_ocr_blocks(&state, req).await })?;
-        let mut out = Vec::with_capacity(translated.len());
-        for item in translated {
-            if let Some(orig) = blocks.get(item.id as usize) {
-                if !item.text.trim().is_empty() {
-                    out.push(TranslatedBlockItem {
-                        rect_px: [orig.x, orig.y, orig.width, orig.height],
-                        original: orig.text.clone(),
-                        translated: item.text,
-                    });
-                }
-            }
-        }
-        Ok(out)
+        let translated =
+            self.runtime
+                .block_on(ocr_translate::translation::screenshot::translate(
+                    &config,
+                    request,
+                    map_lang_from_ui(target),
+                ))?;
+        translated
+            .into_iter()
+            .map(|item| {
+                let original = blocks
+                    .get(item.id as usize)
+                    .ok_or("译文文字块标识无效，请重试")?;
+                Ok(TranslatedBlockItem {
+                    rect_px: [original.x, original.y, original.width, original.height],
+                    original: item
+                        .fixed_source
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| original.text.clone()),
+                    translated: item.text,
+                })
+            })
+            .collect()
     }
 
     fn decode_qr_png(&self, png: &[u8]) -> Result<Vec<QrDecodedItem>, String> {
@@ -492,6 +509,7 @@ impl TranslationBridge for LocalTranslationBridge {
     ) -> Result<TranslationSettingsSnapshot, String> {
         let res = update_translation_settings(&self.translation, map_settings_draft(update, false))
             .map(map_settings_view)?;
+        self.live.bump_translation();
         record_log(
             &self.storage,
             &self.live,
@@ -509,8 +527,11 @@ impl TranslationBridge for LocalTranslationBridge {
     ) -> Result<String, String> {
         let state = self.translation.clone();
         let draft = map_settings_draft(update, false);
-        self.runtime
-            .block_on(async move { test_translation_service(&state, draft, sample_text).await })
+        let result = self
+            .runtime
+            .block_on(async move { test_translation_service(&state, draft, sample_text).await })?;
+        self.live.bump_translation();
+        Ok(result)
     }
 
     fn reset_settings(&self) -> Result<TranslationSettingsSnapshot, String> {
@@ -530,6 +551,7 @@ impl TranslationBridge for LocalTranslationBridge {
             openai_key: None,
         };
         let res = update_translation_settings(&self.translation, draft).map(map_settings_view)?;
+        self.live.bump_translation();
         record_log(
             &self.storage,
             &self.live,
@@ -634,7 +656,10 @@ impl KeyMapperBridge for LocalKeyMapperBridge {
             &self.live,
             LogLevel::Info,
             LogSource::KeyMapping,
-            &format!("按键映射本地规则已保存（共 {} 条，纯注册表模式）", mappings.len()),
+            &format!(
+                "按键映射本地规则已保存（共 {} 条，纯注册表模式）",
+                mappings.len()
+            ),
         );
         Ok(())
     }
@@ -774,6 +799,7 @@ impl LocalSettingsBridge {
             RecordOutputFormat::Mp4H264
         };
         GeneralSettingsSnapshot {
+            auto_translate_after_ocr: cfg.screenshot_config.auto_translate_after_ocr,
             screenshot_shortcut: if cfg.screenshot_config.shortcut.trim().is_empty() {
                 "Control+1".into()
             } else {
@@ -862,6 +888,7 @@ impl SettingsBridge for LocalSettingsBridge {
             .map_err(|_| "配置锁损坏".to_string())?
             .clone();
 
+        next.screenshot_config.auto_translate_after_ocr = next_ui.auto_translate_after_ocr;
         next.screenshot_config.shortcut = next_ui.screenshot_shortcut.trim().to_string();
         next.screenshot_config.pin_shortcut = next_ui.quick_pin_shortcut.trim().to_string();
         next.screenshot_config.quick_ocr_shortcut.clear();
@@ -967,12 +994,10 @@ impl SettingsBridge for LocalSettingsBridge {
             next.theme = theme;
         }
         if let Some(light) = light_theme_name {
-            next.light_theme_name =
-                app_ui::themes::resolve_light_theme_name(&light).to_string();
+            next.light_theme_name = app_ui::themes::resolve_light_theme_name(&light).to_string();
         }
         if let Some(dark) = dark_theme_name {
-            next.dark_theme_name =
-                app_ui::themes::resolve_dark_theme_name(&dark).to_string();
+            next.dark_theme_name = app_ui::themes::resolve_dark_theme_name(&dark).to_string();
         }
         if let Some(font) = font {
             next.ui_font = font;

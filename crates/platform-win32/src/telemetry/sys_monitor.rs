@@ -93,6 +93,9 @@ pub fn start_sys_monitor(
                         (0.0, 0.0, false)
                     }
                 };
+                if let Some(diag) = networks.take_diagnostic_log() {
+                    events.info("network-monitor", diag);
+                }
                 if dt_secs > 0.0 {
                     session_upload_bytes = session_upload_bytes
                         .saturating_add((upload.max(0.0) * dt_secs).round() as u64);

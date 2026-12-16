@@ -112,10 +112,7 @@ impl CoreSession {
 
     /// 绑定只读零拷贝截屏 BGRA 像素源（极速截图分层渲染期无需把 4K 底图编码进 figcraft-doc）。
     pub fn set_capture_source(&self, source: Arc<dyn CaptureBgraSource>) -> Result<(), String> {
-        *self
-            .capture_source
-            .lock()
-            .map_err(|_| "截屏像素源锁损坏")? = Some(source);
+        *self.capture_source.lock().map_err(|_| "截屏像素源锁损坏")? = Some(source);
         Ok(())
     }
 
@@ -211,15 +208,13 @@ impl CoreSession {
 
     /// 当前是否有选中的标注/图层节点。
     pub fn has_selection(&self) -> bool {
-        self.lock()
-            .ok()
-            .is_some_and(|s| !s.selection().is_empty())
+        self.lock().ok().is_some_and(|s| !s.selection().is_empty())
     }
 
     /// 清空当前选区。
     pub fn clear_selection(&self) -> Result<(), String> {
         let mut s = self.lock()?;
-        s.execute("selection.clear", &json!({}))
+        s.execute("select.none", &json!({}))
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
@@ -393,8 +388,7 @@ impl CoreSession {
         let path_str = path.to_str().ok_or("导出路径包含非 UTF-8 字符")?;
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("创建输出目录失败：{e}"))?;
+                std::fs::create_dir_all(parent).map_err(|e| format!("创建输出目录失败：{e}"))?;
             }
         }
 
@@ -476,8 +470,12 @@ impl CoreSession {
                     ExportKind::Webp => image::ImageFormat::WebP,
                     _ => unreachable!(),
                 };
-                img.save_with_format(path, fmt)
-                    .map_err(|e| format!("保存 {} 失败：{e}", config.format.extension().to_uppercase()))
+                img.save_with_format(path, fmt).map_err(|e| {
+                    format!(
+                        "保存 {} 失败：{e}",
+                        config.format.extension().to_uppercase()
+                    )
+                })
             }
             ExportKind::Svg | ExportKind::Pdf => {
                 let mut s = self.lock()?;
@@ -499,9 +497,12 @@ impl CoreSession {
                 } else {
                     "file.export"
                 };
-                s.execute(cmd, &params)
-                    .map(|_| ())
-                    .map_err(|e| format!("导出 {} 失败：{e}", config.format.extension().to_uppercase()))
+                s.execute(cmd, &params).map(|_| ()).map_err(|e| {
+                    format!(
+                        "导出 {} 失败：{e}",
+                        config.format.extension().to_uppercase()
+                    )
+                })
             }
         }
     }
@@ -519,8 +520,35 @@ impl CoreSession {
             .ok_or("导出像素长度错误".into())
     }
 
-    /// 按世界坐标矩形导出当前页面内容为 straight sRGB RGBA（用于极速截图选区复制/保存/贴图/OCR）。
-    pub fn export_crop_rgba(&self, crop_world: RectF, scale: f64) -> Result<image::RgbaImage, String> {
+    /// OCR/译文采样始终读取冻结原图，独立于标注、译文和选区覆盖层。
+    pub fn capture_original_rgba(&self, crop: RectF) -> Result<image::RgbaImage, String> {
+        if ![crop.x, crop.y, crop.w, crop.h]
+            .iter()
+            .all(|v| v.is_finite())
+            || crop.w <= 0.0
+            || crop.h <= 0.0
+        {
+            return Err("OCR 选区无效".into());
+        }
+        let source = self
+            .capture_source()
+            .ok_or("截图原始像素已释放，请重新截图")?;
+        capture_doc::crop_rgba_from_bgra_source(
+            source.as_ref(),
+            crop.x as f64,
+            crop.y as f64,
+            crop.w as f64,
+            crop.h as f64,
+        )
+        .ok_or_else(|| "读取截图原始选区失败，请重新截图".into())
+    }
+
+    /// 按世界坐标矩形导出当前页面内容为 straight sRGB RGBA（用于极速截图选区复制/保存/贴图）。
+    pub fn export_crop_rgba(
+        &self,
+        crop_world: RectF,
+        scale: f64,
+    ) -> Result<image::RgbaImage, String> {
         if !scale.is_finite()
             || scale <= 0.0
             || !crop_world.x.is_finite()
@@ -545,9 +573,7 @@ impl CoreSession {
                     crop_world.w as f64,
                     crop_world.h as f64,
                 ) {
-                    let has_annotations = doc
-                        .node(page)
-                        .is_some_and(|n| !n.children.is_empty());
+                    let has_annotations = doc.node(page).is_some_and(|n| !n.children.is_empty());
                     if !has_annotations {
                         return Ok(base);
                     }
@@ -566,9 +592,8 @@ impl CoreSession {
                         figcraft_render::to_srgb(&mut pix, doc.color_profile);
                         let overlay = pix.data(); // premultiplied RGBA8
                         let base_raw = base.as_mut();
-                        for (dst, src_px) in base_raw
-                            .chunks_exact_mut(4)
-                            .zip(overlay.chunks_exact(4))
+                        for (dst, src_px) in
+                            base_raw.chunks_exact_mut(4).zip(overlay.chunks_exact(4))
                         {
                             let a = src_px[3] as u32;
                             if a == 0 {
@@ -581,9 +606,12 @@ impl CoreSession {
                                 dst[3] = 255;
                             } else {
                                 let inv_a = 255 - a;
-                                dst[0] = (src_px[0] as u32 + (dst[0] as u32 * inv_a + 127) / 255).min(255) as u8;
-                                dst[1] = (src_px[1] as u32 + (dst[1] as u32 * inv_a + 127) / 255).min(255) as u8;
-                                dst[2] = (src_px[2] as u32 + (dst[2] as u32 * inv_a + 127) / 255).min(255) as u8;
+                                dst[0] = (src_px[0] as u32 + (dst[0] as u32 * inv_a + 127) / 255)
+                                    .min(255) as u8;
+                                dst[1] = (src_px[1] as u32 + (dst[1] as u32 * inv_a + 127) / 255)
+                                    .min(255) as u8;
+                                dst[2] = (src_px[2] as u32 + (dst[2] as u32 * inv_a + 127) / 255)
+                                    .min(255) as u8;
                                 dst[3] = 255;
                             }
                         }
@@ -635,46 +663,43 @@ impl CoreSession {
         ensure_system_fonts_scanned();
         let mut temp = Session::new();
         let page = temp.page().map_err(|e| e.to_string())?;
+        // 所有遮罩先于文字，避免相邻块遮罩擦掉已绘制译文。
         for blk in overlays {
-            let bg_hex = format!(
-                "#{:02X}{:02X}{:02X}",
-                blk.bg_rgba[0], blk.bg_rgba[1], blk.bg_rgba[2]
-            );
-            let fg_hex = format!(
-                "#{:02X}{:02X}{:02X}",
-                blk.text_rgba[0], blk.text_rgba[1], blk.text_rgba[2]
-            );
-            let bg_alpha = blk.bg_rgba[3] as f64 / 255.0;
-            let _ = temp.execute(
-                "shape.rect",
-                &json!({
-                    "parent": page,
-                    "x": blk.bounds_world.x as f64,
-                    "y": blk.bounds_world.y as f64,
-                    "width": blk.bounds_world.w.max(4.0) as f64,
-                    "height": blk.bounds_world.h.max(4.0) as f64,
-                    "fill": bg_hex,
-                    "opacity": bg_alpha,
-                    "cornerRadius": 4.0,
-                }),
-            );
-            let pad = 3.0_f64;
-            let _ = temp.execute(
-                "text.create",
-                &json!({
-                    "parent": page,
-                    "x": blk.bounds_world.x as f64 + pad,
-                    "y": blk.bounds_world.y as f64 + 2.0,
-                    "width": (blk.bounds_world.w as f64 - pad * 2.0).max(8.0),
-                    "height": (blk.bounds_world.h as f64 - 4.0).max(8.0),
-                    "characters": blk.translated,
-                    "fontSize": blk.font_size_px.max(11.0) as f64,
+            let masks = if blk.masks_world.is_empty() {
+                std::slice::from_ref(&blk.bounds_world)
+            } else {
+                &blk.masks_world
+            };
+            for mask in masks {
+                temp.execute("shape.rectangle", &json!({
+                "parent": page,
+                "x": mask.x, "y": mask.y,
+                "width": mask.w.max(1.0), "height": mask.h.max(1.0),
+                "props": {
+                    "fill": format!("#{:02X}{:02X}{:02X}", blk.bg_rgba[0], blk.bg_rgba[1], blk.bg_rgba[2]),
+                    "opacity": blk.bg_rgba[3] as f64 / 255.0,
+                },
+                "select": false,
+            })).map_err(|error| format!("创建译文遮罩失败：{error}"))?;
+            }
+        }
+        for blk in overlays {
+            temp.execute("text.create", &json!({
+                "parent": page,
+                "x": blk.bounds_world.x as f64 + 3.0, "y": blk.bounds_world.y as f64 + 2.0,
+                "width": (blk.bounds_world.w as f64 - 6.0).max(1.0),
+                "characters": blk.translated,
+                "props": {
+                    "height": (blk.bounds_world.h as f64 - 4.0).max(1.0),
+                    "fontSize": blk.font_size_px.max(4.0),
                     "fontFamily": "Microsoft YaHei UI",
-                    "fontStyle": if blk.is_heading { "Bold" } else { "Regular" },
-                    "fill": fg_hex,
-                    "autoResize": "none",
-                }),
-            );
+                    "fontWeight": if blk.is_heading { 600 } else { 400 },
+                    "lineHeight": blk.font_size_px * 1.32,
+                    "fill": format!("#{:02X}{:02X}{:02X}", blk.text_rgba[0], blk.text_rgba[1], blk.text_rgba[2]),
+                    "textAutoResize": "none",
+                },
+                "select": false,
+            })).map_err(|error| format!("创建译文文字失败：{error}"))?;
         }
         let doc = temp.doc().map_err(|e| e.to_string())?;
         let view = figcraft_render::View {
@@ -684,11 +709,14 @@ impl CoreSession {
             height: base.height(),
         };
         let opts = figcraft_render::Options {
-            background: None,
+            // 锁定版本的 None 会回退到页面底色，必须显式透明，避免覆盖整张截图。
+            background: Some(Color::TRANSPARENT),
             lod: false,
             ..Default::default()
         };
-        if let Some(mut pix) = figcraft_render::render_view(&doc, page, &view, &opts) {
+        {
+            let mut pix = figcraft_render::render_view(&doc, page, &view, &opts)
+                .ok_or("译文导出渲染失败，请缩小选区后重试")?;
             figcraft_render::to_srgb(&mut pix, doc.color_profile);
             let src = pix.data();
             let bw = base.width() as usize;
@@ -748,12 +776,7 @@ impl CoreSession {
         sink(img.width(), img.height(), img.as_raw())
     }
 
-    pub fn export_png(
-        &self,
-        node: NodeId,
-        scale: f64,
-        path: &Path,
-    ) -> Result<(), String> {
+    pub fn export_png(&self, node: NodeId, scale: f64, path: &Path) -> Result<(), String> {
         self.export_rgba(node, scale)?
             .save_with_format(path, image::ImageFormat::Png)
             .map_err(|e| e.to_string())
@@ -930,7 +953,11 @@ impl SessionPort for CoreSession {
                     if let Ok(mut ov) = self.overlay.lock() {
                         ov.draft_preview = None;
                     }
-                    let taken = self.studio_arrow_drag.lock().ok().and_then(|mut g| g.take());
+                    let taken = self
+                        .studio_arrow_drag
+                        .lock()
+                        .ok()
+                        .and_then(|mut g| g.take());
                     if let Some((start, _)) = taken {
                         let snapped = capture_doc::snap_endpoint_angle(start, w, shift);
                         let end = if (snapped[0] - start[0]).hypot(snapped[1] - start[1]) < 3.0 {
@@ -969,7 +996,8 @@ impl SessionPort for CoreSession {
                                 (ns, drag.orig_end)
                             }
                             EndpointDragKind::End => {
-                                let ne = capture_doc::snap_endpoint_angle(drag.orig_start, w, shift);
+                                let ne =
+                                    capture_doc::snap_endpoint_angle(drag.orig_start, w, shift);
                                 (drag.orig_start, ne)
                             }
                             EndpointDragKind::Body => {
@@ -1040,7 +1068,8 @@ impl SessionPort for CoreSession {
                         let hit_r = (10.0 / vp.zoom.max(0.1)).clamp(4.0, 20.0);
                         let d_start = (w[0] - orig_start[0]).hypot(w[1] - orig_start[1]);
                         let d_end = (w[0] - orig_end[0]).hypot(w[1] - orig_end[1]);
-                        let d_body = capture_doc::point_to_segment_distance(w, orig_start, orig_end);
+                        let d_body =
+                            capture_doc::point_to_segment_distance(w, orig_start, orig_end);
                         let drag_kind = if d_start <= hit_r && d_start <= d_end {
                             Some(EndpointDragKind::Start)
                         } else if d_end <= hit_r {
@@ -1071,7 +1100,8 @@ impl SessionPort for CoreSession {
         }
 
         // 记录选中矩形/椭圆的原始描边粗细与圆角，防止拉伸后边框变粗或圆角漂移。
-        let shape_invariants: Vec<(NodeId, f64, Option<[f64; 4]>)> = if tool_before == ToolId::Move {
+        let shape_invariants: Vec<(NodeId, f64, Option<[f64; 4]>)> = if tool_before == ToolId::Move
+        {
             s.ds()
                 .ok()
                 .map(|ds| {
@@ -1096,7 +1126,10 @@ impl SessionPort for CoreSession {
 
         let before = s.ds().map_err(|e| e.to_string())?.revision;
         if matches!(kind, PointerKind::Down)
-            && matches!(s.tool.overlay.cursor, figcraft_engine::tools::Cursor::Rotate(_))
+            && matches!(
+                s.tool.overlay.cursor,
+                figcraft_engine::tools::Cursor::Rotate(_)
+            )
         {
             if let Ok(mut rot) = self.rotating_gesture.lock() {
                 *rot = true;
@@ -1410,9 +1443,8 @@ impl SessionPort for CoreSession {
                 .iter()
                 .filter_map(|&id| doc.world_bounds(id))
                 .reduce(|a, b| a.union(b));
-            let in_sel = sel_bounds.is_some_and(|b| {
-                wx >= b.x0 && wx <= b.x1 && wy >= b.y0 && wy <= b.y1
-            });
+            let in_sel =
+                sel_bounds.is_some_and(|b| wx >= b.x0 && wx <= b.x1 && wy >= b.y0 && wy <= b.y1);
             let hit = if in_sel {
                 None
             } else {
@@ -1490,10 +1522,7 @@ fn hit_topmost_text_node(doc: &Document, container: NodeId, wx: f64, wy: f64) ->
         if matches!(node.kind, NodeKind::Text(_)) {
             if let Some(wb) = doc.world_bounds(child_id) {
                 let pad = 6.0;
-                if wx >= wb.x0 - pad
-                    && wx <= wb.x1 + pad
-                    && wy >= wb.y0 - pad
-                    && wy <= wb.y1 + pad
+                if wx >= wb.x0 - pad && wx <= wb.x1 + pad && wy >= wb.y0 - pad && wy <= wb.y1 + pad
                 {
                     return Some(child_id);
                 }
@@ -1647,14 +1676,10 @@ fn format_color_hex(color: Color) -> String {
 
 fn find_primary_frame(doc: &Document, page: NodeId) -> Option<NodeId> {
     let page_node = doc.node(page)?;
-    page_node
-        .children
-        .iter()
-        .copied()
-        .find(|&id| {
-            doc.node(id)
-                .is_some_and(|n| matches!(n.kind, NodeKind::Frame))
-        })
+    page_node.children.iter().copied().find(|&id| {
+        doc.node(id)
+            .is_some_and(|n| matches!(n.kind, NodeKind::Frame))
+    })
 }
 
 fn collect_layers(
@@ -1847,9 +1872,9 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
         doc.node(pid)
             .is_some_and(|p| !matches!(p.kind, NodeKind::Page { .. }))
     });
-    let parent_has_auto_layout = node.parent.is_some_and(|pid| {
-        doc.node(pid).is_some_and(|p| p.layout.is_some())
-    });
+    let parent_has_auto_layout = node
+        .parent
+        .is_some_and(|pid| doc.node(pid).is_some_and(|p| p.layout.is_some()));
     let sizing_label = |s: Sizing| match s {
         Sizing::Fixed => "fixed",
         Sizing::Hug => "hug",
@@ -2082,7 +2107,8 @@ fn default_readable_studio_text_hex(s: &Session) -> &'static str {
         .and_then(|ds| {
             ds.doc.node(ds.page).and_then(|p| match p.kind {
                 NodeKind::Page { background, .. } => {
-                    let luma = 0.2126 * background.r + 0.7152 * background.g + 0.0722 * background.b;
+                    let luma =
+                        0.2126 * background.r + 0.7152 * background.g + 0.0722 * background.b;
                     Some(luma < 0.42 && background.a > 0.2)
                 }
                 _ => None,
@@ -2126,11 +2152,17 @@ fn execute_text_create_with_defaults(s: &mut Session, p: &Value) -> Result<(), S
 
 fn execute_node_set_with_stroke_support(s: &mut Session, p: &Value) -> Result<(), String> {
     let Some(props_obj) = p.get("props").and_then(|v| v.as_object()) else {
-        return s.execute("node.set", p).map(|_| ()).map_err(|e| e.to_string());
+        return s
+            .execute("node.set", p)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
     };
     let targets = resolve_node_set_targets(s, p);
     if targets.is_empty() {
-        return s.execute("node.set", p).map(|_| ()).map_err(|e| e.to_string());
+        return s
+            .execute("node.set", p)
+            .map(|_| ())
+            .map_err(|e| e.to_string());
     }
 
     // 处理自定义填充/描边显隐开关（保留色值本身不丢弃）
@@ -2269,11 +2301,12 @@ fn patch_stroke_weight_props(
             if let Some(node) = doc.node(tid) {
                 let has_visible_stroke = node.strokes.iter().any(|st| st.visible);
                 if !has_visible_stroke {
-                    let default_stroke = if matches!(node.kind, NodeKind::Line | NodeKind::Vector { .. }) {
-                        capture_doc::DEFAULT_ANNOTATION_COLOR
-                    } else {
-                        "#111827"
-                    };
+                    let default_stroke =
+                        if matches!(node.kind, NodeKind::Line | NodeKind::Vector { .. }) {
+                            capture_doc::DEFAULT_ANNOTATION_COLOR
+                        } else {
+                            "#111827"
+                        };
                     pmap.insert("stroke".into(), json!(default_stroke));
                 }
             }
@@ -2309,7 +2342,10 @@ mod batch10_text_tests {
 
         let insp = overview.inspector.expect("inspector snapshot must exist");
         assert_eq!(insp.kind, "Text");
-        assert!(insp.fill_visible, "newly created Studio text must have visible fill");
+        assert!(
+            insp.fill_visible,
+            "newly created Studio text must have visible fill"
+        );
         assert_eq!(insp.fill_hex.as_deref(), Some("#111827"));
         let txt = insp.text.expect("text inspector must exist");
         assert_eq!(txt.auto_resize, "widthAndHeight");

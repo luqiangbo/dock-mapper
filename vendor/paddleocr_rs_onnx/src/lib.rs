@@ -555,28 +555,20 @@ impl OcrEngine {
             .map(|dim| dim as u32);
 
         let keys_str = std::str::from_utf8(keys_data)?;
-        let keys: Vec<String> = keys_str.lines().map(|s| s.to_string()).collect();
 
-        // debug: validate keys vs model output
         let model_classes = rec_session.outputs()[0]
             .dtype().tensor_shape()
             .and_then(|s| s.last())
             .copied()
+            .filter(|classes| *classes > 0)
             .unwrap_or(0) as usize;
+        let keys = decode::character_keys(keys_str, model_classes)?;
         info!(
             "[ocr] keys: {} lines, model output classes: {} (blank + {} chars)",
             keys.len(),
             model_classes,
             model_classes.saturating_sub(1),
         );
-        if keys.len() + 1 != model_classes {
-            warn!(
-                "[ocr] WARNING: keys({}) + 1(blank) = {} != model_classes({})",
-                keys.len(),
-                keys.len() + 1,
-                model_classes,
-            );
-        }
 
         // build session pool for concurrent recognition
         let cores = std::thread::available_parallelism()

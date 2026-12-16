@@ -10,9 +10,9 @@ const ACCENT_BLUE: u32 = 0x1677_FFFF; // 选中框 / 选区主色
 const MARQUEE_FILL: u32 = 0x1677_FF22; // 框选多选半透明填充
 const HOVER_BLUE: u32 = 0x1677_FFAA; // 悬停探测高亮
 const SNAP_GUIDE_RED: u32 = 0xFF4D_4FFF; // 对齐吸附与测距参考线
-const OCR_FILL_IDLE: u32 = 0x1677_FF1A; // OCR 静默浅蓝底
+const OCR_FILL_IDLE: u32 = 0x1677_FF14; // OCR 选字模式下轻微提示识别行底框，方便对准划选
 const OCR_FILL_HOVER: u32 = 0x1677_FF40; // OCR 悬停底色
-const OCR_FILL_SELECTED: u32 = 0x1677_FF66; // OCR 选中底色
+const OCR_FILL_SELECTED: u32 = 0x1677_FF66; // OCR 选中高亮底色
 
 pub fn paint_overlay(
     window: &mut Window,
@@ -177,21 +177,7 @@ pub fn paint_overlay(
         }
     }
 
-    // 7. 滑动橡皮擦圆形预览光标
-    if let Some((center_w, radius)) = snapshot.eraser_cursor {
-        let cx = world_x_to_screen(canvas_bounds, viewport, center_w[0]);
-        let cy = world_y_to_screen(canvas_bounds, viewport, center_w[1]);
-        let r = (radius * viewport.zoom).clamp(4.0, 96.0);
-        let outer = Bounds::new(point(px(cx - r), px(cy - r)), size(px(r * 2.0), px(r * 2.0)));
-        window.paint_quad(quad(
-            outer,
-            Corners::all(px(r)),
-            rgba(0xEF44_4424),
-            Edges::all(px(1.8)),
-            rgba(0xEF44_44FF),
-            BorderStyle::Solid,
-        ));
-    }
+    // 7. 橡皮擦已移除圆形红圈预览光标，仅保留柔和渐隐拖尾与系统十字光标。
 }
 
 fn paint_dashed_guide(

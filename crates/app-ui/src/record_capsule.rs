@@ -434,7 +434,14 @@ impl RecordCapsuleView {
         let router = self.services.router.clone();
         std::thread::spawn(move || {
             let arg = format!("/select,{}", path.display());
-            if let Err(err) = std::process::Command::new("explorer.exe").arg(arg).spawn() {
+            let mut cmd = std::process::Command::new("explorer.exe");
+            cmd.arg(arg);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+            }
+            if let Err(err) = cmd.spawn() {
                 router.notify_user(
                     UserNoticeLevel::Error,
                     format!("打开文件位置失败：{err}"),

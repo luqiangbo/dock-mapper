@@ -1,11 +1,8 @@
 use crate::components::autosave::{AUTOSAVE_DEBOUNCE_MS, AutoSaveTracker};
-use crate::components::hotkey_picker::{
-    HotkeyPicker, HotkeyPickerEvent, canonicalize_hotkey,
-};
+use crate::components::hotkey_picker::{HotkeyPicker, HotkeyPickerEvent, canonicalize_hotkey};
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::services::{AppServices, GeneralSettingsSnapshot, RecordOutputFormat};
-use storage::config::FileNamingPattern;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, NumberInput};
@@ -28,6 +25,7 @@ use gpui_kit::gpui::{
 };
 use std::path::PathBuf;
 use std::time::Duration;
+use storage::config::FileNamingPattern;
 
 const DEFAULT_SHOT_HOTKEY: &str = "Ctrl+1";
 const DEFAULT_PIN_HOTKEY: &str = "Ctrl+2";
@@ -146,9 +144,8 @@ impl CaptureSettingsPage {
         let shot_hotkey = cx.new(|cx| {
             HotkeyPicker::new(&draft.screenshot_shortcut, DEFAULT_SHOT_HOTKEY, window, cx)
         });
-        let pin_hotkey = cx.new(|cx| {
-            HotkeyPicker::new(&draft.quick_pin_shortcut, DEFAULT_PIN_HOTKEY, window, cx)
-        });
+        let pin_hotkey = cx
+            .new(|cx| HotkeyPicker::new(&draft.quick_pin_shortcut, DEFAULT_PIN_HOTKEY, window, cx));
         let save_dir_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("保存目录")
@@ -159,18 +156,16 @@ impl CaptureSettingsPage {
             .iter()
             .position(|o| o.pattern == draft.file_naming_pattern)
             .unwrap_or(0);
-        let naming_select = cx.new(|cx| {
-            SelectState::new(naming_opts, Some(IndexPath::new(naming_idx)), window, cx)
-        });
+        let naming_select = cx
+            .new(|cx| SelectState::new(naming_opts, Some(IndexPath::new(naming_idx)), window, cx));
 
         let fmt_opts = format_options();
         let fmt_idx = fmt_opts
             .iter()
             .position(|o| o.format == draft.record_format)
             .unwrap_or(0);
-        let format_select = cx.new(|cx| {
-            SelectState::new(fmt_opts, Some(IndexPath::new(fmt_idx)), window, cx)
-        });
+        let format_select =
+            cx.new(|cx| SelectState::new(fmt_opts, Some(IndexPath::new(fmt_idx)), window, cx));
 
         let fps_opts = fps_options();
         let fps_idx = fps_opts
@@ -184,9 +179,8 @@ impl CaptureSettingsPage {
                     .map(|(i, _)| i)
             })
             .unwrap_or(2);
-        let fps_select = cx.new(|cx| {
-            SelectState::new(fps_opts, Some(IndexPath::new(fps_idx)), window, cx)
-        });
+        let fps_select =
+            cx.new(|cx| SelectState::new(fps_opts, Some(IndexPath::new(fps_idx)), window, cx));
 
         let init_quality = draft.record_quality.clamp(40.0, 100.0).round();
         let quality_input = cx.new(|cx| {
@@ -200,9 +194,13 @@ impl CaptureSettingsPage {
 
         let mut subs = Vec::new();
         for picker in [&shot_hotkey, &pin_hotkey] {
-            subs.push(cx.subscribe_in(picker, window, |this, _, _: &HotkeyPickerEvent, window, cx| {
-                this.schedule_autosave(window, cx);
-            }));
+            subs.push(cx.subscribe_in(
+                picker,
+                window,
+                |this, _, _: &HotkeyPickerEvent, window, cx| {
+                    this.schedule_autosave(window, cx);
+                },
+            ));
         }
         subs.push(cx.subscribe_in(
             &naming_select,
@@ -276,11 +274,13 @@ impl CaptureSettingsPage {
                 }
             },
         ));
-        subs.push(cx.subscribe_in(&save_dir_input, window, |this, _, ev, window, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.schedule_autosave(window, cx);
-            }
-        }));
+        subs.push(
+            cx.subscribe_in(&save_dir_input, window, |this, _, ev, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.schedule_autosave(window, cx);
+                }
+            }),
+        );
 
         Self {
             services,
@@ -333,6 +333,7 @@ impl CaptureSettingsPage {
             .clamp(40.0, 100.0)
             .round();
         next.record_include_cursor = self.draft.record_include_cursor;
+        next.auto_translate_after_ocr = self.draft.auto_translate_after_ocr;
         next
     }
 
@@ -343,10 +344,12 @@ impl CaptureSettingsPage {
         cx: &mut Context<Self>,
     ) {
         self.syncing_from_store = true;
-        self.shot_hotkey
-            .update(cx, |p, cx| p.set_value(&snap.screenshot_shortcut, window, cx));
-        self.pin_hotkey
-            .update(cx, |p, cx| p.set_value(&snap.quick_pin_shortcut, window, cx));
+        self.shot_hotkey.update(cx, |p, cx| {
+            p.set_value(&snap.screenshot_shortcut, window, cx)
+        });
+        self.pin_hotkey.update(cx, |p, cx| {
+            p.set_value(&snap.quick_pin_shortcut, window, cx)
+        });
         self.save_dir_input.update(cx, |i, cx| {
             i.set_value(
                 snap.save_directory.to_string_lossy().to_string(),
@@ -357,8 +360,9 @@ impl CaptureSettingsPage {
         self.naming_select.update(cx, |s, cx| {
             s.set_selected_value(&snap.file_naming_pattern, window, cx)
         });
-        self.format_select
-            .update(cx, |s, cx| s.set_selected_value(&snap.record_format, window, cx));
+        self.format_select.update(cx, |s, cx| {
+            s.set_selected_value(&snap.record_format, window, cx)
+        });
         let nearest_fps = [15u32, 24, 30, 60]
             .into_iter()
             .min_by_key(|f| f.abs_diff(snap.record_fps))
@@ -438,6 +442,7 @@ impl CaptureSettingsPage {
         next.record_fps = 30;
         next.record_quality = 80.0;
         next.record_include_cursor = true;
+        next.auto_translate_after_ocr = false;
         match self.services.settings.save_settings(next) {
             Ok((saved, warnings)) => {
                 self.hotkey_warnings = warnings;
@@ -557,6 +562,16 @@ impl Render for CaptureSettingsPage {
             .fill()
             .min_w_0()
             .title("全局快捷键")
+            .child(
+                Switch::new("cap-auto-translate")
+                    .with_size(Size::Small)
+                    .checked(self.draft.auto_translate_after_ocr)
+                    .label("OCR 识别后自动翻译")
+                    .on_change(cx.listener(|this, value, window, cx| {
+                        this.draft.auto_translate_after_ocr = *value;
+                        this.schedule_autosave(window, cx);
+                    })),
+            )
             .when(!self.hotkey_warnings.is_empty(), |box_el| {
                 box_el.child(
                     Alert::warning("cap-hotkey-warn", self.hotkey_warnings.join("；"))
@@ -565,7 +580,10 @@ impl Render for CaptureSettingsPage {
             })
             .child(hotkey_row("快速截图", self.shot_hotkey.clone()))
             .child(Separator::horizontal())
-            .child(hotkey_row("快速贴图（按历史新旧依次贴出）", self.pin_hotkey.clone()));
+            .child(hotkey_row(
+                "快速贴图（按历史新旧依次贴出）",
+                self.pin_hotkey.clone(),
+            ));
 
         let storage = GroupBox::new()
             .id("cap-settings-storage")
@@ -593,17 +611,18 @@ impl Render for CaptureSettingsPage {
                     .w_full()
                     .max_w(px(420.0))
                     .gap_1p5()
-                    .child(div().text_sm().font_medium().text_color(fg).child("文件命名格式（无固定前缀）"))
-                    .child(Select::new(&self.naming_select).with_size(Size::Small))
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!(
-                                "示例：{}（同名自动追加 _1、_2 序号）",
-                                self.draft.file_naming_pattern.example("png")
-                            )),
-                    ),
+                            .text_sm()
+                            .font_medium()
+                            .text_color(fg)
+                            .child("文件命名格式（无固定前缀）"),
+                    )
+                    .child(Select::new(&self.naming_select).with_size(Size::Small))
+                    .child(div().text_xs().text_color(muted).child(format!(
+                        "示例：{}（同名自动追加 _1、_2 序号）",
+                        self.draft.file_naming_pattern.example("png")
+                    ))),
             );
 
         let recorder = GroupBox::new()
@@ -623,7 +642,13 @@ impl Render for CaptureSettingsPage {
                             .min_w(px(180.0))
                             .max_w(px(280.0))
                             .gap_1p5()
-                            .child(div().text_sm().font_medium().text_color(fg).child("输出格式"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .child("输出格式"),
+                            )
                             .child(Select::new(&self.format_select).with_size(Size::Small)),
                     )
                     .child(

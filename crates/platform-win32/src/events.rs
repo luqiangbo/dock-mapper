@@ -30,6 +30,10 @@ pub enum AppEvent {
         service: String,
         message: String,
     },
+    DiagnosticLog {
+        service: String,
+        message: String,
+    },
     KeyMappingChanged,
 }
 #[derive(Debug, Clone)]
@@ -99,6 +103,14 @@ impl EventBus {
         let message = message.into();
         tracing::error!(service, %message);
         self.send(AppEvent::ServiceError {
+            service: service.into(),
+            message,
+        });
+    }
+    pub fn info(&self, service: &str, message: impl Into<String>) {
+        let message = message.into();
+        tracing::info!(service, %message);
+        self.send(AppEvent::DiagnosticLog {
             service: service.into(),
             message,
         });

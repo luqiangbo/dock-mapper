@@ -5,6 +5,27 @@ use core_session::{
 use serde_json::json;
 
 #[test]
+fn capture_translation_can_clear_selection_without_changing_document_or_undo() {
+    let s = CoreSession::new();
+    // 翻译入口无标注时也必须能进入；错误命令在空选区同样会失败。
+    s.clear_selection().unwrap();
+    s.run_command(
+        "shape.rectangle",
+        r#"{"x":10,"y":20,"width":60,"height":30}"#,
+    )
+    .unwrap();
+    assert!(s.has_selection());
+    let (_, before, _) = s.current_render_input().unwrap();
+    s.clear_selection().unwrap();
+    assert!(!s.has_selection());
+    assert_eq!(*s.current_render_input().unwrap().1, *before);
+    // 清空选择不得写入撤销栈；撤销仍然撤销上一次创建标注。
+    s.run_command("edit.undo", "{}").unwrap();
+    assert_ne!(*s.current_render_input().unwrap().1, *before);
+    s.clear_selection().unwrap();
+}
+
+#[test]
 fn capture_beautify_translate_undo_and_rollback() {
     let s = CoreSession::new();
     let image = image::RgbaImage::from_pixel(120, 80, image::Rgba([240, 240, 240, 255]));
@@ -267,8 +288,8 @@ fn overview_inspector_figcraft_svg_and_exports_work() {
 
 #[test]
 fn batch8_capture_rect_corner_radius_line_arrow_geometry_and_layered_export() {
-    use core_session::capture_doc::{compute_arrow_polygon, snap_endpoint_angle};
     use core_session::CaptureBgraSource;
+    use core_session::capture_doc::{compute_arrow_polygon, snap_endpoint_angle};
     use std::sync::Arc;
 
     // 1. Shift angle snap (0° / 45° / 90°)
@@ -385,6 +406,56 @@ fn batch8_capture_rect_corner_radius_line_arrow_geometry_and_layered_export() {
     // Annotated horizontal line at y=32, x=30 shows red #EF4444
     let line_px = exported.get_pixel(30, 32).0;
     assert!(line_px[0] > 210 && line_px[1] < 100 && line_px[2] < 100);
+
+    // OCR 必须绕过标注渲染，读取同一位置的冻结底图。
+    let crop = RectF {
+        x: 0.0,
+        y: 0.0,
+        w: 64.0,
+        h: 64.0,
+    };
+    let original = session.capture_original_rgba(crop).unwrap();
+    assert_eq!(original.get_pixel(30, 32).0, [180, 200, 240, 255]);
+    let layer_count = session.document_overview().unwrap().layers.len();
+    let translated = session
+        .export_crop_rgba_with_translations(
+            crop,
+            1.0,
+            &[core_session::protocol::TranslationOverlayBlock {
+                masks_world: vec![],
+                bounds_world: RectF {
+                    x: 8.0,
+                    y: 8.0,
+                    w: 40.0,
+                    h: 20.0,
+                },
+                original: "Source".into(),
+                translated: "译文".into(),
+                font_size_px: 10.0,
+                is_heading: false,
+                bg_rgba: [20, 30, 40, 255],
+                text_rgba: [255, 255, 255, 255],
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        translated.get_pixel(9, 9).0,
+        [20, 30, 40, 255],
+        "导出应包含真实遮罩，而非吞掉无效创建命令"
+    );
+    assert_eq!(translated.get_pixel(62, 2).0, [180, 200, 240, 255]);
+    assert!(
+        (10..26).any(|y| (11..46).any(|x| {
+            let pixel = translated.get_pixel(x, y).0;
+            pixel[0] > 100 && pixel[1] > 100 && pixel[2] > 100
+        })),
+        "导出必须包含实际译文字形"
+    );
+    assert_eq!(
+        session.document_overview().unwrap().layers.len(),
+        layer_count,
+        "只读译图不能改变截图文档"
+    );
 }
 
 #[test]
@@ -422,10 +493,8 @@ fn batch8_studio_export_config_scaling_linkage_and_formats() {
         )
         .unwrap();
 
-    let dir = std::env::temp_dir().join(format!(
-        "dock_mapper_batch8_export_{}",
-        std::process::id()
-    ));
+    let dir =
+        std::env::temp_dir().join(format!("dock_mapper_batch8_export_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
 
@@ -460,7 +529,8 @@ fn batch8_studio_engine_group_zorder_align_autolayout_corners_effects_booleans_a
     session
         .run_command(
             "frame.create",
-            &json!({"x": 0.0, "y": 0.0, "width": 300.0, "height": 200.0, "name": "Card"}).to_string(),
+            &json!({"x": 0.0, "y": 0.0, "width": 300.0, "height": 200.0, "name": "Card"})
+                .to_string(),
         )
         .unwrap();
     let frame_id = session.document_overview().unwrap().selection[0];
@@ -541,7 +611,12 @@ fn batch8_studio_engine_group_zorder_align_autolayout_corners_effects_booleans_a
             .to_string(),
         )
         .unwrap();
-    let effs = session.document_overview().unwrap().inspector.unwrap().effects;
+    let effs = session
+        .document_overview()
+        .unwrap()
+        .inspector
+        .unwrap()
+        .effects;
     assert_eq!(effs.len(), 2);
     assert_eq!(effs[0].kind, "dropShadow");
     assert!((effs[0].offset_x - 2.0).abs() < 1e-3);
@@ -554,7 +629,13 @@ fn batch8_studio_engine_group_zorder_align_autolayout_corners_effects_booleans_a
         )
         .unwrap();
     assert_eq!(
-        session.document_overview().unwrap().inspector.unwrap().effects.len(),
+        session
+            .document_overview()
+            .unwrap()
+            .inspector
+            .unwrap()
+            .effects
+            .len(),
         1
     );
 
@@ -562,21 +643,24 @@ fn batch8_studio_engine_group_zorder_align_autolayout_corners_effects_booleans_a
     session
         .run_command(
             "node.create",
-            &json!({"type": "rectangle", "x": 10.0, "y": 40.0, "width": 50.0, "height": 50.0}).to_string(),
+            &json!({"type": "rectangle", "x": 10.0, "y": 40.0, "width": 50.0, "height": 50.0})
+                .to_string(),
         )
         .unwrap();
     let r1 = session.document_overview().unwrap().selection[0];
     session
         .run_command(
             "node.create",
-            &json!({"type": "rectangle", "x": 90.0, "y": 70.0, "width": 50.0, "height": 50.0}).to_string(),
+            &json!({"type": "rectangle", "x": 90.0, "y": 70.0, "width": 50.0, "height": 50.0})
+                .to_string(),
         )
         .unwrap();
     let r2 = session.document_overview().unwrap().selection[0];
     session
         .run_command(
             "node.create",
-            &json!({"type": "rectangle", "x": 210.0, "y": 90.0, "width": 50.0, "height": 50.0}).to_string(),
+            &json!({"type": "rectangle", "x": 210.0, "y": 90.0, "width": 50.0, "height": 50.0})
+                .to_string(),
         )
         .unwrap();
     let r3 = session.document_overview().unwrap().selection[0];
@@ -587,7 +671,10 @@ fn batch8_studio_engine_group_zorder_align_autolayout_corners_effects_booleans_a
         .run_command("transform.move", &json!({"dx": 1.0, "dy": 0.0}).to_string())
         .unwrap();
     session
-        .run_command("transform.move", &json!({"dx": 10.0, "dy": -10.0}).to_string())
+        .run_command(
+            "transform.move",
+            &json!({"dx": 10.0, "dy": -10.0}).to_string(),
+        )
         .unwrap();
     let insp_moved = session.document_overview().unwrap().inspector.unwrap();
     assert!((insp_moved.x - (x_before + 11.0)).abs() < 1e-3);
@@ -811,7 +898,10 @@ fn batch9_studio_line_and_arrow_default_red_and_adjustable_stroke_weight() {
     let has_blue_pixel = rendered
         .pixels()
         .any(|p| p[3] > 200 && p[2] > 200 && p[0] < 100);
-    assert!(has_blue_pixel, "rendered arrow must reflect updated #3B82F6 fill");
+    assert!(
+        has_blue_pixel,
+        "rendered arrow must reflect updated #3B82F6 fill"
+    );
 
     // 3. 命令创建 shape.line / shape.arrow 同样默认红色 #EF4444 与 4.0px
     session

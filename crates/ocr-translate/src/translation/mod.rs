@@ -1,6 +1,7 @@
 mod blocks;
 mod openai;
 mod providers;
+pub mod screenshot;
 pub mod settings;
 #[cfg(test)]
 mod tests;

@@ -1,3 +1,5 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod services_impl;
 mod widget_icons;
 mod window_router;

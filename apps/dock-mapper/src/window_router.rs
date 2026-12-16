@@ -1490,6 +1490,16 @@ pub fn spawn_event_bridge(
                         &format!("[{service}] {message}"),
                     );
                 }
+                Ok(AppEvent::DiagnosticLog { service, message }) => {
+                    tracing::info!(service, %message, "后台服务诊断日志");
+                    record_log(
+                        &services.storage,
+                        &services.live,
+                        LogLevel::Info,
+                        LogSource::Application,
+                        &format!("[{service}] {message}"),
+                    );
+                }
                 Ok(AppEvent::ClipboardChanged { .. } | AppEvent::KeyMappingChanged) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "AppEvent 订阅端滞后，已跳过旧事件");

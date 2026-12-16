@@ -75,8 +75,12 @@ impl ExportConfig {
         } else {
             1.0
         };
-        let w = ((base_w.max(1.0) as f64) * factor).round().clamp(1.0, 16384.0) as u32;
-        let h = ((base_h.max(1.0) as f64) * factor).round().clamp(1.0, 16384.0) as u32;
+        let w = ((base_w.max(1.0) as f64) * factor)
+            .round()
+            .clamp(1.0, 16384.0) as u32;
+        let h = ((base_h.max(1.0) as f64) * factor)
+            .round()
+            .clamp(1.0, 16384.0) as u32;
         (w, h)
     }
 }
@@ -457,6 +461,8 @@ pub enum CanvasPointerEvent {
 pub struct TranslationOverlayBlock {
     /// 世界坐标（逻辑像素）下的遮罩/排版矩形
     pub bounds_world: RectF,
+    /// 原始成员行的遮罩，避免合段矩形抹掉行间内容和短末行旁的图标。
+    pub masks_world: Vec<RectF>,
     /// 译文内容
     pub translated: String,
     /// 原文内容
