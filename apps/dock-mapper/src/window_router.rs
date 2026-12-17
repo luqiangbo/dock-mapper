@@ -590,13 +590,9 @@ impl WindowRouter {
             });
         }
 
-        // 抓屏前必须按严格同步顺序：
-        // 1) 挂起并瞬时隐藏任务栏挂件（防止 HWND_TOPMOST 重绘或出现在截图底图）；
-        // 2) 瞬时隐藏并关闭托盘右键菜单浮窗；
-        // 3) 瞬时隐藏可见的主窗口（DWMWA_CLOAK + DWMWA_TRANSITIONS_FORCEDISABLED + SW_HIDE，彻底跳过 ~150ms 系统淡出动画）；
-        // 4) 连续执行至少 2 次 DwmFlush() 确保 DWM 合成完干净桌面帧后，再启动 DXGI 抓屏。
-        self.set_taskbar_widget_capture_suspended(true);
-        let mut hid_any_app_window = true;
+        // 抓屏前保持任务栏挂件常驻不消失（截图遮罩窗以 HWND_TOPMOST 覆盖其上）；
+        // 仅瞬时隐藏托盘右键菜单浮窗与可见的主窗口，并执行 DwmFlush 确保合成干净桌面帧。
+        let mut hid_any_app_window = false;
         if let Some(tray_hwnd) = self.tray_menu_hwnd.take() {
             let _ = hide_window_instant(tray_hwnd);
         }
@@ -697,15 +693,45 @@ impl WindowRouter {
         let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
         let opened_hwnd_slot = opened_hwnd.clone();
         let open_task = cx.update(|cx| {
-            let bounds = Bounds::new(
-                point(px(screen.bounds.x as f32), px(screen.bounds.y as f32)),
-                size(
-                    px(screen.bounds.width as f32),
-                    px(screen.bounds.height as f32),
-                ),
-            );
+            // 混合 DPI 多屏关键修复：按物理/逻辑坐标匹配目标显示器的 GPUI DisplayId，
+            // 让 GPUI 直接在目标显示器上创建窗口并继承该屏真实 scale_factor，避免外接屏按主屏 150% 缩放错位。
+            let target_display = cx.displays().into_iter().min_by(|a, b| {
+                let ab = a.bounds();
+                let bb = b.bounds();
+                let da = (f32::from(ab.origin.x) - screen.bounds.x as f32).abs()
+                    + (f32::from(ab.origin.y) - screen.bounds.y as f32).abs()
+                    + (f32::from(ab.size.width) - screen.bounds.width as f32).abs();
+                let db = (f32::from(bb.origin.x) - screen.bounds.x as f32).abs()
+                    + (f32::from(bb.origin.y) - screen.bounds.y as f32).abs()
+                    + (f32::from(bb.size.width) - screen.bounds.width as f32).abs();
+                da.total_cmp(&db)
+            });
+            let (display_id, bounds) = if let Some(disp) = target_display {
+                (
+                    Some(disp.id()),
+                    Bounds::new(
+                        point(px(0.0), px(0.0)),
+                        size(
+                            px(screen.bounds.width as f32),
+                            px(screen.bounds.height as f32),
+                        ),
+                    ),
+                )
+            } else {
+                (
+                    None,
+                    Bounds::new(
+                        point(px(screen.bounds.x as f32), px(screen.bounds.y as f32)),
+                        size(
+                            px(screen.bounds.width as f32),
+                            px(screen.bounds.height as f32),
+                        ),
+                    ),
+                )
+            };
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                display_id,
                 titlebar: None,
                 focus: true,
                 show: true,

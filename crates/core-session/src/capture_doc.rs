@@ -552,13 +552,28 @@ pub fn apply_parametric_endpoints_world(
     let Some(node) = doc.node(id) else {
         return false;
     };
+    // 关键修复：将世界坐标起止点先转换到父容器局部坐标系（逆父级世界变换），
+    // 防止位于 Frame / Group 内的线段与箭头在移动或编辑端点时重复叠加父级偏移导致漂移。
+    let parent_inv = node
+        .parent
+        .map(|pid| doc.world_transform(pid).inverse())
+        .unwrap_or(Affine::IDENTITY);
+    let p0_in_parent = parent_inv * Point::new(start_world[0] as f64, start_world[1] as f64);
+    let p1_in_parent = parent_inv * Point::new(end_world[0] as f64, end_world[1] as f64);
+    let start_p = [p0_in_parent.x as f32, p0_in_parent.y as f32];
+    let end_p = [p1_in_parent.x as f32, p1_in_parent.y as f32];
+    let len_p = (end_p[0] - start_p[0]).hypot(end_p[1] - start_p[1]);
+    if !len_p.is_finite() || len_p < 2.0 {
+        return false;
+    }
+
     let arrow_sw = is_parametric_arrow(node).map(|m| m.stroke_width);
     let line_sw = is_parametric_line(node).map(|m| m.stroke_width);
     let is_plain_line = matches!(node.kind, NodeKind::Line);
 
     if let Some(sw) = arrow_sw {
         let Some((network, [min_x, min_y], [w, h], next_meta)) =
-            build_arrow_geometry_local(start_world, end_world, sw)
+            build_arrow_geometry_local(start_p, end_p, sw)
         else {
             return false;
         };
@@ -579,14 +594,14 @@ pub fn apply_parametric_endpoints_world(
     }
 
     if let Some(sw) = line_sw {
-        let min_x = (start_world[0].min(end_world[0])) as f64;
-        let min_y = (start_world[1].min(end_world[1])) as f64;
-        let max_x = (start_world[0].max(end_world[0])) as f64;
-        let max_y = (start_world[1].max(end_world[1])) as f64;
+        let min_x = (start_p[0].min(end_p[0])) as f64;
+        let min_y = (start_p[1].min(end_p[1])) as f64;
+        let max_x = (start_p[0].max(end_p[0])) as f64;
+        let max_y = (start_p[1].max(end_p[1])) as f64;
         let w = (max_x - min_x).max(1e-3);
         let h = (max_y - min_y).max(1e-3);
-        let s_loc = [start_world[0] - min_x as f32, start_world[1] - min_y as f32];
-        let e_loc = [end_world[0] - min_x as f32, end_world[1] - min_y as f32];
+        let s_loc = [start_p[0] - min_x as f32, start_p[1] - min_y as f32];
+        let e_loc = [end_p[0] - min_x as f32, end_p[1] - min_y as f32];
         let network = VectorNetwork::from_points(
             &[
                 Point::new(s_loc[0] as f64, s_loc[1] as f64),
@@ -618,14 +633,14 @@ pub fn apply_parametric_endpoints_world(
     }
 
     if is_plain_line {
-        let angle = ((end_world[1] - start_world[1]) as f64)
-            .atan2((end_world[0] - start_world[0]) as f64);
+        let angle = ((end_p[1] - start_p[1]) as f64)
+            .atan2((end_p[0] - start_p[0]) as f64);
         if let Some(node_mut) = doc.node_mut(id) {
             let sw = node_mut.stroke.weight;
-            node_mut.width = len as f64;
+            node_mut.width = len_p as f64;
             node_mut.height = 0.0;
             node_mut.transform =
-                Affine::translate((start_world[0] as f64, start_world[1] as f64))
+                Affine::translate((start_p[0] as f64, start_p[1] as f64))
                     * Affine::rotate(angle);
             node_mut.stroke.weight = sw;
             return true;

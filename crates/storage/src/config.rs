@@ -391,7 +391,7 @@ fn default_font_weight() -> u16 {
 }
 
 fn default_group_gap() -> f32 {
-    6.0
+    10.0
 }
 
 fn default_taskbar_groups() -> Vec<TaskbarWidgetGroup> {
@@ -401,7 +401,6 @@ fn default_taskbar_groups() -> Vec<TaskbarWidgetGroup> {
             TaskbarWidgetItemKind::Download,
         ),
         TaskbarWidgetGroup::pair(TaskbarWidgetItemKind::Cpu, TaskbarWidgetItemKind::Memory),
-        TaskbarWidgetGroup::pair(TaskbarWidgetItemKind::Gpu, TaskbarWidgetItemKind::Vram),
     ]
 }
 
@@ -429,8 +428,8 @@ impl Default for TaskbarWidgetConfig {
             groups: default_taskbar_groups(),
             memory_display_mode: MemoryDisplayMode::Percent,
             vram_display_mode: MemoryDisplayMode::Percent,
-            show_bottom_bar: true,
-            dim_zero_speed: true,
+            show_bottom_bar: false,
+            dim_zero_speed: false,
             compact_units: true,
             single_row_font_size: default_single_row_font_size(),
             double_row_font_size: default_double_row_font_size(),
@@ -1012,15 +1011,19 @@ mod tests {
         assert!(cfg.key_mappings.is_empty());
         assert!(!cfg.key_mapping_enabled);
         assert!(cfg.taskbar_widget.enabled);
-        assert_eq!(cfg.taskbar_widget.groups.len(), 3);
-        assert_eq!(cfg.taskbar_widget.active_item_count(), 6);
+        assert_eq!(cfg.taskbar_widget.groups.len(), 2);
+        assert_eq!(cfg.taskbar_widget.active_item_count(), 4);
+        assert!(!cfg.taskbar_widget.show_bottom_bar);
+        assert!(!cfg.taskbar_widget.dim_zero_speed);
     }
 
     #[test]
     fn taskbar_widget_config_groups_invariants_operations_and_legacy_migration() {
         let mut cfg = TaskbarWidgetConfig::default();
         assert!(cfg.enabled);
-        assert_eq!(cfg.groups.len(), 3);
+        assert_eq!(cfg.groups.len(), 2);
+        assert!(!cfg.show_bottom_bar);
+        assert!(!cfg.dim_zero_speed);
         assert_eq!(
             cfg.groups[0].items,
             vec![
@@ -1033,12 +1036,10 @@ mod tests {
             vec![TaskbarWidgetItemKind::Cpu, TaskbarWidgetItemKind::Memory]
         );
         assert_eq!(
-            cfg.groups[2].items,
-            vec![TaskbarWidgetItemKind::Gpu, TaskbarWidgetItemKind::Vram]
-        );
-        assert_eq!(
             cfg.unused_items(),
             vec![
+                TaskbarWidgetItemKind::Gpu,
+                TaskbarWidgetItemKind::Vram,
                 TaskbarWidgetItemKind::DiskRead,
                 TaskbarWidgetItemKind::DiskWrite,
             ]
@@ -1046,7 +1047,7 @@ mod tests {
 
         // 组间移动
         assert!(!cfg.move_group_left(0));
-        assert!(!cfg.move_group_right(2));
+        assert!(!cfg.move_group_right(1));
         assert!(cfg.move_group_right(0));
         assert_eq!(cfg.groups[0].items[0], TaskbarWidgetItemKind::Cpu);
         assert!(cfg.move_group_left(1));
@@ -1064,20 +1065,20 @@ mod tests {
 
         // 拆分与合并
         assert!(cfg.split_group(1)); // [Cpu, Memory] -> [Cpu], [Memory]
-        assert_eq!(cfg.groups.len(), 4);
+        assert_eq!(cfg.groups.len(), 3);
         assert!(cfg.can_merge_group(2));
         assert!(cfg.merge_group_into_neighbor(2)); // 合并回 [Cpu, Memory]
-        assert_eq!(cfg.groups.len(), 3);
+        assert_eq!(cfg.groups.len(), 2);
 
         // 预设切换
         cfg.apply_preset(TaskbarWidgetPreset::SingleRow);
         assert_eq!(cfg.groups.len(), 5);
         assert!(cfg.groups.iter().all(|g| g.items.len() == 1));
         cfg.apply_preset(TaskbarWidgetPreset::CompactDoubleRow);
-        assert_eq!(cfg.groups.len(), 3);
+        assert_eq!(cfg.groups.len(), 2);
         assert_eq!(
-            cfg.groups[2].items,
-            vec![TaskbarWidgetItemKind::Gpu, TaskbarWidgetItemKind::Vram]
+            cfg.groups[1].items,
+            vec![TaskbarWidgetItemKind::Cpu, TaskbarWidgetItemKind::Memory]
         );
 
         // 序列化往返
@@ -1106,7 +1107,7 @@ mod tests {
                 TaskbarWidgetItemKind::DiskWrite
             ]
         );
-        assert!(dnd.move_group_to(0, 3));
+        assert!(dnd.move_group_to(0, 2));
         assert!(dnd.remove_item(TaskbarWidgetItemKind::DiskRead));
     }
 

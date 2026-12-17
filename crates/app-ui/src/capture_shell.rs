@@ -3328,7 +3328,9 @@ impl CaptureShell {
                         Button::new(("cap-sw", idx))
                             .with_size(Size::XSmall)
                             .compact()
+                            .w(px(24.0))
                             .h(px(24.0))
+                            .p_0()
                             .rounded(px(6.0))
                             .custom(if active { hud_active } else { hud_ghost })
                             .selected(active)
@@ -3355,7 +3357,9 @@ impl CaptureShell {
                         Button::new("cap-fill-toggle")
                             .with_size(Size::XSmall)
                             .compact()
+                            .w(px(24.0))
                             .h(px(24.0))
+                            .p_0()
                             .rounded(px(6.0))
                             .custom(if self.shape_filled {
                                 hud_active
@@ -3438,7 +3442,9 @@ impl CaptureShell {
                         Button::new("cap-mosaic-pixel")
                             .with_size(Size::XSmall)
                             .compact()
+                            .w(px(24.0))
                             .h(px(24.0))
+                            .p_0()
                             .rounded(px(6.0))
                             .custom(if self.mosaic_mode == MosaicMode::Pixelate {
                                 hud_active
@@ -3457,7 +3463,9 @@ impl CaptureShell {
                         Button::new("cap-mosaic-blur")
                             .with_size(Size::XSmall)
                             .compact()
+                            .w(px(24.0))
                             .h(px(24.0))
+                            .p_0()
                             .rounded(px(6.0))
                             .custom(if self.mosaic_mode == MosaicMode::Blur {
                                 hud_active
@@ -3528,6 +3536,10 @@ impl CaptureShell {
 
 impl Render for CaptureShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let live_scale = window.scale_factor().max(0.5);
+        if (self.scale_factor - live_scale).abs() > 0.01 {
+            self.scale_factor = live_scale;
+        }
         let viewport_size = window.viewport_size();
         let win_w = f32::from(viewport_size.width).max(320.0);
         let win_h = f32::from(viewport_size.height).max(240.0);
@@ -3952,7 +3964,9 @@ impl Render for CaptureShell {
                 Button::new(id)
                     .with_size(Size::XSmall)
                     .compact()
+                    .w(px(24.0))
                     .h(px(24.0))
+                    .p_0()
                     .rounded(px(6.0))
                     .custom(if selected { hud_active } else { hud_ghost })
                     .selected(selected)
@@ -3982,7 +3996,7 @@ impl Render for CaptureShell {
                     .border_color(hud_border)
                     .text_color(hud_text),
             )
-            // 1. 绘图与编辑组：选择 → 矩形 → 椭圆 → 直线 → 箭头 → 画笔 → 文字 → 马赛克 → 橡皮擦
+            // 1. 绘图与编辑组：选择 → 箭头 → 矩形 → 椭圆 → 直线 → 画笔 → 文字 → 马赛克 → 橡皮擦
             .child(
                 make_tool_btn(
                     "cap-tool-select",
@@ -3993,6 +4007,18 @@ impl Render for CaptureShell {
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.select_tool(CaptureTool::Select, window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
+                    "cap-tool-arrow",
+                    ActionIcon::ToolArrow,
+                    "箭头标注 (按住 Shift 吸附角度)",
+                    !ext_active && self.active_tool == CaptureTool::Arrow,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_tool(CaptureTool::Arrow, window, cx);
                 })),
             )
             .child(
@@ -4029,18 +4055,6 @@ impl Render for CaptureShell {
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.select_tool(CaptureTool::Line, window, cx);
-                })),
-            )
-            .child(
-                make_tool_btn(
-                    "cap-tool-arrow",
-                    ActionIcon::ToolArrow,
-                    "箭头标注 (按住 Shift 吸附角度)",
-                    !ext_active && self.active_tool == CaptureTool::Arrow,
-                    false,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.select_tool(CaptureTool::Arrow, window, cx);
                 })),
             )
             .child(
@@ -4106,7 +4120,9 @@ impl Render for CaptureShell {
                 Button::new("cap-undo")
                     .with_size(Size::XSmall)
                     .compact()
+                    .w(px(24.0))
                     .h(px(24.0))
+                    .p_0()
                     .rounded(px(6.0))
                     .custom(if pulsing { hud_active } else { hud_ghost })
                     .disabled(!can_undo)
@@ -4132,7 +4148,9 @@ impl Render for CaptureShell {
                 Button::new("cap-redo")
                     .with_size(Size::XSmall)
                     .compact()
+                    .w(px(24.0))
                     .h(px(24.0))
+                    .p_0()
                     .rounded(px(6.0))
                     .custom(if pulsing { hud_active } else { hud_ghost })
                     .disabled(!can_redo)
@@ -4300,6 +4318,14 @@ impl Render for CaptureShell {
             root = root.child(stack);
         }
 
+        let size_badge_rect = size_badge.map(|(l, t, w, h, _)| RectF { x: l, y: t, w, h });
+        let toolbar_rect = toolbar_layout.map(|l| RectF {
+            x: 0.0,
+            y: l.top,
+            w: win_w,
+            h: l.stack_height + 44.0,
+        });
+        root = self.render_capture_hover_card(root, size_badge_rect, toolbar_rect, window, cx);
         root
     }
 }

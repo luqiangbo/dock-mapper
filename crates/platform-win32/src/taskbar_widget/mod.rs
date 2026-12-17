@@ -46,14 +46,14 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, FindWindowW,
-    GWL_STYLE, GetClassNameW, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongW,
+    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW,
     GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE,
     MSG, PostMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK,
     WM_MOUSEACTIVATE, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, w};
 
@@ -349,7 +349,8 @@ unsafe fn run_widget_thread(
             return Err("注册任务栏挂件窗口类失败".into());
         }
 
-        let ex_style = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED;
+        let ex_style =
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT;
         let hwnd = CreateWindowExW(
             ex_style,
             class_name,
@@ -503,28 +504,8 @@ unsafe extern "system" fn widget_wnd_proc(
             refresh_layout_and_paint(hwnd, true);
             LRESULT(0)
         }
-        WM_LBUTTONDBLCLK => {
-            WIDGET_STATE.with(|slot| {
-                if let Some(state) = slot.borrow().as_ref() {
-                    state.shared.events.send(AppEvent::TrayToggleMainWindow);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            let mut pt = POINT::default();
-            if GetCursorPos(&mut pt).is_ok() {
-                WIDGET_STATE.with(|slot| {
-                    if let Some(state) = slot.borrow().as_ref() {
-                        state.shared.events.send(AppEvent::TrayMenuRequested {
-                            screen_x: pt.x,
-                            screen_y: pt.y,
-                        });
-                    }
-                });
-            }
-            LRESULT(0)
-        }
+        WM_LBUTTONDBLCLK => LRESULT(0),
+        WM_RBUTTONUP => LRESULT(0),
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
@@ -883,7 +864,13 @@ unsafe fn is_foreground_true_fullscreen(taskbar_hwnd: HWND) -> bool {
     }
     let m = info.rcMonitor;
     let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-    is_true_fullscreen_window(fg_rect, [m.left, m.top, m.right, m.bottom], style, is_shell)
+    let covers_monitor = !is_shell
+        && fg_rect[0] <= m.left + 2
+        && fg_rect[1] <= m.top + 2
+        && fg_rect[2] >= m.right - 2
+        && fg_rect[3] >= m.bottom - 2;
+    covers_monitor
+        || is_true_fullscreen_window(fg_rect, [m.left, m.top, m.right, m.bottom], style, is_shell)
 }
 
 unsafe fn read_hkcu_dword(subkey: PCWSTR, value_name: PCWSTR) -> Option<u32> {

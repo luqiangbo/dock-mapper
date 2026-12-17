@@ -202,6 +202,9 @@ pub struct RotationBadge {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct InspectorSnapshot {
+    /// 由核心聚合的不同值与不适用字段；UI 不得根据首个节点猜测。
+    pub mixed_fields: Vec<String>,
+    pub unsupported_fields: Vec<String>,
     pub node_id: u64,
     pub name: String,
     pub kind: String,

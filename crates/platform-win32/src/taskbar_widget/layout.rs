@@ -427,8 +427,8 @@ pub fn calculate_safe_slot(
     let base_right = tray[0].min(taskbar[2]) - tray_gap_px;
 
     let fallback_left = match alignment {
-        // 避免 Windows 11 居中任务栏过保守截断最右侧 [GPU] 分组，适度放宽至 52%。
-        TaskbarAlignment::Center => taskbar[0] + ((taskbar_w as f64) * 0.52).round() as i32,
+        // 放宽 Windows 11 居中任务栏可用左边界至 45%，确保全单行 5 组（含最右侧 GPU）完整显示不被截断。
+        TaskbarAlignment::Center => taskbar[0] + ((taskbar_w as f64) * 0.45).round() as i32,
         TaskbarAlignment::Left => taskbar[0] + ((taskbar_w as f64) * 0.30).round() as i32,
     };
 
@@ -505,7 +505,8 @@ pub fn layout_group_slots(
             continue;
         }
         let w = (group_logical_width(group, spec) * scale).round() as i32;
-        if !out.is_empty() && x + w > max_x {
+        // 容忍多组分别取整导致的 4px 以内累积舍入误差，避免第 5 组（如全单行 GPU）因差 1~3px 被误丢弃。
+        if !out.is_empty() && x + w > max_x + 4 {
             break;
         }
         let right = (x + w).min(max_x);

@@ -322,6 +322,28 @@ impl CaptureShell {
                     })),
             );
         }
+        // 原图态（如按住空格看原图或切回原图）且当前选区已有缓存译文时，挂载轻量悬停热区（不遮挡、不重调接口），
+        // 鼠标移到原文上时浮窗展示已缓存的译文用于对比。
+        if !showing_translated
+            && !self.ocr_select_mode
+            && self.crop_confirmed
+            && self.translation_overlay.has_valid_cache(self.selection_generation)
+        {
+            for (index, block) in self.translation_overlay.blocks.iter().enumerate() {
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(block.bounds_world.x))
+                        .top(px(block.bounds_world.y))
+                        .w(px(block.bounds_world.w))
+                        .h(px(block.bounds_world.h))
+                        .id(("cap-orig-hover", index))
+                        .on_hover(cx.listener(move |this, entered: &bool, _, cx| {
+                            this.hover_translation(index, *entered, cx)
+                        })),
+                );
+            }
+        }
         // 非译文态的 OCR 选字由显式「OCR 选字模式」（IBeam 自由划选 + overlay 高亮）接管，
         // 默认选区态不再覆盖透明 TextView，确保选区内部拖动平移与 8 向缩放零冲突。
         if false && can_select && !showing_translated {
@@ -377,56 +399,6 @@ impl CaptureShell {
                 );
             }
         }
-        if self.hover_card_visible
-            && showing_translated
-            && !TextSelection::has_selection(window, cx)
-            && let Some(block) = self
-                .hovered_translation
-                .and_then(|i| self.translation_overlay.blocks.get(i))
-        {
-            let card_w = 360.0_f32.min((win_w - 16.0).max(1.0));
-            let x = block
-                .bounds_world
-                .x
-                .clamp(8.0, (win_w - card_w - 8.0).max(8.0));
-            let below = block.bounds_world.y < 150.0;
-            let y = if below {
-                block.bounds_world.y + block.bounds_world.h + 8.0
-            } else {
-                (block.bounds_world.y - 150.0).max(8.0)
-            };
-            root = root.child(
-                v_flex()
-                    .occlude()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y.min((win_h - 100.0).max(8.0))))
-                    .w(px(card_w))
-                    .max_h(px(200.0))
-                    .overflow_hidden()
-                    .p_3()
-                    .gap_2()
-                    .rounded_lg()
-                    .bg(hud_theme::surface())
-                    .border_1()
-                    .border_color(hud_theme::border())
-                    .text_size(px(12.0))
-                    .text_color(hud_theme::secondary_text())
-                    .child(block.original.clone())
-                    .child(Separator::horizontal())
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(hud_theme::text())
-                            .child(block.translated.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .child("C 复制译文 · Shift+C 复制原文"),
-                    ),
-            );
-        }
         if self.crop_confirmed
             && (self.translation_overlay.visible || self.ocr_busy || self.translate_requested)
         {
@@ -439,10 +411,21 @@ impl CaptureShell {
                 CAPTURE_TOOLBAR_SEPARATORS,
                 false,
             );
-            let bar_top = if layout.top + layout.stack_height + 48.0 < win_h {
-                layout.top + layout.stack_height + 6.0
-            } else {
-                (layout.top - 44.0).max(8.0)
+            let bar_h = 34.0_f32;
+            let bar_top = match layout.placement {
+                ToolbarPlacement::Below
+                    if layout.top + layout.stack_height + bar_h + 12.0 <= win_h =>
+                {
+                    layout.top + layout.stack_height + 6.0
+                }
+                _ => {
+                    if layout.top >= bar_h + 14.0 {
+                        layout.top - bar_h - 6.0
+                    } else {
+                        (layout.top + layout.stack_height + 6.0)
+                            .min((win_h - bar_h - 8.0).max(8.0))
+                    }
+                }
             };
             let hud_ghost = hud_theme::ghost_button_variant(cx);
             let hud_active = hud_theme::active_button_variant(cx);
@@ -478,7 +461,9 @@ impl CaptureShell {
                         .label(label)
                         .with_size(Size::XSmall)
                         .compact()
+                        .w(px(24.0))
                         .h(px(24.0))
+                        .p_0()
                         .rounded(px(6.0))
                         .custom(if active { hud_active } else { hud_ghost })
                         .selected(active)
@@ -630,6 +615,141 @@ impl CaptureShell {
             );
             root = root.child(panel);
         }
+        root
+    }
+
+    /// 渲染在最高层级（尺寸角标与工具栏之后）的翻译对比悬停浮窗：
+    /// 自动避让悬停文本块、左上角尺寸角标与底部/顶部工具栏，且不截断鼠标事件防闪动。
+    pub(super) fn render_capture_hover_card(
+        &self,
+        mut root: Stateful<Div>,
+        size_badge: Option<RectF>,
+        toolbar_rect: Option<RectF>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let showing_translated =
+            self.translation_overlay.visible && !self.translation_overlay.peeking_original;
+        if !(self.hover_card_visible
+            && !self.ocr_select_mode
+            && self.translation_overlay.has_valid_cache(self.selection_generation)
+            && !TextSelection::has_selection(window, cx))
+        {
+            return root;
+        }
+        let Some(block) = self
+            .hovered_translation
+            .and_then(|i| self.translation_overlay.blocks.get(i))
+        else {
+            return root;
+        };
+
+        let size = window.viewport_size();
+        let win_w = f32::from(size.width).max(320.0);
+        let win_h = f32::from(size.height).max(240.0);
+
+        let (badge_label, compare_text) = if showing_translated {
+            ("原文", block.original.as_str())
+        } else {
+            ("译文", block.translated.as_str())
+        };
+        let card_w = 320.0_f32.min((win_w - 16.0).max(120.0));
+        let char_count = compare_text.chars().count();
+        let est_lines = ((char_count as f32 / 22.0).ceil()).clamp(1.0, 6.0);
+        let card_h = (est_lines * 18.0 + 44.0).clamp(64.0, 168.0);
+        let b = block.bounds_world;
+        let gap = 10.0_f32;
+
+        let overlaps = |a: RectF, o: RectF| -> bool {
+            a.x < o.x + o.w && a.x + a.w > o.x && a.y < o.y + o.h && a.y + a.h > o.y
+        };
+        let candidates = [
+            // 1. 文本块上方
+            (
+                b.x.clamp(8.0, (win_w - card_w - 8.0).max(8.0)),
+                b.y - card_h - gap,
+            ),
+            // 2. 文本块下方
+            (
+                b.x.clamp(8.0, (win_w - card_w - 8.0).max(8.0)),
+                b.y + b.h + gap,
+            ),
+            // 3. 文本块右侧
+            (
+                b.x + b.w + gap,
+                b.y.clamp(8.0, (win_h - card_h - 8.0).max(8.0)),
+            ),
+            // 4. 文本块左侧
+            (
+                b.x - card_w - gap,
+                b.y.clamp(8.0, (win_h - card_h - 8.0).max(8.0)),
+            ),
+        ];
+
+        let mut best = (
+            b.x.clamp(8.0, (win_w - card_w - 8.0).max(8.0)),
+            (b.y - card_h - gap).clamp(8.0, (win_h - card_h - 8.0).max(8.0)),
+        );
+        let mut best_penalty = i32::MAX;
+        for (cx_pos, cy_pos) in candidates {
+            let clamped_x = cx_pos.clamp(8.0, (win_w - card_w - 8.0).max(8.0));
+            let clamped_y = cy_pos.clamp(8.0, (win_h - card_h - 8.0).max(8.0));
+            let cand = RectF {
+                x: clamped_x,
+                y: clamped_y,
+                w: card_w,
+                h: card_h,
+            };
+            let mut penalty = 0_i32;
+            if cx_pos < 8.0 || cx_pos + card_w > win_w - 8.0 || cy_pos < 8.0 || cy_pos + card_h > win_h - 8.0 {
+                penalty += 2;
+            }
+            if overlaps(cand, b) {
+                penalty += 100;
+            }
+            if size_badge.is_some_and(|sb| overlaps(cand, sb)) {
+                penalty += 20;
+            }
+            if toolbar_rect.is_some_and(|tb| overlaps(cand, tb)) {
+                penalty += 20;
+            }
+            if penalty < best_penalty {
+                best_penalty = penalty;
+                best = (clamped_x, clamped_y);
+            }
+        }
+
+        root = root.child(
+            v_flex()
+                .absolute()
+                .left(px(best.0))
+                .top(px(best.1))
+                .w(px(card_w))
+                .max_h(px(168.0))
+                .overflow_hidden()
+                .px_3()
+                .py_2()
+                .gap_1()
+                .rounded(px(10.0))
+                .bg(hud_theme::surface())
+                .border_1()
+                .border_color(hud_theme::border())
+                .shadow_lg()
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_semibold()
+                        .text_color(hud_theme::secondary_text())
+                        .child(badge_label),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(18.0))
+                        .text_color(hud_theme::text())
+                        .child(compare_text.to_string()),
+                ),
+        );
         root
     }
 }

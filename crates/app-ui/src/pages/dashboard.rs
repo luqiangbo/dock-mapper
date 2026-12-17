@@ -389,16 +389,18 @@ impl Render for DashboardPage {
         let chart_data = &self.chart_samples;
         let cap = self.capacity;
 
-        // 1. CPU 与内存实时趋势图 + 底部内存占用细分条
-        let cpu_mem_card = GroupBox::new()
-            .id("dash-cpu-mem-card")
-            .fill()
-            .h_full()
-            .min_w_0()
-            .child(
+        // 统一 4 张大可视化图表卡的标题栏与色点图例，保证等高与视觉协调
+        let make_chart_header =
+            |ic: ActionIcon,
+             ic_color: gpui_kit::gpui::Hsla,
+             title: &'static str,
+             tag1_color: gpui_kit::gpui::Hsla,
+             tag1_text: String,
+             tag2_color: gpui_kit::gpui::Hsla,
+             tag2_text: String| {
                 h_flex()
+                    .h(px(28.0))
                     .gap_2()
-                    .flex_wrap()
                     .min_w_0()
                     .justify_between()
                     .items_center()
@@ -406,27 +408,72 @@ impl Render for DashboardPage {
                         h_flex()
                             .items_center()
                             .gap_2()
-                            .text_sm()
-                            .font_semibold()
-                            .child(Icon::new(icon(ActionIcon::Cpu)).small().text_color(c_cpu))
-                            .child("CPU 与内存实时趋势"),
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(6.0))
+                                    .bg(ic_color.opacity(0.14))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(Icon::new(icon(ic)).xsmall().text_color(ic_color)),
+                            )
+                            .child(div().text_sm().font_semibold().truncate().child(title)),
                     )
                     .child(
                         h_flex()
                             .gap_1p5()
-                            .flex_wrap()
+                            .flex_shrink_0()
                             .child(
-                                Tag::secondary()
-                                    .xsmall()
-                                    .child(format!("CPU {cpu_val:.1}%")),
+                                Tag::secondary().xsmall().child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(tag1_color),
+                                        )
+                                        .child(tag1_text),
+                                ),
                             )
                             .child(
-                                Tag::secondary()
-                                    .xsmall()
-                                    .child(format!("内存 {mem_pct:.1}%")),
+                                Tag::secondary().xsmall().child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .w(px(6.0))
+                                                .h(px(6.0))
+                                                .rounded_full()
+                                                .bg(tag2_color),
+                                        )
+                                        .child(tag2_text),
+                                ),
                             ),
-                    ),
-            )
+                    )
+            };
+
+        // 1. CPU 与内存实时趋势图 + 底部内存占用细分条
+        let cpu_mem_card = GroupBox::new()
+            .id("dash-cpu-mem-card")
+            .fill()
+            .h_full()
+            .min_w_0()
+            .child(make_chart_header(
+                ActionIcon::Cpu,
+                c_cpu,
+                "CPU 与内存实时趋势",
+                c_cpu,
+                format!("CPU {cpu_val:.1}%"),
+                c_mem,
+                format!("内存 {mem_pct:.1}%"),
+            ))
             .child(if chart_data.len() < 2 {
                 v_flex()
                     .h(px(196.0))
@@ -466,6 +513,8 @@ impl Render for DashboardPage {
             })
             .child(
                 v_flex()
+                    .h(px(40.0))
+                    .justify_end()
                     .gap_1()
                     .pt_1()
                     .child(
@@ -492,38 +541,15 @@ impl Render for DashboardPage {
             .fill()
             .h_full()
             .min_w_0()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .min_w_0()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .font_semibold()
-                            .child(Icon::new(icon(ActionIcon::Network)).small().text_color(c_rx))
-                            .child("网络上传与下载吞吐"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .flex_wrap()
-                            .child(
-                                Tag::secondary()
-                                    .xsmall()
-                                    .child(format!("↓ {}", format_rate(rx_bps))),
-                            )
-                            .child(
-                                Tag::secondary()
-                                    .xsmall()
-                                    .child(format!("↑ {}", format_rate(tx_bps))),
-                            ),
-                    ),
-            )
+            .child(make_chart_header(
+                ActionIcon::Network,
+                c_rx,
+                "网络上传与下载吞吐",
+                c_rx,
+                format!("↓ {}", format_rate(rx_bps)),
+                c_tx,
+                format!("↑ {}", format_rate(tx_bps)),
+            ))
             .child(if chart_data.len() < 2 {
                 v_flex()
                     .h(px(196.0))
@@ -561,24 +587,29 @@ impl Render for DashboardPage {
                     .into_any_element()
             })
             .child(
-                h_flex()
+                v_flex()
+                    .h(px(40.0))
+                    .justify_end()
                     .pt_1()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_2()
-                    .text_xs()
-                    .font_family(mono.clone())
-                    .text_color(muted)
-                    .child(format!(
-                        "累计 ↓ {} · ↑ {}",
-                        format_bytes_total(session_rx),
-                        format_bytes_total(session_tx)
-                    ))
-                    .child(format!(
-                        "峰值 ↓ {} · ↑ {}",
-                        format_rate(peak_rx_bps),
-                        format_rate(peak_tx_bps)
-                    )),
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .child(format!(
+                                "累计 ↓ {} · ↑ {}",
+                                format_bytes_total(session_rx),
+                                format_bytes_total(session_tx)
+                            ))
+                            .child(format!(
+                                "峰值 ↓ {} · ↑ {}",
+                                format_rate(peak_rx_bps),
+                                format_rate(peak_tx_bps)
+                            )),
+                    ),
             );
 
         // 3. GPU 核心与显存（VRAM）趋势图
@@ -587,36 +618,21 @@ impl Render for DashboardPage {
             .fill()
             .h_full()
             .min_w_0()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .min_w_0()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .font_semibold()
-                            .child(Icon::new(icon(ActionIcon::Gpu)).small().text_color(c_gpu))
-                            .child("GPU 核心与显存（VRAM）"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .flex_wrap()
-                            .child(Tag::secondary().xsmall().child(format!(
-                                "GPU {}",
-                                gpu_val.map_or_else(|| "不可用".into(), |g| format!("{g:.1}%"))
-                            )))
-                            .child(Tag::secondary().xsmall().child(format!(
-                                "VRAM {}",
-                                vram_pct.map_or_else(|| "不可用".into(), |v| format!("{v:.1}%"))
-                            ))),
-                    ),
-            )
+            .child(make_chart_header(
+                ActionIcon::Gpu,
+                c_gpu,
+                "GPU 核心与显存（VRAM）",
+                c_gpu,
+                format!(
+                    "GPU {}",
+                    gpu_val.map_or_else(|| "不可用".into(), |g| format!("{g:.1}%"))
+                ),
+                c_tx,
+                format!(
+                    "VRAM {}",
+                    vram_pct.map_or_else(|| "不可用".into(), |v| format!("{v:.1}%"))
+                ),
+            ))
             .child(if chart_data.len() < 2 {
                 v_flex()
                     .h(px(196.0))
@@ -670,6 +686,8 @@ impl Render for DashboardPage {
             })
             .child(
                 v_flex()
+                    .h(px(40.0))
+                    .justify_end()
                     .gap_1()
                     .pt_1()
                     .child(
@@ -707,36 +725,15 @@ impl Render for DashboardPage {
             .fill()
             .h_full()
             .min_w_0()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .min_w_0()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .text_sm()
-                            .font_semibold()
-                            .child(Icon::new(icon(ActionIcon::Memory)).small().text_color(c_mem))
-                            .child("磁盘实时读写速率"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .flex_wrap()
-                            .child(Tag::secondary().xsmall().child(format!(
-                                "读 {}",
-                                format_rate(disk_read_bps.round() as u64)
-                            )))
-                            .child(Tag::secondary().xsmall().child(format!(
-                                "写 {}",
-                                format_rate(disk_write_bps.round() as u64)
-                            ))),
-                    ),
-            )
+            .child(make_chart_header(
+                ActionIcon::Memory,
+                c_mem,
+                "磁盘实时读写速率",
+                c_mem,
+                format!("读 {}", format_rate(disk_read_bps.round() as u64)),
+                c_cpu,
+                format!("写 {}", format_rate(disk_write_bps.round() as u64)),
+            ))
             .child(if chart_data.len() < 2 {
                 v_flex()
                     .h(px(196.0))
@@ -774,22 +771,27 @@ impl Render for DashboardPage {
                     .into_any_element()
             })
             .child(
-                h_flex()
+                v_flex()
+                    .h(px(40.0))
+                    .justify_end()
                     .pt_1()
-                    .justify_between()
-                    .flex_wrap()
-                    .gap_2()
-                    .text_xs()
-                    .font_family(mono)
-                    .text_color(muted)
-                    .child(format!(
-                        "峰值读取 {}",
-                        format_rate(peak_disk_read.round() as u64)
-                    ))
-                    .child(format!(
-                        "峰值写入 {}",
-                        format_rate(peak_disk_write.round() as u64)
-                    )),
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_2()
+                            .text_xs()
+                            .font_family(mono)
+                            .text_color(muted)
+                            .child(format!(
+                                "峰值读取 {}",
+                                format_rate(peak_disk_read.round() as u64)
+                            ))
+                            .child(format!(
+                                "峰值写入 {}",
+                                format_rate(peak_disk_write.round() as u64)
+                            )),
+                    ),
             );
 
         let body = v_flex()
@@ -805,7 +807,7 @@ impl Render for DashboardPage {
                 div()
                     .grid()
                     .items_stretch()
-                    .gap_3()
+                    .gap_4()
                     .min_w_0()
                     .grid_cols(if breakpoint == Breakpoint::Compact {
                         1

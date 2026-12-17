@@ -540,7 +540,6 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(Separator::vertical().h(px(18.0)))
-                    .child(self.autosave.status_tag().small())
                     .child(
                         Button::new("cap-set-reset")
                             .with_size(Size::Small)

@@ -1,3 +1,5 @@
+mod inspector;
+
 use crate::{capture_doc, protocol::*};
 use figcraft_doc::{
     Document, EffectKind, NodeId, NodeKind, StrokeCap, StrokeJoin,
@@ -59,6 +61,7 @@ struct EndpointDragState {
 
 pub struct CoreSession {
     session: Mutex<Session>,
+    inspector_gesture: Mutex<Option<inspector::Gesture>>,
     overlay: Mutex<OverlaySnapshot>,
     capture_source: Mutex<Option<Arc<dyn CaptureBgraSource>>>,
     studio_arrow_drag: Mutex<Option<([f32; 2], [f32; 2])>>,
@@ -80,6 +83,7 @@ impl CoreSession {
         configure_studio_session_defaults(&mut session);
         Self {
             session: Mutex::new(session),
+            inspector_gesture: Mutex::new(None),
             overlay: Mutex::new(OverlaySnapshot::default()),
             capture_source: Mutex::new(None),
             studio_arrow_drag: Mutex::new(None),
@@ -100,6 +104,7 @@ impl CoreSession {
         configure_studio_session_defaults(&mut session);
         Ok(Self {
             session: Mutex::new(session),
+            inspector_gesture: Mutex::new(None),
             overlay: Mutex::new(OverlaySnapshot::default()),
             capture_source: Mutex::new(None),
             studio_arrow_drag: Mutex::new(None),
@@ -256,6 +261,7 @@ impl CoreSession {
         configure_studio_session_defaults(&mut s);
         Ok(Self {
             session: Mutex::new(s),
+            inspector_gesture: Mutex::new(None),
             overlay: Mutex::new(OverlaySnapshot::default()),
             capture_source: Mutex::new(None),
             studio_arrow_drag: Mutex::new(None),
@@ -787,6 +793,15 @@ impl SessionPort for CoreSession {
     fn run_command(&self, id: &str, params: &str) -> Result<(), String> {
         let p: Value = serde_json::from_str(params).map_err(|e| format!("命令 JSON 无效：{e}"))?;
         let mut s = self.lock()?;
+        let mut gesture = self
+            .inspector_gesture
+            .lock()
+            .map_err(|_| "属性编辑锁损坏")?;
+        if id.starts_with("inspector.") {
+            return inspector::execute(&mut s, &mut gesture, id, &p);
+        }
+        inspector::finish(&mut s, &mut gesture)?;
+        drop(gesture);
         match id {
             "capture.translate" => {
                 ensure_system_fonts_scanned();
@@ -865,6 +880,14 @@ impl SessionPort for CoreSession {
 
     fn handle_pointer(&self, event: CanvasPointerEvent, vp: ViewportState) -> Result<bool, String> {
         use CanvasPointerEvent::*;
+        if matches!(event, Down { .. }) {
+            let mut s = self.lock()?;
+            let mut gesture = self
+                .inspector_gesture
+                .lock()
+                .map_err(|_| "属性编辑锁损坏")?;
+            inspector::finish(&mut s, &mut gesture)?;
+        }
         let (kind, w, p, shift, alt, ctrl) = match event {
             Down {
                 world_pos,
@@ -1355,10 +1378,7 @@ impl SessionPort for CoreSession {
             }
         }
 
-        let inspector = ds
-            .selection
-            .first()
-            .and_then(|&id| build_inspector(doc, id));
+        let inspector = inspector::aggregate(doc, &ds.selection);
 
         let title = if doc.name.trim().is_empty() {
             ds.path
@@ -1965,6 +1985,8 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
     };
 
     Some(InspectorSnapshot {
+        mixed_fields: Vec::new(),
+        unsupported_fields: Vec::new(),
         node_id: id.0,
         name: if node.name.trim().is_empty() {
             effective_kind.clone()

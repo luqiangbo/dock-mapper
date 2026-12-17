@@ -1082,7 +1082,6 @@ impl Render for ClipboardPage {
                 .gap_2()
                 .flex_wrap()
                 .items_center()
-                .child(self.settings_autosave.status_tag().small())
                 .child(
                     Button::new("clip-cfg-reset")
                         .with_size(Size::Small)

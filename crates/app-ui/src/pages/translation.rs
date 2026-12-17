@@ -1024,7 +1024,7 @@ impl Render for TranslationSettingsPage {
         }
         let win_w: f32 = window.viewport_size().width.into();
         let compact = Breakpoint::from_width(win_w).is_compact();
-        let expanded = win_w >= 1280.0;
+        let _expanded = win_w >= 1280.0;
         let dirty = self.dirty(cx);
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
@@ -1400,86 +1400,7 @@ impl Render for TranslationSettingsPage {
                             ),
                     ),
             )
-            .child(if self.config_collapsed {
-                let engine_summary = match self.provider {
-                    TranslationProviderKind::Baidu => {
-                        format!(
-                            "百度翻译 · AppID: {}",
-                            if self.snapshot.baidu_app_id.is_empty() {
-                                "已配置"
-                            } else {
-                                self.snapshot.baidu_app_id.as_str()
-                            }
-                        )
-                    }
-                    TranslationProviderKind::Deepl => format!(
-                        "DeepL ({}) · API Key 已配置",
-                        if self.deepl_free { "Free" } else { "Pro" }
-                    ),
-                    TranslationProviderKind::Openai => format!(
-                        "OpenAI 兼容 · {} · {}",
-                        if self.snapshot.openai_model.is_empty() {
-                            "默认模型"
-                        } else {
-                            self.snapshot.openai_model.as_str()
-                        },
-                        if self.snapshot.openai_base_url.is_empty() {
-                            "默认端点"
-                        } else {
-                            self.snapshot.openai_base_url.as_str()
-                        }
-                    ),
-                };
-                h_flex()
-                    .w_full()
-                    .p_3()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .bg(cx.theme().secondary.opacity(0.45))
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .min_w_0()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(Tag::success().small().child("已就绪"))
-                                    .child(
-                                        div()
-                                            .text_sm()
-                                            .font_medium()
-                                            .text_color(fg)
-                                            .child("当前翻译引擎摘要"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .truncate()
-                                    .child(engine_summary),
-                            ),
-                    )
-                    .child(
-                        Button::new("tr-expand-config")
-                            .with_size(Size::Small)
-                            .outline()
-                            .disabled(self.testing)
-                            .label("编辑配置")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.config_collapsed = false;
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element()
-            } else {
-                provider_fields
-            });
+            .child(provider_fields);
 
         let src_chars = self.test_source_input.read(cx).value().chars().count();
         let result_entity = self.test_result_output.clone();
@@ -1743,7 +1664,6 @@ impl Render for TranslationSettingsPage {
             .gap_2()
             .flex_wrap()
             .items_center()
-            .child(self.autosave.status_tag().small())
             .child(Separator::vertical().h(px(18.0)))
             .child(
                 Button::new("tr-reset-btn")
@@ -1778,44 +1698,15 @@ impl Render for TranslationSettingsPage {
                     .overflow_y_scrollbar()
                     .px_6()
                     .py_4()
-                    .child(if expanded {
+                    .child(
                         v_flex()
                             .w_full()
                             .min_w_0()
                             .gap_4()
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .min_w_0()
-                                    .gap_4()
-                                    .items_start()
-                                    .child(
-                                        div()
-                                            .flex_basis(px(460.0))
-                                            .flex_grow(1.0)
-                                            .min_w_0()
-                                            .child(config_card),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_basis(px(560.0))
-                                            .flex_grow(1.2)
-                                            .min_w_0()
-                                            .child(test_card),
-                                    ),
-                            )
-                            .child(glossary_card)
-                            .into_any_element()
-                    } else {
-                        v_flex()
-                            .w_full()
-                            .min_w_0()
-                            .gap_4()
-                            .child(config_card)
                             .child(test_card)
-                            .child(glossary_card)
-                            .into_any_element()
-                    }),
+                            .child(config_card)
+                            .child(glossary_card),
+                    ),
             )
     }
 }

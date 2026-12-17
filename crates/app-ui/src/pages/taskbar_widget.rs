@@ -399,20 +399,12 @@ impl Render for TaskbarWidgetPage {
         let secondary_bg = cx.theme().secondary;
         let muted_fg = cx.theme().muted_foreground;
 
-        let status_badge = if enabled && active_count > 0 {
-            Tag::success()
-                .small()
-                .child(format!("已启用 · {group_count} 组 / {active_count} 项"))
-        } else if enabled {
-            Tag::warning().small().child("无可见项（自动隐藏）")
-        } else {
-            Tag::secondary().small().child("已关闭")
-        };
+        let _ = active_count;
 
         let header = page_header(
             "任务栏挂件",
-            Some("拖拽自由组合 1~2 项单/双行分组，支持固定宽度防晃动、微软雅黑多字重与带底色底部进度条。".into()),
-            Some(status_badge.into_any_element()),
+            Some("拖拽自由组合 1~2 项单/双行分组，支持固定宽度与自适应宽度预设。".into()),
+            None,
             None,
             Some(
                 h_flex()
@@ -429,6 +421,14 @@ impl Render for TaskbarWidgetPage {
                                     .on_click(cx.listener(|this, checked: &bool, window, cx| {
                                         let v = *checked;
                                         this.update_config(|c| c.enabled = v, window, cx);
+                                        window.push_notification(
+                                            Notification::info(if v {
+                                                "已启用任务栏挂件"
+                                            } else {
+                                                "已关闭任务栏挂件"
+                                            }),
+                                            cx,
+                                        );
                                     })),
                             ),
                     )
@@ -442,6 +442,10 @@ impl Render for TaskbarWidgetPage {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.persist_and_apply(TaskbarWidgetConfig::default(), window, cx);
                                 this.sync_selects(window, cx);
+                                window.push_notification(
+                                    Notification::info("已恢复任务栏挂件默认配置"),
+                                    cx,
+                                );
                                 window.push_notification(
                                     Notification::info("已恢复任务栏挂件默认配置"),
                                     cx,
@@ -913,37 +917,28 @@ impl Render for TaskbarWidgetPage {
                                 .text_color(muted_fg)
                                 .child("拖拽指标并入未满分组、拖入组间插入槽拆分为单行、拖动手柄重排整组，或拖回下方池中禁用。"),
                         )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    Button::new("preset-compact-double")
-                                        .ghost()
-                                        .with_size(Size::XSmall)
-                                        .label("紧凑双行")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.update_config(
-                                                |c| c.apply_preset(TaskbarWidgetPreset::CompactDoubleRow),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                )
-                                .child(
-                                    Button::new("preset-single-row")
-                                        .ghost()
-                                        .with_size(Size::XSmall)
-                                        .label("全单行")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.update_config(
-                                                |c| c.apply_preset(TaskbarWidgetPreset::SingleRow),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        ),
+                        .child({
+                            let is_single_row = !self.config.groups.is_empty()
+                                && self.config.groups.iter().all(|g| g.items.len() == 1);
+                            TabBar::new("taskbar-row-preset")
+                                .pill()
+                                .xsmall()
+                                .selected_index(if is_single_row { 1 } else { 0 })
+                                .on_click(cx.listener(|this, idx: &usize, window, cx| {
+                                    let preset = if *idx == 1 {
+                                        TaskbarWidgetPreset::SingleRow
+                                    } else {
+                                        TaskbarWidgetPreset::CompactDoubleRow
+                                    };
+                                    this.update_config(
+                                        |c| c.apply_preset(preset),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(Tab::new().label("紧凑双行"))
+                                .child(Tab::new().label("全单行"))
+                        }),
                 )
                 .child(groups_board)
                 .child(Separator::horizontal())
@@ -981,157 +976,69 @@ impl Render for TaskbarWidgetPage {
                 .child(
                     v_flex()
                         .gap_2()
+                        .child(div().text_xs().font_medium().child("布局密度预设"))
+                        .child({
+                            let selected_density = if !self.config.compact_units {
+                                3
+                            } else if self.config.group_gap <= 7.0
+                                && self.config.double_row_font_size <= 9.75
+                            {
+                                0
+                            } else if self.config.group_gap >= 14.0 {
+                                2
+                            } else {
+                                1
+                            };
+                            TabBar::new("taskbar-density-preset")
+                                .pill()
+                                .xsmall()
+                                .selected_index(selected_density)
+                                .on_click(cx.listener(|this, idx: &usize, window, cx| {
+                                    this.update_config(
+                                        |c| match *idx {
+                                            0 => {
+                                                c.compact_units = true;
+                                                c.single_row_font_size = 12.0;
+                                                c.double_row_font_size = 9.5;
+                                                c.group_gap = 6.0;
+                                                c.horizontal_offset = 0;
+                                            }
+                                            2 => {
+                                                c.compact_units = true;
+                                                c.single_row_font_size = 14.0;
+                                                c.double_row_font_size = 11.5;
+                                                c.group_gap = 16.0;
+                                                c.horizontal_offset = 0;
+                                            }
+                                            3 => {
+                                                c.compact_units = false;
+                                                c.single_row_font_size = 13.0;
+                                                c.double_row_font_size = 10.5;
+                                                c.group_gap = 12.0;
+                                                c.horizontal_offset = 0;
+                                            }
+                                            _ => {
+                                                c.compact_units = true;
+                                                c.single_row_font_size = 13.0;
+                                                c.double_row_font_size = 10.5;
+                                                c.group_gap = 10.0;
+                                                c.horizontal_offset = 0;
+                                            }
+                                        },
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(Tab::new().label("紧凑"))
+                                .child(Tab::new().label("正常"))
+                                .child(Tab::new().label("稀疏"))
+                                .child(Tab::new().label("自适应宽"))
+                        })
                         .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_xs().child("单行字号"))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Button::new("single-font-dec")
-                                                .ghost()
-                                                .with_size(Size::XSmall)
-                                                .label("-")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.update_config(
-                                                        |c| c.single_row_font_size -= 0.5,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(div().w(px(36.0)).text_center().font_family("Consolas").text_xs().child(format!("{:.1}", self.config.single_row_font_size)))
-                                        .child(
-                                            Button::new("single-font-inc")
-                                                .ghost()
-                                                .with_size(Size::XSmall)
-                                                .label("+")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.update_config(
-                                                        |c| c.single_row_font_size += 0.5,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_xs().child("双行字号"))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Button::new("double-font-dec")
-                                                .ghost()
-                                                .with_size(Size::XSmall)
-                                                .label("-")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.update_config(
-                                                        |c| c.double_row_font_size -= 0.5,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(div().w(px(36.0)).text_center().font_family("Consolas").text_xs().child(format!("{:.1}", self.config.double_row_font_size)))
-                                        .child(
-                                            Button::new("double-font-inc")
-                                                .ghost()
-                                                .with_size(Size::XSmall)
-                                                .label("+")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.update_config(
-                                                        |c| c.double_row_font_size += 0.5,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_xs().child("分组间距"))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Button::new("gap-dec")
-                                                .ghost()
-                                                .with_size(Size::XSmall)
-                                                .label("-")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.update_config(
-                                                        |c| c.group_gap -= 1.0,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(div().w(px(36.0)).text_center().font_family("Consolas").text_xs().child(format!("{:.0}px", self.config.group_gap)))
-                                        .child(
-                                            Button::new("gap-inc")
-                                                .ghost()
-                                                .with_size(Size::XSmall)
-                                                .label("+")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.update_config(
-                                                        |c| c.group_gap += 1.0,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(div().text_xs().child("水平偏移"))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap_1()
-                                        .child(
-                                            Button::new("offset-dec")
-                                                .ghost()
-                                                .with_size(Size::XSmall)
-                                                .label("-8")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.update_config(
-                                                        |c| c.horizontal_offset -= 8,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                        .child(div().w(px(42.0)).text_center().font_family("Consolas").text_xs().child(format!("{}px", self.config.horizontal_offset)))
-                                        .child(
-                                            Button::new("offset-inc")
-                                                .ghost()
-                                                .with_size(Size::XSmall)
-                                                .label("+8")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.update_config(
-                                                        |c| c.horizontal_offset += 8,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })),
-                                        ),
-                                ),
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("紧凑 / 正常 / 稀疏为固定槽宽（上下左右紧凑排布）；自适应宽按完整单位动态伸缩。"),
                         ),
                 ),
         );

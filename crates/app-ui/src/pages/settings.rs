@@ -1130,7 +1130,6 @@ impl Render for SettingsAndLogsPage {
                 .gap_2()
                 .flex_wrap()
                 .items_center()
-                .child(self.autosave.status_tag().small())
                 .child(Separator::vertical().h(px(18.0)))
                 .child(
                     Button::new("set-reset-all")
