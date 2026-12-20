@@ -583,6 +583,8 @@ mod tests {
     fn extended_inspector_fields_roundtrip() {
         let (core, ids, page) = scene();
         let rect_id = ids[0];
+        core.run_command("select.set", &json!({"ids": [rect_id]}).to_string())
+            .unwrap();
         // Blend, cornerSmoothing, startCap/endCap, strokeJoin, dashes
         core.run_command(
             "inspector.set",
@@ -593,7 +595,7 @@ mod tests {
                     "blend": "Multiply",
                     "cornerSmoothing": 0.6,
                     "startCap": "round",
-                    "endCap": "triangleFilled",
+                    "endCap": "triangleArrow",
                     "strokeJoin": "round",
                     "dashes": [12.0, 6.0]
                 }
@@ -606,13 +608,13 @@ mod tests {
         assert_eq!(insp.blend_mode, "Multiply");
         assert!((insp.corner_smoothing - 0.6).abs() < 1e-4);
         assert_eq!(insp.stroke_cap_start, "round");
-        assert_eq!(insp.stroke_cap, "triangleFilled");
+        assert_eq!(insp.stroke_cap, "triangleArrow");
         assert_eq!(insp.stroke_join, "round");
         assert!((insp.stroke_dash - 12.0).abs() < 1e-4);
         assert!((insp.stroke_gap - 6.0).abs() < 1e-4);
         drop(s);
 
-        // Frame clip, wrap, and child constraints
+        // Frame clip and wrap
         core.run_command(
             "node.create",
             &json!({"type":"frame","width":200,"height":120,"select":true}).to_string(),
@@ -624,7 +626,17 @@ mod tests {
             &json!({
                 "ids": [frame_id],
                 "page": page,
-                "props": {"clip": true, "layout": "horizontal", "wrap": true}
+                "props": {"clip": true, "layout": "horizontal"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        core.run_command(
+            "inspector.set",
+            &json!({
+                "ids": [frame_id],
+                "page": page,
+                "props": {"wrap": true}
             })
             .to_string(),
         )
@@ -635,10 +647,23 @@ mod tests {
         assert!(frame_insp.auto_layout.unwrap().wrap);
         drop(s);
 
+        // Child constraints inside a plain frame
+        core.run_command(
+            "node.create",
+            &json!({"type":"frame","width":200,"height":120,"select":true}).to_string(),
+        )
+        .unwrap();
+        let plain_frame_id = core.document_overview().unwrap().selection[0];
+        core.run_command(
+            "node.create",
+            &json!({"type":"rectangle","width":60,"height":40,"parent":plain_frame_id,"select":true}).to_string(),
+        )
+        .unwrap();
+        let child_id = core.document_overview().unwrap().selection[0];
         core.run_command(
             "inspector.set",
             &json!({
-                "ids": [rect_id],
+                "ids": [child_id],
                 "page": page,
                 "props": {"constraints": {"horizontal": "center", "vertical": "bottom"}}
             })
@@ -646,7 +671,7 @@ mod tests {
         )
         .unwrap();
         let s = core.lock().unwrap();
-        let c_insp = build_inspector(s.doc().unwrap(), NodeId(rect_id)).unwrap();
+        let c_insp = build_inspector(s.doc().unwrap(), NodeId(child_id)).unwrap();
         assert_eq!(c_insp.constraint_h, "center");
         assert_eq!(c_insp.constraint_v, "bottom");
     }
