@@ -40,6 +40,14 @@ pub struct QrDecodedItem {
     pub content: String,
     pub center_x: f64,
     pub center_y: f64,
+    /// 相对识别图片的 [x, y, width, height]，范围 0..1。
+    pub bounds_normalized: [f32; 4],
+}
+
+#[derive(Debug, Clone)]
+pub struct QrScanOutput {
+    pub items: Vec<QrDecodedItem>,
+    pub failed_candidates: usize,
 }
 
 /// 由 `apps/dock-mapper` 注入的 OCR / 块级翻译 / 二维码服务窄接口。
@@ -53,6 +61,12 @@ pub trait CaptureBridge: Send + Sync {
         target: TranslationLangKind,
     ) -> Result<Vec<TranslatedBlockItem>, String>;
     fn decode_qr_png(&self, png: &[u8]) -> Result<Vec<QrDecodedItem>, String>;
+    fn decode_qr_png_detailed(&self, png: &[u8]) -> Result<QrScanOutput, String> {
+        self.decode_qr_png(png).map(|items| QrScanOutput {
+            items,
+            failed_candidates: 0,
+        })
+    }
 }
 
 /// 翻译服务提供商枚举（解耦 `ocr-translate` 直接依赖）。

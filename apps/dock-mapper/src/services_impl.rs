@@ -370,16 +370,32 @@ impl CaptureBridge for LocalCaptureBridge {
     }
 
     fn decode_qr_png(&self, png: &[u8]) -> Result<Vec<QrDecodedItem>, String> {
+        self.decode_qr_png_detailed(png).map(|scan| scan.items)
+    }
+
+    fn decode_qr_png_detailed(&self, png: &[u8]) -> Result<app_ui::services::QrScanOutput, String> {
         let decoded = decode_qr(png.to_vec())?;
-        Ok(decoded
+        let width = f64::from(decoded.width.max(1));
+        let height = f64::from(decoded.height.max(1));
+        let items = decoded
             .codes
             .into_iter()
             .map(|c| QrDecodedItem {
                 content: c.content,
                 center_x: c.center_x,
                 center_y: c.center_y,
+                bounds_normalized: [
+                    (c.bounds[0] / width) as f32,
+                    (c.bounds[1] / height) as f32,
+                    (c.bounds[2] / width) as f32,
+                    (c.bounds[3] / height) as f32,
+                ],
             })
-            .collect())
+            .collect();
+        Ok(app_ui::services::QrScanOutput {
+            items,
+            failed_candidates: decoded.failed_candidates,
+        })
     }
 }
 

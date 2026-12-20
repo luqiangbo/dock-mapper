@@ -62,6 +62,21 @@ jobs:
             try { Add-MpPreference -ExclusionPath $p -ErrorAction Stop } catch { Write-Host "Skip Defender exclusion for ${p}: $($_.Exception.Message)" }
           }
 
+      - name: Configure lld-link linker
+        shell: pwsh
+        run: |
+          if (-not (Get-Command lld-link.exe -ErrorAction SilentlyContinue)) {
+            if (Test-Path 'C:\Program Files\LLVM\bin\lld-link.exe') {
+              'C:\Program Files\LLVM\bin' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+              Write-Host 'Added C:\Program Files\LLVM\bin to PATH for lld-link.exe'
+            } else {
+              'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=link.exe' | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Host 'lld-link.exe not found; falling back to link.exe'
+            }
+          } else {
+            Write-Host 'lld-link.exe already available on PATH'
+          }
+
       - name: Allocate release version
         id: version
         shell: pwsh

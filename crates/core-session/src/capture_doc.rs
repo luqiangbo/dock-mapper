@@ -10,10 +10,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub const DEFAULT_ANNOTATION_COLOR: &str = "#EF4444";
-pub const DEFAULT_LINE_STROKE_WIDTH: f64 = 4.0;
+pub const DEFAULT_LINE_STROKE_WIDTH: f64 = 2.0;
 pub const ARROW_PLUGIN_KEY: &str = "dockmapper.arrow.v1";
 pub const LINE_PLUGIN_KEY: &str = "dockmapper.line.v1";
+const MOSAIC_PLUGIN_KEY: &str = "dockmapper.mosaic.v1";
 const MOSAIC_LAYER_PREFIX: &str = "CaptureMosaic";
+const GLASS_BACKDROP_NAME: &str = "AnnotationGlassBackdrop";
 
 /// 参数化直线的本地端点元数据，写入 `node.plugin_data`，支持选中后双端点编辑且保持线宽恒定。
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -201,14 +203,14 @@ pub fn mosaic_insert_index_scoped(doc: &Document, page: NodeId, layered_capture:
     let screenshot_idx = children
         .iter()
         .position(|&id| {
-            doc.node(id).is_some_and(|n| {
-                matches!(n.kind, NodeKind::Frame) && n.name == "Screenshot"
-            })
+            doc.node(id)
+                .is_some_and(|n| matches!(n.kind, NodeKind::Frame) && n.name == "Screenshot")
         })
         .or_else(|| {
             children.iter().position(|&id| {
-                doc.node(id)
-                    .is_some_and(|n| matches!(n.kind, NodeKind::Frame))
+                doc.node(id).is_some_and(|n| {
+                    matches!(n.kind, NodeKind::Frame) && text_annotation_meta(n).is_none()
+                })
             })
         });
 
@@ -222,7 +224,7 @@ pub fn mosaic_insert_index_scoped(doc: &Document, page: NodeId, layered_capture:
     while idx < children.len() {
         if doc
             .node(children[idx])
-            .is_some_and(is_capture_mosaic_node)
+            .is_some_and(|n| is_capture_mosaic_node(n) || n.name == GLASS_BACKDROP_NAME)
         {
             idx += 1;
         } else {
@@ -295,7 +297,10 @@ pub fn snap_endpoint_angle(start: [f32; 2], end: [f32; 2], shift: bool) -> [f32;
     }
     let step = std::f32::consts::FRAC_PI_4;
     let snapped = (dy.atan2(dx) / step).round() * step;
-    [start[0] + len * snapped.cos(), start[1] + len * snapped.sin()]
+    [
+        start[0] + len * snapped.cos(),
+        start[1] + len * snapped.sin(),
+    ]
 }
 
 /// 构造流线型实心燕尾箭头轮廓多边形（7 顶点闭合，预览与落盘共享完全一致的几何形态）：
@@ -377,7 +382,10 @@ pub fn add_shape_annotation(s: &mut Session, p: &Value, is_ellipse: bool) -> Res
         return Err("标注尺寸无效".into());
     }
     let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
-    let stroke_width = p["strokeWidth"].as_f64().unwrap_or(3.0).clamp(1.0, 32.0);
+    let stroke_width = p["strokeWidth"]
+        .as_f64()
+        .unwrap_or(DEFAULT_LINE_STROKE_WIDTH)
+        .clamp(1.0, 32.0);
     let filled = p["filled"].as_bool().unwrap_or(false);
     let corner_radius = p["cornerRadius"].as_f64().unwrap_or(4.0).clamp(0.0, 64.0);
     let page = s.page().map_err(|e| e.to_string())?;
@@ -406,7 +414,11 @@ pub fn add_shape_annotation(s: &mut Session, p: &Value, is_ellipse: bool) -> Res
     } else {
         "shape.rectangle"
     };
-    let name = if is_ellipse { "EllipseAnnotation" } else { "RectAnnotation" };
+    let name = if is_ellipse {
+        "EllipseAnnotation"
+    } else {
+        "RectAnnotation"
+    };
     s.execute(
         cmd,
         &json!({
@@ -444,8 +456,14 @@ pub fn add_line_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
         return Err("直线过短".into());
     }
     let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
-    let stroke_width = p["strokeWidth"].as_f64().unwrap_or(3.0).clamp(1.0, 32.0);
-    let path = format!("M {:.2} {:.2} L {:.2} {:.2}", start[0], start[1], end[0], end[1]);
+    let stroke_width = p["strokeWidth"]
+        .as_f64()
+        .unwrap_or(DEFAULT_LINE_STROKE_WIDTH)
+        .clamp(1.0, 32.0);
+    let path = format!(
+        "M {:.2} {:.2} L {:.2} {:.2}",
+        start[0], start[1], end[0], end[1]
+    );
     let page = s.page().map_err(|e| e.to_string())?;
 
     s.grouped("Create line", |s| {
@@ -506,9 +524,19 @@ pub fn parametric_endpoints_world(
         } else {
             1.0
         };
-        let p0 = world_xf * Point::new(meta.start_local[0] as f64 * sx, meta.start_local[1] as f64 * sy);
-        let p1 = world_xf * Point::new(meta.end_local[0] as f64 * sx, meta.end_local[1] as f64 * sy);
-        return Some(([p0.x as f32, p0.y as f32], [p1.x as f32, p1.y as f32], meta.stroke_width, true));
+        let p0 = world_xf
+            * Point::new(
+                meta.start_local[0] as f64 * sx,
+                meta.start_local[1] as f64 * sy,
+            );
+        let p1 =
+            world_xf * Point::new(meta.end_local[0] as f64 * sx, meta.end_local[1] as f64 * sy);
+        return Some((
+            [p0.x as f32, p0.y as f32],
+            [p1.x as f32, p1.y as f32],
+            meta.stroke_width,
+            true,
+        ));
     }
     if let Some(meta) = is_parametric_line(node) {
         let sx = if meta.ref_width > 1e-3 {
@@ -521,9 +549,19 @@ pub fn parametric_endpoints_world(
         } else {
             1.0
         };
-        let p0 = world_xf * Point::new(meta.start_local[0] as f64 * sx, meta.start_local[1] as f64 * sy);
-        let p1 = world_xf * Point::new(meta.end_local[0] as f64 * sx, meta.end_local[1] as f64 * sy);
-        return Some(([p0.x as f32, p0.y as f32], [p1.x as f32, p1.y as f32], meta.stroke_width, false));
+        let p0 = world_xf
+            * Point::new(
+                meta.start_local[0] as f64 * sx,
+                meta.start_local[1] as f64 * sy,
+            );
+        let p1 =
+            world_xf * Point::new(meta.end_local[0] as f64 * sx, meta.end_local[1] as f64 * sy);
+        return Some((
+            [p0.x as f32, p0.y as f32],
+            [p1.x as f32, p1.y as f32],
+            meta.stroke_width,
+            false,
+        ));
     }
     if matches!(node.kind, NodeKind::Line) {
         let p0 = world_xf * Point::new(0.0, 0.0);
@@ -586,7 +624,9 @@ pub fn apply_parametric_endpoints_world(
             node_mut.transform = Affine::translate((min_x, min_y));
             node_mut.stroke.weight = sw as f64;
             if let Ok(encoded) = serde_json::to_string(&next_meta) {
-                node_mut.plugin_data.insert(ARROW_PLUGIN_KEY.into(), encoded);
+                node_mut
+                    .plugin_data
+                    .insert(ARROW_PLUGIN_KEY.into(), encoded);
             }
             return true;
         }
@@ -633,15 +673,13 @@ pub fn apply_parametric_endpoints_world(
     }
 
     if is_plain_line {
-        let angle = ((end_p[1] - start_p[1]) as f64)
-            .atan2((end_p[0] - start_p[0]) as f64);
+        let angle = ((end_p[1] - start_p[1]) as f64).atan2((end_p[0] - start_p[0]) as f64);
         if let Some(node_mut) = doc.node_mut(id) {
             let sw = node_mut.stroke.weight;
             node_mut.width = len_p as f64;
             node_mut.height = 0.0;
             node_mut.transform =
-                Affine::translate((start_p[0] as f64, start_p[1] as f64))
-                    * Affine::rotate(angle);
+                Affine::translate((start_p[0] as f64, start_p[1] as f64)) * Affine::rotate(angle);
             node_mut.stroke.weight = sw;
             return true;
         }
@@ -684,7 +722,7 @@ pub fn preserve_shape_stroke_and_radius(
 
 /// 防止文字节点在反向越界拖动/缩放时出现负宽度、负高度或镜像翻转矩阵。
 pub fn sanitize_text_node_transform(node: &mut figcraft_doc::Node) -> bool {
-    if !matches!(node.kind, NodeKind::Text(_)) {
+    if !matches!(node.kind, NodeKind::Text(_)) && text_annotation_meta(node).is_none() {
         return false;
     }
     let [a, b, c, d, tx, ty] = node.transform.as_coeffs();
@@ -706,8 +744,14 @@ pub fn sanitize_text_node_transform(node: &mut figcraft_doc::Node) -> bool {
     ];
     let min_x = corners.iter().map(|p| p.x).fold(f64::INFINITY, f64::min);
     let min_y = corners.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-    let max_x = corners.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max);
-    let max_y = corners.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    let max_x = corners
+        .iter()
+        .map(|p| p.x)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let max_y = corners
+        .iter()
+        .map(|p| p.y)
+        .fold(f64::NEG_INFINITY, f64::max);
 
     node.width = (max_x - min_x).abs().max(16.0);
     node.height = (max_y - min_y).abs().max(16.0);
@@ -732,13 +776,22 @@ pub fn point_to_segment_distance(pt: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 
     (pt[0] - proj_x).hypot(pt[1] - proj_y)
 }
 
-fn segment_intersects_rect_expanded(a: [f32; 2], b: [f32; 2], r: figcraft_doc::geom::Rect, pad: f32) -> bool {
+fn segment_intersects_rect_expanded(
+    a: [f32; 2],
+    b: [f32; 2],
+    r: figcraft_doc::geom::Rect,
+    pad: f32,
+) -> bool {
     let min_x = r.x0 as f32 - pad;
     let min_y = r.y0 as f32 - pad;
     let max_x = r.x1 as f32 + pad;
     let max_y = r.y1 as f32 + pad;
     // 快速包围盒拒绝
-    if a[0].max(b[0]) < min_x || a[0].min(b[0]) > max_x || a[1].max(b[1]) < min_y || a[1].min(b[1]) > max_y {
+    if a[0].max(b[0]) < min_x
+        || a[0].min(b[0]) > max_x
+        || a[1].max(b[1]) < min_y
+        || a[1].min(b[1]) > max_y
+    {
         return false;
     }
     // 沿线段按步长采样，保证高速滑动也不漏检
@@ -785,7 +838,10 @@ pub fn find_annotations_hit_by_eraser(
         if matches!(node.kind, NodeKind::Frame) && node.name == "Screenshot" {
             continue;
         }
-        if matches!(node.kind, NodeKind::Frame) && !is_capture_mosaic_node(node) {
+        if matches!(node.kind, NodeKind::Frame)
+            && !is_capture_mosaic_node(node)
+            && text_annotation_meta(node).is_none()
+        {
             continue;
         }
 
@@ -819,18 +875,24 @@ pub fn find_annotations_hit_by_eraser(
                     (0..=steps).any(|i| {
                         let t = i as f32 / steps as f32;
                         let sample = [pa[0] + (pb[0] - pa[0]) * t, pa[1] + (pb[1] - pa[1]) * t];
-                        world_pts
-                            .windows(2)
-                            .any(|seg| point_to_segment_distance(sample, seg[0], seg[1]) <= threshold)
+                        world_pts.windows(2).any(|seg| {
+                            point_to_segment_distance(sample, seg[0], seg[1]) <= threshold
+                        })
                     })
                 })
             } else {
-                doc.world_bounds(child_id)
-                    .is_some_and(|b| segments.iter().any(|&(pa, pb)| segment_intersects_rect_expanded(pa, pb, b, r)))
+                doc.world_bounds(child_id).is_some_and(|b| {
+                    segments
+                        .iter()
+                        .any(|&(pa, pb)| segment_intersects_rect_expanded(pa, pb, b, r))
+                })
             }
         } else {
-            doc.world_bounds(child_id)
-                .is_some_and(|b| segments.iter().any(|&(pa, pb)| segment_intersects_rect_expanded(pa, pb, b, r)))
+            doc.world_bounds(child_id).is_some_and(|b| {
+                segments
+                    .iter()
+                    .any(|&(pa, pb)| segment_intersects_rect_expanded(pa, pb, b, r))
+            })
         };
 
         if matched {
@@ -845,7 +907,7 @@ pub fn delete_nodes_single_undo(s: &mut Session, ids: &[NodeId]) -> Result<usize
     if ids.is_empty() {
         return Ok(0);
     }
-    let existing: Vec<NodeId> = {
+    let mut existing: Vec<NodeId> = {
         let doc = s.doc().map_err(|e| e.to_string())?;
         ids.iter()
             .copied()
@@ -856,6 +918,30 @@ pub fn delete_nodes_single_undo(s: &mut Session, ids: &[NodeId]) -> Result<usize
         return Ok(0);
     }
     let count = existing.len();
+    let attached = {
+        let doc = s.doc().map_err(|e| e.to_string())?;
+        let mut pending = existing.clone();
+        let mut attached = Vec::new();
+        while let Some(id) = pending.pop() {
+            if let Some(node) = doc.node(id) {
+                pending.extend(node.children.iter().copied());
+                if let Some(tile_id) = text_annotation_meta(node)
+                    .and_then(|meta| meta["backdropId"].as_u64())
+                    .map(NodeId)
+                {
+                    if doc.node(tile_id).is_some() {
+                        attached.push(tile_id);
+                    }
+                }
+            }
+        }
+        attached
+    };
+    for id in attached {
+        if !existing.contains(&id) {
+            existing.push(id);
+        }
+    }
     s.execute("edit.delete", &json!({ "ids": existing }))
         .map_err(|e| e.to_string())?;
     Ok(count)
@@ -904,7 +990,10 @@ pub fn add_freehand_annotation(s: &mut Session, p: &Value) -> Result<(), String>
         return Err("手绘笔迹点数不足".into());
     }
     let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
-    let stroke_width = p["strokeWidth"].as_f64().unwrap_or(3.0).clamp(1.0, 32.0);
+    let stroke_width = p["strokeWidth"]
+        .as_f64()
+        .unwrap_or(DEFAULT_LINE_STROKE_WIDTH)
+        .clamp(1.0, 32.0);
     let smoothed = smooth_freehand_points(&pts, (stroke_width as f32 * 0.7).clamp(1.8, 4.5));
     let path = build_smooth_svg_path(&smoothed).ok_or("无法构造平滑路径")?;
     let page = s.page().map_err(|e| e.to_string())?;
@@ -932,56 +1021,244 @@ pub fn add_freehand_annotation(s: &mut Session, p: &Value) -> Result<(), String>
     .map_err(|e| e.to_string())
 }
 
-/// 在当前页顶层添加文字标注（默认采用 `AutoWidth / widthAndHeight` 模式，绝不因窄容器自动折行，仅响应显式 `\n`）。
+pub const TEXT_ANNOTATION_KEY: &str = "dockmapper.text.v1";
+
+pub fn text_annotation_meta(node: &figcraft_doc::Node) -> Option<Value> {
+    serde_json::from_str(node.plugin_data.get(TEXT_ANNOTATION_KEY)?).ok()
+}
+
+fn annotation_frame_props(size: f64, background: bool) -> Value {
+    json!({
+        "layout": "horizontal", "sizingH": "hug", "sizingV": "hug", "gap": 0,
+        "padding": if background { vec![size * 0.25, size * 0.5, size * 0.25, size * 0.5] } else { vec![0.0; 4] },
+        "fills": if background { json!([{"type":"solid", "color":"#FFFFFF24"}]) } else { json!([]) },
+        "strokes": [], "clip": false,
+        "cornerRadius": if background { size * 0.35 } else { 0.0 },
+        "effects": if background { json!([
+            {"type":"glass","lightAngle":-45,"lightIntensity":0.55,"refraction":0.18,"depth":6,"dispersion":0.04,"frost":4,"splay":0.1},
+            {"type":"dropShadow", "color":{"r":0,"g":0,"b":0,"a":0.16},"offset":[0,2],"radius":6}
+        ]) } else { json!([]) }
+    })
+}
+fn annotation_glyph_props(p: &Value) -> Value {
+    let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
+    let size = p["fontSize"].as_f64().unwrap_or(18.0).clamp(10.0, 192.0);
+    let background = p["textStyle"].as_str() != Some("plain");
+    json!({
+        "fill": color,
+        "fontSize": size, "fontWeight": 600,
+        "fontFamily": p["fontFamily"].as_str().unwrap_or("Microsoft YaHei UI"),
+        "lineHeight": "135%", "textAutoResize": "widthAndHeight",
+        "effects": if background { json!([]) } else { json!([{"type":"dropShadow", "color":{"r":0,"g":0,"b":0,"a":0.45},"offset":[0,1],"radius":3}]) }
+    })
+}
+
+/// 一个自动包裹的 Frame 承载背景与文字；原生边界、命中及导出共用同一几何。
 pub fn add_text_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
+    add_text_annotation_with_source(s, p, None)
+}
+
+pub fn add_text_annotation_with_source(
+    s: &mut Session,
+    p: &Value,
+    source: Option<&dyn CaptureBgraSource>,
+) -> Result<(), String> {
     crate::session::ensure_system_fonts_scanned();
     let x = p["x"].as_f64().ok_or("缺少 x")?;
     let y = p["y"].as_f64().ok_or("缺少 y")?;
-    let raw_text = p["text"].as_str().unwrap_or("");
-    if !x.is_finite() || !y.is_finite() || raw_text.trim().is_empty() {
+    let text = p["text"].as_str().unwrap_or("");
+    if !x.is_finite() || !y.is_finite() || text.trim().is_empty() {
         return Err("文字标注坐标或内容无效".into());
     }
     let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
-    let font_size = p["fontSize"].as_f64().unwrap_or(18.0).clamp(10.0, 192.0);
-    let font_family = p["fontFamily"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Microsoft YaHei UI");
-    let font_style = p["fontStyle"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Regular");
-    let auto_resize = p["textAutoResize"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("widthAndHeight");
-    let select = p["select"].as_bool().unwrap_or(false);
-    let name = p["name"]
-        .as_str()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("TextAnnotation");
+    let size = p["fontSize"].as_f64().unwrap_or(18.0).clamp(10.0, 192.0);
+    let style = p["textStyle"].as_str().unwrap_or("background");
     let page = s.page().map_err(|e| e.to_string())?;
-
-    s.execute(
-        "text.create",
-        &json!({
-            "name": name,
-            "parent": page,
-            "text": raw_text,
-            "x": x,
-            "y": y,
-            "props": {
-                "fill": color,
-                "fontSize": font_size,
-                "fontFamily": font_family,
-                "fontStyle": font_style,
-                "textAutoResize": auto_resize
-            },
-            "select": select
-        }),
-    )
-    .map(|_| ())
+    let previous_selection = s.selection();
+    s.grouped("Add text annotation", |s| {
+        let made = s.execute(
+            "frame.create",
+            &json!({
+                "parent": page, "name": p["name"].as_str().unwrap_or("TextAnnotation"),
+                "x": x, "y": y, "width": 1, "height": 1,
+                "props": annotation_frame_props(size, style != "plain"),
+                "select": p["select"].as_bool().unwrap_or(false)
+            }),
+        )?;
+        let id: NodeId = serde_json::from_value(made["id"].clone())
+            .map_err(|e| EngineError::Other(e.to_string()))?;
+        let child = s.execute(
+            "text.create",
+            &json!({
+                "parent": id, "name": "AnnotationText", "text": text,
+                "props": annotation_glyph_props(p), "select": false
+            }),
+        )?;
+        // 顶层 Frame 在上游被视作画板；组合后普通单击始终选中整个文字标注。
+        let group = s.execute(
+            "object.group",
+            &json!({"ids":[id], "name":p["name"].as_str().unwrap_or("TextAnnotation")}),
+        )?;
+        let root: NodeId = serde_json::from_value(group["id"].clone())
+            .map_err(|e| EngineError::Other(e.to_string()))?;
+        s.doc_mut()?.get_mut(root)?.plugin_data.insert(
+            TEXT_ANNOTATION_KEY.into(),
+            json!({
+                "textId": child["id"], "frameId": id, "color":color, "style":style
+            })
+            .to_string(),
+        );
+        refresh_text_glass_samples(s, &[root], source).map_err(EngineError::Other)?;
+        if !p["select"].as_bool().unwrap_or(false) {
+            s.set_selection(previous_selection.clone());
+        }
+        Ok(())
+    })
     .map_err(|e| e.to_string())
+}
+
+pub fn update_text_annotation(
+    s: &mut Session,
+    p: &Value,
+    source: Option<&dyn CaptureBgraSource>,
+) -> Result<(), String> {
+    let id: NodeId = serde_json::from_value(p["id"].clone()).map_err(|e| e.to_string())?;
+    let meta = s
+        .doc()
+        .map_err(|e| e.to_string())?
+        .node(id)
+        .and_then(text_annotation_meta);
+    let Some(mut meta) = meta else {
+        let mut props = annotation_glyph_props(p);
+        props["characters"] = p["text"].clone();
+        return s
+            .execute("node.set", &json!({"id":id, "props":props}))
+            .map(|_| ())
+            .map_err(|e| e.to_string());
+    };
+    let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
+    let size = p["fontSize"].as_f64().unwrap_or(18.0).clamp(10.0, 192.0);
+    let style = p["textStyle"].as_str().unwrap_or("background");
+    let frame_id = meta["frameId"].as_u64().map(NodeId).unwrap_or(id);
+    s.grouped("Edit text annotation", |s| {
+        s.execute(
+            "node.set",
+            &json!({"id":frame_id, "props":annotation_frame_props(size,style != "plain")}),
+        )?;
+        let mut props = annotation_glyph_props(p);
+        props["characters"] = p["text"].clone();
+        s.execute("node.set", &json!({"id":meta["textId"], "props":props}))?;
+        meta["color"] = json!(color);
+        meta["style"] = json!(style);
+        s.doc_mut()?
+            .get_mut(id)?
+            .plugin_data
+            .insert(TEXT_ANNOTATION_KEY.into(), meta.to_string());
+        refresh_text_glass_samples(s, &[id], source).map_err(EngineError::Other)?;
+        s.doc_mut()?.fit_to_children(id)?;
+        Ok(())
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// 底图留在 GPU 时提供局部背景给玻璃效果；采样层放在马赛克之下，保持遮挡关系。
+/// 采样层由文字元数据持有，移动时重采样，删除时随文字一起清理。
+pub fn refresh_text_glass_samples(
+    s: &mut Session,
+    ids: &[NodeId],
+    source: Option<&dyn CaptureBgraSource>,
+) -> Result<(), String> {
+    for &id in ids {
+        let Some((mut meta, world)) = ({
+            let doc = s.doc().map_err(|e| e.to_string())?;
+            doc.node(id)
+                .and_then(text_annotation_meta)
+                .and_then(|meta| {
+                    let frame = NodeId(meta["frameId"].as_u64()?);
+                    let r = doc.world_bounds(frame)?;
+                    Some((meta, [r.x0, r.y0, r.width(), r.height()]))
+                })
+        }) else {
+            continue;
+        };
+        let backdrop_id = meta["backdropId"]
+            .as_u64()
+            .map(NodeId)
+            .filter(|&tile| s.doc().ok().is_some_and(|doc| doc.node(tile).is_some()));
+        if meta["style"] == "plain" {
+            if let Some(tile_id) = backdrop_id {
+                let selection = s
+                    .selection()
+                    .into_iter()
+                    .filter(|&selected| selected != tile_id)
+                    .collect();
+                s.execute("edit.delete", &json!({"ids":[tile_id]}))
+                    .map_err(|e| e.to_string())?;
+                s.set_selection(selection);
+                let fields = meta.as_object_mut().ok_or("文字样式元数据无效")?;
+                fields.remove("backdropId");
+                fields.remove("sampled");
+                s.doc_mut()
+                    .map_err(|e| e.to_string())?
+                    .get_mut(id)
+                    .map_err(|e| e.to_string())?
+                    .plugin_data
+                    .insert(TEXT_ANNOTATION_KEY.into(), meta.to_string());
+            }
+            continue;
+        }
+        let Some(source) = source else {
+            continue;
+        };
+        if backdrop_id.is_some() && meta["sampled"] == json!(world) {
+            continue;
+        }
+        let [x, y, w, h] = world;
+        let crop =
+            crop_rgba_from_bgra_source(source, x, y, w, h).ok_or("文字玻璃背景超出截图范围")?;
+        let mut encoded = std::io::Cursor::new(Vec::new());
+        crop.write_to(&mut encoded, image::ImageFormat::Png)
+            .map_err(|e| format!("编码文字玻璃背景失败：{e}"))?;
+        let tile_id = if let Some(tile_id) = backdrop_id {
+            s.execute(
+                "node.set",
+                &json!({"id":tile_id,"props":{"x":x,"y":y,"width":w,"height":h}}),
+            )
+            .map_err(|e| e.to_string())?;
+            tile_id
+        } else {
+            let page = s.page().map_err(|e| e.to_string())?;
+            let index = {
+                let doc = s.doc().map_err(|e| e.to_string())?;
+                doc.node(page)
+                    .ok_or("截图页不存在")?
+                    .children
+                    .iter()
+                    .position(|&node_id| {
+                        doc.node(node_id).is_some_and(|n| {
+                            matches!(n.kind, NodeKind::Frame) && n.name == "Screenshot"
+                        })
+                    })
+                    .map(|index| index + 1)
+                    .unwrap_or(0)
+            };
+            let made = s.execute("shape.rectangle", &json!({"parent":page,"index":index,"name":GLASS_BACKDROP_NAME,"x":x,"y":y,"width":w,"height":h,"props":{"fills":[],"strokes":[],"locked":true},"select":false})).map_err(|e|e.to_string())?;
+            serde_json::from_value(made["id"].clone())
+                .map_err(|e| format!("玻璃底图节点无效：{e}"))?
+        };
+        let doc = s.doc_mut().map_err(|e| e.to_string())?;
+        let (hash, _, _) =
+            figcraft_engine::cmd::create::add_readable_image(doc, encoded.into_inner())?;
+        doc.get_mut(tile_id).map_err(|e| e.to_string())?.fills =
+            vec![Paint::image(hash, ImageScaleMode::Fill)];
+        meta["backdropId"] = json!(tile_id);
+        meta["sampled"] = json!(world);
+        doc.get_mut(id)
+            .map_err(|e| e.to_string())?
+            .plugin_data
+            .insert(TEXT_ANNOTATION_KEY.into(), meta.to_string());
+    }
+    Ok(())
 }
 
 /// 添加马赛克或高斯模糊层，并**强制插入到底图正上方、所有矢量标注最下方**。
@@ -1060,6 +1337,14 @@ pub fn add_mosaic_or_blur(
                         figcraft_engine::cmd::create::add_readable_image(doc, png_bytes)
                             .map_err(EngineError::Other)?;
                     doc.get_mut(id)?.fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
+                    doc.get_mut(id)?.plugin_data.insert(
+                        MOSAIC_PLUGIN_KEY.into(),
+                        json!({
+                            "mode": mode, "blockSize": block_size, "radius": radius,
+                            "sampled": [x, y, width, height]
+                        })
+                        .to_string(),
+                    );
                     Ok(())
                 })
                 .map_err(|e| e.to_string());
@@ -1096,6 +1381,14 @@ pub fn add_mosaic_or_blur(
                         figcraft_engine::cmd::create::add_readable_image(doc, mosaic_png)
                             .map_err(EngineError::Other)?;
                     doc.get_mut(id)?.fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
+                    doc.get_mut(id)?.plugin_data.insert(
+                        MOSAIC_PLUGIN_KEY.into(),
+                        json!({
+                            "mode": mode, "blockSize": block_size, "radius": radius,
+                            "sampled": [x, y, width, height]
+                        })
+                        .to_string(),
+                    );
                     Ok(())
                 })
                 .map_err(|e| e.to_string());
@@ -1172,6 +1465,59 @@ pub fn crop_rgba_from_bgra_source(
     RgbaImage::from_raw(out_w, out_h, out)
 }
 
+/// 选中马赛克位移/缩放后按新的世界坐标重新采样，保留同一节点与撤销记录。
+pub fn refresh_mosaic_samples(
+    s: &mut Session,
+    ids: &[NodeId],
+    source: &dyn CaptureBgraSource,
+) -> Result<(), String> {
+    for &id in ids {
+        let Some((mut meta, rect)) = ({
+            let doc = s.doc().map_err(|e| e.to_string())?;
+            doc.node(id).filter(|n| is_capture_mosaic_node(n)).and_then(|node| {
+                let meta = node.plugin_data.get(MOSAIC_PLUGIN_KEY)
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .unwrap_or_else(|| json!({"mode": if node.name.contains("Blur") { "blur" } else { "mosaic" }, "blockSize": 14.0, "radius": 19.6}));
+                doc.world_bounds(id).map(|r| (meta, [r.x0, r.y0, r.width(), r.height()]))
+            })
+        }) else {
+            continue;
+        };
+        if meta["sampled"] == json!(rect) {
+            continue;
+        }
+        let [x, y, w, h] = rect;
+        let tile = if meta["mode"] == "blur" {
+            build_blurred_tile_from_bgra(
+                source,
+                x,
+                y,
+                w,
+                h,
+                meta["radius"].as_f64().unwrap_or(19.6),
+            )?
+        } else {
+            build_pixelated_mosaic_from_bgra(
+                source,
+                x,
+                y,
+                w,
+                h,
+                meta["blockSize"].as_f64().unwrap_or(14.0),
+            )?
+        }
+        .ok_or("马赛克移动后超出截图范围")?;
+        let doc = s.doc_mut().map_err(|e| e.to_string())?;
+        let (hash, _, _) = figcraft_engine::cmd::create::add_readable_image(doc, tile)?;
+        meta["sampled"] = json!(rect);
+        let node = doc.get_mut(id).map_err(|e| e.to_string())?;
+        node.fills = vec![Paint::image(hash, ImageScaleMode::Fill)];
+        node.plugin_data
+            .insert(MOSAIC_PLUGIN_KEY.into(), meta.to_string());
+    }
+    Ok(())
+}
+
 fn build_pixelated_mosaic_from_bgra(
     src: &dyn CaptureBgraSource,
     x: f64,
@@ -1238,7 +1584,8 @@ fn build_blurred_tile_from_bgra(
     let Some(crop) = crop_rgba_from_bgra_source(src, x, y, width, height) else {
         return Ok(None);
     };
-    let sigma = ((radius_logical * src.scale_factor().max(0.5) as f64) * 0.45).clamp(1.5, 24.0) as f32;
+    let sigma =
+        ((radius_logical * src.scale_factor().max(0.5) as f64) * 0.45).clamp(1.5, 24.0) as f32;
     let blurred = image::imageops::blur(&crop, sigma);
     let mut buf = std::io::Cursor::new(Vec::new());
     blurred
@@ -1263,7 +1610,7 @@ fn build_pixelated_mosaic_png(
     };
     let Some(frame_id) = page_node.children.iter().copied().find(|&id| {
         doc.node(id)
-            .is_some_and(|n| matches!(n.kind, NodeKind::Frame))
+            .is_some_and(|n| matches!(n.kind, NodeKind::Frame) && text_annotation_meta(n).is_none())
     }) else {
         return Ok(None);
     };
@@ -1274,7 +1621,9 @@ fn build_pixelated_mosaic_png(
         return Ok(None);
     };
     let Some(bytes) = frame_node.fills.iter().find_map(|f| match &f.kind {
-        figcraft_doc::color::PaintKind::Image(i) => doc.images.get(&i.image).and_then(|img| img.bytes()),
+        figcraft_doc::color::PaintKind::Image(i) => {
+            doc.images.get(&i.image).and_then(|img| img.bytes())
+        }
         _ => None,
     }) else {
         return Ok(None);
@@ -1282,14 +1631,22 @@ fn build_pixelated_mosaic_png(
     let source = image::load_from_memory(&bytes)
         .map_err(|e| format!("解码底图失败：{e}"))?
         .to_rgba8();
-    if source.width() == 0 || source.height() == 0 || bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+    if source.width() == 0
+        || source.height() == 0
+        || bounds.width() <= 0.0
+        || bounds.height() <= 0.0
+    {
         return Ok(None);
     }
 
     let sx = source.width() as f64 / bounds.width();
     let sy = source.height() as f64 / bounds.height();
-    let px_x0 = ((x - bounds.x0) * sx).floor().clamp(0.0, (source.width() - 1) as f64) as u32;
-    let px_y0 = ((y - bounds.y0) * sy).floor().clamp(0.0, (source.height() - 1) as f64) as u32;
+    let px_x0 = ((x - bounds.x0) * sx)
+        .floor()
+        .clamp(0.0, (source.width() - 1) as f64) as u32;
+    let px_y0 = ((y - bounds.y0) * sy)
+        .floor()
+        .clamp(0.0, (source.height() - 1) as f64) as u32;
     let px_x1 = ((x + width - bounds.x0) * sx)
         .ceil()
         .clamp((px_x0 + 1) as f64, source.width() as f64) as u32;
@@ -1553,6 +1910,322 @@ mod tests {
     use crate::protocol::SessionPort;
 
     #[test]
+    fn text_background_wraps_padding_and_reedit_preserves_identity() {
+        let core = CoreSession::new();
+        core.run_command("capture.addText", &json!({"x":30,"y":40,"text":"Long first line\nHi","fontSize":20,"color":"#FFFF00","select":true}).to_string()).unwrap();
+        let (_, doc, _) = core.current_render_input().unwrap();
+        let id = NodeId(core.document_overview().unwrap().selection[0]);
+        let root = doc.node(id).unwrap();
+        let meta = text_annotation_meta(root).unwrap();
+        assert!(matches!(root.kind, NodeKind::Group));
+        let frame_id: NodeId = serde_json::from_value(meta["frameId"].clone()).unwrap();
+        let frame = doc.node(frame_id).unwrap();
+        let text_id: NodeId = serde_json::from_value(meta["textId"].clone()).unwrap();
+        let child = doc.node(text_id).unwrap();
+        assert_eq!(
+            frame.layout.as_ref().unwrap().padding,
+            [5.0, 10.0, 5.0, 10.0]
+        );
+        assert!((frame.width - child.width - 20.0).abs() < 0.1);
+        assert!((frame.height - child.height - 10.0).abs() < 0.1);
+        assert_eq!(frame.corners.radii, [7.0; 4]);
+        let hit = core.text_node_at_world([31.0, 41.0]).unwrap().unwrap();
+        assert_eq!(hit.node_id, id.0);
+        assert!(core.text_node_at_world([29.0, 41.0]).unwrap().is_none());
+        assert_eq!(hit.color_hex, "#FFFF00");
+        assert_eq!(hit.annotation_style.as_deref(), Some("background"));
+        core.run_command("capture.updateText", &json!({"id":id,"text":"Updated\nSecond line","fontSize":24,"color":"#3B82F6","textStyle":"plain"}).to_string()).unwrap();
+        let (_, after, _) = core.current_render_input().unwrap();
+        let frame = after.node(frame_id).unwrap();
+        assert_eq!(frame.layout.as_ref().unwrap().padding, [0.0; 4]);
+        assert!(frame.fills.is_empty());
+        let group_bounds = after.world_bounds(id).unwrap();
+        assert!((group_bounds.width() - frame.width).abs() < 0.1);
+        assert!((group_bounds.height() - frame.height).abs() < 0.1);
+
+        assert_eq!(
+            core.text_node_info(id.0)
+                .unwrap()
+                .unwrap()
+                .annotation_style
+                .as_deref(),
+            Some("plain")
+        );
+        core.run_command("edit.undo", "{}").unwrap();
+        assert_eq!(
+            core.text_node_info(id.0)
+                .unwrap()
+                .unwrap()
+                .annotation_style
+                .as_deref(),
+            Some("background")
+        );
+    }
+
+    #[test]
+    fn text_annotation_pointer_selects_and_moves_background_with_glyphs() {
+        use crate::protocol::{CanvasPointerEvent, ViewportState};
+        let core = CoreSession::new();
+        core.run_command(
+            "capture.addText",
+            &json!({"x":30,"y":40,"text":"Move me","fontSize":20,"select":true}).to_string(),
+        )
+        .unwrap();
+        let id = core.document_overview().unwrap().selection[0];
+        core.run_command("select.set", &json!({"ids":[]}).to_string())
+            .unwrap();
+        core.run_command("tool.move", "{}").unwrap();
+        let vp = ViewportState {
+            origin_world: [0.0, 0.0],
+            zoom: 1.0,
+            viewport_px: [640, 480],
+            scale_factor: 1.0,
+        };
+        core.handle_pointer(
+            CanvasPointerEvent::Down {
+                world_pos: [50.0, 60.0],
+                screen_pos: [50.0, 60.0],
+                button: 0,
+                shift: false,
+                alt: false,
+                ctrl: false,
+            },
+            vp,
+        )
+        .unwrap();
+        assert_eq!(core.document_overview().unwrap().selection, vec![id]);
+        core.handle_pointer(
+            CanvasPointerEvent::Move {
+                world_pos: [60.0, 70.0],
+                screen_pos: [60.0, 70.0],
+                shift: false,
+                alt: false,
+                ctrl: false,
+            },
+            vp,
+        )
+        .unwrap();
+        core.handle_pointer(
+            CanvasPointerEvent::Up {
+                world_pos: [60.0, 70.0],
+                screen_pos: [60.0, 70.0],
+                button: 0,
+                shift: false,
+                alt: false,
+                ctrl: false,
+            },
+            vp,
+        )
+        .unwrap();
+        let after = core.text_node_info(id).unwrap().unwrap();
+        assert_eq!(after.world_pos, [40.0, 50.0]);
+        assert_eq!(after.annotation_style.as_deref(), Some("background"));
+    }
+
+    #[test]
+    fn text_annotation_export_keeps_raw_screenshot_and_background_padding() {
+        let core = CoreSession::new();
+        core.set_capture_source(std::sync::Arc::new(MosaicTestSource {
+            bytes: [0, 0, 255, 255].repeat(120 * 80),
+            scale: 1.0,
+        }))
+        .unwrap();
+        core.run_command(
+            "capture.addText",
+            &json!({"x":20,"y":20,"text":"Hi","fontSize":16,"color":"#FFFF00"}).to_string(),
+        )
+        .unwrap();
+        assert_eq!(core.primary_frame_id().unwrap(), None);
+        let image = core
+            .export_crop_rgba(
+                crate::protocol::RectF {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 120.0,
+                    h: 80.0,
+                },
+                1.0,
+            )
+            .unwrap();
+        assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0, 255]);
+        let glass_pixel = image.get_pixel(35, 22).0;
+        assert!(glass_pixel[0] > glass_pixel[1] && glass_pixel[1] > 0);
+        assert_eq!(glass_pixel[1], glass_pixel[2]);
+        let id = core
+            .text_node_at_world([21.0, 21.0])
+            .unwrap()
+            .unwrap()
+            .node_id;
+        core.run_command(
+            "capture.updateText",
+            &json!({"id":id,"text":"Hi","fontSize":16,"color":"#3B82F6","textStyle":"background"})
+                .to_string(),
+        )
+        .unwrap();
+        let after = core
+            .export_crop_rgba(
+                crate::protocol::RectF {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 120.0,
+                    h: 80.0,
+                },
+                1.0,
+            )
+            .unwrap();
+        assert_eq!(after.get_pixel(35, 22).0, glass_pixel);
+    }
+
+    #[test]
+    fn glass_backdrop_resamples_on_move_and_plain_removes_it_in_one_undo_step() {
+        let core = CoreSession::new();
+        let mut bytes = Vec::new();
+        for _ in 0..80 {
+            for x in 0..120 {
+                bytes.extend_from_slice(if x < 60 {
+                    &[0, 0, 255, 255]
+                } else {
+                    &[255, 0, 0, 255]
+                });
+            }
+        }
+        core.set_capture_source(std::sync::Arc::new(MosaicTestSource { bytes, scale: 1.0 }))
+            .unwrap();
+        core.run_command(
+            "capture.addText",
+            &json!({"x":5,"y":5,"text":"Hi","fontSize":12,"select":true}).to_string(),
+        )
+        .unwrap();
+        let id = NodeId(core.document_overview().unwrap().selection[0]);
+        core.run_command("node.set", &json!({"id":id,"props":{"x":75}}).to_string())
+            .unwrap();
+        let (_, doc, _) = core.current_render_input().unwrap();
+        let meta = text_annotation_meta(doc.node(id).unwrap()).unwrap();
+        let tile_id = NodeId(meta["backdropId"].as_u64().unwrap());
+        let tile = doc.node(tile_id).unwrap();
+        assert!(tile.locked);
+        let figcraft_doc::color::PaintKind::Image(paint) = &tile.fills[0].kind else {
+            panic!("glass requires screenshot sampling");
+        };
+        let bytes = doc.images.get(&paint.image).unwrap().bytes().unwrap();
+        let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
+        assert_eq!(image.get_pixel(5, 5).0, [0, 0, 255, 255]);
+        core.run_command(
+            "capture.addMosaic",
+            &json!({"x":75,"y":5,"width":24,"height":20}).to_string(),
+        )
+        .unwrap();
+        let (_, layered, page) = core.current_render_input().unwrap();
+        let children = &layered.node(page).unwrap().children;
+        let tile_index = children
+            .iter()
+            .position(|&node_id| node_id == tile_id)
+            .unwrap();
+        let mosaic_index = children
+            .iter()
+            .position(|&node_id| is_capture_mosaic_node(layered.node(node_id).unwrap()))
+            .unwrap();
+        let text_index = children.iter().position(|&node_id| node_id == id).unwrap();
+        assert!(tile_index < mosaic_index && mosaic_index < text_index);
+
+        core.run_command(
+            "capture.updateText",
+            &json!({"id":id,"text":"Hi","fontSize":12,"textStyle":"plain","color":"#22C55E"})
+                .to_string(),
+        )
+        .unwrap();
+        let (_, plain, _) = core.current_render_input().unwrap();
+        assert!(plain.node(tile_id).is_none());
+        assert_eq!(core.document_overview().unwrap().selection, vec![id.0]);
+        assert_eq!(plain.node(id).unwrap().children.len(), 1);
+        core.run_command("edit.undo", "{}").unwrap();
+        let (_, restored, _) = core.current_render_input().unwrap();
+        assert!(restored.node(tile_id).is_some());
+        assert_eq!(
+            core.text_node_info(id.0)
+                .unwrap()
+                .unwrap()
+                .annotation_style
+                .as_deref(),
+            Some("background")
+        );
+        assert_eq!(core.commit_erase_annotations(&[id.0]).unwrap(), 1);
+        let (_, erased, _) = core.current_render_input().unwrap();
+        assert!(erased.node(id).is_none() && erased.node(tile_id).is_none());
+        core.run_command("edit.undo", "{}").unwrap();
+        let (_, undo, _) = core.current_render_input().unwrap();
+        assert!(undo.node(id).is_some() && undo.node(tile_id).is_some());
+    }
+
+    #[test]
+    fn glass_background_is_neutral_and_colour_only_changes_glyphs() {
+        let frame = annotation_frame_props(20.0, true);
+        assert_eq!(frame["fills"][0]["color"], "#FFFFFF24");
+        assert_eq!(frame["effects"][0]["type"], "glass");
+        for style in ["background", "plain"] {
+            for color in ["#EF4444", "#3B82F6", "#FFFF00"] {
+                assert_eq!(
+                    annotation_glyph_props(&json!({"color":color,"textStyle":style}))["fill"],
+                    color
+                );
+            }
+        }
+        assert_eq!(DEFAULT_LINE_STROKE_WIDTH, 2.0);
+    }
+
+    struct MosaicTestSource {
+        bytes: Vec<u8>,
+        scale: f32,
+    }
+    impl CaptureBgraSource for MosaicTestSource {
+        fn width(&self) -> u32 {
+            120
+        }
+        fn height(&self) -> u32 {
+            80
+        }
+        fn scale_factor(&self) -> f32 {
+            self.scale
+        }
+        fn bgra_bytes(&self) -> Option<&[u8]> {
+            Some(&self.bytes)
+        }
+    }
+
+    #[test]
+    fn moving_mosaic_resamples_destination_and_keeps_single_node_at_multiple_dpis() {
+        for scale in [1.0, 1.5, 2.0] {
+            let mut bytes = Vec::new();
+            for _ in 0..80 {
+                for x in 0..120 {
+                    bytes.extend_from_slice(if x < 60 {
+                        &[0, 0, 255, 255]
+                    } else {
+                        &[255, 0, 0, 255]
+                    });
+                }
+            }
+            let source = MosaicTestSource { bytes, scale };
+            let mut session = Session::new();
+            add_mosaic_or_blur(&mut session, &json!({"x":5.0/scale,"y":5.0/scale,"width":20.0/scale,"height":20.0/scale,"blockSize":8}), false, true, Some(&source)).unwrap();
+            let id = session.selection()[0];
+            session
+                .execute("node.set", &json!({"id":id, "props":{"x":75.0/scale}}))
+                .unwrap();
+            refresh_mosaic_samples(&mut session, &[id], &source).unwrap();
+            let doc = session.doc().unwrap();
+            let node = doc.node(id).unwrap();
+            let figcraft_doc::color::PaintKind::Image(paint) = &node.fills[0].kind else {
+                panic!("mosaic must contain sampled image");
+            };
+            let data = doc.images.get(&paint.image).unwrap().bytes().unwrap();
+            let image = image::load_from_memory(&data).unwrap().to_rgba8();
+            assert_eq!(image.get_pixel(5, 5).0, [0, 0, 255, 255]);
+            assert_eq!(doc.node(session.page().unwrap()).unwrap().children.len(), 1);
+        }
+    }
+
+    #[test]
     fn dpi_and_frame_origin() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             assert_eq!(
@@ -1601,7 +2274,12 @@ mod tests {
             .collect();
         assert_eq!(
             names_a,
-            vec!["Screenshot", "CaptureMosaic", "ArrowAnnotation", "RectAnnotation"]
+            vec![
+                "Screenshot",
+                "CaptureMosaic",
+                "ArrowAnnotation",
+                "RectAnnotation"
+            ]
         );
 
         // Order B: add mosaic first, then draw freehand & arrow & blur -> all mosaics stay grouped right above Screenshot.
@@ -1697,7 +2375,10 @@ mod tests {
             .preview_erase_annotations(&[[30.0, 30.0], [50.0, 100.0]], 12.0)
             .unwrap();
         assert_eq!(hits.len(), 2, "must hit both annotations");
-        assert!(!hits.contains(&frame_id.0), "must NEVER hit base screenshot frame");
+        assert!(
+            !hits.contains(&frame_id.0),
+            "must NEVER hit base screenshot frame"
+        );
 
         let deleted = core.commit_erase_annotations(&hits).unwrap();
         assert_eq!(deleted, 2);
@@ -1713,9 +2394,16 @@ mod tests {
     #[test]
     fn parametric_arrow_and_line_endpoint_edit_preserves_stroke_width() {
         let mut s = Session::new();
-        let arrow_id =
-            create_streamlined_arrow_node(&mut s, [10.0, 10.0], [110.0, 10.0], "#EF4444", 5.0, "Arrow", true)
-                .unwrap();
+        let arrow_id = create_streamlined_arrow_node(
+            &mut s,
+            [10.0, 10.0],
+            [110.0, 10.0],
+            "#EF4444",
+            5.0,
+            "Arrow",
+            true,
+        )
+        .unwrap();
         let (s0, e0, sw0, is_arrow) =
             parametric_endpoints_world(s.doc().unwrap(), arrow_id).unwrap();
         assert!(is_arrow);
@@ -1729,7 +2417,10 @@ mod tests {
             [260.0, 160.0]
         ));
         let (_, e1, sw1, _) = parametric_endpoints_world(s.doc().unwrap(), arrow_id).unwrap();
-        assert!((sw1 - 5.0).abs() < 0.01, "arrow stroke width must remain constant");
+        assert!(
+            (sw1 - 5.0).abs() < 0.01,
+            "arrow stroke width must remain constant"
+        );
         assert!((e1[0] - 260.0).abs() < 0.5 && (e1[1] - 160.0).abs() < 0.5);
     }
 
@@ -1742,7 +2433,14 @@ mod tests {
         )
         .unwrap();
         let page = s.page().unwrap();
-        let text_id = *s.doc().unwrap().node(page).unwrap().children.last().unwrap();
+        let text_id = *s
+            .doc()
+            .unwrap()
+            .node(page)
+            .unwrap()
+            .children
+            .last()
+            .unwrap();
         {
             let node = s.doc_mut().unwrap().node_mut(text_id).unwrap();
             // 模拟反向越界拉伸产生负缩放镜像矩阵
@@ -1751,7 +2449,10 @@ mod tests {
             node.height = 30.0;
             assert!(sanitize_text_node_transform(node));
             let [a, b, c, d, _, _] = node.transform.as_coeffs();
-            assert!(a * d - b * c > 0.0, "text transform determinant must be positive");
+            assert!(
+                a * d - b * c > 0.0,
+                "text transform determinant must be positive"
+            );
             assert!(a > 0.0 && d > 0.0, "text must not be mirrored");
             assert!(node.width >= 16.0 && node.height >= 16.0);
         }
@@ -1767,7 +2468,14 @@ mod tests {
         )
         .unwrap();
         let page = s.page().unwrap();
-        let rect_id = *s.doc().unwrap().node(page).unwrap().children.last().unwrap();
+        let rect_id = *s
+            .doc()
+            .unwrap()
+            .node(page)
+            .unwrap()
+            .children
+            .last()
+            .unwrap();
         let node = s.doc_mut().unwrap().node_mut(rect_id).unwrap();
         let orig_radii = node.corners.radii;
         // 模拟引擎非等比缩放把边框粗细和缩放矩阵拉变形

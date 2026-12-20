@@ -17,4 +17,4 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 md5 = "0.8.1"
-quircs = "0.10.3"
+rqrr = "0.11.0"

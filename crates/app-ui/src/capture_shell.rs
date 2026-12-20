@@ -21,7 +21,6 @@ use core_session::capture_doc::{
 };
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::clipboard::Clipboard;
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::separator::Separator;
@@ -371,7 +370,7 @@ fn compute_capture_toolbar_layout(
     let vh = viewport_h.max(160.0);
     let avail_w = (vw - HUD_MARGIN * 2.0).max(160.0);
 
-    let natural_w = HUD_PAD_X
+    let natural_w = HUD_PAD_X + 26.0 // 拖动把手及其间距，不计入工具按钮数。
         + (button_count as f32) * HUD_BTN_W
         + (button_count.saturating_sub(1) as f32) * HUD_BTN_GAP
         + (separator_count as f32) * HUD_SEP_W;
@@ -432,50 +431,6 @@ fn compute_capture_toolbar_layout(
         wrapped,
         placement,
     }
-}
-
-/// 为二维码结果等独立浮层计算以选区中线居中、紧邻工具栏栈且不重叠不越界的位置。
-fn compute_secondary_hud_pos(
-    crop: RectF,
-    toolbar: &CaptureToolbarLayout,
-    panel_w: f32,
-    panel_h: f32,
-    viewport_w: f32,
-    viewport_h: f32,
-) -> (f32, f32) {
-    let vw = viewport_w.max(200.0);
-    let vh = viewport_h.max(160.0);
-    let clamped_w = panel_w.min((vw - HUD_MARGIN * 2.0).max(120.0));
-    let crop_center_x = crop.x + crop.w * 0.5;
-    let left = (crop_center_x - clamped_w * 0.5)
-        .clamp(HUD_MARGIN, (vw - clamped_w - HUD_MARGIN).max(HUD_MARGIN));
-
-    let below_bar = toolbar.top + toolbar.stack_height + HUD_GAP;
-    let above_bar = toolbar.top - panel_h - HUD_GAP;
-    let max_top = (vh - panel_h - HUD_MARGIN).max(HUD_MARGIN);
-
-    let top = match toolbar.placement {
-        ToolbarPlacement::Below => {
-            if below_bar + panel_h + HUD_MARGIN <= vh {
-                below_bar
-            } else if above_bar >= HUD_MARGIN {
-                above_bar
-            } else {
-                max_top
-            }
-        }
-        ToolbarPlacement::Above | ToolbarPlacement::InsideBottom => {
-            if above_bar >= HUD_MARGIN {
-                above_bar
-            } else if below_bar + panel_h + HUD_MARGIN <= vh {
-                below_bar
-            } else {
-                HUD_MARGIN
-            }
-        }
-    };
-
-    (left, top.clamp(HUD_MARGIN, max_top))
 }
 
 /// 计算状态提示胶囊位置：
@@ -646,6 +601,45 @@ fn isolate_hud_events(el: Div) -> Div {
 /// 全屏极速截图遮罩窗：
 /// 下层为 `FigCanvasView::new(CanvasMode::QuickCapture, ...)`，
 /// 上层以 `absolute()` 叠放居中浮动主/二级标注栏与选区右上角紧凑状态胶囊。
+#[derive(Debug, Clone)]
+struct CaptureQrResult {
+    content: String,
+    bounds_world: Option<RectF>,
+}
+
+fn qr_bounds_world(normalized: [f32; 4], crop: RectF) -> Option<RectF> {
+    if !normalized.iter().all(|v| v.is_finite()) || crop.w <= 0.0 || crop.h <= 0.0 {
+        return None;
+    }
+    let [x, y, w, h] = normalized;
+    let x0 = x.clamp(0.0, 1.0);
+    let y0 = y.clamp(0.0, 1.0);
+    let x1 = (x + w).clamp(0.0, 1.0);
+    let y1 = (y + h).clamp(0.0, 1.0);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(RectF {
+        x: crop.x + x0 * crop.w,
+        y: crop.y + y0 * crop.h,
+        w: (x1 - x0) * crop.w,
+        h: (y1 - y0) * crop.h,
+    })
+}
+
+fn qr_copy_button_rect(bounds: RectF, viewport: ViewportState, width: f32, height: f32) -> RectF {
+    let left = (bounds.x - viewport.origin_world[0]) * viewport.zoom;
+    let top = (bounds.y - viewport.origin_world[1]) * viewport.zoom;
+    let x = left + (bounds.w * viewport.zoom - 96.0) / 2.0;
+    let y = top + (bounds.h * viewport.zoom - 32.0) / 2.0;
+    RectF {
+        x: x.clamp(HUD_MARGIN, (width - 96.0 - HUD_MARGIN).max(HUD_MARGIN)),
+        y: y.clamp(HUD_MARGIN, (height - 32.0 - HUD_MARGIN).max(HUD_MARGIN)),
+        w: 96.0,
+        h: 32.0,
+    }
+}
+
 pub struct CaptureShell {
     services: AppServices,
     session: Arc<CoreSession>,
@@ -657,9 +651,12 @@ pub struct CaptureShell {
     active_tool: CaptureTool,
     annotation_color: String,
     stroke_width: f32,
+    toolbar_offsets: [[f32; 2]; 2],
+    toolbar_drag: Option<(usize, [f32; 2], [f32; 2])>,
     rect_corner_radius: f32,
     shape_filled: bool,
     text_font_size: f32,
+    text_background: bool,
     mosaic_mode: MosaicMode,
     mosaic_block_size: f32,
     eraser_radius: f32,
@@ -714,7 +711,9 @@ pub struct CaptureShell {
     translation_overlay: TranslationOverlayState,
     pending_draft_awaiting_frame: bool,
 
-    qr_results: Vec<String>,
+    qr_results: Vec<CaptureQrResult>,
+    qr_copied_index: Option<usize>,
+    qr_copy_generation: RequestGeneration,
     status_message: Option<String>,
     status_is_error: bool,
     uia_probe_seq: u64,
@@ -905,9 +904,12 @@ impl CaptureShell {
             detect_meta,
             active_tool: CaptureTool::Crop,
             annotation_color: DEFAULT_ANNOTATION_COLOR.to_string(),
-            stroke_width: 4.0,
+            stroke_width: 2.0,
+            toolbar_offsets: [[0.0; 2]; 2],
+            toolbar_drag: None,
             rect_corner_radius: 4.0,
             shape_filled: false,
+            text_background: true,
             text_font_size: 20.0,
             mosaic_mode: MosaicMode::Pixelate,
             mosaic_block_size: 14.0,
@@ -959,6 +961,8 @@ impl CaptureShell {
             translation_overlay: TranslationOverlayState::default(),
             pending_draft_awaiting_frame: false,
             qr_results: Vec::new(),
+            qr_copied_index: None,
+            qr_copy_generation: RequestGeneration::default(),
             status_message: Some(initial_hint.into()),
             status_is_error: false,
             uia_probe_seq: 0,
@@ -1049,6 +1053,7 @@ impl CaptureShell {
             (info.world_pos[0] - viewport.origin_world[0]) * viewport.zoom,
             (info.world_pos[1] - viewport.origin_world[1]) * viewport.zoom,
         ];
+        self.text_background = info.annotation_style.as_deref() != Some("plain");
         self.annotation_color = info.color_hex;
         self.text_font_size = (info.font_size as f32).clamp(10.0, 192.0);
         self.pending_text = Some(PendingTextAnchor {
@@ -1095,15 +1100,11 @@ impl CaptureShell {
                 return;
             }
             match self.session.run_command(
-                "node.set",
+                "capture.updateText",
                 &json!({
-                    "id": node_id,
-                    "props": {
-                        "characters": raw_text,
-                        "fill": self.annotation_color,
-                        "fontSize": self.text_font_size,
-                        "textAutoResize": "widthAndHeight"
-                    }
+                    "id": node_id, "text": raw_text, "color": self.annotation_color,
+                    "fontSize": self.text_font_size, "fontFamily": anchor.font_family,
+                    "textStyle": if self.text_background { "background" } else { "plain" }
                 })
                 .to_string(),
             ) {
@@ -1134,6 +1135,7 @@ impl CaptureShell {
                 "color": self.annotation_color,
                 "fontSize": self.text_font_size,
                 "fontFamily": anchor.font_family,
+                "textStyle": if self.text_background { "background" } else { "plain" },
                 "textAutoResize": "widthAndHeight"
             })
             .to_string(),
@@ -2532,7 +2534,11 @@ impl CaptureShell {
         self.services.record_log(
             storage::runtime_logs::LogLevel::Info,
             storage::runtime_logs::LogSource::Ocr,
-            format!("截图翻译开始：{} 个 OCR 块，目标语言={}", blocks.len(), target.label()),
+            format!(
+                "截图翻译开始：{} 个 OCR 块，目标语言={}",
+                blocks.len(),
+                target.label()
+            ),
         );
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -2605,17 +2611,26 @@ impl CaptureShell {
     }
 
     fn decode_qr(&mut self, cx: &mut Context<Self>) {
-        if self.export_busy {
+        if self.export_busy || self.active_async_op == Some(CaptureAsyncOp::Qr) {
             return;
         }
         self.hide_translation();
+        // 扫码是明确的用户操作，不能被自动 OCR 的后续翻译回调覆盖。
+        self.auto_ocr_generation.advance();
+        self.auto_ocr_task = None;
+        self.ocr_pending = false;
+        self.exit_ocr_select_mode_state();
+        self.ocr_enabled = false;
+        self.sync_ocr_overlay(cx);
         self.ocr_busy = false;
         self.request_generation.advance();
         let generation = self.request_generation.0;
         let crop = self.effective_crop_logical();
         let session = self.session.clone();
         let ocr = self.services.ocr.clone();
-        let scale = self.scale_factor as f64;
+        self.qr_results.clear();
+        self.qr_copied_index = None;
+        self.qr_copy_generation.advance();
         self.active_async_op = Some(CaptureAsyncOp::Qr);
         self.status_is_error = false;
         self.status_message = Some("正在扫描二维码…".into());
@@ -2626,8 +2641,12 @@ impl CaptureShell {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let png = session.export_crop_png_bytes(crop, scale)?;
-                    ocr.decode_qr_png(&png)
+                    let image = session.capture_original_rgba(crop)?;
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    image
+                        .write_to(&mut png, image::ImageFormat::Png)
+                        .map_err(|e| format!("编码二维码选区失败：{e}"))?;
+                    ocr.decode_qr_png_detailed(png.get_ref())
                 })
                 .await;
             if let Err(err) = this.update(cx, |view, cx| {
@@ -2638,33 +2657,28 @@ impl CaptureShell {
                     view.active_async_op = None;
                 }
                 match result {
-                    Ok(items) if items.is_empty() => {
-                        view.qr_results.clear();
+                    Ok(scan) => {
+                        view.qr_results = scan
+                            .items
+                            .into_iter()
+                            .map(|item| CaptureQrResult {
+                                content: item.content,
+                                bounds_world: qr_bounds_world(item.bounds_normalized, crop),
+                            })
+                            .collect();
                         view.status_is_error = false;
-                        view.status_message = Some("未检测到二维码".into());
-                    }
-                    Ok(items) => {
-                        view.qr_results = items.into_iter().map(|i| i.content).collect();
-                        view.status_message = Some(match view.qr_results.first() {
-                            Some(first) => {
-                                match platform_win32::capture::clipboard::write_text(first.clone())
-                                {
-                                    Ok(()) => {
-                                        view.status_is_error = false;
-                                        format!("解码 {} 个二维码并已复制", view.qr_results.len())
-                                    }
-                                    Err(err) => {
-                                        services_log.record_log(
-                                            storage::runtime_logs::LogLevel::Error,
-                                            storage::runtime_logs::LogSource::Screenshot,
-                                            format!("二维码解码后复制失败：{err}"),
-                                        );
-                                        view.status_is_error = true;
-                                        format!("解码成功但复制失败：{err}")
-                                    }
-                                }
-                            }
-                            None => "未检测到二维码".into(),
+                        view.status_message = Some(if view.qr_results.is_empty() {
+                            "未检测到可解码的二维码".into()
+                        } else if scan.failed_candidates > 0 {
+                            format!(
+                                "已识别 {} 个二维码；部分疑似区域未能解码，可单独框选重试",
+                                view.qr_results.len()
+                            )
+                        } else {
+                            format!(
+                                "已识别 {} 个二维码，点击各码旁的复制按钮",
+                                view.qr_results.len()
+                            )
                         });
                     }
                     Err(e) => {
@@ -2683,6 +2697,48 @@ impl CaptureShell {
             }
         })
         .detach();
+    }
+
+    fn copy_qr_result(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.export_busy {
+            return;
+        }
+        let Some(content) = self.qr_results.get(index).map(|item| item.content.clone()) else {
+            return;
+        };
+        match platform_win32::capture::clipboard::write_text(content) {
+            Ok(()) => {
+                self.qr_copied_index = Some(index);
+                self.status_is_error = false;
+                self.status_message = Some(format!("已复制第 {} 个二维码的内容", index + 1));
+            }
+            Err(error) => {
+                self.qr_copied_index = None;
+                self.status_is_error = true;
+                self.status_message = Some(format!("复制二维码内容失败：{error}，请重试"));
+            }
+        }
+        self.qr_copy_generation.advance();
+        let generation = self.qr_copy_generation.0;
+        let message = self.status_message.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2000))
+                .await;
+            if let Err(error) = this.update(cx, |view, cx| {
+                if view.qr_copy_generation.accepts(generation) {
+                    view.qr_copied_index = None;
+                    if !view.status_is_error && view.status_message == message {
+                        view.status_message = None;
+                    }
+                    cx.notify();
+                }
+            }) {
+                tracing::debug!("二维码复制提示所属窗口已关闭：{error}");
+            }
+        })
+        .detach();
+        cx.notify();
     }
 
     fn copy_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2862,7 +2918,7 @@ impl CaptureShell {
         }
         self.invalidate_results();
         self.export_busy = true;
-        self.status_message = Some("正在转入工作台…".into());
+        self.status_message = Some("正在转入画板…".into());
         let session = self.session.clone();
         let router = self.services.router.clone();
         cx.notify();
@@ -2889,7 +2945,7 @@ impl CaptureShell {
                         window.remove_window();
                     }
                     Err(err) => {
-                        view.status_message = Some(format!("转入工作台失败：{err}"));
+                        view.status_message = Some(format!("转入画板失败：{err}"));
                         cx.notify();
                     }
                 }
@@ -3277,6 +3333,25 @@ impl CaptureShell {
         )
     }
 
+    fn toolbar_handle(&self, index: usize, cx: &mut Context<Self>) -> Div {
+        div()
+            .px_1()
+            .py_1p5()
+            .cursor(CursorStyle::ClosedHand)
+            .child(Icon::new(icon(ActionIcon::DragHandle)).size(px(14.0)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &gpui_kit::gpui::MouseDownEvent, _, cx| {
+                    this.toolbar_drag = Some((
+                        index,
+                        [ev.position.x.into(), ev.position.y.into()],
+                        this.toolbar_offsets[index],
+                    ));
+                    cx.stop_propagation();
+                }),
+            )
+    }
+
     fn render_secondary_bar(&mut self, max_w: f32, cx: &mut Context<Self>) -> Option<Div> {
         if !self.has_secondary_property_bar() {
             return None;
@@ -3303,6 +3378,7 @@ impl CaptureShell {
                 .text_color(hud_text),
         );
 
+        bar = bar.child(self.toolbar_handle(1, cx));
         let make_sep = || Separator::vertical().h(px(16.0)).mx(px(2.0)).color(hud_sep);
 
         match self.active_tool {
@@ -3408,13 +3484,41 @@ impl CaptureShell {
                 }
             }
             CaptureTool::Text => {
+                bar = bar.child(
+                    Button::new("cap-text-style")
+                        .with_size(Size::XSmall)
+                        .compact()
+                        .custom(hud_ghost)
+                        .w(px(28.0))
+                        .h(px(24.0))
+                        .icon(icon(if self.text_background {
+                            ActionIcon::ToolFrame
+                        } else {
+                            ActionIcon::ToolText
+                        }))
+                        .selected(self.text_background)
+                        .accessibility_label(if self.text_background {
+                            "玻璃背景模式"
+                        } else {
+                            "纯文字模式"
+                        })
+                        .tooltip(if self.text_background {
+                            "玻璃背景 · 点击切换纯文字"
+                        } else {
+                            "纯文字 · 点击切换玻璃背景"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.text_background = !this.text_background;
+                            cx.notify();
+                        })),
+                );
                 bar = bar
                     .child(
                         ColorPicker::new(&self.color_picker)
                             .with_size(Size::XSmall)
                             .anchor(Anchor::TopLeft)
                             .featured_colors(capture_featured_colors())
-                            .accessibility_label("选择文字颜色"),
+                            .accessibility_label("选择文字主题色"),
                     )
                     .child(make_sep());
                 for (idx, &(sz, name)) in FONT_SIZE_PRESETS.iter().enumerate() {
@@ -3548,12 +3652,10 @@ impl Render for CaptureShell {
         let hud_ghost = hud_theme::ghost_button_variant(cx);
         let hud_active = hud_theme::active_button_variant(cx);
         let hud_surface = hud_theme::surface();
-        let hud_elevated = hud_theme::elevated();
         let hud_border = hud_theme::border();
         let hud_subtle = hud_theme::subtle_border();
         let hud_sep = hud_theme::separator();
         let hud_text = hud_theme::text();
-        let hud_secondary = hud_theme::secondary_text();
         let hud_muted = hud_theme::muted_text();
 
         let crop = self.crop_rect;
@@ -3593,9 +3695,30 @@ impl Render for CaptureShell {
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_text_key_up))
+            .on_mouse_move(
+                cx.listener(|this, ev: &gpui_kit::gpui::MouseMoveEvent, _, cx| {
+                    if let Some((index, start, initial)) = this.toolbar_drag {
+                        if !ev.dragging() {
+                            this.toolbar_drag = None;
+                            return;
+                        }
+                        this.toolbar_offsets[index] = [
+                            initial[0] + f32::from(ev.position.x) - start[0],
+                            initial[1] + f32::from(ev.position.y) - start[1],
+                        ];
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, ev: &gpui_kit::gpui::MouseUpEvent, window, cx| {
+                    if this.toolbar_drag.take().is_some() {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     // 若拖动划过 HUD 浮层后在浮层上松手，兜底收尾提交，绝不粘连。
                     let sx = f32::from(ev.position.x);
                     let sy = f32::from(ev.position.y);
@@ -3786,7 +3909,20 @@ impl Render for CaptureShell {
         }
 
         // 紧凑状态胶囊：选区确定后严格基于右边界锚定贴齐选区框右上角，避免随文案长短向左漂移
-        if let Some(status) = &self.status_message {
+        if let Some(status) = self.status_message.as_ref().filter(|status| {
+            self.status_is_error
+                || status.contains("失败")
+                || ![
+                    "识别中",
+                    "正在识别文字",
+                    "选字后",
+                    "选字模式",
+                    "未识别到文字",
+                    "当前选区未识别到文字",
+                ]
+                .iter()
+                .any(|prefix| status.starts_with(prefix))
+        }) {
             let is_error = self.status_is_error;
             let any_async_busy = self.active_async_op.is_some() || self.ocr_pending;
             let pill_h = 26.0_f32;
@@ -3846,7 +3982,21 @@ impl Render for CaptureShell {
             let max_w = (win_w - anchor.screen_pos[0] - HUD_MARGIN).max(160.0);
             let live_text = self.text_input.read(cx).value();
             let font_size = self.text_font_size;
-            let dyn_w = compute_inline_text_width(live_text.as_ref(), font_size, max_w);
+            let pad_x = if self.text_background {
+                font_size * 0.5
+            } else {
+                0.0
+            };
+            let pad_y = if self.text_background {
+                font_size * 0.25
+            } else {
+                0.0
+            };
+            let dyn_w = compute_inline_text_width(
+                live_text.as_ref(),
+                font_size,
+                (max_w - pad_x * 2.0).max(1.0),
+            ) + pad_x * 2.0;
             // 补偿 XSmall Textarea 的 4px 水平内边距 + 1px 极轻参考虚线，确保提交落盘零跳变。
             let left = (anchor.screen_pos[0] - 5.0).clamp(
                 HUD_MARGIN,
@@ -3863,11 +4013,21 @@ impl Render for CaptureShell {
                         .left(px(left))
                         .top(px(top))
                         .w(px(dyn_w))
-                        .bg(transparent_black())
+                        .px(px(pad_x))
+                        .py(px(pad_y))
+                        .bg(if self.text_background {
+                            rgba(0xFFFFFF24).into()
+                        } else {
+                            transparent_black()
+                        })
                         .border_1()
                         .border_dashed()
                         .border_color(rgba(0xFFFF_FF55))
-                        .rounded(px(2.0)),
+                        .rounded(px(if self.text_background {
+                            font_size * 0.35
+                        } else {
+                            0.0
+                        })),
                 )
                 .child(
                     Textarea::new(&self.text_input)
@@ -3877,81 +4037,72 @@ impl Render for CaptureShell {
                         .bg(transparent_black())
                         .text_color(text_color)
                         .text_size(px(font_size))
+                        .font_semibold()
+                        .line_height(px(font_size * 1.35))
                         .font_family(font_family),
                 ),
             );
         }
 
-        // 二维码结果浮层
+        // 每个二维码独立显示边框和复制按钮。
         if !self.qr_results.is_empty() {
-            let panel_w = 360.0_f32.min((win_w - HUD_MARGIN * 2.0).max(200.0));
-            let panel_h = (52.0 + (self.qr_results.len().min(5) as f32) * 30.0).min(220.0);
-            let (qr_left, qr_top) = match (crop, &toolbar_layout) {
-                (Some(c), Some(layout)) => {
-                    compute_secondary_hud_pos(c, layout, panel_w, panel_h, win_w, win_h)
+            let viewport = self.canvas.read(cx).viewport();
+            for (index, result) in self.qr_results.iter().enumerate() {
+                let Some(bounds) = result.bounds_world else {
+                    continue;
+                };
+                let screen = RectF {
+                    x: (bounds.x - viewport.origin_world[0]) * viewport.zoom,
+                    y: (bounds.y - viewport.origin_world[1]) * viewport.zoom,
+                    w: bounds.w * viewport.zoom,
+                    h: bounds.h * viewport.zoom,
+                };
+                if screen.x + screen.w <= 0.0
+                    || screen.y + screen.h <= 0.0
+                    || screen.x >= win_w
+                    || screen.y >= win_h
+                {
+                    continue;
                 }
-                _ => (12.0, 52.0),
-            };
-            let mut qr_box = isolate_hud_events(
-                v_flex()
-                    .absolute()
-                    .left(px(qr_left))
-                    .top(px(qr_top))
-                    .w(px(panel_w))
-                    .p_2()
-                    .gap_1()
-                    .rounded(px(8.0))
-                    .bg(hud_surface)
-                    .border_1()
-                    .border_color(hud_theme::accent_border())
-                    .text_xs()
-                    .text_color(hud_text),
-            )
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(div().font_semibold().child("二维码解码结果"))
-                    .child(
-                        Button::new("qr-close")
-                            .with_size(Size::XSmall)
-                            .custom(hud_ghost)
-                            .compact()
-                            .icon(icon(ActionIcon::Close))
-                            .tooltip("关闭 (Esc)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.qr_results.clear();
-                                cx.notify();
-                            })),
-                    ),
-            );
-            for (idx, content) in self.qr_results.iter().enumerate() {
-                qr_box = qr_box.child(
-                    h_flex()
-                        .gap_2()
-                        .min_w_0()
-                        .items_center()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(4.0))
-                        .bg(hud_elevated)
+                root = root.child(
+                    div()
+                        .absolute()
+                        .left(px(screen.x - 4.0))
+                        .top(px(screen.y - 4.0))
+                        .w(px(screen.w + 8.0))
+                        .h(px(screen.h + 8.0))
+                        .border_2()
+                        .rounded(px(6.0))
+                        .border_color(rgb(0x3B82F6)),
+                );
+                let button = qr_copy_button_rect(bounds, viewport, win_w, win_h);
+                root = root.child(
+                    isolate_hud_events(div().absolute().left(px(button.x)).top(px(button.y)))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(hud_secondary)
-                                .child(content.clone()),
-                        )
-                        .child(
-                            Clipboard::new(("qr-copy", idx))
-                                .with_size(Size::XSmall)
-                                .tooltip("复制二维码内容")
-                                .value(content.clone()),
+                            Button::new(("qr-overlay-copy", index))
+                                .with_size(Size::Small)
+                                .w(px(button.w))
+                                .h(px(button.h))
+                                .primary()
+                                .label(if self.qr_copied_index == Some(index) {
+                                    "已复制"
+                                } else {
+                                    "复制"
+                                })
+                                .icon(icon(if self.qr_copied_index == Some(index) {
+                                    ActionIcon::Check
+                                } else {
+                                    ActionIcon::Copy
+                                }))
+                                .accessibility_label(format!("复制第 {} 个二维码", index + 1))
+                                .tooltip(format!("复制第 {} 个二维码的内容", index + 1))
+                                .disabled(self.export_busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.copy_qr_result(index, cx)
+                                })),
                         ),
                 );
             }
-            root = root.child(qr_box);
         }
 
         // 主浮动工具栏 + 二级属性栏纵向统一居中栈（彼此居中且以选区水平中线整体居中）
@@ -3996,6 +4147,7 @@ impl Render for CaptureShell {
                     .border_color(hud_border)
                     .text_color(hud_text),
             )
+            .child(self.toolbar_handle(0, cx))
             // 1. 绘图与编辑组：选择 → 箭头 → 矩形 → 椭圆 → 直线 → 画笔 → 文字 → 马赛克 → 橡皮擦
             .child(
                 make_tool_btn(
@@ -4233,7 +4385,7 @@ impl Render for CaptureShell {
                 make_tool_btn(
                     "cap-studio",
                     ActionIcon::Studio,
-                    "转入工作台编辑",
+                    "转入画板编辑",
                     false,
                     false,
                 )
@@ -4293,6 +4445,67 @@ impl Render for CaptureShell {
             );
 
             let secondary = self.render_secondary_bar((win_w - HUD_MARGIN * 2.0).max(160.0), cx);
+            let base_left = match layout.horizontal {
+                HorizontalAnchor::CenterSlot { left, width } => {
+                    left + (width - layout.max_bar_width) * 0.5
+                }
+                HorizontalAnchor::ClampLeft { left, .. } => left,
+                HorizontalAnchor::ClampRight { right, max_width } => {
+                    win_w - right - (max_width + layout.max_bar_width) * 0.5
+                }
+            };
+            let main_h = layout.stack_height
+                - if has_secondary {
+                    HUD_GAP + HUD_SECONDARY_ROW_H
+                } else {
+                    0.0
+                };
+            let base_y = [
+                layout.top
+                    + if layout.placement == ToolbarPlacement::Below {
+                        0.0
+                    } else if has_secondary {
+                        HUD_SECONDARY_ROW_H + HUD_GAP
+                    } else {
+                        0.0
+                    },
+                layout.top
+                    + if layout.placement == ToolbarPlacement::Below {
+                        main_h + HUD_GAP
+                    } else {
+                        0.0
+                    },
+            ];
+            for (index, y) in base_y.into_iter().enumerate() {
+                let offset = &mut self.toolbar_offsets[index];
+                offset[0] = offset[0].clamp(
+                    HUD_MARGIN - base_left,
+                    (win_w - HUD_MARGIN - layout.max_bar_width - base_left)
+                        .max(HUD_MARGIN - base_left),
+                );
+                offset[1] = offset[1].clamp(
+                    HUD_MARGIN - y,
+                    (win_h
+                        - HUD_MARGIN
+                        - if index == 0 {
+                            main_h
+                        } else {
+                            HUD_SECONDARY_ROW_H
+                        }
+                        - y)
+                        .max(HUD_MARGIN - y),
+                );
+            }
+            let toolbar = toolbar
+                .relative()
+                .left(px(self.toolbar_offsets[0][0]))
+                .top(px(self.toolbar_offsets[0][1]));
+            let secondary = secondary.map(|bar| {
+                bar.relative()
+                    .left(px(self.toolbar_offsets[1][0]))
+                    .top(px(self.toolbar_offsets[1][1]))
+            });
+
             let mut stack = v_flex()
                 .absolute()
                 .top(px(layout.top))
@@ -4568,11 +4781,12 @@ pub(crate) fn compute_ocr_drag_selection(
     if items.is_empty() {
         return (String::new(), Vec::new());
     }
-    let (top_pt, bot_pt) = if start[1] < end[1] || ((start[1] - end[1]).abs() < 1.0 && start[0] <= end[0]) {
-        (start, end)
-    } else {
-        (end, start)
-    };
+    let (top_pt, bot_pt) =
+        if start[1] < end[1] || ((start[1] - end[1]).abs() < 1.0 && start[0] <= end[0]) {
+            (start, end)
+        } else {
+            (end, start)
+        };
     let min_x = start[0].min(end[0]);
     let max_x = start[0].max(end[0]);
     let min_y = start[1].min(end[1]);
@@ -4717,6 +4931,75 @@ mod tests {
         requests.0 = u64::MAX;
         requests.advance();
         assert!(!requests.accepts(u64::MAX));
+    }
+
+    #[test]
+    fn qr_markers_follow_crop_viewport_and_are_independent_of_monitor_dpi() {
+        let crop = RectF {
+            x: 100.0,
+            y: 50.0,
+            w: 400.0,
+            h: 200.0,
+        };
+        let bounds = qr_bounds_world([0.25, 0.25, 0.25, 0.5], crop).unwrap();
+        assert_eq!(
+            bounds,
+            RectF {
+                x: 200.0,
+                y: 100.0,
+                w: 100.0,
+                h: 100.0
+            }
+        );
+        for scale_factor in [1.0, 1.25, 1.5, 2.0] {
+            let vp = ViewportState {
+                origin_world: [100.0, 50.0],
+                zoom: 2.0,
+                viewport_px: [1000, 800],
+                scale_factor,
+            };
+            let button = qr_copy_button_rect(bounds, vp, 1000.0, 800.0);
+            assert_eq!(
+                button,
+                RectF {
+                    x: 252.0,
+                    y: 184.0,
+                    w: 96.0,
+                    h: 32.0
+                }
+            );
+        }
+        assert!(qr_bounds_world([f32::NAN, 0.0, 0.5, 0.5], crop).is_none());
+        assert!(qr_bounds_world([0.5, 0.5, -0.2, 0.3], crop).is_none());
+    }
+
+    #[test]
+    fn qr_copy_buttons_stay_inside_the_viewport_at_image_edges() {
+        let vp = ViewportState {
+            origin_world: [0.0, 0.0],
+            zoom: 1.0,
+            viewport_px: [320, 200],
+            scale_factor: 2.0,
+        };
+        for bounds in [
+            RectF {
+                x: 0.0,
+                y: 0.0,
+                w: 12.0,
+                h: 12.0,
+            },
+            RectF {
+                x: 300.0,
+                y: 190.0,
+                w: 20.0,
+                h: 20.0,
+            },
+        ] {
+            let button = qr_copy_button_rect(bounds, vp, 320.0, 200.0);
+            assert!(button.x >= HUD_MARGIN && button.y >= HUD_MARGIN);
+            assert!(button.x + button.w <= 320.0 - HUD_MARGIN);
+            assert!(button.y + button.h <= 200.0 - HUD_MARGIN);
+        }
     }
 
     #[test]
@@ -4894,13 +5177,6 @@ mod tests {
             layout.top >= HUD_MARGIN
                 && layout.top + layout.stack_height <= 360.0 - HUD_MARGIN + 0.5
         );
-
-        let (sub_left, sub_top) =
-            compute_secondary_hud_pos(left_edge, &layout, 240.0, 36.0, 460.0, 360.0);
-        assert!(sub_left >= HUD_MARGIN && sub_left + 240.0 <= 460.0 - HUD_MARGIN + 0.5);
-        assert!(sub_top >= HUD_MARGIN && sub_top + 36.0 <= 360.0 - HUD_MARGIN + 0.5);
-        let overlaps_y = sub_top < layout.top + layout.stack_height && sub_top + 36.0 > layout.top;
-        assert!(!overlaps_y);
     }
 
     #[test]

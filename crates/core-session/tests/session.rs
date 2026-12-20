@@ -804,7 +804,7 @@ fn batch9_studio_line_and_arrow_default_red_and_adjustable_stroke_weight() {
         .inspector
         .expect("drawn line should be selected");
     assert_eq!(line_insp.stroke_hex.as_deref(), Some("#EF4444"));
-    assert!((line_insp.stroke_weight - 4.0).abs() < 1e-3);
+    assert!((line_insp.stroke_weight - 2.0).abs() < 1e-3);
 
     session
         .run_command(
@@ -815,7 +815,7 @@ fn batch9_studio_line_and_arrow_default_red_and_adjustable_stroke_weight() {
     let updated_line = session.document_overview().unwrap().inspector.unwrap();
     assert!((updated_line.stroke_weight - 8.0).abs() < 1e-3);
 
-    // 2. 工作台「箭头」工具拖拽：复用流线型燕尾箭头、默认 #EF4444 与 4.0px，修改粗细与颜色同步重生成几何体
+    // 2. 工作台「箭头」工具拖拽：复用流线型燕尾箭头、默认 #EF4444 与 2.0px，修改粗细与颜色同步重生成几何体
     session.run_command("tool.arrow", "{}").unwrap();
     session
         .handle_pointer(
@@ -872,10 +872,10 @@ fn batch9_studio_line_and_arrow_default_red_and_adjustable_stroke_weight() {
         .expect("drawn arrow should be selected");
     assert_eq!(arrow_insp.kind, "Arrow");
     assert_eq!(arrow_insp.stroke_hex.as_deref(), Some("#EF4444"));
-    assert!((arrow_insp.stroke_weight - 4.0).abs() < 1e-3);
-    let height_at_4 = arrow_insp.height;
+    assert!((arrow_insp.stroke_weight - 2.0).abs() < 1e-3);
+    let height_at_2 = arrow_insp.height;
 
-    // 调大箭头粗细 4px -> 8px，并改色为 #3B82F6，验证几何高度（箭头头部）同步放大且渲染像素更新
+    // 调大箭头粗细 2px -> 8px，并改色为 #3B82F6，验证几何高度（箭头头部）同步放大且渲染像素更新
     session
         .run_command(
             "node.set",
@@ -887,8 +887,8 @@ fn batch9_studio_line_and_arrow_default_red_and_adjustable_stroke_weight() {
     assert!((arrow_thick.stroke_weight - 8.0).abs() < 1e-3);
     assert_eq!(arrow_thick.stroke_hex.as_deref(), Some("#3B82F6"));
     assert!(
-        arrow_thick.height > height_at_4 * 1.4,
-        "arrow head height must scale up when strokeWeight doubles (before={height_at_4}, after={})",
+        arrow_thick.height > height_at_2 * 1.4,
+        "arrow head height must scale up when strokeWeight increases (before={height_at_2}, after={})",
         arrow_thick.height
     );
 
@@ -903,7 +903,7 @@ fn batch9_studio_line_and_arrow_default_red_and_adjustable_stroke_weight() {
         "rendered arrow must reflect updated #3B82F6 fill"
     );
 
-    // 3. 命令创建 shape.line / shape.arrow 同样默认红色 #EF4444 与 4.0px
+    // 3. 命令创建 shape.line / shape.arrow 同样默认红色 #EF4444 与 2.0px
     session
         .run_command(
             "shape.line",
@@ -912,7 +912,7 @@ fn batch9_studio_line_and_arrow_default_red_and_adjustable_stroke_weight() {
         .unwrap();
     let cmd_line = session.document_overview().unwrap().inspector.unwrap();
     assert_eq!(cmd_line.stroke_hex.as_deref(), Some("#EF4444"));
-    assert!((cmd_line.stroke_weight - 4.0).abs() < 1e-3);
+    assert!((cmd_line.stroke_weight - 2.0).abs() < 1e-3);
 
     session
         .run_command(
@@ -923,5 +923,5 @@ fn batch9_studio_line_and_arrow_default_red_and_adjustable_stroke_weight() {
     let cmd_arrow = session.document_overview().unwrap().inspector.unwrap();
     assert_eq!(cmd_arrow.kind, "Arrow");
     assert_eq!(cmd_arrow.stroke_hex.as_deref(), Some("#EF4444"));
-    assert!((cmd_arrow.stroke_weight - 4.0).abs() < 1e-3);
+    assert!((cmd_arrow.stroke_weight - 2.0).abs() < 1e-3);
 }

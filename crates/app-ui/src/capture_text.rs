@@ -511,21 +511,6 @@ impl CaptureShell {
                 );
             root = root.child(bar);
         }
-        if self.crop_confirmed && !self.ocr_panel_open {
-            root = root.child(
-                Button::new("cap-ocr-panel-open")
-                    .label("识别文字")
-                    .with_size(Size::Small)
-                    .absolute()
-                    .right(px(18.0))
-                    .top(px(18.0))
-                    .tooltip("查看 OCR 全文 (Shift+C)")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_ocr_panel(false, cx);
-                        window.focus(&this.focus_handle, cx);
-                    })),
-            );
-        }
         if self.ocr_panel_open && self.crop_confirmed {
             let mut panel = v_flex()
                 .occlude()

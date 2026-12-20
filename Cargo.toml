@@ -52,6 +52,13 @@ lto = "thin"
 codegen-units = 16
 strip = "symbols"
 
+# 开发模式精简调试符号，大幅加快 Windows 链接与增量编译速度（不影响 Release）
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # 改善日常 `cargo run` 截图光栅化与像素转换延迟（不动 Cargo.lock）
 [profile.dev.package.tiny-skia]
 opt-level = 2

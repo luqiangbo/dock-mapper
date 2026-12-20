@@ -105,6 +105,27 @@ impl StudioShell {
             }
         }
     }
+    pub(super) fn tool_defaults_mode(&self) -> Option<String> {
+        let tab = self.active_tab()?;
+        let tool = tab.overview.active_tool.as_str();
+        if !matches!(
+            tool,
+            "text" | "rectangle" | "ellipse" | "polygon" | "star" | "line" | "arrow"
+        ) {
+            return None;
+        }
+        let matches_sel = tab
+            .overview
+            .inspector
+            .as_ref()
+            .is_some_and(|insp| inspector::inspector_matches_active_tool(tool, insp));
+        if matches_sel {
+            None
+        } else {
+            Some(tool.to_string())
+        }
+    }
+
     pub(super) fn submit_inspector_props(
         &mut self,
         field: &str,
@@ -113,6 +134,30 @@ impl StudioShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let Some(tool) = self.tool_defaults_mode() {
+            let Some(tab) = self.active_tab() else {
+                return false;
+            };
+            let payload = json!({"tool": tool, "props": props});
+            return match tab
+                .session
+                .run_command("tool.setDefaults", &payload.to_string())
+            {
+                Ok(()) => {
+                    self.field_errors.remove(field);
+                    self.inspector_error = None;
+                    self.refresh_active_overview(window, cx);
+                    cx.notify();
+                    true
+                }
+                Err(error) => {
+                    self.field_errors.insert(field.into(), error.clone());
+                    self.inspector_error = Some(error);
+                    cx.notify();
+                    false
+                }
+            };
+        }
         self.send_inspector(
             if preview {
                 "inspector.preview"
@@ -135,6 +180,16 @@ impl StudioShell {
         if command == "node.set" {
             match serde_json::from_str::<serde_json::Value>(params) {
                 Ok(value) => {
+                    if self.tool_defaults_mode().is_some() {
+                        self.submit_inspector_props(
+                            "properties",
+                            value["props"].clone(),
+                            false,
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
                     let current = self
                         .active_tab()
                         .and_then(|t| t.overview.inspector.as_ref().map(|i| i.node_id));
@@ -214,6 +269,29 @@ impl StudioShell {
             self.finish_inspector_draft(window, cx);
         }
     }
+    pub(super) fn apply_proportional_scale(
+        &mut self,
+        factor: f64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !factor.is_finite() || factor <= 0.0 || (factor - 1.0).abs() < 1e-6 {
+            return;
+        }
+        let k = factor.clamp(0.01, 100.0);
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        if tab.overview.selection.is_empty() {
+            return;
+        }
+        let params = json!({"ids": tab.overview.selection, "factor": k}).to_string();
+        self.run_active_command("transform.scale", &params, window, cx);
+        self.inputs.scale_factor.update(cx, |state, cx| {
+            state.set_value("1", window, cx);
+        });
+    }
+
     pub(super) fn finish_inspector_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(draft) = self.inspector_draft.clone() {
             if !draft.target.ids.is_empty()
@@ -242,17 +320,25 @@ impl InspectorInputs {
             ("cornerTR", self.radius_tr.clone()),
             ("cornerBR", self.radius_br.clone()),
             ("cornerBL", self.radius_bl.clone()),
+            ("cornerSmoothing", self.corner_smoothing.clone()),
             ("gap", self.al_gap.clone()),
             ("padding", self.al_pad.clone()),
             ("fill", self.fill.clone()),
             ("stroke", self.stroke.clone()),
             ("strokeWeight", self.stroke_weight.clone()),
+            ("dashes", self.stroke_dash.clone()),
+            ("dashes", self.stroke_gap.clone()),
             ("characters", self.text_chars.clone()),
             ("fontFamily", self.font_family.clone()),
             ("fontSize", self.font_size.clone()),
             ("lineHeight", self.line_height.clone()),
             ("letterSpacing", self.letter_spacing.clone()),
             ("paragraphSpacing", self.paragraph_spacing.clone()),
+            ("arcStart", self.arc_start.clone()),
+            ("arcSweep", self.arc_sweep.clone()),
+            ("arcInner", self.arc_inner.clone()),
+            ("pointCount", self.point_count.clone()),
+            ("innerRadius", self.inner_radius.clone()),
         ];
         inputs.extend(
             ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"]
@@ -289,9 +375,13 @@ impl StudioShell {
             });
         }
         for (key, select) in [
+            ("blend", &self.inputs.blend_mode_select),
+            ("constraints", &self.inputs.constraint_h_select),
+            ("constraints", &self.inputs.constraint_v_select),
             ("sizingH", &self.inputs.sizing_h_select),
             ("sizingV", &self.inputs.sizing_v_select),
             ("strokeAlign", &self.inputs.stroke_align_select),
+            ("startCap", &self.inputs.stroke_cap_start_select),
             ("endCap", &self.inputs.stroke_cap_select),
             ("fontStyle", &self.inputs.font_weight_select),
             ("lineHeight", &self.inputs.line_height_mode),

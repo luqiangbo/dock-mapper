@@ -6,10 +6,11 @@ use gpui_kit::gpui::{
 use crate::protocol::{DraftPreview, OverlaySnapshot, RectF, ViewportState};
 
 const MASK_DIM_COLOR: u32 = 0x0000_008C; // 选区外暗色蒙版 (~55% alpha)
-const ACCENT_BLUE: u32 = 0x1677_FFFF; // 选中框 / 选区主色
-const MARQUEE_FILL: u32 = 0x1677_FF22; // 框选多选半透明填充
-const HOVER_BLUE: u32 = 0x1677_FFAA; // 悬停探测高亮
-const SNAP_GUIDE_RED: u32 = 0xFF4D_4FFF; // 对齐吸附与测距参考线
+const ACCENT_BLUE: u32 = 0x00C8_96FF; // 选中框 / 选区主色（翠绿）
+const MARQUEE_FILL: u32 = 0x00C8_9622; // 框选多选半透明填充
+const HOVER_BLUE: u32 = 0x00C8_96AA; // 悬停探测高亮
+const GUIDE_GREEN: u32 = 0x00C8_96AA; // 静止选中时的翠绿辅助虚线
+const SNAP_GUIDE_RED: u32 = 0xFF4D_4FFF; // 移动/缩放边缘吸附对齐红线与 Alt 测距红
 const OCR_FILL_IDLE: u32 = 0x1677_FF14; // OCR 选字模式下轻微提示识别行底框，方便对准划选
 const OCR_FILL_HOVER: u32 = 0x1677_FF40; // OCR 悬停底色
 const OCR_FILL_SELECTED: u32 = 0x1677_FF66; // OCR 选中高亮底色
@@ -61,6 +62,18 @@ pub fn paint_overlay(
         paint_box_outline(window, b, rgba(SNAP_GUIDE_RED).into(), 1.0);
     }
 
+    // 3.6. 形状生成器：悬停/拖选的可合并区域（绿色描边 + 斜线填充；删除模式为红色）
+    if !snapshot.shape_builder_regions.is_empty() {
+        let color = if snapshot.shape_builder_remove {
+            SNAP_GUIDE_RED
+        } else {
+            ACCENT_BLUE
+        };
+        for region in &snapshot.shape_builder_regions {
+            paint_hatched_region(window, canvas_bounds, viewport, region, color);
+        }
+    }
+
     // 4. 当前选中节点包围盒 + 8 向手柄（或箭头/线段双端点圆形控制柄）
     if let Some((start_w, end_w)) = snapshot.endpoint_handles {
         let sx0 = world_x_to_screen(canvas_bounds, viewport, start_w[0]);
@@ -71,7 +84,7 @@ pub fn paint_overlay(
         pb.move_to(point(px(sx0), px(sy0)));
         pb.line_to(point(px(sx1), px(sy1)));
         if let Ok(path) = pb.build() {
-            window.paint_path(path, rgba(0x1677_FF88));
+            window.paint_path(path, rgba(0x00C8_9688));
         }
         for (cx, cy) in [(sx0, sy0), (sx1, sy1)] {
             let d = 10.0_f32;
@@ -88,9 +101,59 @@ pub fn paint_overlay(
         }
     } else if let Some(sel) = snapshot.selection_bounds {
         let b = world_rect_to_bounds(canvas_bounds, viewport, sel);
-        paint_box_outline(window, b, rgba(ACCENT_BLUE).into(), 1.5);
+        if let Some(radii) = snapshot.selection_corner_radii {
+            let max_r = f32::from(b.size.width).min(f32::from(b.size.height)) * 0.5;
+            let corners = Corners {
+                top_left: px((radii[0].max(0.0) * viewport.zoom).min(max_r.max(0.0))),
+                top_right: px((radii[1].max(0.0) * viewport.zoom).min(max_r.max(0.0))),
+                bottom_right: px((radii[2].max(0.0) * viewport.zoom).min(max_r.max(0.0))),
+                bottom_left: px((radii[3].max(0.0) * viewport.zoom).min(max_r.max(0.0))),
+            };
+            window.paint_quad(quad(
+                b,
+                corners,
+                transparent_black(),
+                Edges::all(px(1.5)),
+                rgba(ACCENT_BLUE),
+                BorderStyle::Solid,
+            ));
+        } else {
+            paint_box_outline(window, b, rgba(ACCENT_BLUE).into(), 1.5);
+        }
         if snapshot.show_resize_handles {
             paint_eight_handles(window, b);
+        }
+        if snapshot.capture_crop.is_none()
+            && snapshot.show_resize_handles
+            && snapshot.snap_guides.is_empty()
+        {
+            let mid_x = f32::from(b.origin.x) + f32::from(b.size.width) * 0.5;
+            let mid_y = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
+            let right_edge = f32::from(b.origin.x) + f32::from(b.size.width);
+            let bottom_edge = f32::from(b.origin.y) + f32::from(b.size.height);
+            let canvas_right = f32::from(canvas_bounds.origin.x) + f32::from(canvas_bounds.size.width);
+            let canvas_bottom = f32::from(canvas_bounds.origin.y) + f32::from(canvas_bounds.size.height);
+            if right_edge < canvas_right {
+                paint_dashed_guide(window, right_edge, mid_y, canvas_right, mid_y, rgba(GUIDE_GREEN));
+            }
+            if bottom_edge < canvas_bottom {
+                paint_dashed_guide(window, mid_x, bottom_edge, mid_x, canvas_bottom, rgba(GUIDE_GREEN));
+            }
+        }
+        for dot in &snapshot.shape_handles {
+            let cx = world_x_to_screen(canvas_bounds, viewport, dot.pos_world[0]);
+            let cy = world_y_to_screen(canvas_bounds, viewport, dot.pos_world[1]);
+            let d = if dot.active { 10.5_f32 } else { 8.0_f32 };
+            let half = d * 0.5;
+            let dot_bounds = Bounds::new(point(px(cx - half), px(cy - half)), size(px(d), px(d)));
+            window.paint_quad(quad(
+                dot_bounds,
+                Corners::all(px(half)),
+                rgba(0xFFFF_FFFF),
+                Edges::all(px(1.6)),
+                rgba(ACCENT_BLUE),
+                BorderStyle::Solid,
+            ));
         }
     }
 
@@ -107,15 +170,15 @@ pub fn paint_overlay(
         ));
     }
 
-    // 5. 智能对齐辅助线与 Alt 间距测距红线
+    // 5. 智能对齐边缘/居中吸附红线与 Alt 间距测距红线
     for guide in &snapshot.snap_guides {
         let x1 = world_x_to_screen(canvas_bounds, viewport, guide.start[0]);
         let y1 = world_y_to_screen(canvas_bounds, viewport, guide.start[1]);
         let x2 = world_x_to_screen(canvas_bounds, viewport, guide.end[0]);
         let y2 = world_y_to_screen(canvas_bounds, viewport, guide.end[1]);
-
+        let red = rgba(SNAP_GUIDE_RED);
         if guide.dashed {
-            paint_dashed_guide(window, x1, y1, x2, y2, rgba(SNAP_GUIDE_RED));
+            paint_dashed_guide(window, x1, y1, x2, y2, red);
         } else {
             let min_x = x1.min(x2);
             let min_y = y1.min(y2);
@@ -125,18 +188,20 @@ pub fn paint_overlay(
                 window.paint_quad(fill(
                     Bounds::new(
                         point(px(min_x), px(min_y)),
-                        size(px(w.max(1.0)), px(h.max(1.0))),
+                        size(px(w.max(1.2)), px(h.max(1.2))),
                     ),
-                    rgba(SNAP_GUIDE_RED),
+                    red,
                 ));
             } else {
-                let mut pb = PathBuilder::stroke(px(1.0));
+                let mut pb = PathBuilder::stroke(px(1.2));
                 pb.move_to(point(px(x1), px(y1)));
                 pb.line_to(point(px(x2), px(y2)));
                 if let Ok(path) = pb.build() {
-                    window.paint_path(path, rgba(SNAP_GUIDE_RED));
+                    window.paint_path(path, red);
                 }
             }
+            paint_snap_cross(window, x1, y1, red);
+            paint_snap_cross(window, x2, y2, red);
         }
     }
 
@@ -178,6 +243,23 @@ pub fn paint_overlay(
     }
 
     // 7. 橡皮擦已移除圆形红圈预览光标，仅保留柔和渐隐拖尾与系统十字光标。
+}
+
+fn paint_snap_cross(
+    window: &mut Window,
+    cx: f32,
+    cy: f32,
+    color: gpui_kit::gpui::Rgba,
+) {
+    let r = 2.5_f32;
+    let mut pb = PathBuilder::stroke(px(1.2));
+    pb.move_to(point(px(cx - r), px(cy - r)));
+    pb.line_to(point(px(cx + r), px(cy + r)));
+    pb.move_to(point(px(cx + r), px(cy - r)));
+    pb.line_to(point(px(cx - r), px(cy + r)));
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, color);
+    }
 }
 
 fn paint_dashed_guide(
@@ -405,32 +487,110 @@ fn paint_box_outline(window: &mut Window, bounds: Bounds<Pixels>, color: Hsla, w
     ));
 }
 
+/// 绘制形状生成器区域：多边形描边 + 45° 斜线填充（偶奇规则，孔洞自动留空）。
+fn paint_hatched_region(
+    window: &mut Window,
+    canvas: Bounds<Pixels>,
+    vp: ViewportState,
+    polys: &[Vec<[f32; 2]>],
+    color: u32,
+) {
+    let ox = f32::from(canvas.origin.x);
+    let oy = f32::from(canvas.origin.y);
+    let screen: Vec<Vec<(f32, f32)>> = polys
+        .iter()
+        .map(|poly| {
+            poly.iter()
+                .map(|p| {
+                    (
+                        ox + (p[0] - vp.origin_world[0]) * vp.zoom,
+                        oy + (p[1] - vp.origin_world[1]) * vp.zoom,
+                    )
+                })
+                .collect()
+        })
+        .filter(|poly: &Vec<(f32, f32)>| poly.len() > 2)
+        .collect();
+    if screen.is_empty() {
+        return;
+    }
+
+    // 轮廓
+    let mut outline = PathBuilder::stroke(px(1.5));
+    for poly in &screen {
+        outline.move_to(point(px(poly[0].0), px(poly[0].1)));
+        for p in &poly[1..] {
+            outline.line_to(point(px(p.0), px(p.1)));
+        }
+        outline.close();
+    }
+    if let Ok(path) = outline.build() {
+        window.paint_path(path, rgba(color));
+    }
+
+    // 斜线：x + y = c，沿 c 以固定步长扫描，与所有边求交后两两配对
+    let (mut min_c, mut max_c) = (f32::MAX, f32::MIN);
+    for poly in &screen {
+        for &(x, y) in poly {
+            min_c = min_c.min(x + y);
+            max_c = max_c.max(x + y);
+        }
+    }
+    let step = 8.0_f32;
+    let mut hatch = PathBuilder::stroke(px(1.0));
+    let mut any = false;
+    let mut c = (min_c / step).ceil() * step;
+    while c < max_c {
+        let mut xs: Vec<f32> = Vec::new();
+        for poly in &screen {
+            for i in 0..poly.len() {
+                let (x1, y1) = poly[i];
+                let (x2, y2) = poly[(i + 1) % poly.len()];
+                let s1 = x1 + y1 - c;
+                let s2 = x2 + y2 - c;
+                if (s1 < 0.0) != (s2 < 0.0) {
+                    let t = s1 / (s1 - s2);
+                    xs.push(x1 + (x2 - x1) * t);
+                }
+            }
+        }
+        xs.sort_by(|a, b| a.total_cmp(b));
+        for pair in xs.chunks_exact(2) {
+            hatch.move_to(point(px(pair[0]), px(c - pair[0])));
+            hatch.line_to(point(px(pair[1]), px(c - pair[1])));
+            any = true;
+        }
+        c += step;
+    }
+    if any {
+        if let Ok(path) = hatch.build() {
+            window.paint_path(path, rgba((color & 0xFFFF_FF00) | 0x99));
+        }
+    }
+}
+
 fn paint_eight_handles(window: &mut Window, b: Bounds<Pixels>) {
     let x = f32::from(b.origin.x);
     let y = f32::from(b.origin.y);
     let w = f32::from(b.size.width);
     let h = f32::from(b.size.height);
-    let hs = 7.0_f32;
+    let hs = 8.0_f32;
     let half = hs * 0.5;
 
     let points = [
         (x, y),
-        (x + w * 0.5, y),
         (x + w, y),
-        (x + w, y + h * 0.5),
         (x + w, y + h),
-        (x + w * 0.5, y + h),
         (x, y + h),
-        (x, y + h * 0.5),
     ];
 
     for (cx, cy) in points {
         let handle_bounds = Bounds::new(point(px(cx - half), px(cy - half)), size(px(hs), px(hs)));
         window.paint_quad(quad(
             handle_bounds,
-            Corners::all(px(1.5)),
+            Corners::all(px(1.0)),
             rgba(0xFFFF_FFFF),
-            Edges::all(px(1.2)),
+            Edges::all(px(1.5)),
             rgba(ACCENT_BLUE),
             BorderStyle::Solid,
         ));

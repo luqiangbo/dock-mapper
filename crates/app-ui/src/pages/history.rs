@@ -991,7 +991,7 @@ impl HistoryPage {
                             .with_size(Size::Small)
                             .outline()
                             .icon(icon(ActionIcon::Studio))
-                            .label("工作台编辑")
+                            .label("画板编辑")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_in_studio(id_studio.clone(), window, cx);
                             })),
@@ -1451,7 +1451,7 @@ impl Render for HistoryPage {
             )
             .child(
                 TabBar::new("hist-fav-tabs")
-                    .pill()
+                    .segmented()
                     .with_size(Size::XSmall)
                     .selected_index(usize::from(self.favorites_only))
                     .on_click(cx.listener(|this, idx: &usize, _, cx| {
@@ -1463,7 +1463,7 @@ impl Render for HistoryPage {
             )
             .child(
                 TabBar::new("hist-time-tabs")
-                    .pill()
+                    .segmented()
                     .with_size(Size::XSmall)
                     .selected_index(self.time_filter.index())
                     .on_click(cx.listener(|this, idx: &usize, _, cx| {
@@ -1566,7 +1566,7 @@ fn build_history_context_menu(
             }),
     )
     .item(
-        PopupMenuItem::new("在工作台打开")
+        PopupMenuItem::new("在画板打开")
             .icon(icon(ActionIcon::Studio))
             .on_click(move |_, window, cx| {
                 p_studio.update(cx, |this, cx| {

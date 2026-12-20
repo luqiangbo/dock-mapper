@@ -72,6 +72,7 @@ pub struct QrDecodeResult {
     pub width: u32,
     pub height: u32,
     pub codes: Vec<QrCodeResult>,
+    pub failed_candidates: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -80,9 +81,11 @@ pub struct QrCodeResult {
     pub content: String,
     pub center_x: f64,
     pub center_y: f64,
+    /// 输入图片中的物理像素包围盒 [x, y, width, height]。
+    pub bounds: [f64; 4],
 }
 
-fn qr_center(corners: &[quircs::Point; 4]) -> (f64, f64) {
+fn qr_center(corners: &[rqrr::Point; 4]) -> (f64, f64) {
     (
         corners.iter().map(|point| f64::from(point.x)).sum::<f64>() / 4.0,
         corners.iter().map(|point| f64::from(point.y)).sum::<f64>() / 4.0,
@@ -625,68 +628,287 @@ pub fn decode_qr(png: Vec<u8>) -> Result<QrDecodeResult, String> {
     decode_qr_image(image)
 }
 
-pub fn decode_qr_image(image: image::DynamicImage) -> Result<QrDecodeResult, String> {
-    let image = image.to_luma8();
-    let mut decoder = quircs::Quirc::default();
-    let codes = decoder.identify(
-        image.width() as usize,
-        image.height() as usize,
-        image.as_raw(),
-    );
-    let mut contents = Vec::new();
-    let mut positioned = Vec::new();
-    for code in codes.flatten() {
-        let decoded = code
-            .decode()
-            .map_err(|error| format!("二维码解码失败：{error}"))?;
-        let value = String::from_utf8_lossy(&decoded.payload).trim().to_owned();
-        if !value.is_empty() {
-            let (center_x, center_y) = qr_center(&code.corners);
-            positioned.push(QrCodeResult {
-                content: value.clone(),
-                center_x,
-                center_y,
-            });
-            if !contents.contains(&value) {
-                contents.push(value);
+#[derive(Clone)]
+struct QrCandidate {
+    bounds: [f64; 4],
+    decoded: Result<QrCodeResult, String>,
+}
+
+fn qr_decode_hint(error: rqrr::DeQRError) -> String {
+    match error {
+        rqrr::DeQRError::FormatEcc => "格式信息校验未通过，图案可能过小或被遮挡",
+        rqrr::DeQRError::DataEcc => "数据纠错未通过，图案可能损坏或被覆盖",
+        rqrr::DeQRError::EncodingError => "二维码文字编码不受支持",
+        _ => "图案不完整或内容格式不受支持",
+    }
+    .into()
+}
+
+fn same_qr_bounds(a: [f64; 4], b: [f64; 4]) -> bool {
+    let intersection = ((a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0])).max(0.0)
+        * ((a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1])).max(0.0);
+    let union = a[2] * a[3] + b[2] * b[3] - intersection;
+    union > 0.0 && intersection / union > 0.5
+}
+
+fn add_qr_candidate<G: rqrr::BitGrid>(
+    candidates: &mut Vec<QrCandidate>,
+    code: &rqrr::Grid<G>,
+    scale: [f64; 2],
+) {
+    let x0 = code.bounds.iter().map(|p| p.x).min().unwrap_or(0) as f64 * scale[0];
+    let y0 = code.bounds.iter().map(|p| p.y).min().unwrap_or(0) as f64 * scale[1];
+    let x1 = code.bounds.iter().map(|p| p.x).max().unwrap_or(0) as f64 * scale[0];
+    let y1 = code.bounds.iter().map(|p| p.y).max().unwrap_or(0) as f64 * scale[1];
+    let bounds = [x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0)];
+    let decoded = code
+        .decode()
+        .map_err(qr_decode_hint)
+        .and_then(|(_, content)| {
+            if content.is_empty() {
+                return Err("二维码中没有可复制的文字内容".into());
             }
+            let (cx, cy) = qr_center(&code.bounds);
+            Ok(QrCodeResult {
+                content,
+                center_x: cx * scale[0],
+                center_y: cy * scale[1],
+                bounds,
+            })
+        });
+    // 每个位置独立处理；重试只合并同一个位置，不合并不同位置的相同内容。
+    if let Some(existing) = candidates
+        .iter_mut()
+        .find(|candidate| same_qr_bounds(candidate.bounds, bounds))
+    {
+        if existing.decoded.is_err() && decoded.is_ok() {
+            *existing = QrCandidate { bounds, decoded };
         }
+    } else {
+        candidates.push(QrCandidate { bounds, decoded });
+    }
+}
+
+fn scan_qr_pass(image: &image::GrayImage, original: [u32; 2], candidates: &mut Vec<QrCandidate>) {
+    let mut decoder = rqrr::PreparedImage::prepare(image.clone());
+    let scale = [
+        original[0] as f64 / image.width() as f64,
+        original[1] as f64 / image.height() as f64,
+    ];
+    for code in decoder.detect_grids() {
+        add_qr_candidate(candidates, &code, scale);
+    }
+}
+
+fn finish_qr_scan(candidates: Vec<QrCandidate>, size: [u32; 2]) -> Result<QrDecodeResult, String> {
+    let failed_candidates = candidates.iter().filter(|c| c.decoded.is_err()).count();
+    let first_error = candidates
+        .iter()
+        .find_map(|c| c.decoded.as_ref().err())
+        .cloned();
+    let mut codes: Vec<_> = candidates
+        .into_iter()
+        .filter_map(|c| c.decoded.ok())
+        .collect();
+    if codes.is_empty() && failed_candidates > 0 {
+        return Err(format!(
+            "检测到疑似二维码，但未能解码：{}。请单独框选清晰原图重试",
+            first_error.unwrap_or_else(|| "二维码边界不完整".into())
+        ));
+    }
+    codes.sort_by(|a, b| {
+        a.center_y
+            .total_cmp(&b.center_y)
+            .then(a.center_x.total_cmp(&b.center_x))
+    });
+    let mut contents = Vec::new();
+    for code in &codes {
+        if !contents.contains(&code.content) {
+            contents.push(code.content.clone());
+        }
+    }
+    if failed_candidates > 0 {
+        tracing::warn!(
+            failed_candidates,
+            decoded = codes.len(),
+            "部分疑似二维码未能解码"
+        );
     }
     Ok(QrDecodeResult {
         contents,
-        width: image.width(),
-        height: image.height(),
-        codes: positioned,
+        width: size[0],
+        height: size[1],
+        codes,
+        failed_candidates,
     })
+}
+
+pub fn decode_qr_image(image: image::DynamicImage) -> Result<QrDecodeResult, String> {
+    let image = image.to_luma8();
+    let size = [image.width(), image.height()];
+    if size.contains(&0) {
+        return Err("二维码图片尺寸无效".into());
+    }
+    let mut candidates = Vec::new();
+    scan_qr_pass(&image, size, &mut candidates);
+    let mut inverted = image.clone();
+    image::imageops::invert(&mut inverted);
+    scan_qr_pass(&inverted, size, &mut candidates);
+    // 为小图与低像素候选做有上限的重试，不改变返回坐标的原图单位。
+    if size[0].max(size[1]) <= 1200
+        && (candidates.is_empty() || candidates.iter().any(|c| c.decoded.is_err()))
+    {
+        let enlarged = image::imageops::resize(
+            &image,
+            size[0] * 2,
+            size[1] * 2,
+            image::imageops::FilterType::Nearest,
+        );
+        scan_qr_pass(&enlarged, size, &mut candidates);
+        let mut inverted = enlarged;
+        image::imageops::invert(&mut inverted);
+        scan_qr_pass(&inverted, size, &mut candidates);
+    }
+    finish_qr_scan(candidates, size)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn qr_fixture() -> image::GrayImage {
+        image::load_from_memory(include_bytes!("../tests/fixtures/qr-hello-world.png"))
+            .unwrap()
+            .to_luma8()
+    }
+
+    fn extracted_fixture_codes() -> Vec<rqrr::Grid<rqrr::SimpleGrid>> {
+        use rqrr::BitGrid as _;
+        let mut decoder = rqrr::PreparedImage::prepare(qr_fixture());
+        decoder
+            .detect_grids()
+            .into_iter()
+            .map(|code| rqrr::Grid {
+                grid: rqrr::SimpleGrid::from_func(code.grid.size(), |x, y| code.grid.bit(y, x)),
+                bounds: code.bounds,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn qr_real_multi_code_fixture_and_inverted_image_preserve_positions() {
+        for inverted in [false, true] {
+            let mut image = qr_fixture();
+            if inverted {
+                image::imageops::invert(&mut image);
+            }
+            let result = decode_qr_image(image::DynamicImage::ImageLuma8(image)).unwrap();
+            assert_eq!(result.codes.len(), 2);
+            assert!(result.contents.iter().any(|text| text == "Hello"));
+            assert!(result.contents.iter().any(|text| text == "World"));
+            for code in result.codes {
+                assert!(code.bounds[2] > 0.0 && code.bounds[3] > 0.0);
+                assert!(
+                    code.center_x >= code.bounds[0]
+                        && code.center_x <= code.bounds[0] + code.bounds[2]
+                );
+                assert!(
+                    code.center_y >= code.bounds[1]
+                        && code.center_y <= code.bounds[1] + code.bounds[3]
+                );
+                assert!(code.bounds[0] + code.bounds[2] <= f64::from(result.width) + 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn qr_bad_candidate_never_discards_a_valid_neighbor_in_either_order() {
+        let valid = extracted_fixture_codes().remove(0);
+        let bad = rqrr::Grid {
+            grid: rqrr::SimpleGrid::from_func(21, |_, _| false),
+            bounds: [
+                rqrr::Point { x: 400, y: 0 },
+                rqrr::Point { x: 422, y: 0 },
+                rqrr::Point { x: 422, y: 22 },
+                rqrr::Point { x: 400, y: 22 },
+            ],
+        };
+        assert!(bad.decode().is_err());
+        for codes in [[&valid, &bad], [&bad, &valid]] {
+            let mut candidates = Vec::new();
+            for code in codes {
+                add_qr_candidate(&mut candidates, code, [1.0, 1.0]);
+            }
+            let result = finish_qr_scan(candidates, [500, 100]).unwrap();
+            assert_eq!(result.codes.len(), 1);
+            assert_eq!(result.failed_candidates, 1);
+            assert!(!result.codes[0].content.is_empty());
+        }
+    }
+
+    #[test]
+    fn qr_retries_deduplicate_locations_but_keep_identical_codes_at_different_positions() {
+        let first = extracted_fixture_codes().remove(0);
+        let mut enlarged = first.clone();
+        for point in &mut enlarged.bounds {
+            point.x *= 2;
+            point.y *= 2;
+        }
+        let mut second = first.clone();
+        for point in &mut second.bounds {
+            point.x += 250;
+        }
+        let mut candidates = Vec::new();
+        add_qr_candidate(&mut candidates, &first, [1.0, 1.0]);
+        add_qr_candidate(&mut candidates, &enlarged, [0.5, 0.5]);
+        add_qr_candidate(&mut candidates, &second, [1.0, 1.0]);
+        let result = finish_qr_scan(candidates, [500, 100]).unwrap();
+        assert_eq!(result.codes.len(), 2);
+        assert_eq!(result.contents.len(), 1);
+        assert!((result.codes[1].center_x - result.codes[0].center_x - 250.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn qr_failure_has_one_user_facing_prefix_and_no_raw_ecc_message() {
+        let candidates = vec![QrCandidate {
+            bounds: [0.0, 0.0, 20.0, 20.0],
+            decoded: Err(qr_decode_hint(rqrr::DeQRError::FormatEcc)),
+        }];
+        let message = finish_qr_scan(candidates, [30, 30]).unwrap_err();
+        let displayed = format!("二维码解码失败：{message}");
+        assert_eq!(displayed.matches("二维码解码失败：").count(), 1);
+        assert!(displayed.contains("格式信息"));
+        assert!(displayed.contains("单独框选"));
+        assert!(!displayed.contains("Format data ECC failure"));
+        assert!(decode_qr_image(image::DynamicImage::new_luma8(0, 0)).is_err());
+    }
+
     #[test]
     fn qr_center_uses_all_four_corners_in_physical_pixels() {
         let corners = [
-            quircs::Point { x: 100, y: 0 },
-            quircs::Point { x: 200, y: 100 },
-            quircs::Point { x: 100, y: 200 },
-            quircs::Point { x: 0, y: 100 },
+            rqrr::Point { x: 100, y: 0 },
+            rqrr::Point { x: 200, y: 100 },
+            rqrr::Point { x: 100, y: 200 },
+            rqrr::Point { x: 0, y: 100 },
         ];
         assert_eq!(qr_center(&corners), (100.0, 100.0));
         let result = QrDecodeResult {
             contents: vec!["same".into()],
             width: 400,
             height: 200,
+            failed_candidates: 0,
             codes: vec![
                 QrCodeResult {
                     content: "same".into(),
                     center_x: 100.0,
                     center_y: 100.0,
+                    bounds: [50.0, 50.0, 100.0, 100.0],
                 },
                 QrCodeResult {
                     content: "same".into(),
                     center_x: 300.0,
                     center_y: 100.0,
+                    bounds: [250.0, 50.0, 100.0, 100.0],
                 },
             ],
         };

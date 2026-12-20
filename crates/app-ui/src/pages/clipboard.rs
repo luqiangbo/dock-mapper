@@ -1061,7 +1061,7 @@ impl Render for ClipboardPage {
             .into_any_element();
 
         let page_tabs = TabBar::new("clip-page-tabs")
-            .underline()
+            .segmented()
             .with_size(Size::Small)
             .selected_index(usize::from(self.active_tab == ClipboardTab::Settings))
             .children(["剪贴板历史", "剪贴板设置"])
@@ -1179,7 +1179,7 @@ impl Render for ClipboardPage {
             )
             .child(
                 TabBar::new("clip-cat-tabs")
-                    .pill()
+                    .segmented()
                     .with_size(Size::XSmall)
                     .selected_index(self.filter.index())
                     .on_click(cx.listener(|this, idx: &usize, _, cx| {

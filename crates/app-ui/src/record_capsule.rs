@@ -55,35 +55,31 @@ pub fn compute_record_capsule_rect(
         .saturating_add((crop.width as i32 - eff_w) / 2)
         .clamp(min_x, max_x);
 
-    let (desired_x, desired_y) = if crop_bottom.saturating_add(gap).saturating_add(eff_h)
-        <= area.bottom - margin
-    {
-        // 优先贴近选区下方居中
-        (center_x, crop_bottom.saturating_add(gap))
-    } else if crop_top.saturating_sub(gap).saturating_sub(eff_h) >= area.top + margin {
-        // 其次贴近选区上方居中
-        (center_x, crop_top.saturating_sub(gap).saturating_sub(eff_h))
-    } else if crop_right.saturating_add(gap).saturating_add(eff_w) <= area.right - margin {
-        // 选区右侧外
-        (
-            crop_right.saturating_add(gap),
-            crop_top.clamp(min_y, max_y),
-        )
-    } else if crop_left.saturating_sub(gap).saturating_sub(eff_w) >= area.left + margin {
-        // 选区左侧外
-        (
-            crop_left.saturating_sub(gap).saturating_sub(eff_w),
-            crop_top.clamp(min_y, max_y),
-        )
-    } else {
-        // 全屏选区兜底：工作区顶部居中
-        (
-            area.left
-                .saturating_add((area.width() - eff_w) / 2)
-                .clamp(min_x, max_x),
-            min_y,
-        )
-    };
+    let (desired_x, desired_y) =
+        if crop_bottom.saturating_add(gap).saturating_add(eff_h) <= area.bottom - margin {
+            // 优先贴近选区下方居中
+            (center_x, crop_bottom.saturating_add(gap))
+        } else if crop_top.saturating_sub(gap).saturating_sub(eff_h) >= area.top + margin {
+            // 其次贴近选区上方居中
+            (center_x, crop_top.saturating_sub(gap).saturating_sub(eff_h))
+        } else if crop_right.saturating_add(gap).saturating_add(eff_w) <= area.right - margin {
+            // 选区右侧外
+            (crop_right.saturating_add(gap), crop_top.clamp(min_y, max_y))
+        } else if crop_left.saturating_sub(gap).saturating_sub(eff_w) >= area.left + margin {
+            // 选区左侧外
+            (
+                crop_left.saturating_sub(gap).saturating_sub(eff_w),
+                crop_top.clamp(min_y, max_y),
+            )
+        } else {
+            // 全屏选区兜底：工作区顶部居中
+            (
+                area.left
+                    .saturating_add((area.width() - eff_w) / 2)
+                    .clamp(min_x, max_x),
+                min_y,
+            )
+        };
 
     clamp_popup_rect(desired_x, desired_y, phys_w, phys_h, area)
 }
@@ -238,8 +234,9 @@ impl RecordCapsuleView {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    std::fs::create_dir_all(&output_dir)
-                        .map_err(|err| format!("创建目录失败（{}）：{err}", output_dir.display()))?;
+                    std::fs::create_dir_all(&output_dir).map_err(|err| {
+                        format!("创建目录失败（{}）：{err}", output_dir.display())
+                    })?;
                     let output_path: PathBuf = output_dir.join(filename);
                     let config = RecordConfig {
                         rect: crop,
@@ -442,10 +439,7 @@ impl RecordCapsuleView {
                 cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
             }
             if let Err(err) = cmd.spawn() {
-                router.notify_user(
-                    UserNoticeLevel::Error,
-                    format!("打开文件位置失败：{err}"),
-                );
+                router.notify_user(UserNoticeLevel::Error, format!("打开文件位置失败：{err}"));
             }
         });
     }
@@ -457,17 +451,27 @@ impl RecordCapsuleView {
                 .services
                 .router
                 .notify_user(UserNoticeLevel::Info, "已复制录屏文件路径到剪贴板".into()),
-            Err(err) => self.services.router.notify_user(
-                UserNoticeLevel::Error,
-                format!("复制路径失败：{err}"),
-            ),
+            Err(err) => self
+                .services
+                .router
+                .notify_user(UserNoticeLevel::Error, format!("复制路径失败：{err}")),
         }
+    }
+
+    pub fn cancel_preparation(&mut self) {
+        self.phase = CapsulePhase::Done {
+            summary: "已取消录屏".into(),
+            detail: String::new(),
+            saved_path: None,
+            is_error: false,
+        };
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match (&self.phase, ev.keystroke.key.as_str()) {
             (CapsulePhase::Armed { .. } | CapsulePhase::Done { .. }, "escape") => {
                 cx.stop_propagation();
+                self.cancel_preparation();
                 window.remove_window();
             }
             (CapsulePhase::Recording { .. }, "space") => {
@@ -559,7 +563,12 @@ impl Render for RecordCapsuleView {
                                 cx.notify();
                             })),
                     )
-                    .child(div().flex_1().min_w_0().window_control_area(WindowControlArea::Drag))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .window_control_area(WindowControlArea::Drag),
+                    )
                     .child(
                         Button::new("rec-start")
                             .with_size(Size::XSmall)
@@ -577,9 +586,11 @@ impl Render for RecordCapsuleView {
                             .custom(btn_ghost)
                             .icon(icon(ActionIcon::Close))
                             .tooltip("取消录屏 (Esc)")
-                            .on_click(|_, window, _| {
+                            .on_click(cx.listener(|this, _, window, _| {
+                                // Window 路由仍可能持有 Entity；取消时显式释放预览边框。
+                                this.cancel_preparation();
                                 window.remove_window();
-                            }),
+                            })),
                     );
             }
             CapsulePhase::Starting => {
@@ -601,18 +612,14 @@ impl Render for RecordCapsuleView {
             } => {
                 let is_paused = *paused;
                 let elapsed_str = Self::format_elapsed(*active_elapsed);
-                bar = bar
-                    .child(
-                        div()
-                            .size(px(8.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(if is_paused {
-                                hud_theme::warning()
-                            } else {
-                                hud_theme::danger_solid()
-                            }),
-                    )
+                bar =
+                    bar.child(div().size(px(8.0)).flex_shrink_0().rounded_full().bg(
+                        if is_paused {
+                            hud_theme::warning()
+                        } else {
+                            hud_theme::danger_solid()
+                        },
+                    ))
                     .child(
                         div()
                             .font_semibold()

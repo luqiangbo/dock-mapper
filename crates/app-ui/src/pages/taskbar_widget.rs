@@ -568,7 +568,7 @@ impl Render for TaskbarWidgetPage {
                         )
                         .child(
                             TabBar::new("preview-theme-tabs")
-                                .pill()
+                                .segmented()
                                 .xsmall()
                                 .selected_index(if preview_dark { 0 } else { 1 })
                                 .on_click(cx.listener(|this, idx: &usize, _, cx| {
@@ -921,7 +921,7 @@ impl Render for TaskbarWidgetPage {
                             let is_single_row = !self.config.groups.is_empty()
                                 && self.config.groups.iter().all(|g| g.items.len() == 1);
                             TabBar::new("taskbar-row-preset")
-                                .pill()
+                                .segmented()
                                 .xsmall()
                                 .selected_index(if is_single_row { 1 } else { 0 })
                                 .on_click(cx.listener(|this, idx: &usize, window, cx| {
@@ -990,7 +990,7 @@ impl Render for TaskbarWidgetPage {
                                 1
                             };
                             TabBar::new("taskbar-density-preset")
-                                .pill()
+                                .segmented()
                                 .xsmall()
                                 .selected_index(selected_density)
                                 .on_click(cx.listener(|this, idx: &usize, window, cx| {

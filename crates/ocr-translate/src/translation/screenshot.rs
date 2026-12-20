@@ -196,18 +196,39 @@ pub async fn translate(
         if !super::settings::is_ready(config, config.provider) {
             return Err("当前翻译引擎尚未配置完整凭据，请先在「翻译设置」填写并测试".into());
         }
-        local.extend(
-            blocks::translate_many(
-                config,
-                BlockTranslationRequest {
-                    blocks: remote,
-                    provider: config.provider,
-                    source: Language::Auto,
-                    target,
-                },
-            )
-            .await?,
-        );
+        let mut unique_remote = Vec::with_capacity(remote.len());
+        let mut text_to_first_id: HashMap<String, u32> = HashMap::with_capacity(remote.len());
+        let mut duplicates: HashMap<u32, Vec<u32>> = HashMap::new();
+        for block in remote {
+            if let Some(&first_id) = text_to_first_id.get(&block.text) {
+                duplicates.entry(first_id).or_default().push(block.id);
+            } else {
+                text_to_first_id.insert(block.text.clone(), block.id);
+                unique_remote.push(block);
+            }
+        }
+        let translated = blocks::translate_many(
+            config,
+            BlockTranslationRequest {
+                blocks: unique_remote,
+                provider: config.provider,
+                source: Language::Auto,
+                target,
+            },
+        )
+        .await?;
+        for block in translated {
+            if let Some(dup_ids) = duplicates.remove(&block.id) {
+                for dup_id in dup_ids {
+                    local.push(TranslationBlock {
+                        id: dup_id,
+                        text: block.text.clone(),
+                        fixed_source: block.fixed_source.clone(),
+                    });
+                }
+            }
+            local.push(block);
+        }
     }
     assemble(&expected, local)
 }

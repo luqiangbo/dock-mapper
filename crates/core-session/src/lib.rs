@@ -4,4 +4,4 @@ pub mod protocol;
 pub mod session;
 pub use figcraft_doc::color::{Color as DocumentColor, ColorProfile};
 pub use protocol::*;
-pub use session::{CoreSession, ensure_system_fonts_scanned};
+pub use session::{CoreSession, ensure_system_fonts_scanned, studio_frame_presets};

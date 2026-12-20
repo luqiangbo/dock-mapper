@@ -786,7 +786,7 @@ impl SettingsAndLogsPage {
                     .child(
                         div().max_w(px(360.0)).child(
                             TabBar::new("settings-theme")
-                                .pill()
+                                .segmented()
                                 .with_size(Size::Small)
                                 .selected_index(theme_index)
                                 .children(
@@ -900,7 +900,7 @@ impl SettingsAndLogsPage {
             )
             .child(
                 TabBar::new("log-level")
-                    .pill()
+                    .segmented()
                     .with_size(Size::Small)
                     .selected_index(
                         LogLevelFilter::ALL
@@ -1110,7 +1110,7 @@ impl SettingsAndLogsPage {
 impl Render for SettingsAndLogsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = TabBar::new("settings-tabs")
-            .underline()
+            .segmented()
             .with_size(Size::Small)
             .selected_index(usize::from(self.active_tab == SettingsTab::Logs))
             .children(["常规设置", "运行日志"])

@@ -1,4 +1,4 @@
-use crate::components::autosave::{AUTOSAVE_DEBOUNCE_MS, AutoSaveTracker};
+use crate::components::autosave::AutoSaveTracker;
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
@@ -24,7 +24,6 @@ use gpui_kit::component::{
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     group_box::{GroupBox, GroupBoxVariants as _},
     separator::Separator,
-    tab::{Tab, TabBar},
     tag::Tag,
 };
 use gpui_kit::gpui::{
@@ -32,7 +31,7 @@ use gpui_kit::gpui::{
     SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
 };
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenAiPresetSpec {
@@ -299,6 +298,28 @@ struct TestRunOutcome {
 
 /// 翻译与术语表设置页：支持 Baidu / DeepL / OpenAI 兼容三类翻译源配置、
 /// 中英日韩语言选择与互换、双多行富文本试译与长文本样本预设以及术语表管理。
+#[derive(Clone, Debug)]
+struct ServiceSelectItem {
+    id: String,
+    label: SharedString,
+}
+impl SelectItem for ServiceSelectItem {
+    type Value = String;
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+    fn value(&self) -> &String {
+        &self.id
+    }
+}
+fn service_id(provider: TranslationProviderKind, preset: &str) -> String {
+    match provider {
+        TranslationProviderKind::Baidu => "baidu".into(),
+        TranslationProviderKind::Deepl => "deepl".into(),
+        TranslationProviderKind::Openai => preset.into(),
+    }
+}
+
 pub struct TranslationSettingsPage {
     services: AppServices,
     snapshot: TranslationSettingsSnapshot,
@@ -306,6 +327,7 @@ pub struct TranslationSettingsPage {
     source_lang: TranslationLangKind,
     target_lang: TranslationLangKind,
     deepl_free: bool,
+    service_select: Entity<SelectState<SearchableVec<ServiceSelectItem>>>,
     source_select: Entity<SelectState<SearchableVec<LangSelectItem>>>,
     target_select: Entity<SelectState<SearchableVec<LangSelectItem>>>,
     sample_select: Entity<SelectState<SearchableVec<SampleSelectItem>>>,
@@ -328,8 +350,7 @@ pub struct TranslationSettingsPage {
     tested_config: Option<String>,
     last_test_outcome: Option<TestRunOutcome>,
     autosave: AutoSaveTracker,
-    syncing_from_store: bool,
-    config_collapsed: bool,
+    key_locked: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -400,7 +421,53 @@ impl TranslationSettingsPage {
             )
         });
 
+        let mut service_items = vec![
+            ServiceSelectItem {
+                id: "baidu".into(),
+                label: "百度翻译".into(),
+            },
+            ServiceSelectItem {
+                id: "deepl".into(),
+                label: "DeepL".into(),
+            },
+        ];
+        service_items.extend(OPENAI_MODEL_PRESETS.iter().map(|p| ServiceSelectItem {
+            id: p.id.into(),
+            label: p.label.into(),
+        }));
+        let selected_service = service_id(snapshot.provider, &snapshot.active_openai_preset);
+        let service_idx = service_items
+            .iter()
+            .position(|p| p.id == selected_service)
+            .map(IndexPath::new);
+        let service_select = cx
+            .new(|cx| SelectState::new(SearchableVec::new(service_items), service_idx, window, cx));
         let mut subs = Vec::new();
+        subs.push(
+            cx.subscribe_in(&service_select, window, |this, _, ev, window, cx| {
+                if this.testing {
+                    return;
+                }
+                if let SelectEvent::Confirm(Some(id)) = ev {
+                    match id.as_str() {
+                        "baidu" => this.provider = TranslationProviderKind::Baidu,
+                        "deepl" => this.provider = TranslationProviderKind::Deepl,
+                        _ => {
+                            this.provider = TranslationProviderKind::Openai;
+                            this.select_openai_preset(id, window, cx);
+                        }
+                    }
+                    let key_input = match this.provider {
+                        TranslationProviderKind::Baidu => &this.baidu_key,
+                        TranslationProviderKind::Deepl => &this.deepl_key,
+                        TranslationProviderKind::Openai => &this.openai_key,
+                    };
+                    this.key_locked = this.selected_key_configured()
+                        && key_input.read(cx).value().trim().is_empty();
+                    cx.notify();
+                }
+            }),
+        );
         subs.push(
             cx.subscribe_in(&source_select, window, |this, _, ev, _, cx| {
                 if let SelectEvent::Confirm(Some(lang)) = ev {
@@ -448,13 +515,14 @@ impl TranslationSettingsPage {
                     "输入 DeepL Auth Key"
                 })
         });
-        let active_openai_preset = if find_openai_model_preset(&snapshot.active_openai_preset).is_some() {
-            snapshot.active_openai_preset.clone()
-        } else {
-            infer_openai_preset_id(&snapshot.openai_base_url).to_string()
-        };
-        let initial_preset_spec = find_openai_model_preset(&active_openai_preset)
-            .unwrap_or(&OPENAI_MODEL_PRESETS[0]);
+        let active_openai_preset =
+            if find_openai_model_preset(&snapshot.active_openai_preset).is_some() {
+                snapshot.active_openai_preset.clone()
+            } else {
+                infer_openai_preset_id(&snapshot.openai_base_url).to_string()
+            };
+        let initial_preset_spec =
+            find_openai_model_preset(&active_openai_preset).unwrap_or(&OPENAI_MODEL_PRESETS[0]);
         let initial_base_url = if !snapshot.openai_base_url.trim().is_empty() {
             snapshot.openai_base_url.clone()
         } else if let Some(p) = snapshot.openai_profiles.get(&active_openai_preset) {
@@ -509,9 +577,9 @@ impl TranslationSettingsPage {
             &openai_model,
             &openai_key,
         ] {
-            subs.push(cx.subscribe_in(input, window, |this, _, ev, window, cx| {
+            subs.push(cx.subscribe_in(input, window, |_, _, ev, _, cx| {
                 if matches!(ev, InputEvent::Change) {
-                    this.schedule_autosave(window, cx);
+                    cx.notify();
                 }
             }));
         }
@@ -524,15 +592,9 @@ impl TranslationSettingsPage {
         }
         let glossary_rows = parse_glossary_rows(&snapshot.custom_glossary);
         let init_ready = match snapshot.provider {
-            TranslationProviderKind::Baidu => {
-                !snapshot.baidu_app_id.trim().is_empty() && snapshot.baidu_key_configured
-            }
+            TranslationProviderKind::Baidu => snapshot.baidu_key_configured,
             TranslationProviderKind::Deepl => snapshot.deepl_key_configured,
-            TranslationProviderKind::Openai => {
-                !snapshot.openai_base_url.trim().is_empty()
-                    && !snapshot.openai_model.trim().is_empty()
-                    && snapshot.openai_key_configured
-            }
+            TranslationProviderKind::Openai => snapshot.openai_key_configured,
         };
 
         Self {
@@ -542,6 +604,7 @@ impl TranslationSettingsPage {
             target_lang: snapshot.target,
             deepl_free: snapshot.deepl_free,
             snapshot,
+            service_select,
             source_select,
             target_select,
             sample_select,
@@ -564,8 +627,7 @@ impl TranslationSettingsPage {
             tested_config: None,
             last_test_outcome: None,
             autosave: AutoSaveTracker::default(),
-            syncing_from_store: false,
-            config_collapsed: init_ready,
+            key_locked: init_ready,
             _subs: subs,
         }
     }
@@ -660,8 +722,10 @@ impl TranslationSettingsPage {
     }
 
     pub fn reload_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Ok(snap) = self.services.translation.get_settings() {
-            self.sync_from_snapshot(snap, window, cx);
+        match self.services.translation.get_settings() {
+            Ok(snap) => self.sync_from_snapshot(snap, window, cx),
+            Err(err) => window
+                .push_notification(Notification::error(format!("读取翻译设置失败：{err}")), cx),
         }
     }
 
@@ -688,7 +752,8 @@ impl TranslationSettingsPage {
         } else {
             infer_openai_preset_id(&snap.openai_base_url).to_string()
         };
-        let preset_spec = find_openai_model_preset(&next_preset).unwrap_or(&OPENAI_MODEL_PRESETS[0]);
+        let preset_spec =
+            find_openai_model_preset(&next_preset).unwrap_or(&OPENAI_MODEL_PRESETS[0]);
         let next_base = if !snap.openai_base_url.trim().is_empty() {
             snap.openai_base_url.clone()
         } else {
@@ -722,62 +787,53 @@ impl TranslationSettingsPage {
         for input in [&self.baidu_key, &self.deepl_key, &self.openai_key] {
             input.update(cx, |i, cx| i.set_masked(true, window, cx));
         }
+        self.service_select.update(cx, |s, cx| {
+            s.set_selected_value(
+                &service_id(snap.provider, &self.active_openai_preset),
+                window,
+                cx,
+            )
+        });
         self.snapshot = snap;
+        self.key_locked = self.selected_key_configured();
+        self.autosave.reset_saved();
         cx.notify();
     }
 
-    fn active_provider_ready(&self, snap: &TranslationSettingsSnapshot) -> bool {
-        match snap.provider {
-            TranslationProviderKind::Baidu => {
-                !snap.baidu_app_id.trim().is_empty() && snap.baidu_key_configured
-            }
-            TranslationProviderKind::Deepl => snap.deepl_key_configured,
-            TranslationProviderKind::Openai => {
-                !snap.openai_base_url.trim().is_empty()
-                    && !snap.openai_model.trim().is_empty()
-                    && snap.openai_key_configured
-            }
+    fn selected_key_configured(&self) -> bool {
+        match self.provider {
+            TranslationProviderKind::Baidu => self.snapshot.baidu_key_configured,
+            TranslationProviderKind::Deepl => self.snapshot.deepl_key_configured,
+            TranslationProviderKind::Openai => self.current_openai_key_configured(),
         }
     }
 
-    fn schedule_autosave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.syncing_from_store || self.testing {
+    fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.testing {
             return;
         }
         let generation = self.autosave.mark_pending();
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(AUTOSAVE_DEBOUNCE_MS))
-                .await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                if !view.autosave.accepts(generation) {
-                    return;
-                }
-                view.commit_autosave(generation, window, cx);
-            });
-        })
-        .detach();
-    }
-
-    fn commit_autosave(&mut self, generation: u64, window: &mut Window, cx: &mut Context<Self>) {
-        let update = self.build_update(cx);
-        match self.services.translation.save_settings(update) {
+        match self
+            .services
+            .translation
+            .save_settings(self.build_update(cx))
+        {
             Ok(snap) => {
-                let ready = self.active_provider_ready(&snap);
-                self.snapshot = snap;
+                self.sync_from_snapshot(snap, window, cx);
                 self.autosave.mark_saved(generation);
-                if ready {
-                    self.config_collapsed = true;
-                }
-                cx.notify();
+                self.key_locked = true;
+                window.push_notification(
+                    Notification::success("翻译设置已保存；点击编辑密钥可修改 Key"),
+                    cx,
+                );
             }
             Err(err) => {
                 self.autosave.mark_conflict(generation, err.clone());
-                window.push_notification(Notification::warning(format!("翻译配置未保存：{err}")), cx);
-                cx.notify();
+                window
+                    .push_notification(Notification::error(format!("翻译设置保存失败：{err}")), cx);
             }
         }
+        cx.notify();
     }
 
     fn test_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -817,15 +873,28 @@ impl TranslationSettingsPage {
                         view.test_result_output.update(cx, |ta, cx| {
                             ta.set_value(translated.clone(), window, cx);
                         });
-                        if let Ok(fresh) = view.services.translation.get_settings() {
-                            view.snapshot = fresh;
+                        match view.services.translation.get_settings() {
+                            Ok(fresh) => {
+                                view.sync_from_snapshot(fresh, window, cx);
+                                view.autosave.reset_saved();
+                                view.key_locked = true;
+                                window.push_notification(
+                                    Notification::success(format!(
+                                        "试译完成（{elapsed_ms} ms），配置已保存并就绪"
+                                    )),
+                                    cx,
+                                );
+                            }
+                            Err(err) => {
+                                view.key_locked = false;
+                                window.push_notification(
+                                    Notification::warning(format!(
+                                        "试译成功，但读取保存结果失败：{err}；请重试保存"
+                                    )),
+                                    cx,
+                                );
+                            }
                         }
-                        view.autosave.reset_saved();
-                        view.config_collapsed = true;
-                        window.push_notification(
-                            Notification::success(format!("试译完成（{elapsed_ms} ms），配置已自动保存并就绪")),
-                            cx,
-                        );
                     }
                     Err(err) => {
                         window.push_notification(
@@ -834,7 +903,7 @@ impl TranslationSettingsPage {
                         );
                     }
                 }
-                view.tested_config = Some(fingerprint);
+                view.tested_config = Some(view.config_fingerprint(cx));
                 view.last_test_outcome = Some(TestRunOutcome {
                     elapsed_ms,
                     result: res,
@@ -966,7 +1035,11 @@ impl TranslationSettingsPage {
             } else if let Some(saved) = self.snapshot.openai_profiles.get(preset_id) {
                 (saved.base_url.clone(), saved.model.clone(), String::new())
             } else if let Some(spec) = find_openai_model_preset(preset_id) {
-                (spec.base_url.to_string(), spec.model.to_string(), String::new())
+                (
+                    spec.base_url.to_string(),
+                    spec.model.to_string(),
+                    String::new(),
+                )
             } else {
                 (String::new(), String::new(), String::new())
             };
@@ -982,7 +1055,11 @@ impl TranslationSettingsPage {
     }
 
     fn current_openai_key_configured(&self) -> bool {
-        if let Some(p) = self.snapshot.openai_profiles.get(&self.active_openai_preset) {
+        if let Some(p) = self
+            .snapshot
+            .openai_profiles
+            .get(&self.active_openai_preset)
+        {
             p.key_configured
         } else {
             self.snapshot.openai_key_configured
@@ -1024,31 +1101,14 @@ impl Render for TranslationSettingsPage {
         }
         let win_w: f32 = window.viewport_size().width.into();
         let compact = Breakpoint::from_width(win_w).is_compact();
-        let _expanded = win_w >= 1280.0;
+        let wide = win_w >= 1200.0;
         let dirty = self.dirty(cx);
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
 
-        let provider_bar = TabBar::new("tr-providers")
-            .pill()
-            .with_size(Size::Small)
-            .selected_index(
-                TranslationProviderKind::ALL
-                    .iter()
-                    .position(|p| *p == self.provider)
-                    .unwrap_or(0),
-            )
-            .children(
-                TranslationProviderKind::ALL
-                    .iter()
-                    .map(|p| Tab::new().label(p.label()).disabled(self.testing)),
-            )
-            .on_click(cx.listener(|this, index: &usize, _, cx| {
-                if !this.testing {
-                    this.provider = TranslationProviderKind::ALL[*index];
-                    cx.notify();
-                }
-            }));
+        let provider_bar = Select::new(&self.service_select)
+            .disabled(self.testing)
+            .with_size(Size::Small);
 
         let current_base_url = self.openai_base_url.read(cx).value().to_string();
         let (console_label, console_url) =
@@ -1072,18 +1132,21 @@ impl Render for TranslationSettingsPage {
                         .items_center()
                         .gap_2()
                         .flex_wrap()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("需在百度翻译开放平台开通「通用文本翻译 API」获取 App ID 与密钥。"),
-                        )
+                        .child(div().text_xs().text_color(muted).child(
+                            "需在百度翻译开放平台开通「通用文本翻译 API」获取 App ID 与密钥。",
+                        ))
                         .child(console_link_btn),
                 )
                 .child(
                     v_flex()
                         .gap_1p5()
-                        .child(div().text_sm().font_medium().text_color(fg).child("百度翻译 App ID"))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(fg)
+                                .child("百度翻译 App ID"),
+                        )
                         .child(
                             Input::new(&self.baidu_app_id)
                                 .disabled(self.testing)
@@ -1102,7 +1165,7 @@ impl Render for TranslationSettingsPage {
                         ))
                         .child(
                             Input::new(&self.baidu_key)
-                                .disabled(self.testing)
+                                .disabled(self.testing || self.key_locked)
                                 .suffix(
                                     Button::new("tr-mask-0")
                                         .ghost()
@@ -1141,12 +1204,9 @@ impl Render for TranslationSettingsPage {
                         .items_center()
                         .gap_2()
                         .flex_wrap()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("支持 DeepL API Free（每月 50 万字符，密钥末尾带 :fx）与 API Pro。"),
-                        )
+                        .child(div().text_xs().text_color(muted).child(
+                            "支持 DeepL API Free（每月 50 万字符，密钥末尾带 :fx）与 API Pro。",
+                        ))
                         .child(console_link_btn),
                 )
                 .child(
@@ -1161,7 +1221,7 @@ impl Render for TranslationSettingsPage {
                         ))
                         .child(
                             Input::new(&self.deepl_key)
-                                .disabled(self.testing)
+                                .disabled(self.testing || self.key_locked)
                                 .suffix(
                                     Button::new("tr-mask-1")
                                         .ghost()
@@ -1207,35 +1267,6 @@ impl Render for TranslationSettingsPage {
                 let active_spec = find_openai_model_preset(&self.active_openai_preset)
                     .unwrap_or(&OPENAI_MODEL_PRESETS[0]);
                 let key_configured = self.current_openai_key_configured();
-                let mut preset_row = h_flex().gap_1p5().flex_wrap().items_center();
-                for (preset_idx, preset) in OPENAI_MODEL_PRESETS.iter().enumerate() {
-                    let selected = self.active_openai_preset == preset.id;
-                    let pid = preset.id;
-                    let has_key = self
-                        .snapshot
-                        .openai_profiles
-                        .get(pid)
-                        .is_some_and(|p| p.key_configured);
-                    let mut btn = Button::new(("tr-llm-preset", preset_idx))
-                        .with_size(Size::XSmall)
-                        .disabled(self.testing)
-                        .label(if has_key {
-                            format!("{} · 已配", preset.label)
-                        } else {
-                            preset.label.to_string()
-                        })
-                        .tooltip(format!("{} — {}", preset.tag, preset.summary))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_openai_preset(pid, window, cx);
-                        }));
-                    if selected {
-                        btn = btn.primary();
-                    } else {
-                        btn = btn.outline();
-                    }
-                    preset_row = preset_row.child(btn);
-                }
-
                 v_flex()
                     .gap_3()
                     .child(
@@ -1262,7 +1293,6 @@ impl Render for TranslationSettingsPage {
                                     )
                                     .child(console_link_btn),
                             )
-                            .child(preset_row)
                             .child(div().text_xs().text_color(muted).child(active_spec.summary)),
                     )
                     .child(
@@ -1284,7 +1314,13 @@ impl Render for TranslationSettingsPage {
                     .child(
                         v_flex()
                             .gap_1p5()
-                            .child(div().text_sm().font_medium().text_color(fg).child("模型名称（Model）"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .child("模型名称（Model）"),
+                            )
                             .child(
                                 Input::new(&self.openai_model)
                                     .disabled(self.testing)
@@ -1303,7 +1339,7 @@ impl Render for TranslationSettingsPage {
                             ))
                             .child(
                                 Input::new(&self.openai_key)
-                                    .disabled(self.testing)
+                                    .disabled(self.testing || self.key_locked)
                                     .suffix(
                                         Button::new("tr-mask-2")
                                             .ghost()
@@ -1325,8 +1361,9 @@ impl Render for TranslationSettingsPage {
                                                     return;
                                                 }
                                                 this.keys_visible[2] = !this.keys_visible[2];
-                                                this.openai_key
-                                                    .update(cx, |i, cx| i.toggle_masked(window, cx));
+                                                this.openai_key.update(cx, |i, cx| {
+                                                    i.toggle_masked(window, cx)
+                                                });
                                                 cx.notify();
                                             })),
                                     )
@@ -1341,12 +1378,15 @@ impl Render for TranslationSettingsPage {
             .id("tr-config_card")
             .fill()
             .min_w_0()
+            .bg(cx.theme().tokens.group_box)
+            .rounded(cx.theme().radius)
+            .when(wide, |card| card.flex_1())
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().font_semibold().child("翻译服务与语言"))
+                    .child(div().text_sm().font_semibold().child("翻译服务"))
                     .child(if self.provider_verified(self.provider) && !dirty {
                         Tag::success().small().child("已验证")
                     } else {
@@ -1356,7 +1396,96 @@ impl Render for TranslationSettingsPage {
             .when_some(self.snapshot.format_warning.clone(), |el, warn| {
                 el.child(Alert::warning("tr-format-warn", warn).title("配置格式提示"))
             })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .flex_wrap()
+                    .child(
+                        Button::new("tr-save-settings")
+                            .with_size(Size::Small)
+                            .disabled(self.testing)
+                            .icon(icon(if self.key_locked && !dirty {
+                                ActionIcon::Check
+                            } else {
+                                ActionIcon::Save
+                            }))
+                            .label(if self.key_locked && !dirty {
+                                "已保存"
+                            } else {
+                                "保存设置"
+                            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_settings(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("tr-edit-key")
+                            .with_size(Size::Small)
+                            .ghost()
+                            .disabled(self.testing)
+                            .icon(icon(ActionIcon::Edit))
+                            .label(if self.key_locked {
+                                "编辑密钥"
+                            } else {
+                                "密钥编辑中"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.key_locked = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
             .child(provider_bar)
+            .child(provider_fields);
+
+        let src_chars = self.test_source_input.read(cx).value().chars().count();
+        let result_entity = self.test_result_output.clone();
+        let test_card = GroupBox::new()
+            .id("tr-test-card")
+            .fill()
+            .min_w_0()
+            .bg(cx.theme().tokens.group_box)
+            .rounded(cx.theme().radius)
+            .when(wide, |card| card.flex_1())
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .flex_wrap()
+                    .child(div().text_sm().font_semibold().child("试译与连通性测试"))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
+                                div().w(px(184.0)).child(
+                                    Select::new(&self.sample_select)
+                                        .disabled(self.testing)
+                                        .with_size(Size::Small)
+                                        .placeholder("选择长文本样本"),
+                                ),
+                            )
+                            .child(
+                                Button::new("tr-test-btn")
+                                    .loading(self.testing)
+                                    .icon(icon(ActionIcon::Translation))
+                                    .tooltip("使用当前配置试译左侧文本")
+                                    .disabled(self.testing)
+                                    .with_size(Size::Small)
+                                    .primary()
+                                    .label(if self.testing {
+                                        "试译中…"
+                                    } else {
+                                        "开始试译"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.test_connection(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
             .child(
                 h_flex()
                     .gap_2()
@@ -1392,53 +1521,17 @@ impl Render for TranslationSettingsPage {
                             .flex_1()
                             .min_w_0()
                             .gap_1p5()
-                            .child(div().text_sm().font_medium().text_color(fg).child("目标语言"))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .child("目标语言"),
+                            )
                             .child(
                                 Select::new(&self.target_select)
                                     .disabled(self.testing)
                                     .with_size(Size::Small),
-                            ),
-                    ),
-            )
-            .child(provider_fields);
-
-        let src_chars = self.test_source_input.read(cx).value().chars().count();
-        let result_entity = self.test_result_output.clone();
-        let test_card = GroupBox::new()
-            .id("tr-test-card")
-            .fill()
-            .min_w_0()
-            .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(div().text_sm().font_semibold().child("试译与连通性测试"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div().w(px(184.0)).child(
-                                    Select::new(&self.sample_select)
-                                        .disabled(self.testing)
-                                        .with_size(Size::Small)
-                                        .placeholder("选择长文本样本"),
-                                ),
-                            )
-                            .child(
-                                Button::new("tr-test-btn")
-                                    .loading(self.testing)
-                                    .icon(icon(ActionIcon::Translation))
-                                    .tooltip("使用当前配置试译左侧文本")
-                                    .disabled(self.testing)
-                                    .with_size(Size::Small)
-                                    .primary()
-                                    .label(if self.testing { "试译中…" } else { "开始试译" })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.test_connection(window, cx);
-                                    })),
                             ),
                     ),
             )
@@ -1457,7 +1550,13 @@ impl Render for TranslationSettingsPage {
                                 h_flex()
                                     .justify_between()
                                     .items_center()
-                                    .child(div().text_xs().font_medium().text_color(muted).child("原文"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(muted)
+                                            .child("原文"),
+                                    )
                                     .child(
                                         div()
                                             .text_xs()
@@ -1467,7 +1566,7 @@ impl Render for TranslationSettingsPage {
                             )
                             .child(
                                 Textarea::new(&self.test_source_input)
-                                    .h(px(164.0))
+                                    .h(px(328.0))
                                     .with_size(Size::Small)
                                     .disabled(self.testing),
                             ),
@@ -1481,7 +1580,13 @@ impl Render for TranslationSettingsPage {
                                 h_flex()
                                     .justify_between()
                                     .items_center()
-                                    .child(div().text_xs().font_medium().text_color(muted).child("译文"))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(muted)
+                                            .child("译文"),
+                                    )
                                     .child(
                                         Clipboard::new("tr-copy-translated")
                                             .with_size(Size::XSmall)
@@ -1494,7 +1599,7 @@ impl Render for TranslationSettingsPage {
                             )
                             .child(
                                 Textarea::new(&self.test_result_output)
-                                    .h(px(164.0))
+                                    .h(px(328.0))
                                     .with_size(Size::Small)
                                     .readonly(true),
                             ),
@@ -1509,8 +1614,11 @@ impl Render for TranslationSettingsPage {
                     .title("连通性测试通过"),
                 ),
                 Err(err) => el.child(
-                    Alert::error("tr-test-err", format!("{err}（耗时 {} ms）", out.elapsed_ms))
-                        .title("连通性测试失败"),
+                    Alert::error(
+                        "tr-test-err",
+                        format!("{err}（耗时 {} ms）", out.elapsed_ms),
+                    )
+                    .title("连通性测试失败"),
                 ),
             });
 
@@ -1519,11 +1627,9 @@ impl Render for TranslationSettingsPage {
                 .header(
                     EmptyHeader::new()
                         .title(EmptyTitle::new().child("暂无自定义术语"))
-                        .description(
-                            EmptyDescription::new().child(
-                                "添加专有名词对照后点击顶部「保存设置」，块级翻译将优先遵循术语表。",
-                            ),
-                        ),
+                        .description(EmptyDescription::new().child(
+                            "添加专有名词对照后点击顶部「保存设置」，块级翻译将优先遵循术语表。",
+                        )),
                 )
                 .into_any_element()
         } else {
@@ -1703,8 +1809,33 @@ impl Render for TranslationSettingsPage {
                             .w_full()
                             .min_w_0()
                             .gap_4()
-                            .child(test_card)
-                            .child(config_card)
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .gap_4()
+                                    .items_stretch()
+                                    .when(!wide, |e| e.flex_col())
+                                    .child(
+                                        v_flex()
+                                            .min_w_0()
+                                            .when(wide, |e| e.flex_1())
+                                            .when(!wide, |e| e.w_full())
+                                            .child(config_card),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .min_w_0()
+                                            .when(wide, |e| {
+                                                e.flex_1().map(|mut e| {
+                                                    e.style().flex_grow = Some(2.0);
+                                                    e
+                                                })
+                                            })
+                                            .when(!wide, |e| e.w_full())
+                                            .child(test_card),
+                                    ),
+                            )
                             .child(glossary_card),
                     ),
             )
@@ -1753,15 +1884,36 @@ mod index_tests {
             (TranslationLangKind::Ja, TranslationLangKind::Zh)
         );
         assert!(LONG_TEXT_SAMPLE_PRESETS.len() >= 5);
-        assert!(LONG_TEXT_SAMPLE_PRESETS.iter().any(|p| p.suggested_source == TranslationLangKind::Ja));
-        assert!(LONG_TEXT_SAMPLE_PRESETS.iter().any(|p| p.suggested_source == TranslationLangKind::Ko));
-        assert!(LONG_TEXT_SAMPLE_PRESETS.iter().all(|p| p.content.chars().count() >= 60));
+        assert!(
+            LONG_TEXT_SAMPLE_PRESETS
+                .iter()
+                .any(|p| p.suggested_source == TranslationLangKind::Ja)
+        );
+        assert!(
+            LONG_TEXT_SAMPLE_PRESETS
+                .iter()
+                .any(|p| p.suggested_source == TranslationLangKind::Ko)
+        );
+        assert!(
+            LONG_TEXT_SAMPLE_PRESETS
+                .iter()
+                .all(|p| p.content.chars().count() >= 60)
+        );
     }
 
     #[test]
     fn openai_presets_and_developer_console_urls_cover_all_providers() {
         let ids: Vec<&str> = OPENAI_MODEL_PRESETS.iter().map(|p| p.id).collect();
-        for expected in ["deepseek", "qwen", "zhipu", "siliconflow", "gemini", "openrouter", "openai", "custom"] {
+        for expected in [
+            "deepseek",
+            "qwen",
+            "zhipu",
+            "siliconflow",
+            "gemini",
+            "openrouter",
+            "openai",
+            "custom",
+        ] {
             assert!(ids.contains(&expected), "missing preset: {expected}");
         }
         assert_eq!(
@@ -1796,6 +1948,9 @@ mod index_tests {
             infer_openai_preset_id("https://dashscope.aliyuncs.com/compatible-mode/v1"),
             "qwen"
         );
-        assert_eq!(infer_openai_preset_id("https://my.proxy.example/v1"), "custom");
+        assert_eq!(
+            infer_openai_preset_id("https://my.proxy.example/v1"),
+            "custom"
+        );
     }
 }

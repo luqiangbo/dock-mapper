@@ -1028,6 +1028,36 @@ impl Render for FigCanvasView {
         } else {
             None
         };
+        let shape_badge_ui: Option<(f32, f32, String)> = if self.mode == CanvasMode::Studio {
+            overlay_snapshot.shape_badge.as_ref().map(|sb| {
+                let ax = (sb.anchor_world[0] - viewport.origin_world[0]) * viewport.zoom + 12.0;
+                let ay = (sb.anchor_world[1] - viewport.origin_world[1]) * viewport.zoom + 12.0;
+                (
+                    ax.clamp(4.0, (canvas_w - 84.0).max(4.0)),
+                    ay.clamp(4.0, (canvas_h - 24.0).max(4.0)),
+                    sb.label.clone(),
+                )
+            })
+        } else {
+            None
+        };
+        let frame_labels_ui: Vec<(f32, f32, String, bool)> = if self.mode == CanvasMode::Studio {
+            overlay_snapshot
+                .frame_labels
+                .iter()
+                .filter_map(|fl| {
+                    let left = (fl.anchor_world[0] - viewport.origin_world[0]) * viewport.zoom;
+                    let top = (fl.anchor_world[1] - viewport.origin_world[1]) * viewport.zoom - 22.0;
+                    if left < -240.0 || left > canvas_w + 20.0 || top < -32.0 || top > canvas_h + 20.0
+                    {
+                        return None;
+                    }
+                    Some((left, top, fl.name.clone(), fl.selected))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let studio_cursor = if self.mode == CanvasMode::Studio {
             Some(map_cursor_hint(overlay_snapshot.cursor_hint))
         } else {
@@ -1182,14 +1212,27 @@ impl Render for FigCanvasView {
             .w_full()
             .flex_1(),
         )
+        .children(frame_labels_ui.into_iter().map(|(left, top, name, selected)| {
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .text_size(px(11.5))
+                .text_color(if selected {
+                    rgb(0x059669)
+                } else {
+                    rgb(0x64748B)
+                })
+                .child(name)
+        }))
         .children(guide_badges.into_iter().map(|(mx, my, label)| {
             div()
                 .absolute()
                 .left(px((mx - 14.0).max(2.0)))
                 .top(px((my - 9.0).max(2.0)))
-                .px(px(4.0))
-                .py(px(1.0))
-                .rounded(px(3.0))
+                .px(px(5.0))
+                .py(px(1.5))
+                .rounded(px(4.0))
                 .bg(rgba(0xFF4D_4FFF))
                 .text_color(rgb(0xFFFFFF))
                 .font_family("Consolas")
@@ -1201,12 +1244,25 @@ impl Render for FigCanvasView {
                 .absolute()
                 .left(px(left))
                 .top(px(top))
-                .px(px(6.0))
-                .py(px(1.5))
-                .rounded(px(4.0))
-                .bg(rgba(0x1677_FFFF))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(rgba(0x057A_55FF))
                 .text_color(rgb(0xFFFFFF))
                 .font_family("Consolas")
+                .text_size(px(11.0))
+                .child(label)
+        }))
+        .children(shape_badge_ui.into_iter().map(|(left, top, label)| {
+            div()
+                .absolute()
+                .left(px(left))
+                .top(px(top))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(rgba(0x057A_55FF))
+                .text_color(rgb(0xFFFFFF))
                 .text_size(px(11.0))
                 .child(label)
         }))
@@ -1215,10 +1271,10 @@ impl Render for FigCanvasView {
                 .absolute()
                 .left(px(left))
                 .top(px(top))
-                .px(px(6.0))
-                .py(px(1.5))
-                .rounded(px(4.0))
-                .bg(rgba(0x1E29_3BE6))
+                .px(px(7.0))
+                .py(px(2.0))
+                .rounded(px(5.0))
+                .bg(rgba(0x057A_55FF))
                 .text_color(rgb(0xFFFFFF))
                 .font_family("Consolas")
                 .text_size(px(11.0))

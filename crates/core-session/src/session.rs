@@ -2,7 +2,7 @@ mod inspector;
 
 use crate::{capture_doc, protocol::*};
 use figcraft_doc::{
-    Document, EffectKind, NodeId, NodeKind, StrokeCap, StrokeJoin,
+    Document, EffectKind, HConstraint, NodeId, NodeKind, StrokeCap, StrokeJoin, VConstraint,
     color::{Color, Paint, PaintKind},
     props::{CrossAlign, LayoutMode, MainAlign, Sizing, StrokeAlign},
     text::{LetterSpacing, LineHeight, TextAlignH, TextAlignV, TextAutoResize},
@@ -63,6 +63,8 @@ pub struct CoreSession {
     session: Mutex<Session>,
     inspector_gesture: Mutex<Option<inspector::Gesture>>,
     overlay: Mutex<OverlaySnapshot>,
+    last_zoom: Mutex<f64>,
+    tool_defaults: Mutex<ToolDefaults>,
     capture_source: Mutex<Option<Arc<dyn CaptureBgraSource>>>,
     studio_arrow_drag: Mutex<Option<([f32; 2], [f32; 2])>>,
     endpoint_drag: Mutex<Option<EndpointDragState>>,
@@ -85,6 +87,8 @@ impl CoreSession {
             session: Mutex::new(session),
             inspector_gesture: Mutex::new(None),
             overlay: Mutex::new(OverlaySnapshot::default()),
+            last_zoom: Mutex::new(1.0),
+            tool_defaults: Mutex::new(ToolDefaults::default()),
             capture_source: Mutex::new(None),
             studio_arrow_drag: Mutex::new(None),
             endpoint_drag: Mutex::new(None),
@@ -106,6 +110,8 @@ impl CoreSession {
             session: Mutex::new(session),
             inspector_gesture: Mutex::new(None),
             overlay: Mutex::new(OverlaySnapshot::default()),
+            last_zoom: Mutex::new(1.0),
+            tool_defaults: Mutex::new(ToolDefaults::default()),
             capture_source: Mutex::new(None),
             studio_arrow_drag: Mutex::new(None),
             endpoint_drag: Mutex::new(None),
@@ -263,6 +269,8 @@ impl CoreSession {
             session: Mutex::new(s),
             inspector_gesture: Mutex::new(None),
             overlay: Mutex::new(OverlaySnapshot::default()),
+            last_zoom: Mutex::new(1.0),
+            tool_defaults: Mutex::new(ToolDefaults::default()),
             capture_source: Mutex::new(None),
             studio_arrow_drag: Mutex::new(None),
             endpoint_drag: Mutex::new(None),
@@ -797,6 +805,40 @@ impl SessionPort for CoreSession {
             .inspector_gesture
             .lock()
             .map_err(|_| "属性编辑锁损坏")?;
+        if matches!(
+            id,
+            "inspector.set"
+                | "inspector.preview"
+                | "node.set"
+                | "transform.move"
+                | "transform.resize"
+                | "transform.scale"
+                | "frame.swapOrientation"
+                | "object.resizeToFit"
+                | "layout.add"
+                | "layout.remove"
+        ) {
+            if let Ok(ds) = s.ds() {
+                let mut target_ids: Vec<NodeId> = Vec::new();
+                if let Some(single) = p.get("id").and_then(|v| v.as_u64()) {
+                    target_ids.push(NodeId(single));
+                } else if let Some(arr) = p.get("ids").and_then(|v| v.as_array()) {
+                    for v in arr {
+                        if let Some(nid) = v.as_u64() {
+                            target_ids.push(NodeId(nid));
+                        }
+                    }
+                } else {
+                    target_ids.extend(ds.selection.iter().copied());
+                }
+                if target_ids
+                    .iter()
+                    .any(|&nid| is_frame_with_content(&ds.doc, nid))
+                {
+                    return Err("画框内已有内容，已禁止编辑".to_string());
+                }
+            }
+        }
         if id.starts_with("inspector.") {
             return inspector::execute(&mut s, &mut gesture, id, &p);
         }
@@ -849,7 +891,14 @@ impl SessionPort for CoreSession {
             "capture.addLine" => capture_doc::add_line_annotation(&mut s, &p),
             "capture.addArrow" => capture_doc::add_arrow_annotation(&mut s, &p),
             "capture.addFreehand" => capture_doc::add_freehand_annotation(&mut s, &p),
-            "capture.addText" => capture_doc::add_text_annotation(&mut s, &p),
+            "capture.updateText" => {
+                let source = self.capture_source();
+                capture_doc::update_text_annotation(&mut s, &p, source.as_deref())
+            }
+            "capture.addText" => {
+                let source = self.capture_source();
+                capture_doc::add_text_annotation_with_source(&mut s, &p, source.as_deref())
+            }
             "capture.addMosaic" => {
                 let src = self.capture_source();
                 capture_doc::add_mosaic_or_blur(&mut s, &p, false, false, src.as_deref())
@@ -864,7 +913,121 @@ impl SessionPort for CoreSession {
             "node.create" if p["type"].as_str() == Some("arrow") => {
                 execute_arrow_with_defaults(&mut s, &p)
             }
-            "node.set" => execute_node_set_with_stroke_support(&mut s, &p),
+            "edit.delete" | "node.delete" => {
+                let ids: Vec<NodeId> = if !p["ids"].is_null() {
+                    serde_json::from_value(p["ids"].clone())
+                        .map_err(|e| format!("删除目标无效：{e}"))?
+                } else if let Some(id) = p["id"].as_u64() {
+                    vec![NodeId(id)]
+                } else {
+                    s.selection()
+                };
+                capture_doc::delete_nodes_single_undo(&mut s, &ids).map(|_| ())
+            }
+            "node.set" => {
+                execute_node_set_with_stroke_support(&mut s, &p)?;
+                if let Some(source) = self.capture_source() {
+                    let ids = if let Some(id) = p["id"].as_u64() {
+                        vec![NodeId(id)]
+                    } else if let Some(ids) = p["ids"].as_array() {
+                        ids.iter().filter_map(Value::as_u64).map(NodeId).collect()
+                    } else {
+                        s.selection()
+                    };
+                    capture_doc::refresh_mosaic_samples(&mut s, &ids, source.as_ref())?;
+                    capture_doc::refresh_text_glass_samples(&mut s, &ids, Some(source.as_ref()))?;
+                }
+                Ok(())
+            }
+            "tool.setDefaults" => {
+                let tool = p["tool"].as_str().unwrap_or("");
+                let props = p.get("props").and_then(|v| v.as_object());
+                if let (Ok(mut defs), Some(props)) = (self.tool_defaults.lock(), props) {
+                    match tool {
+                        "text" => {
+                            if let Some(f) = props.get("fontFamily").and_then(|v| v.as_str()) {
+                                if !f.trim().is_empty() {
+                                    defs.text_font_family = f.to_string();
+                                }
+                            }
+                            if let Some(st) = props.get("fontStyle").and_then(|v| v.as_str()) {
+                                if !st.trim().is_empty() {
+                                    defs.text_font_style = st.to_string();
+                                }
+                            }
+                            if let Some(sz) = props.get("fontSize").and_then(|v| v.as_f64()) {
+                                if sz.is_finite() {
+                                    defs.text_font_size = sz.clamp(6.0, 256.0);
+                                }
+                            }
+                            if let Some(hex) = props.get("fill").and_then(|v| v.as_str()) {
+                                if parse_solid_hex_color(hex).is_some() {
+                                    defs.text_color_hex = hex.to_uppercase();
+                                }
+                            }
+                        }
+                        "rectangle" | "ellipse" | "polygon" | "star" => {
+                            if let Some(hex) = props.get("fill").and_then(|v| v.as_str()) {
+                                if hex.eq_ignore_ascii_case("none") {
+                                    defs.shape_fill_hex = None;
+                                } else if parse_solid_hex_color(hex).is_some() {
+                                    defs.shape_fill_hex = Some(hex.to_uppercase());
+                                }
+                            }
+                            if let Some(hex) = props.get("stroke").and_then(|v| v.as_str()) {
+                                if hex.eq_ignore_ascii_case("none") {
+                                    defs.shape_stroke_hex = None;
+                                } else if parse_solid_hex_color(hex).is_some() {
+                                    defs.shape_stroke_hex = Some(hex.to_uppercase());
+                                }
+                            }
+                            if let Some(sw) = props.get("strokeWeight").and_then(|v| v.as_f64()) {
+                                if sw.is_finite() {
+                                    defs.shape_stroke_weight = sw.clamp(0.5, 64.0);
+                                }
+                            }
+                            if let Some(cr) = props.get("cornerRadius").and_then(|v| v.as_f64()) {
+                                if cr.is_finite() {
+                                    defs.shape_corner_radius = cr.max(0.0);
+                                }
+                            }
+                        }
+                        "line" | "arrow" => {
+                            if let Some(hex) = props.get("stroke").and_then(|v| v.as_str()) {
+                                if parse_solid_hex_color(hex).is_some() {
+                                    defs.line_color_hex = hex.to_uppercase();
+                                }
+                            }
+                            if let Some(sw) = props.get("strokeWeight").and_then(|v| v.as_f64()) {
+                                if sw.is_finite() {
+                                    defs.line_stroke_weight = sw.clamp(0.5, 64.0);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(())
+            }
+            "selection.replaceColor" => {
+                let color_hex = p["color"]
+                    .as_str()
+                    .ok_or_else(|| "缺少目标颜色".to_string())?;
+                let color = parse_solid_hex_color(color_hex)
+                    .ok_or_else(|| "请输入有效 HEX 颜色，例如 #3B82F6".to_string())?;
+                let targets = p
+                    .get("targets")
+                    .cloned()
+                    .ok_or_else(|| "缺少选区颜色目标".to_string())?;
+                let paint = serde_json::to_value(Paint::solid(color))
+                    .map_err(|e| e.to_string())?;
+                s.execute(
+                    "selection.setPaint",
+                    &json!({"targets": targets, "paint": paint}),
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+            }
             cmd if cmd.starts_with("tool.") => {
                 if let Ok(mut drag) = self.studio_arrow_drag.lock() {
                     *drag = None;
@@ -880,6 +1043,9 @@ impl SessionPort for CoreSession {
 
     fn handle_pointer(&self, event: CanvasPointerEvent, vp: ViewportState) -> Result<bool, String> {
         use CanvasPointerEvent::*;
+        if let Ok(mut z) = self.last_zoom.lock() {
+            *z = vp.zoom.max(0.05) as f64;
+        }
         if matches!(event, Down { .. }) {
             let mut s = self.lock()?;
             let mut gesture = self
@@ -938,7 +1104,7 @@ impl SessionPort for CoreSession {
         let mut s = self.lock()?;
         let tool_before = s.tool.tool;
 
-        // 工作台「箭头」工具：复用与截图一致的流线型燕尾箭头造型（默认 #EF4444、4px，Shift 45° 吸附）
+        // 工作台「箭头」工具：复用与截图一致的流线型燕尾箭头造型（默认 #EF4444、2px，Shift 45° 吸附）
         if tool_before == ToolId::Arrow {
             match kind {
                 PointerKind::Down => {
@@ -1147,6 +1313,26 @@ impl SessionPort for CoreSession {
             Vec::new()
         };
 
+        let locked_frames: Vec<(NodeId, figcraft_doc::geom::Affine, f64, f64)> = s
+            .ds()
+            .ok()
+            .map(|ds| {
+                ds.selection
+                    .iter()
+                    .copied()
+                    .filter(|&id| is_frame_with_content(&ds.doc, id))
+                    .filter_map(|id| {
+                        let n = ds.doc.node(id)?;
+                        Some((id, n.transform, n.width, n.height))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(ds) = s.ds() {
+            s.tool.labels =
+                collect_top_level_frame_labels(&ds.doc, ds.page, &ds.selection, vp.zoom as f64).0;
+        }
+        let had_shape_drag = s.tool.overlay.shape.is_some();
         let before = s.ds().map_err(|e| e.to_string())?.revision;
         if matches!(kind, PointerKind::Down)
             && matches!(
@@ -1177,14 +1363,29 @@ impl SessionPort for CoreSession {
             pressure: None,
         })
         .map_err(|e| e.to_string())?;
+        let has_shape_drag = s.tool.overlay.shape.is_some();
+        if !locked_frames.is_empty() {
+            if let Ok(doc) = s.doc_mut() {
+                for (id, transform, width, height) in locked_frames {
+                    if let Some(node) = doc.node_mut(id) {
+                        node.transform = transform;
+                        node.width = width;
+                        node.height = height;
+                    }
+                }
+            }
+        }
 
-        // 1. 矩形/椭圆拉伸保持描边粗细与圆角恒定；2. 文字节点拖动/缩放严禁生成负尺寸或镜像翻转矩阵。
+        // 1. 矩形/椭圆拉伸保持描边粗细与圆角恒定（圆角/星形控制点拖拽期间跳过，避免回滚用户调整）；
+        // 2. 文字节点拖动/缩放严禁生成负尺寸或镜像翻转矩阵。
         if tool_before == ToolId::Move && matches!(kind, PointerKind::Move | PointerKind::Up) {
             let sel_after = s.selection();
             if let Ok(doc) = s.doc_mut() {
-                for (id, orig_sw, orig_cr) in shape_invariants {
-                    if let Some(node) = doc.node_mut(id) {
-                        capture_doc::preserve_shape_stroke_and_radius(node, orig_sw, orig_cr);
+                if !(had_shape_drag || has_shape_drag) {
+                    for (id, orig_sw, orig_cr) in shape_invariants {
+                        if let Some(node) = doc.node_mut(id) {
+                            capture_doc::preserve_shape_stroke_and_radius(node, orig_sw, orig_cr);
+                        }
                     }
                 }
                 for id in sel_after {
@@ -1195,15 +1396,75 @@ impl SessionPort for CoreSession {
             }
         }
 
-        // 工作台「直线」工具拖动预览与落盘：默认采用与截图一致的经典红色 #EF4444 与 4.0px 粗细
+        if tool_before == ToolId::Move && matches!(kind, PointerKind::Move | PointerKind::Up) {
+            if let Some(source) = self.capture_source() {
+                let ids = s.selection();
+                capture_doc::refresh_mosaic_samples(&mut s, &ids, source.as_ref())?;
+                capture_doc::refresh_text_glass_samples(&mut s, &ids, Some(source.as_ref()))?;
+            }
+        }
+
+        // 工作台「直线」工具拖动预览与落盘：应用用户当前默认线条样式
         if tool_before == ToolId::Line && matches!(kind, PointerKind::Move | PointerKind::Up) {
             let sel = s.selection();
+            let (line_color, line_w) = self
+                .tool_defaults
+                .lock()
+                .map(|d| {
+                    (
+                        parse_solid_hex_color(&d.line_color_hex)
+                            .unwrap_or_else(default_studio_red),
+                        d.line_stroke_weight,
+                    )
+                })
+                .unwrap_or_else(|_| {
+                    (
+                        default_studio_red(),
+                        capture_doc::DEFAULT_LINE_STROKE_WIDTH,
+                    )
+                });
             if let Ok(doc) = s.doc_mut() {
                 for id in sel {
                     if let Some(node) = doc.node_mut(id) {
                         if matches!(node.kind, NodeKind::Line) && is_engine_default_black_line(node)
                         {
-                            apply_studio_line_defaults(node);
+                            node.strokes = vec![Paint::solid(line_color)];
+                            node.stroke.weight = line_w;
+                        }
+                    }
+                }
+            }
+        }
+        // 工作台形状工具（矩形/椭圆/多边形/星形）：新建后自动应用当前工具默认填充/描边/圆角
+        if matches!(
+            tool_before,
+            ToolId::Rectangle | ToolId::Ellipse | ToolId::Polygon | ToolId::Star
+        ) && matches!(kind, PointerKind::Up)
+        {
+            let sel = s.selection();
+            if let Ok(defs) = self.tool_defaults.lock() {
+                if let Ok(doc) = s.doc_mut() {
+                    for id in sel {
+                        if let Some(node) = doc.node_mut(id) {
+                            match &defs.shape_fill_hex {
+                                Some(hex) => {
+                                    if let Some(c) = parse_solid_hex_color(hex) {
+                                        node.fills = vec![Paint::solid(c)];
+                                    }
+                                }
+                                None => {
+                                    node.fills.clear();
+                                }
+                            }
+                            if let Some(hex) = &defs.shape_stroke_hex {
+                                if let Some(c) = parse_solid_hex_color(hex) {
+                                    node.strokes = vec![Paint::solid(c)];
+                                    node.stroke.weight = defs.shape_stroke_weight;
+                                }
+                            }
+                            if node.kind.has_corner_radius() && defs.shape_corner_radius > 0.0 {
+                                node.corners.radii = [defs.shape_corner_radius; 4];
+                            }
                         }
                     }
                 }
@@ -1283,6 +1544,87 @@ impl SessionPort for CoreSession {
             })
             .collect();
         o.cursor_hint = map_engine_cursor(s.tool.overlay.cursor);
+
+        o.shape_builder_regions.clear();
+        o.shape_builder_remove = false;
+        let zoom = self.last_zoom.lock().map(|z| *z).unwrap_or(1.0);
+        o.selection_corner_radii = if o.capture_crop.is_none() && sel.len() == 1 {
+            doc.node(sel[0]).and_then(|node| {
+                if node.kind.has_corner_radius() && node_rotation_degrees(node).abs() < 0.01 {
+                    let r = node.corners.radii;
+                    Some([r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32])
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+        o.shape_handles =
+            if o.capture_crop.is_none() && sel.len() == 1 && s.tool.tool == ToolId::Move {
+                figcraft_engine::shape_handles::handles(doc, sel, zoom)
+                    .into_iter()
+                    .map(|(handle, at)| ShapeHandleDot {
+                        pos_world: [at[0] as f32, at[1] as f32],
+                        active: s.tool.overlay.shape_hover == Some(handle)
+                            || s.tool.overlay.shape.is_some_and(|sh| sh.handle == handle),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        o.shape_badge = s.tool.overlay.shape.map(|sh| {
+            let label = match sh.handle {
+                figcraft_engine::shape_handles::ShapeHandle::Radius { .. } => {
+                    if (sh.value - sh.value.round()).abs() < 0.05 {
+                        format!("半径 {:.0}", sh.value)
+                    } else {
+                        format!("半径 {:.1}", sh.value)
+                    }
+                }
+                figcraft_engine::shape_handles::ShapeHandle::Ratio => {
+                    format!("内径 {:.0}%", sh.value)
+                }
+                figcraft_engine::shape_handles::ShapeHandle::Count => {
+                    format!("边数 {:.0}", sh.value)
+                }
+                figcraft_engine::shape_handles::ShapeHandle::FontSize => {
+                    format!("字号 {:.0}", sh.value)
+                }
+            };
+            ShapeBadge {
+                anchor_world: [sh.at[0] as f32, sh.at[1] as f32],
+                label,
+            }
+        });
+        o.frame_labels = if o.capture_crop.is_none() {
+            collect_top_level_frame_labels(doc, ds.page, sel, zoom).1
+        } else {
+            Vec::new()
+        };
+        if sel.iter().any(|&id| is_frame_with_content(doc, id)) {
+            o.show_resize_handles = false;
+            o.shape_handles.clear();
+        }
+        if s.tool.tool == ToolId::ShapeBuilder {
+            if let Some(arrangement) = s.tool.shape_builder.as_ref() {
+                o.shape_builder_remove = s.tool.overlay.builder_remove;
+                o.shape_builder_regions = s
+                    .tool
+                    .overlay
+                    .builder_regions
+                    .iter()
+                    .filter_map(|&i| arrangement.regions.get(i))
+                    .map(|region| {
+                        region
+                            .polys
+                            .iter()
+                            .map(|poly| poly.iter().map(|p| [p.x as f32, p.y as f32]).collect())
+                            .collect()
+                    })
+                    .collect();
+            }
+        }
 
         // 实时尺寸徽章：优先取交互草稿框，其次取当前选中节点包围盒（截图裁切期不叠加避免干扰选区框）。
         o.size_badge = if let Some(preview) = &o.draft_preview {
@@ -1378,7 +1720,25 @@ impl SessionPort for CoreSession {
             }
         }
 
-        let inspector = inspector::aggregate(doc, &ds.selection);
+        let mut inspector = inspector::aggregate(doc, &ds.selection);
+        if let Some(insp) = &mut inspector {
+            if ds.selection.len() > 1 || insp.is_group || insp.is_frame {
+                insp.selection_colors =
+                    figcraft_engine::selection_colors::collect(doc, &ds.selection)
+                        .into_iter()
+                        .filter_map(|group| match group.paint.kind {
+                            PaintKind::Solid { color } => Some(SelectionColorSnapshot {
+                                hex: format_color_hex(color),
+                                count: group.targets.len(),
+                                targets_json: serde_json::to_string(&group.targets)
+                                    .unwrap_or_default(),
+                            }),
+                            _ => None,
+                        })
+                        .take(12)
+                        .collect();
+            }
+        }
 
         let title = if doc.name.trim().is_empty() {
             ds.path
@@ -1431,6 +1791,11 @@ impl SessionPort for CoreSession {
             file_path: ds.path.as_ref().map(PathBuf::from),
             dirty: ds.is_dirty(),
             active_tool: s.tool.tool.id().to_string(),
+            tool_defaults: self
+                .tool_defaults
+                .lock()
+                .map(|d| d.clone())
+                .unwrap_or_default(),
             page_id: active_page.0,
             page_background_hex,
             pages,
@@ -1439,6 +1804,29 @@ impl SessionPort for CoreSession {
             inspector,
             can_undo: !ds.history.undo.is_empty(),
             can_redo: !ds.history.redo.is_empty(),
+            undo_labels: ds
+                .history
+                .undo
+                .iter()
+                .rev()
+                .filter(|entry| entry.page == active_page)
+                .take(50)
+                .map(|entry| entry.label.clone())
+                .collect(),
+            redo_labels: ds
+                .history
+                .redo
+                .iter()
+                .rev()
+                .filter(|entry| entry.page == active_page)
+                .take(50)
+                .map(|entry| entry.label.clone())
+                .collect(),
+            hovered_node_id: ds.hover.map(|id| id.0),
+            in_vector_edit: ds.vector_edit.is_some(),
+            version_count: ds.versions.len(),
+            is_version_preview: ds.preview.is_some(),
+            is_text_preview: ds.text_preview.is_some(),
             can_boolean_ops,
             can_ungroup,
             primary_frame_id: find_primary_frame(doc, active_page).map(|id| id.0),
@@ -1539,9 +1927,15 @@ fn hit_topmost_text_node(doc: &Document, container: NodeId, wx: f64, wy: f64) ->
         if !node.visible || node.locked {
             continue;
         }
-        if matches!(node.kind, NodeKind::Text(_)) {
+        if matches!(node.kind, NodeKind::Text(_))
+            || capture_doc::text_annotation_meta(node).is_some()
+        {
             if let Some(wb) = doc.world_bounds(child_id) {
-                let pad = 6.0;
+                let pad = if capture_doc::text_annotation_meta(node).is_some() {
+                    0.0
+                } else {
+                    6.0
+                };
                 if wx >= wb.x0 - pad && wx <= wb.x1 + pad && wy >= wb.y0 - pad && wy <= wb.y1 + pad
                 {
                     return Some(child_id);
@@ -1558,13 +1952,19 @@ fn hit_topmost_text_node(doc: &Document, container: NodeId, wx: f64, wy: f64) ->
 
 fn build_text_edit_info(doc: &Document, id: NodeId) -> Option<TextNodeEditInfo> {
     let node = doc.node(id)?;
-    let NodeKind::Text(td) = &node.kind else {
+    let annotation = capture_doc::text_annotation_meta(node);
+    let text_node = if let Some(meta) = &annotation {
+        doc.node(serde_json::from_value(meta["textId"].clone()).ok()?)?
+    } else {
+        node
+    };
+    let NodeKind::Text(td) = &text_node.kind else {
         return None;
     };
     let wb = doc.world_bounds(id)?;
     let world_tf = doc.world_transform(id);
     let [_, _, _, _, tx, ty] = world_tf.as_coeffs();
-    let color_hex = node
+    let color_hex = text_node
         .fills
         .iter()
         .find_map(|p| match &p.kind {
@@ -1587,7 +1987,15 @@ fn build_text_edit_info(doc: &Document, id: NodeId) -> Option<TextNodeEditInfo> 
         font_family: td.style.font_family.clone(),
         font_style: td.style.font_style.clone(),
         font_size: td.style.font_size,
-        color_hex,
+        color_hex: annotation
+            .as_ref()
+            .and_then(|m| m["color"].as_str())
+            .map(str::to_owned)
+            .unwrap_or(color_hex),
+        annotation_style: annotation
+            .as_ref()
+            .and_then(|m| m["style"].as_str())
+            .map(str::to_owned),
         auto_resize,
     })
 }
@@ -1642,7 +2050,9 @@ fn hit_topmost_node(doc: &Document, container: NodeId, wx: f64, wy: f64) -> Opti
         if !matches!(node.kind, NodeKind::Group) {
             if let Some(wb) = doc.world_bounds(child_id) {
                 if wx >= wb.x0 && wx <= wb.x1 && wy >= wb.y0 && wy <= wb.y1 {
-                    if matches!(node.kind, NodeKind::Frame) {
+                    if matches!(node.kind, NodeKind::Frame)
+                        && capture_doc::text_annotation_meta(node).is_none()
+                    {
                         if let Some(nested) = hit_topmost_node(doc, child_id, wx, wy) {
                             return Some(nested);
                         }
@@ -1685,6 +2095,39 @@ fn map_engine_cursor(cursor: figcraft_engine::tools::Cursor) -> CanvasCursorHint
     }
 }
 
+pub fn studio_frame_presets() -> Vec<FramePresetItem> {
+    figcraft_engine::cmd::create::FRAME_PRESETS
+        .iter()
+        .filter_map(|&(cat, name, width, height)| {
+            let category = match cat {
+                "Phone" => "移动端",
+                "Tablet" => "平板",
+                "Desktop" => "桌面",
+                "Presentation" => "演示",
+                "Paper" => "纸张",
+                _ => return None,
+            };
+            Some(FramePresetItem {
+                category,
+                name,
+                width,
+                height,
+            })
+        })
+        .collect()
+}
+
+fn parse_solid_hex_color(raw: &str) -> Option<Color> {
+    let s = raw.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some(Color::from_rgba8(r, g, b, 255))
+}
+
 fn format_color_hex(color: Color) -> String {
     let hex = color.to_hex();
     if hex.starts_with('#') {
@@ -1694,11 +2137,90 @@ fn format_color_hex(color: Color) -> String {
     }
 }
 
+fn localize_default_frame_name(name: &str) -> String {
+    if name == "Frame" {
+        return "画框".to_string();
+    }
+    if let Some(rest) = name.strip_prefix("Frame ") {
+        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+            return format!("画框 {rest}");
+        }
+    }
+    name.to_string()
+}
+
+fn is_frame_with_content(doc: &Document, id: NodeId) -> bool {
+    doc.node(id)
+        .is_some_and(|n| n.kind.is_frame_like() && !n.children.is_empty())
+}
+
+fn collect_top_level_frame_labels(
+    doc: &Document,
+    page: NodeId,
+    sel: &[NodeId],
+    zoom: f64,
+) -> (
+    Vec<(NodeId, [figcraft_doc::geom::Point; 4])>,
+    Vec<FrameLabelOverlay>,
+) {
+    let z = zoom.max(0.05);
+    let mut engine_labels = Vec::new();
+    let mut overlay_labels = Vec::new();
+    let Some(page_node) = doc.node(page) else {
+        return (engine_labels, overlay_labels);
+    };
+    for &id in &page_node.children {
+        let Some(node) = doc.node(id) else {
+            continue;
+        };
+        if !node.visible
+            || !(node.kind.is_frame_like() || matches!(node.kind, NodeKind::Section { .. }))
+        {
+            continue;
+        }
+        let Some(b) = doc.world_bounds(id) else {
+            continue;
+        };
+        let raw_name = if node.name.trim().is_empty() {
+            node.kind.label()
+        } else {
+            node.name.as_str()
+        };
+        let name = localize_default_frame_name(raw_name);
+        if node.children.is_empty() {
+            let est_w = (name.chars().count() as f64 * 8.0 + 16.0).clamp(48.0, 240.0);
+            let label_h = 20.0;
+            let gap = 4.0;
+            let x0 = b.x0;
+            let x1 = b.x0 + est_w / z;
+            let y1 = b.y0 - gap / z;
+            let y0 = y1 - label_h / z;
+            engine_labels.push((
+                id,
+                [
+                    figcraft_doc::geom::Point::new(x0, y0),
+                    figcraft_doc::geom::Point::new(x1, y0),
+                    figcraft_doc::geom::Point::new(x1, y1),
+                    figcraft_doc::geom::Point::new(x0, y1),
+                ],
+            ));
+        }
+        overlay_labels.push(FrameLabelOverlay {
+            node_id: id.0,
+            name,
+            anchor_world: [b.x0 as f32, b.y0 as f32],
+            selected: sel.contains(&id),
+        });
+    }
+    (engine_labels, overlay_labels)
+}
+
 fn find_primary_frame(doc: &Document, page: NodeId) -> Option<NodeId> {
     let page_node = doc.node(page)?;
     page_node.children.iter().copied().find(|&id| {
-        doc.node(id)
-            .is_some_and(|n| matches!(n.kind, NodeKind::Frame))
+        doc.node(id).is_some_and(|n| {
+            matches!(n.kind, NodeKind::Frame) && capture_doc::text_annotation_meta(n).is_none()
+        })
     })
 }
 
@@ -1777,7 +2299,7 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
         StrokeAlign::Outside => "outside",
     }
     .to_string();
-    let stroke_cap = match node.stroke.cap_end {
+    let map_cap = |cap: StrokeCap| match cap {
         StrokeCap::None => "none",
         StrokeCap::Round => "round",
         StrokeCap::Square => "square",
@@ -1786,9 +2308,24 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
         StrokeCap::DiamondFilled => "diamondFilled",
         StrokeCap::CircleFilled => "circleFilled",
         _ => "round",
+    };
+    let stroke_cap_start = map_cap(node.stroke.cap_start).to_string();
+    let stroke_cap = map_cap(node.stroke.cap_end).to_string();
+    let stroke_join = match node.stroke.join {
+        StrokeJoin::Miter => "miter",
+        StrokeJoin::Bevel => "bevel",
+        StrokeJoin::Round => "round",
     }
     .to_string();
     let stroke_dashed = !node.stroke.dashes.is_empty();
+    let stroke_dash = node.stroke.dashes.first().copied().unwrap_or(0.0);
+    let stroke_gap = node
+        .stroke
+        .dashes
+        .get(1)
+        .copied()
+        .or_else(|| node.stroke.dashes.first().copied())
+        .unwrap_or(0.0);
     let is_arrow = arrow_meta.is_some();
     let is_line = matches!(node.kind, NodeKind::Line);
     let effective_kind = if is_arrow {
@@ -1878,16 +2415,36 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
     }
 
     let is_frame = matches!(node.kind, NodeKind::Frame | NodeKind::Component { .. });
-    let supports_corners = matches!(
-        node.kind,
-        NodeKind::Rectangle
-            | NodeKind::Frame
-            | NodeKind::Polygon { .. }
-            | NodeKind::Star { .. }
-            | NodeKind::BooleanOp { .. }
-            | NodeKind::Component { .. }
-            | NodeKind::Instance { .. }
-    );
+    let is_group = matches!(node.kind, NodeKind::Group);
+    let supports_fill = !is_line && !is_arrow && !is_group;
+    let supports_stroke = !is_group;
+    let supports_independent_corners = node.kind.has_independent_corners();
+    let supports_corners = node.kind.has_corner_radius();
+    let ellipse_arc = match node.kind {
+        NodeKind::Ellipse {
+            start,
+            sweep,
+            inner,
+        } => Some(EllipseArcSnapshot {
+            start_deg: (start.to_degrees().rem_euclid(360.0) * 100.0).round() / 100.0,
+            sweep_pct: ((sweep / std::f64::consts::TAU * 100.0) * 100.0).round() / 100.0,
+            inner_pct: ((inner * 100.0) * 100.0).round() / 100.0,
+        }),
+        _ => None,
+    };
+    let polygon_star = match node.kind {
+        NodeKind::Polygon { count } => Some(PolygonStarSnapshot {
+            is_star: false,
+            point_count: count,
+            inner_ratio_pct: None,
+        }),
+        NodeKind::Star { count, inner_ratio } => Some(PolygonStarSnapshot {
+            is_star: true,
+            point_count: count,
+            inner_ratio_pct: Some((inner_ratio * 1000.0).round() / 10.0),
+        }),
+        _ => None,
+    };
     let has_parent_frame = node.parent.is_some_and(|pid| {
         doc.node(pid)
             .is_some_and(|p| !matches!(p.kind, NodeKind::Page { .. }))
@@ -1895,6 +2452,27 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
     let parent_has_auto_layout = node
         .parent
         .is_some_and(|pid| doc.node(pid).is_some_and(|p| p.layout.is_some()));
+    let absolute_position = node.child_layout.absolute;
+    let supports_constraints = node.parent.is_some_and(|pid| {
+        doc.node(pid)
+            .is_some_and(|p| p.kind.is_frame_like() && (p.layout.is_none() || absolute_position))
+    });
+    let constraint_h = match node.constraints.horizontal {
+        HConstraint::Left => "left",
+        HConstraint::Right => "right",
+        HConstraint::LeftRight => "leftRight",
+        HConstraint::Center => "center",
+        HConstraint::Scale => "scale",
+    }
+    .to_string();
+    let constraint_v = match node.constraints.vertical {
+        VConstraint::Top => "top",
+        VConstraint::Bottom => "bottom",
+        VConstraint::TopBottom => "topBottom",
+        VConstraint::Center => "center",
+        VConstraint::Scale => "scale",
+    }
+    .to_string();
     let sizing_label = |s: Sizing| match s {
         Sizing::Fixed => "fixed",
         Sizing::Hug => "hug",
@@ -1910,6 +2488,7 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
             LayoutMode::Grid => "grid",
         }
         .to_string(),
+        wrap: al.wrap,
         gap: al.gap,
         padding: al.padding,
         main_align: match al.main_align {
@@ -1997,6 +2576,7 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
         visible: node.visible,
         locked: node.locked,
         opacity: node.opacity,
+        blend_mode: node.blend.label().to_string(),
         x: tx,
         y: ty,
         width: node.width,
@@ -2008,17 +2588,32 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
         stroke_visible,
         stroke_weight: effective_stroke_weight,
         stroke_align,
+        stroke_cap_start,
         stroke_cap,
+        stroke_join,
         stroke_dashed,
+        stroke_dash,
+        stroke_gap,
         corner_radius: node.corners.radii[0],
         corner_radii: node.corners.radii,
+        corner_smoothing: node.corners.smoothing,
         supports_corners,
+        supports_independent_corners,
+        supports_fill,
+        supports_stroke,
+        is_group,
         is_frame,
+        has_children: !node.children.is_empty(),
+        clip_content: node.clip,
         is_arrow,
         is_line,
         is_mask,
         has_parent_frame,
         parent_has_auto_layout,
+        absolute_position,
+        supports_constraints,
+        constraint_h,
+        constraint_v,
         sizing_h,
         sizing_v,
         auto_layout,
@@ -2031,6 +2626,9 @@ fn build_inspector(doc: &Document, id: NodeId) -> Option<InspectorSnapshot> {
         has_background_blur,
         background_blur_radius,
         text,
+        ellipse_arc,
+        polygon_star,
+        selection_colors: Vec::new(),
     })
 }
 
@@ -2041,14 +2639,6 @@ fn is_engine_default_black_line(node: &figcraft_doc::Node) -> bool {
             node.strokes[0].kind,
             PaintKind::Solid { color } if color == Color::BLACK
         )
-}
-
-fn apply_studio_line_defaults(node: &mut figcraft_doc::Node) {
-    node.strokes = vec![Paint::solid(default_studio_red())];
-    node.stroke.weight = capture_doc::DEFAULT_LINE_STROKE_WIDTH;
-    node.stroke.cap_start = StrokeCap::Round;
-    node.stroke.cap_end = StrokeCap::Round;
-    node.stroke.join = StrokeJoin::Round;
 }
 
 fn execute_line_with_defaults(s: &mut Session, cmd: &str, p: &Value) -> Result<(), String> {

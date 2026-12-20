@@ -19,13 +19,13 @@ use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
 use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader};
-use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{
     Input, InputEvent, InputState, NumberInput, Textarea, TextareaState,
 };
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::popover::Popover;
-use gpui_kit::component::resizable::{h_resizable, resizable_panel};
+use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable};
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::searchable_list::SearchableListItem;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::separator::Separator;
@@ -35,7 +35,7 @@ use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
 use gpui_kit::component::{
-    ActiveTheme as _, Colorize as _, IndexPath, Selectable as _, Sizable as _, Size,
+    ActiveTheme as _, Colorize as _, IndexPath, Sizable as _, Size,
     StyledExt as _, VirtualListScrollHandle, WindowExt as _, h_flex, notification::Notification,
     v_flex, v_virtual_list,
 };
@@ -273,7 +273,7 @@ impl Render for StudioExportDialog {
                     )
                     .child(
                         TabBar::new("studio-export-format")
-                            .pill()
+                            .segmented()
                             .with_size(Size::Small)
                             .selected_index(fmt_idx)
                             .children(formats.iter().map(|(_, label)| {
@@ -314,7 +314,7 @@ impl Render for StudioExportDialog {
                     )
                     .child(
                         TabBar::new("studio-export-scale")
-                            .pill()
+                            .segmented()
                             .with_size(Size::Small)
                             .selected_index(scale_idx)
                             .children(scales.iter().map(|s| {
@@ -373,7 +373,7 @@ impl Render for StudioExportDialog {
                     )
                     .child(
                         TabBar::new("studio-export-scope")
-                            .pill()
+                            .segmented()
                             .with_size(Size::Small)
                             .selected_index(usize::from(
                                 self.config.scope == ExportScope::Selection,
@@ -594,7 +594,6 @@ struct StudioTab {
     overview: DocumentOverview,
     page_bg_user_customized: bool,
     collapsed_layers: HashSet<u64>,
-    inspector_collapsed: HashSet<&'static str>,
     _canvas_sub: Subscription,
 }
 
@@ -685,11 +684,59 @@ fn studio_stroke_align_items() -> Vec<StudioChoiceItem> {
 
 fn studio_stroke_cap_items() -> Vec<StudioChoiceItem> {
     choice_items(&[
-        ("round", "圆头"),
         ("none", "平头"),
+        ("round", "圆头"),
         ("square", "方头"),
         ("lineArrow", "线条箭头"),
         ("triangleArrow", "实心箭头"),
+        ("diamondFilled", "菱形"),
+        ("circleFilled", "圆点"),
+    ])
+}
+
+fn studio_blend_mode_items() -> Vec<StudioChoiceItem> {
+    choice_items(&[
+        ("Pass through", "穿透 (Pass through)"),
+        ("Normal", "正常 (Normal)"),
+        ("Darken", "变暗 (Darken)"),
+        ("Multiply", "正片叠底 (Multiply)"),
+        ("Linear burn", "线性加深 (Linear burn)"),
+        ("Color burn", "颜色加深 (Color burn)"),
+        ("Lighten", "变亮 (Lighten)"),
+        ("Screen", "滤色 (Screen)"),
+        ("Linear dodge", "线性减淡 (Linear dodge)"),
+        ("Color dodge", "颜色减淡 (Color dodge)"),
+        ("Overlay", "叠加 (Overlay)"),
+        ("Soft light", "柔光 (Soft light)"),
+        ("Hard light", "强光 (Hard light)"),
+        ("Difference", "差值 (Difference)"),
+        ("Exclusion", "排除 (Exclusion)"),
+        ("Hue", "色相 (Hue)"),
+        ("Saturation", "饱和度 (Saturation)"),
+        ("Color", "颜色 (Color)"),
+        ("Luminosity", "明度 (Luminosity)"),
+        ("Plus darker", "更暗叠加 (Plus darker)"),
+        ("Plus lighter", "更亮叠加 (Plus lighter)"),
+    ])
+}
+
+fn studio_constraint_h_items() -> Vec<StudioChoiceItem> {
+    choice_items(&[
+        ("left", "左"),
+        ("right", "右"),
+        ("leftRight", "左右"),
+        ("center", "居中"),
+        ("scale", "缩放"),
+    ])
+}
+
+fn studio_constraint_v_items() -> Vec<StudioChoiceItem> {
+    choice_items(&[
+        ("top", "顶"),
+        ("bottom", "底"),
+        ("topBottom", "上下"),
+        ("center", "居中"),
+        ("scale", "缩放"),
     ])
 }
 
@@ -746,14 +793,18 @@ struct InspectorInputs {
     h: Entity<InputState>,
     sizing_h_select: Entity<SelectState<Vec<StudioChoiceItem>>>,
     sizing_v_select: Entity<SelectState<Vec<StudioChoiceItem>>>,
+    constraint_h_select: Entity<SelectState<Vec<StudioChoiceItem>>>,
+    constraint_v_select: Entity<SelectState<Vec<StudioChoiceItem>>>,
     rotation: Entity<InputState>,
     opacity: Entity<InputState>,
     opacity_slider: Entity<SliderState>,
+    blend_mode_select: Entity<SelectState<Vec<StudioChoiceItem>>>,
     radius: Entity<InputState>,
     radius_tl: Entity<InputState>,
     radius_tr: Entity<InputState>,
     radius_br: Entity<InputState>,
     radius_bl: Entity<InputState>,
+    corner_smoothing: Entity<InputState>,
     al_gap: Entity<InputState>,
     al_pad: Entity<InputState>,
     padding_sides: [Entity<InputState>; 4],
@@ -761,10 +812,15 @@ struct InspectorInputs {
     stroke: Entity<InputState>,
     stroke_weight: Entity<InputState>,
     stroke_align_select: Entity<SelectState<Vec<StudioChoiceItem>>>,
+    stroke_cap_start_select: Entity<SelectState<Vec<StudioChoiceItem>>>,
     stroke_cap_select: Entity<SelectState<Vec<StudioChoiceItem>>>,
+    stroke_dash: Entity<InputState>,
+    stroke_gap: Entity<InputState>,
     eff_offset_x: Entity<InputState>,
     eff_offset_y: Entity<InputState>,
     eff_radius: Entity<InputState>,
+    eff_spread: Entity<InputState>,
+    eff_alpha: Entity<InputState>,
     eff_color_hex: Entity<InputState>,
     eff_color_picker: Entity<ColorPickerState>,
     text_chars: Entity<InputState>,
@@ -776,6 +832,12 @@ struct InspectorInputs {
     line_height_mode: Entity<SelectState<Vec<StudioChoiceItem>>>,
     letter_spacing: Entity<InputState>,
     paragraph_spacing: Entity<InputState>,
+    arc_start: Entity<InputState>,
+    arc_sweep: Entity<InputState>,
+    arc_inner: Entity<InputState>,
+    point_count: Entity<InputState>,
+    inner_radius: Entity<InputState>,
+    scale_factor: Entity<InputState>,
     page_bg: Entity<InputState>,
     page_rename: Entity<InputState>,
     fill_picker: Entity<ColorPickerState>,
@@ -798,14 +860,19 @@ impl InspectorInputs {
             &self.radius_tr,
             &self.radius_br,
             &self.radius_bl,
+            &self.corner_smoothing,
             &self.al_gap,
             &self.al_pad,
             &self.fill,
             &self.stroke,
             &self.stroke_weight,
+            &self.stroke_dash,
+            &self.stroke_gap,
             &self.eff_offset_x,
             &self.eff_offset_y,
             &self.eff_radius,
+            &self.eff_spread,
+            &self.eff_alpha,
             &self.eff_color_hex,
             &self.text_chars,
             &self.font_family,
@@ -813,6 +880,12 @@ impl InspectorInputs {
             &self.line_height,
             &self.letter_spacing,
             &self.paragraph_spacing,
+            &self.arc_start,
+            &self.arc_sweep,
+            &self.arc_inner,
+            &self.point_count,
+            &self.inner_radius,
+            &self.scale_factor,
             &self.page_bg,
             &self.page_rename,
         ]
@@ -836,9 +909,13 @@ impl InspectorInputs {
                 .contains_focused(window, cx)
             || [
                 &self.font_weight_select,
+                &self.blend_mode_select,
+                &self.constraint_h_select,
+                &self.constraint_v_select,
                 &self.sizing_h_select,
                 &self.sizing_v_select,
                 &self.stroke_align_select,
+                &self.stroke_cap_start_select,
                 &self.stroke_cap_select,
                 &self.line_height_mode,
             ]
@@ -864,6 +941,7 @@ pub struct StudioShell {
     syncing_inputs: bool,
     aspect_locked: bool,
     padding_linked: bool,
+    blend_open: bool,
     selected_effect_idx: Option<usize>,
     renaming_page_id: Option<u64>,
     last_context_world_pos: Option<[f32; 2]>,
@@ -874,6 +952,8 @@ pub struct StudioShell {
     inputs: InspectorInputs,
     last_fill_hex: Option<String>,
     last_stroke_hex: Option<String>,
+    corners_expanded: bool,
+    open_preset_category: &'static str,
 }
 
 impl StudioShell {
@@ -920,6 +1000,7 @@ impl StudioShell {
             syncing_inputs: false,
             aspect_locked: false,
             padding_linked: true,
+            blend_open: false,
             selected_effect_idx: None,
             renaming_page_id: None,
             last_context_world_pos: None,
@@ -930,6 +1011,8 @@ impl StudioShell {
             inputs,
             last_fill_hex: None,
             last_stroke_hex: None,
+            corners_expanded: false,
+            open_preset_category: "桌面",
         };
         shell.open_new_blank_tab(window, cx);
         shell
@@ -980,7 +1063,10 @@ impl StudioShell {
                 chars,
             )
         } else {
-            let color_hex = if tab.page_bg_user_customized {
+            let defs = &tab.overview.tool_defaults;
+            let color_hex = if !defs.text_color_hex.trim().is_empty() {
+                defs.text_color_hex.clone()
+            } else if tab.page_bg_user_customized {
                 default_studio_text_hex_for_bg(&tab.overview.page_background_hex)
             } else if cx.theme().is_dark() {
                 "#F8FAFC".to_string()
@@ -992,9 +1078,9 @@ impl StudioShell {
                     tab_id,
                     world_pos,
                     editing_node_id: None,
-                    font_family: "Microsoft YaHei UI".to_string(),
-                    font_style: "Regular".to_string(),
-                    font_size: 18.0,
+                    font_family: defs.text_font_family.clone(),
+                    font_style: defs.text_font_style.clone(),
+                    font_size: (defs.text_font_size as f32).clamp(8.0, 192.0),
                     color_hex,
                     auto_resize: "widthAndHeight".to_string(),
                 },
@@ -1265,6 +1351,10 @@ impl StudioShell {
                 self.run_active_command("tool.move", "{}", window, cx);
                 cx.stop_propagation();
             }
+            "k" => {
+                self.run_active_command("tool.scale", "{}", window, cx);
+                cx.stop_propagation();
+            }
             "f" => {
                 self.run_active_command("tool.frame", "{}", window, cx);
                 cx.stop_propagation();
@@ -1324,6 +1414,22 @@ impl StudioShell {
             .new(|cx| SelectState::new(studio_sizing_items(), Some(IndexPath::new(0)), window, cx));
         let sizing_v_select = cx
             .new(|cx| SelectState::new(studio_sizing_items(), Some(IndexPath::new(0)), window, cx));
+        let constraint_h_select = cx.new(|cx| {
+            SelectState::new(
+                studio_constraint_h_items(),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
+        let constraint_v_select = cx.new(|cx| {
+            SelectState::new(
+                studio_constraint_v_items(),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
         let rotation = make_num("0", 1.0, Some(-360.0), Some(360.0), window, cx);
         let opacity = make_num("100", 5.0, Some(0.0), Some(100.0), window, cx);
         let opacity_slider = cx.new(|_| {
@@ -1333,11 +1439,20 @@ impl StudioShell {
                 .step(1.0)
                 .default_value(100.0)
         });
+        let blend_mode_select = cx.new(|cx| {
+            SelectState::new(
+                studio_blend_mode_items(),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
         let radius = make_num("0", 1.0, Some(0.0), Some(512.0), window, cx);
         let radius_tl = make_num("0", 1.0, Some(0.0), Some(512.0), window, cx);
         let radius_tr = make_num("0", 1.0, Some(0.0), Some(512.0), window, cx);
         let radius_br = make_num("0", 1.0, Some(0.0), Some(512.0), window, cx);
         let radius_bl = make_num("0", 1.0, Some(0.0), Some(512.0), window, cx);
+        let corner_smoothing = make_num("0", 5.0, Some(0.0), Some(100.0), window, cx);
         let al_gap = make_num("8", 2.0, Some(0.0), Some(256.0), window, cx);
         let al_pad = make_num("16", 2.0, Some(0.0), Some(256.0), window, cx);
         let padding_sides =
@@ -1353,6 +1468,14 @@ impl StudioShell {
                 cx,
             )
         });
+        let stroke_cap_start_select = cx.new(|cx| {
+            SelectState::new(
+                studio_stroke_cap_items(),
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
         let stroke_cap_select = cx.new(|cx| {
             SelectState::new(
                 studio_stroke_cap_items(),
@@ -1361,9 +1484,13 @@ impl StudioShell {
                 cx,
             )
         });
+        let stroke_dash = make_num("0", 1.0, Some(0.0), Some(256.0), window, cx);
+        let stroke_gap = make_num("0", 1.0, Some(0.0), Some(256.0), window, cx);
         let eff_offset_x = make_num("0", 1.0, Some(-128.0), Some(128.0), window, cx);
         let eff_offset_y = make_num("4", 1.0, Some(-128.0), Some(128.0), window, cx);
         let eff_radius = make_num("8", 1.0, Some(0.0), Some(128.0), window, cx);
+        let eff_spread = make_num("0", 1.0, Some(-64.0), Some(64.0), window, cx);
+        let eff_alpha = make_num("25", 5.0, Some(0.0), Some(100.0), window, cx);
         let eff_color_hex = make("#000000", window, cx);
         let eff_color_picker = cx.new(|cx| ColorPickerState::new(window, cx));
         let text_chars = make("文本内容", window, cx);
@@ -1392,6 +1519,12 @@ impl StudioShell {
         });
         let letter_spacing = make_num("0", 1.0, Some(-50.0), Some(200.0), window, cx);
         let paragraph_spacing = make_num("0", 2.0, Some(0.0), Some(256.0), window, cx);
+        let arc_start = make_num("0", 5.0, Some(0.0), Some(360.0), window, cx);
+        let arc_sweep = make_num("100", 5.0, Some(-100.0), Some(100.0), window, cx);
+        let arc_inner = make_num("0", 5.0, Some(0.0), Some(99.0), window, cx);
+        let point_count = make_num("5", 1.0, Some(3.0), Some(60.0), window, cx);
+        let inner_radius = make_num("38.2", 2.0, Some(1.0), Some(100.0), window, cx);
+        let scale_factor = make_num("1", 0.1, Some(0.01), Some(100.0), window, cx);
         let page_bg = make("#FFFFFF", window, cx);
         let page_rename = make("输入页面名称", window, cx);
         let fill_picker = cx.new(|cx| ColorPickerState::new(window, cx));
@@ -1429,10 +1562,37 @@ impl StudioShell {
             ));
         };
         bind_choice_prop(&mut subs, &font_weight_select, "fontStyle", window, cx);
+        bind_choice_prop(&mut subs, &blend_mode_select, "blend", window, cx);
         bind_choice_prop(&mut subs, &sizing_h_select, "sizingH", window, cx);
         bind_choice_prop(&mut subs, &sizing_v_select, "sizingV", window, cx);
         bind_choice_prop(&mut subs, &stroke_align_select, "strokeAlign", window, cx);
+        bind_choice_prop(&mut subs, &stroke_cap_start_select, "startCap", window, cx);
         bind_choice_prop(&mut subs, &stroke_cap_select, "endCap", window, cx);
+        for (select, axis) in [(&constraint_h_select, "horizontal"), (&constraint_v_select, "vertical")] {
+            subs.push(cx.subscribe_in(
+                select,
+                window,
+                move |this, _, ev: &SelectEvent<Vec<StudioChoiceItem>>, window, cx| {
+                    if this.syncing_inputs {
+                        return;
+                    }
+                    if let SelectEvent::Confirm(Some(val)) = ev {
+                        let val = val.clone();
+                        if let Some(node_id) = this
+                            .active_tab()
+                            .and_then(|t| t.overview.inspector.as_ref().map(|i| i.node_id))
+                        {
+                            this.run_inspector_command(
+                                "node.set",
+                                &json!({"id": node_id, "props": {"constraints": {axis: val}}}).to_string(),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                },
+            ));
+        }
         subs.push(cx.subscribe_in(
             &font_select,
             window,
@@ -1444,7 +1604,15 @@ impl StudioShell {
                     let Some(family) = values.first().cloned() else {
                         return;
                     };
-                    if let Some(node_id) = this
+                    if this.tool_defaults_mode().is_some() {
+                        this.submit_inspector_props(
+                            "fontFamily",
+                            json!({"fontFamily": family}),
+                            false,
+                            window,
+                            cx,
+                        );
+                    } else if let Some(node_id) = this
                         .active_tab()
                         .and_then(|t| t.overview.inspector.as_ref().map(|i| i.node_id))
                     {
@@ -1631,6 +1799,7 @@ impl StudioShell {
         bind_commit(&mut subs, &radius_tr, "cornerTR", true, window, cx);
         bind_commit(&mut subs, &radius_br, "cornerBR", true, window, cx);
         bind_commit(&mut subs, &radius_bl, "cornerBL", true, window, cx);
+        bind_commit(&mut subs, &corner_smoothing, "cornerSmoothing", true, window, cx);
         bind_commit(&mut subs, &al_gap, "alGap", true, window, cx);
         bind_commit(&mut subs, &al_pad, "alPad", true, window, cx);
         for (input, key) in
@@ -1643,9 +1812,13 @@ impl StudioShell {
         bind_commit(&mut subs, &fill, "fill", false, window, cx);
         bind_commit(&mut subs, &stroke, "stroke", false, window, cx);
         bind_commit(&mut subs, &stroke_weight, "strokeWeight", true, window, cx);
+        bind_commit(&mut subs, &stroke_dash, "dashes", true, window, cx);
+        bind_commit(&mut subs, &stroke_gap, "dashes", true, window, cx);
         bind_commit(&mut subs, &eff_offset_x, "effect", true, window, cx);
         bind_commit(&mut subs, &eff_offset_y, "effect", true, window, cx);
         bind_commit(&mut subs, &eff_radius, "effect", true, window, cx);
+        bind_commit(&mut subs, &eff_spread, "effect", true, window, cx);
+        bind_commit(&mut subs, &eff_alpha, "effect", true, window, cx);
         bind_commit(&mut subs, &eff_color_hex, "effect", false, window, cx);
         bind_commit(&mut subs, &text_chars, "characters", false, window, cx);
         bind_commit(&mut subs, &font_family, "fontFamily", false, window, cx);
@@ -1667,6 +1840,22 @@ impl StudioShell {
             window,
             cx,
         );
+        bind_commit(&mut subs, &arc_start, "arcStart", true, window, cx);
+        bind_commit(&mut subs, &arc_sweep, "arcSweep", true, window, cx);
+        bind_commit(&mut subs, &arc_inner, "arcInner", true, window, cx);
+        bind_commit(&mut subs, &point_count, "pointCount", true, window, cx);
+        bind_commit(&mut subs, &inner_radius, "innerRadius", true, window, cx);
+        subs.push(cx.subscribe_in(
+            &scale_factor,
+            window,
+            |this, state, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    if let Ok(factor) = state.read(cx).value().trim().parse::<f64>() {
+                        this.apply_proportional_scale(factor, window, cx);
+                    }
+                }
+            },
+        ));
         bind_commit(&mut subs, &page_bg, "pageBg", false, window, cx);
 
         InspectorInputs {
@@ -1678,14 +1867,18 @@ impl StudioShell {
             h,
             sizing_h_select,
             sizing_v_select,
+            constraint_h_select,
+            constraint_v_select,
             rotation,
             opacity,
             opacity_slider,
+            blend_mode_select,
             radius,
             radius_tl,
             radius_tr,
             radius_br,
             radius_bl,
+            corner_smoothing,
             al_gap,
             al_pad,
             padding_sides,
@@ -1693,10 +1886,15 @@ impl StudioShell {
             stroke,
             stroke_weight,
             stroke_align_select,
+            stroke_cap_start_select,
             stroke_cap_select,
+            stroke_dash,
+            stroke_gap,
             eff_offset_x,
             eff_offset_y,
             eff_radius,
+            eff_spread,
+            eff_alpha,
             eff_color_hex,
             eff_color_picker,
             text_chars,
@@ -1708,6 +1906,12 @@ impl StudioShell {
             line_height_mode,
             letter_spacing,
             paragraph_spacing,
+            arc_start,
+            arc_sweep,
+            arc_inner,
+            point_count,
+            inner_radius,
+            scale_factor,
             page_bg,
             page_rename,
             fill_picker,
@@ -1745,7 +1949,7 @@ impl StudioShell {
             }
         }
         self.push_session_tab(session, window, cx);
-        self.status_message = Some("已从极速截图无缝转入工作台".into());
+        self.status_message = Some("已从极速截图无缝转入画板".into());
         cx.notify();
     }
 
@@ -1777,7 +1981,7 @@ impl StudioShell {
         cx: &mut Context<Self>,
     ) {
         if self.busy_op.is_some() {
-            window.push_notification(Notification::info("工作台正在处理文件，请稍候"), cx);
+            window.push_notification(Notification::info("画板正在处理文件，请稍候"), cx);
             return;
         }
         self.busy_op = Some(StudioBusyOp::Open);
@@ -1808,7 +2012,7 @@ impl StudioShell {
                         shell.services.record_log(
                             storage::runtime_logs::LogLevel::Info,
                             storage::runtime_logs::LogSource::Application,
-                            "工作台已打开文件",
+                            "画板已打开文件",
                         );
                         shell.push_session_tab(session, window, cx);
                         shell.status_message = Some("文件已打开".into());
@@ -1817,7 +2021,7 @@ impl StudioShell {
                         shell.services.record_log(
                             storage::runtime_logs::LogLevel::Error,
                             storage::runtime_logs::LogSource::Application,
-                            format!("工作台打开文件失败：{err}"),
+                            format!("画板打开文件失败：{err}"),
                         );
                         shell.status_message = Some(format!("打开失败：{err}"));
                         window.push_notification(Notification::error(err), cx);
@@ -1927,7 +2131,6 @@ impl StudioShell {
             overview,
             page_bg_user_customized,
             collapsed_layers: HashSet::new(),
-            inspector_collapsed: HashSet::new(),
             _canvas_sub: canvas_sub,
         });
         self.active_tab = self.tabs.len() - 1;
@@ -2235,6 +2438,18 @@ impl StudioShell {
             window,
             cx,
         );
+        set_val(
+            &self.inputs.corner_smoothing,
+            format!("{:.0}", (insp.corner_smoothing * 100.0).round()),
+            window,
+            cx,
+        );
+        if node_changed {
+            self.blend_open = !matches!(insp.blend_mode.as_str(), "Pass through" | "Normal");
+        }
+        self.inputs.blend_mode_select.update(cx, |sel, cx| {
+            sel.set_selected_value(&insp.blend_mode, window, cx);
+        });
         if let Some(al) = &insp.auto_layout {
             set_val(&self.inputs.al_gap, format!("{:.1}", al.gap), window, cx);
             if node_changed {
@@ -2272,14 +2487,35 @@ impl StudioShell {
             window,
             cx,
         );
+        set_val(
+            &self.inputs.stroke_dash,
+            format!("{:.1}", insp.stroke_dash),
+            window,
+            cx,
+        );
+        set_val(
+            &self.inputs.stroke_gap,
+            format!("{:.1}", insp.stroke_gap),
+            window,
+            cx,
+        );
         self.inputs.sizing_h_select.update(cx, |sel, cx| {
             sel.set_selected_value(&insp.sizing_h, window, cx);
         });
         self.inputs.sizing_v_select.update(cx, |sel, cx| {
             sel.set_selected_value(&insp.sizing_v, window, cx);
         });
+        self.inputs.constraint_h_select.update(cx, |sel, cx| {
+            sel.set_selected_value(&insp.constraint_h, window, cx);
+        });
+        self.inputs.constraint_v_select.update(cx, |sel, cx| {
+            sel.set_selected_value(&insp.constraint_v, window, cx);
+        });
         self.inputs.stroke_align_select.update(cx, |sel, cx| {
             sel.set_selected_value(&insp.stroke_align, window, cx);
+        });
+        self.inputs.stroke_cap_start_select.update(cx, |sel, cx| {
+            sel.set_selected_value(&insp.stroke_cap_start, window, cx);
         });
         self.inputs.stroke_cap_select.update(cx, |sel, cx| {
             sel.set_selected_value(&insp.stroke_cap, window, cx);
@@ -2355,6 +2591,17 @@ impl StudioShell {
                 cx,
             );
         }
+        if let Some(arc) = &insp.ellipse_arc {
+            set_val(&self.inputs.arc_start, format!("{:.1}", arc.start_deg), window, cx);
+            set_val(&self.inputs.arc_sweep, format!("{:.1}", arc.sweep_pct), window, cx);
+            set_val(&self.inputs.arc_inner, format!("{:.1}", arc.inner_pct), window, cx);
+        }
+        if let Some(ps) = &insp.polygon_star {
+            set_val(&self.inputs.point_count, format!("{}", ps.point_count), window, cx);
+            if let Some(ratio) = ps.inner_ratio_pct {
+                set_val(&self.inputs.inner_radius, format!("{ratio:.1}"), window, cx);
+            }
+        }
         self.sync_inspector_mixed(&snapshot_for_mixed, node_changed, window, cx);
         self.syncing_inputs = false;
     }
@@ -2398,6 +2645,18 @@ impl StudioShell {
         set_val(
             &self.inputs.eff_radius,
             format!("{:.1}", eff.radius),
+            window,
+            cx,
+        );
+        set_val(
+            &self.inputs.eff_spread,
+            format!("{:.1}", eff.spread),
+            window,
+            cx,
+        );
+        set_val(
+            &self.inputs.eff_alpha,
+            format!("{:.0}", (eff.color_alpha * 100.0).round()),
             window,
             cx,
         );
@@ -2543,7 +2802,7 @@ impl StudioShell {
             }
             return;
         };
-        let (ox, oy, hex) = if matches!(eff.kind.as_str(), "dropShadow" | "innerShadow") {
+        let (ox, oy, spread, alpha, hex) = if matches!(eff.kind.as_str(), "dropShadow" | "innerShadow") {
             let Some(ox) = read_f64(&self.inputs.eff_offset_x, cx) else {
                 if !silent_invalid {
                     self.field_errors
@@ -2556,6 +2815,22 @@ impl StudioShell {
                 if !silent_invalid {
                     self.field_errors
                         .insert("effect".into(), "阴影偏移 Y 必须是有效数值".into());
+                    cx.notify();
+                }
+                return;
+            };
+            let Some(spread) = read_f64(&self.inputs.eff_spread, cx) else {
+                if !silent_invalid {
+                    self.field_errors
+                        .insert("effect".into(), "阴影扩展必须是有效数值".into());
+                    cx.notify();
+                }
+                return;
+            };
+            let Some(alpha_pct) = read_f64(&self.inputs.eff_alpha, cx).filter(|v| (0.0..=100.0).contains(v)) else {
+                if !silent_invalid {
+                    self.field_errors
+                        .insert("effect".into(), "阴影不透明度必须在 0–100 之间".into());
                     cx.notify();
                 }
                 return;
@@ -2573,9 +2848,9 @@ impl StudioShell {
                 cx.notify();
                 return;
             }
-            (ox, oy, Some(raw_hex))
+            (ox, oy, spread, (alpha_pct / 100.0) as f32, Some(raw_hex))
         } else {
-            (0.0, 0.0, None)
+            (0.0, 0.0, eff.spread, eff.color_alpha, None)
         };
         let payload = build_effect_json(
             &eff.kind,
@@ -2583,9 +2858,9 @@ impl StudioShell {
             ox,
             oy,
             radius.max(0.0),
-            eff.spread,
+            spread,
             hex.as_deref().or(eff.color_hex.as_deref()),
-            eff.color_alpha,
+            alpha,
         );
         let mut effects: Vec<_> = insp
             .effects
@@ -2702,6 +2977,9 @@ impl StudioShell {
                     _ => None,
                 }
             }
+            "cornerSmoothing" => read_f64(&self.inputs.corner_smoothing, cx)
+                .filter(|v| (0.0..=100.0).contains(v))
+                .map(|v| json!({"cornerSmoothing": v / 100.0})),
             "alGap" => read_f64(&self.inputs.al_gap, cx)
                 .filter(|v| *v >= 0.0)
                 .map(|v| json!({"gap": v})),
@@ -2740,6 +3018,15 @@ impl StudioShell {
             "strokeWeight" => read_f64(&self.inputs.stroke_weight, cx)
                 .filter(|v| *v > 0.0)
                 .map(|v| json!({"strokeWeight": v.clamp(0.5, 64.0)})),
+            "dashes" => {
+                let dash = read_f64(&self.inputs.stroke_dash, cx).filter(|v| *v >= 0.0);
+                let gap = read_f64(&self.inputs.stroke_gap, cx).filter(|v| *v >= 0.0);
+                match (dash, gap) {
+                    (Some(d), Some(g)) if d <= 0.0 && g <= 0.0 => Some(json!({"dashes": []})),
+                    (Some(d), Some(g)) => Some(json!({"dashes": [d.max(0.5), g.max(0.5)]})),
+                    _ => None,
+                }
+            }
             "characters" => {
                 let s = self.inputs.text_chars.read(cx).value().to_string();
                 Some(json!({"characters": s}))
@@ -2777,6 +3064,16 @@ impl StudioShell {
                 .map(|v| json!({"letterSpacing": format!("{v}%")})),
             "paragraphSpacing" => read_f64(&self.inputs.paragraph_spacing, cx)
                 .map(|v| json!({"paragraphSpacing": v.max(0.0)})),
+            "arcStart" => read_f64(&self.inputs.arc_start, cx)
+                .map(|v| json!({"arcStart": v.clamp(0.0, 360.0)})),
+            "arcSweep" => read_f64(&self.inputs.arc_sweep, cx)
+                .map(|v| json!({"arcSweep": v.clamp(-100.0, 100.0) * 3.6})),
+            "arcInner" => read_f64(&self.inputs.arc_inner, cx)
+                .map(|v| json!({"arcInner": (v / 100.0).clamp(0.0, 0.99)})),
+            "pointCount" => read_f64(&self.inputs.point_count, cx)
+                .map(|v| json!({"pointCount": v.round().clamp(3.0, 60.0) as u32})),
+            "innerRadius" => read_f64(&self.inputs.inner_radius, cx)
+                .map(|v| json!({"innerRadius": (v / 100.0).clamp(0.01, 1.0)})),
             _ => None,
         };
 
@@ -3078,22 +3375,34 @@ impl StudioShell {
                         .gap_0p5()
                         .items_center()
                         .child(
-                            div().flex_1().min_w_0().child(
-                                Button::new(("studio-page", pid))
-                                    .with_size(Size::XSmall)
-                                    .ghost()
-                                    .toggled(active)
-                                    .w_full()
-                                    .label(pname)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.run_active_command(
-                                            "page.select",
-                                            &json!({"id": pid}).to_string(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            ),
+                            h_flex()
+                                .id(("studio-page", pid))
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(26.0))
+                                .px_2()
+                                .items_center()
+                                .justify_start()
+                                .rounded_sm()
+                                .cursor(gpui_kit::gpui::CursorStyle::PointingHand)
+                                .text_xs()
+                                .when(active, |el| {
+                                    el.bg(cx.theme().tokens.sidebar_accent)
+                                        .text_color(cx.theme().foreground)
+                                })
+                                .when(!active, |el| {
+                                    el.text_color(muted)
+                                        .hover(|el| el.bg(cx.theme().tokens.sidebar_accent))
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.run_active_command(
+                                        "page.select",
+                                        &json!({"id": pid}).to_string(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(div().truncate().child(localize_page_name(&pname))),
                         )
                         .when(active, |row| {
                             row.child(
@@ -3196,6 +3505,7 @@ impl StudioShell {
         } else {
             let item_sizes = Rc::new(vec![size(px(220.0), px(28.0)); visible_count]);
             let vis_indices_for_list = visible_indices.clone();
+            let hovered_node_id = overview.hovered_node_id;
             v_virtual_list(
                 cx.entity(),
                 "studio-layers-vlist",
@@ -3242,6 +3552,9 @@ impl StudioShell {
                                         cx,
                                     );
                                 }))
+                                .when(hovered_node_id == Some(lid) && !layer.selected, |row| {
+                                    row.bg(cx.theme().tokens.sidebar_accent)
+                                })
                                 .child(if has_children {
                                     Button::new(("layer-fold", lid))
                                         .with_size(Size::XSmall)
@@ -3273,7 +3586,7 @@ impl StudioShell {
                                         .min_w_0()
                                         .truncate()
                                         .text_sm()
-                                        .child(layer.name.clone()),
+                                        .child(localize_layer_name(&layer.name)),
                                 )
                                 .when(layer.selected, |row| {
                                     row.child(
@@ -3493,6 +3806,149 @@ impl StudioShell {
             .into_any_element()
         };
 
+        let layers_panel = v_flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_sm().font_semibold().child("图层"))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(format!("{total_layers}")),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(layers_content),
+            );
+
+        let history_panel = v_flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .pt_1p5()
+            .gap_1p5()
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().text_sm().font_semibold().child("历史记录"))
+                            .when(overview.version_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(muted)
+                                        .child(format!("v{}", overview.version_count)),
+                                )
+                            })
+                            .when(overview.is_version_preview, |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().danger)
+                                        .child("只读预览"),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_0p5()
+                            .child(
+                                Button::new("studio-history-undo")
+                                    .with_size(Size::XSmall)
+                                    .ghost()
+                                    .compact()
+                                    .icon(icon(ActionIcon::Undo))
+                                    .accessibility_label("撤销")
+                                    .tooltip("撤销 (Ctrl+Z)")
+                                    .disabled(!overview.can_undo)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_active_command("edit.undo", "{}", window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("studio-history-redo")
+                                    .with_size(Size::XSmall)
+                                    .ghost()
+                                    .compact()
+                                    .icon(icon(ActionIcon::Redo))
+                                    .accessibility_label("重做")
+                                    .tooltip("重做 (Ctrl+Y)")
+                                    .disabled(!overview.can_redo)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_active_command("edit.redo", "{}", window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("studio-history-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .gap_0p5()
+                    .text_xs()
+                    .when(
+                        overview.undo_labels.is_empty() && overview.redo_labels.is_empty(),
+                        |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w_full()
+                                    .py_1()
+                                    .text_color(muted)
+                                    .child("暂无历史记录"),
+                            )
+                        },
+                    )
+                    .children(overview.redo_labels.iter().rev().map(|label| {
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .px_1p5()
+                            .py_1()
+                            .rounded_sm()
+                            .text_color(muted)
+                            .truncate()
+                            .child(format!("↷ {}", localize_history_label(label)))
+                    }))
+                    .children(overview.undo_labels.iter().enumerate().map(|(i, label)| {
+                        div()
+                            .flex_shrink_0()
+                            .w_full()
+                            .px_1p5()
+                            .py_1()
+                            .rounded_sm()
+                            .when(i == 0, |el| {
+                                el.bg(cx.theme().accent).text_color(cx.theme().accent_foreground)
+                            })
+                            .when(i > 0, |el| el.text_color(cx.theme().foreground))
+                            .truncate()
+                            .child(localize_history_label(label))
+                    }))
+                    .overflow_y_scrollbar(),
+            );
+
         v_flex()
             .size_full()
             .min_w_0()
@@ -3522,75 +3978,28 @@ impl StudioShell {
             .child(pages_list)
             .child(Separator::horizontal())
             .child(
-                h_flex()
-                    .justify_between()
-                    .items_center()
-                    .child(div().text_sm().font_semibold().child("图层"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{total_layers}")),
-                    ),
-            )
-            .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
+                    .w_full()
                     .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(layers_content),
+                    .child(
+                        v_resizable("studio-left-vsplit")
+                            .child(
+                                resizable_panel()
+                                    .size(px(360.0))
+                                    .size_range(px(80.0)..Pixels::MAX)
+                                    .child(layers_panel),
+                            )
+                            .child(
+                                resizable_panel()
+                                    .size(px(180.0))
+                                    .size_range(px(64.0)..Pixels::MAX)
+                                    .child(history_panel),
+                            ),
+                    ),
             )
-    }
-
-    fn insert_blur_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (x, y) = self
-            .active_tab()
-            .map(|t| {
-                let vp = t.canvas.read(cx).viewport();
-                (vp.origin_world[0] + 120.0, vp.origin_world[1] + 120.0)
-            })
-            .unwrap_or((120.0, 120.0));
-        self.run_active_command(
-            "capture.addMosaic",
-            &json!({
-                "x": x,
-                "y": y,
-                "width": 180.0,
-                "height": 110.0,
-                "mode": "blur",
-                "radius": 18.0
-            })
-            .to_string(),
-            window,
-            cx,
-        );
-    }
-
-    fn align_btn(
-        &self,
-        label: &'static str,
-        value: &'static str,
-        current: &str,
-        node_id: u64,
-        cx: &mut Context<Self>,
-    ) -> Button {
-        Button::new(SharedString::from(format!("text-align-{value}")))
-            .with_size(Size::XSmall)
-            .secondary()
-            .compact()
-            .toggled(current == value)
-            .label(label)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.run_inspector_command(
-                    "node.set",
-                    &json!({"id": node_id, "props": {"textAlign": value}}).to_string(),
-                    window,
-                    cx,
-                );
-            }))
     }
 }
 
@@ -3603,7 +4012,7 @@ impl Render for StudioShell {
         let is_busy = self.busy_op.is_some();
 
         let tab_bar = TabBar::new("studio-doc-tabs")
-            .underline()
+            .segmented()
             .selected_index(self.active_tab)
             .on_click(cx.listener(|this, idx: &usize, window, cx| {
                 if *idx < this.tabs.len() {
@@ -3801,6 +4210,8 @@ impl Render for StudioShell {
                 "ellipse",
                 "tool.ellipse",
             ),
+            ("多边形", ActionIcon::ToolPolygon, "polygon", "tool.polygon"),
+            ("星形", ActionIcon::ToolStar, "star", "tool.star"),
             ("直线 (L)", ActionIcon::ToolLine, "line", "tool.line"),
             (
                 "箭头 (Shift+L)",
@@ -3809,6 +4220,12 @@ impl Render for StudioShell {
                 "tool.arrow",
             ),
             ("文字 (T)", ActionIcon::ToolText, "text", "tool.text"),
+            (
+                "形状生成器 (Shift+M)",
+                ActionIcon::BoolUnion,
+                "shapeBuilder",
+                "tool.shapeBuilder",
+            ),
         ];
 
         let mut tools_btn_group = ButtonGroup::new("studio-floating-tools")
@@ -3817,57 +4234,40 @@ impl Render for StudioShell {
             .with_size(Size::XSmall);
         for (idx, &(tip, ic, tool_id, cmd)) in tools.iter().enumerate() {
             let active = active_overview.active_tool == tool_id;
+            let is_sb = cmd == "tool.shapeBuilder";
+            let sb_disabled = is_sb && active_overview.selection.len() < 2;
             tools_btn_group = tools_btn_group.child(
                 Button::new(("studio-tool", idx))
-                    .ghost()
+                    .when(active, |b| {
+                        b.bg(rgb(0x059669))
+                            .text_color(rgb(0xFFFFFF))
+                            .rounded_md()
+                    })
+                    .when(!active, |b| b.ghost())
+                    .disabled(sb_disabled)
                     .compact()
-                    .selected(active)
                     .icon(icon(ic))
                     .accessibility_label(tip)
-                    .tooltip(tip)
+                    .tooltip(if sb_disabled {
+                        "形状生成器：请先框选至少 2 个重叠形状"
+                    } else {
+                        tip
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if cmd == "tool.shapeBuilder"
+                            && this
+                                .active_tab()
+                                .is_some_and(|t| t.overview.selection.len() < 2)
+                        {
+                            this.status_message =
+                                Some("请先框选至少 2 个重叠形状再使用形状生成器".into());
+                            cx.notify();
+                            return;
+                        }
                         this.run_active_command(cmd, "{}", window, cx);
                     })),
             );
         }
-        tools_btn_group = tools_btn_group.child(
-            Button::new("studio-tool-blur")
-                .ghost()
-                .compact()
-                .icon(icon(ActionIcon::ToolBlur))
-                .accessibility_label("插入模糊块")
-                .tooltip("插入模糊遮罩块")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.insert_blur_block(window, cx);
-                })),
-        );
-
-        let history_group = ToolbarGroup::new("studio-floating-history")
-            .label("撤销重做")
-            .child(
-                Button::new("studio-undo")
-                    .ghost()
-                    .compact()
-                    .icon(icon(ActionIcon::Undo))
-                    .accessibility_label("撤销")
-                    .tooltip("撤销 (Ctrl+Z)")
-                    .disabled(!active_overview.can_undo || is_busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.run_active_command("edit.undo", "{}", window, cx);
-                    })),
-            )
-            .child(
-                Button::new("studio-redo")
-                    .ghost()
-                    .compact()
-                    .icon(icon(ActionIcon::Redo))
-                    .accessibility_label("重做")
-                    .tooltip("重做 (Ctrl+Y)")
-                    .disabled(!active_overview.can_redo || is_busy)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.run_active_command("edit.redo", "{}", window, cx);
-                    })),
-            );
 
         let zoom_group = ToolbarGroup::new("studio-floating-zoom")
             .label("视口缩放")
@@ -3952,9 +4352,25 @@ impl Render for StudioShell {
                     .with_size(Size::XSmall)
                     .content(tools_btn_group)
                     .content(Separator::vertical().h(px(16.0)))
-                    .child(history_group)
-                    .content(Separator::vertical().h(px(16.0)))
-                    .child(zoom_group),
+                    .child(zoom_group)
+                    .when(active_overview.in_vector_edit, |tb| {
+                        tb.content(
+                            div()
+                                .px_1p5()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("矢量编辑"),
+                        )
+                    })
+                    .when(active_overview.is_text_preview, |tb| {
+                        tb.content(
+                            div()
+                                .px_1p5()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("字体预览中"),
+                        )
+                    }),
             );
 
         let active_inline_editor = self.inline_text.as_ref().and_then(|edit| {
@@ -4173,11 +4589,15 @@ impl Render for StudioShell {
             let split_key: u64 = (vis.left as u64) * 2 + (vis.right as u64);
             let mut split = h_resizable(("studio-split", split_key));
             if vis.left {
+                let left_w = match bp {
+                    Breakpoint::Expanded => 220.0,
+                    Breakpoint::Medium => 204.0,
+                    Breakpoint::Compact => 196.0,
+                };
                 split = split.child(
                     resizable_panel()
-                        .size(px(236.0))
-                        .size_range(px(180.0)..px(360.0))
-                        .fixed()
+                        .size(px(left_w))
+                        .size_range(px(168.0)..px(320.0))
                         .child(self.render_left_panel(&active_overview, cx)),
                 );
             }
@@ -4187,11 +4607,15 @@ impl Render for StudioShell {
                     .child(canvas_pane),
             );
             if vis.right {
+                let right_w = match bp {
+                    Breakpoint::Expanded => 284.0,
+                    Breakpoint::Medium => 276.0,
+                    Breakpoint::Compact => 272.0,
+                };
                 split = split.child(
                     resizable_panel()
-                        .size(px(320.0))
-                        .size_range(px(280.0)..px(420.0))
-                        .fixed()
+                        .size(px(right_w))
+                        .size_range(px(268.0)..px(420.0))
                         .child(self.render_right_inspector(&active_overview, cx)),
                 );
             }
@@ -4448,12 +4872,236 @@ fn short_kind_badge(kind: &str) -> &'static str {
     }
 }
 
+fn localize_page_name(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("Page ") {
+        if rest.chars().all(|c| c.is_ascii_digit()) {
+            return format!("页面 {rest}");
+        }
+    }
+    if name == "Page" {
+        return "页面".to_string();
+    }
+    name.to_string()
+}
+
+fn localize_layer_name(name: &str) -> String {
+    for (en, zh) in [
+        ("Rectangle", "矩形"),
+        ("Ellipse", "椭圆"),
+        ("Frame", "画框"),
+        ("Text", "文字"),
+        ("Line", "直线"),
+        ("Arrow", "箭头"),
+        ("Group", "组"),
+        ("Vector", "矢量"),
+        ("Polygon", "多边形"),
+        ("Star", "星形"),
+        ("Image", "图片"),
+        ("Blur", "模糊"),
+    ] {
+        if name == en {
+            return zh.to_string();
+        }
+        if let Some(rest) = name.strip_prefix(en) {
+            if rest.starts_with(' ') && rest.trim().chars().all(|c| c.is_ascii_digit()) {
+                return format!("{zh}{rest}");
+            }
+        }
+    }
+    name.to_string()
+}
+
+fn localize_history_term(term: &str) -> String {
+    let lower = term.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "rectangle" => "矩形".into(),
+        "ellipse" => "椭圆".into(),
+        "frame" => "画框".into(),
+        "text" => "文本".into(),
+        "line" => "直线".into(),
+        "arrow" => "箭头".into(),
+        "polygon" => "多边形".into(),
+        "star" => "星形".into(),
+        "group" => "编组".into(),
+        "page" => "页面".into(),
+        "fill" => "填充".into(),
+        "stroke" => "描边".into(),
+        "effect" => "效果".into(),
+        "opacity" => "不透明度".into(),
+        "corner radius" => "圆角".into(),
+        "background" => "背景".into(),
+        "properties" | "property" => "属性".into(),
+        "selection" => "选区".into(),
+        "layer" | "layers" => "图层".into(),
+        "guide" => "参考线".into(),
+        "layout grid" => "布局网格".into(),
+        "style" => "样式".into(),
+        "points" => "锚点".into(),
+        "segment" => "线段".into(),
+        _ => localize_layer_name(term),
+    }
+}
+
+fn localize_history_label(label: &str) -> String {
+    let exact = [
+        ("Edit", "编辑属性"),
+        ("Scale", "等比缩放"),
+        ("Cut", "剪切"),
+        ("Nudge", "微调位置"),
+        ("Move", "移动"),
+        ("Resize", "调整尺寸"),
+        ("Rotate", "旋转"),
+        ("Rotate 90° left", "逆时针旋转 90°"),
+        ("Rotate 90° right", "顺时针旋转 90°"),
+        ("Rotate 180°", "旋转 180°"),
+        ("Flip horizontal", "水平翻转"),
+        ("Flip vertical", "垂直翻转"),
+        ("Delete", "删除"),
+        ("Duplicate", "复制副本"),
+        ("Paste", "粘贴"),
+        ("Paste fill", "粘贴填充"),
+        ("Paste effect", "粘贴效果"),
+        ("Paste properties", "粘贴样式"),
+        ("Paste over selection", "覆盖粘贴"),
+        ("Frame", "创建画框"),
+        ("Rectangle", "创建矩形"),
+        ("Ellipse", "创建椭圆"),
+        ("Polygon", "创建多边形"),
+        ("Star", "创建星形"),
+        ("Line", "创建直线"),
+        ("Arrow", "创建箭头"),
+        ("Text", "创建文本"),
+        ("Arc", "调整弧形"),
+        ("Pen", "钢笔绘制"),
+        ("Connector", "创建连接线"),
+        ("Eraser", "橡皮擦"),
+        ("Erase", "橡皮擦"),
+        ("Frame selection", "框选为画框"),
+        ("Group", "编组"),
+        ("Group selection", "编组"),
+        ("Ungroup", "取消编组"),
+        ("Ungroup selection", "取消编组"),
+        ("Flatten", "展平"),
+        ("Flatten boolean", "展平布尔图形"),
+        ("Add page", "新建页面"),
+        ("Delete page", "删除页面"),
+        ("Rename page", "重命名页面"),
+        ("Duplicate page", "复制页面"),
+        ("Move to page", "移动到页面"),
+        ("Move page", "移动页面"),
+        ("Set fill", "修改填充"),
+        ("Set stroke", "修改描边"),
+        ("Add stroke", "添加描边"),
+        ("Remove stroke", "移除描边"),
+        ("Remove fill", "移除填充"),
+        ("Swap fill and stroke", "交换填充与描边"),
+        ("Set opacity", "修改不透明度"),
+        ("Set corner radius", "修改圆角"),
+        ("Set effect", "修改效果"),
+        ("Remove effect", "移除效果"),
+        ("Move effect", "调整效果顺序"),
+        ("Move fill", "调整填充顺序"),
+        ("Move stroke", "调整描边顺序"),
+        ("Set property", "修改属性"),
+        ("Set properties", "修改属性"),
+        ("Set node", "修改属性"),
+        ("node.set", "修改属性"),
+        ("Set background", "修改画布背景"),
+        ("Set page background", "修改画布背景"),
+        ("Page background", "修改画布背景"),
+        ("Create frame", "创建画框"),
+        ("Create node", "创建图层"),
+        ("Change selection color", "替换选区颜色"),
+        ("Align", "对齐"),
+        ("Align left", "左对齐"),
+        ("Align right", "右对齐"),
+        ("Align top", "顶对齐"),
+        ("Align bottom", "底对齐"),
+        ("Align center", "居中对齐"),
+        ("Align horizontal centers", "水平居中"),
+        ("Align vertical centers", "垂直居中"),
+        ("Distribute", "分布"),
+        ("Distribute horizontal", "水平等距分布"),
+        ("Distribute horizontal spacing", "水平等距分布"),
+        ("Distribute vertical", "垂直等距分布"),
+        ("Distribute vertical spacing", "垂直等距分布"),
+        ("Shape builder", "形状生成"),
+        ("Union", "联合"),
+        ("Union selection", "联合"),
+        ("Subtract", "减去"),
+        ("Subtract selection", "减去"),
+        ("Intersect", "相交"),
+        ("Intersect selection", "相交"),
+        ("Exclude", "差集"),
+        ("Exclude selection", "差集"),
+        ("Lock", "锁定"),
+        ("Unlock", "解锁"),
+        ("Lock/Unlock selection", "锁定/解锁图层"),
+        ("Hide", "隐藏"),
+        ("Show", "显示"),
+        ("Show/Hide selection", "显示/隐藏图层"),
+        ("Use as mask", "设为蒙版"),
+        ("Release mask", "释放蒙版"),
+        ("Bring forward", "上移一层"),
+        ("Send backward", "下移一层"),
+        ("Bring to front", "置顶"),
+        ("Send to back", "置底"),
+        ("Reorder layer", "调整图层顺序"),
+        ("Tidy up", "自动整理"),
+        ("Auto layout", "自动布局"),
+        ("Add auto layout", "添加自动布局"),
+        ("Remove auto layout", "移除自动布局"),
+        ("Edit text", "编辑文本"),
+        ("Type text", "编辑文本"),
+        ("Set text", "编辑文本"),
+        ("Outline stroke", "描边轮廓化"),
+        ("Round to pixels", "对齐像素网格"),
+        ("Rasterize selection", "栅格化"),
+        ("Reset all changes", "重置所有修改"),
+        ("Repeat last command", "重复上次操作"),
+        ("Rename", "重命名"),
+        ("Resize to fit", "适应内容尺寸"),
+        ("Swap orientation", "交换宽高方向"),
+    ];
+    for (en, zh) in exact {
+        if label.eq_ignore_ascii_case(en) {
+            return zh.to_string();
+        }
+    }
+    if let Some(rest) = label.strip_prefix("Create ") {
+        return format!("创建 {}", localize_history_term(rest));
+    }
+    if let Some(rest) = label.strip_prefix("Add ") {
+        return format!("添加 {}", localize_history_term(rest));
+    }
+    if let Some(rest) = label.strip_prefix("Delete ") {
+        return format!("删除 {}", localize_history_term(rest));
+    }
+    if let Some(rest) = label.strip_prefix("Remove ") {
+        return format!("移除 {}", localize_history_term(rest));
+    }
+    if let Some(rest) = label.strip_prefix("Edit ") {
+        return format!("编辑 {}", localize_history_term(rest));
+    }
+    if let Some(rest) = label.strip_prefix("Set ") {
+        return format!("设置 {}", localize_history_term(rest));
+    }
+    if let Some(rest) = label.strip_prefix("Change ") {
+        return format!("修改 {}", localize_history_term(rest));
+    }
+    if let Some(rest) = label.strip_prefix("Move ") {
+        return format!("移动 {}", localize_history_term(rest));
+    }
+    label.to_string()
+}
+
 fn empty_overview() -> DocumentOverview {
     DocumentOverview {
         title: "未命名画板".into(),
         file_path: None,
         dirty: false,
         active_tool: "move".into(),
+        tool_defaults: Default::default(),
         page_id: 0,
         page_background_hex: "#FFFFFF".into(),
         pages: Vec::new(),
@@ -4462,6 +5110,13 @@ fn empty_overview() -> DocumentOverview {
         inspector: None,
         can_undo: false,
         can_redo: false,
+        undo_labels: Vec::new(),
+        redo_labels: Vec::new(),
+        hovered_node_id: None,
+        in_vector_edit: false,
+        version_count: 0,
+        is_version_preview: false,
+        is_text_preview: false,
         can_boolean_ops: false,
         can_ungroup: false,
         primary_frame_id: None,
@@ -4671,5 +5326,18 @@ mod tests {
         // Extreme near-black dark theme still lifts canvas above dead black
         let extreme_dark = derive_studio_canvas_backdrop_rgb(true, 0x050505, 0x0A0A0A, 0x000000);
         assert!(rgb_luma(extreme_dark) >= 0.14);
+    }
+
+    #[test]
+    fn history_labels_are_localized_to_chinese() {
+        assert_eq!(localize_history_label("Frame selection"), "框选为画框");
+        assert_eq!(localize_history_label("Group selection"), "编组");
+        assert_eq!(localize_history_label("Change selection color"), "替换选区颜色");
+        assert_eq!(localize_history_label("Add auto layout"), "添加自动布局");
+        assert_eq!(localize_history_label("Set properties"), "修改属性");
+        assert_eq!(localize_history_label("Flip horizontal"), "水平翻转");
+        assert_eq!(localize_history_label("Scale"), "等比缩放");
+        assert_eq!(localize_history_label("Rectangle"), "创建矩形");
+        assert_eq!(localize_history_label("Remove stroke"), "移除描边");
     }
 }

@@ -490,6 +490,7 @@ impl Render for DashboardPage {
                     .child(
                         AreaChart::new(chart_data.iter().cloned())
                             .id("dashboard-cpu-mem-chart")
+                            .tooltip_value(|_, _, value| format!("{value:.2}").into())
                             .x(|d: &Rc<ChartSample>| d.label.clone())
                             .y(|d: &Rc<ChartSample>| d.cpu)
                             .stroke(c_cpu)
@@ -566,6 +567,7 @@ impl Render for DashboardPage {
                     .child(
                         AreaChart::new(chart_data.iter().cloned())
                             .id("dashboard-net-chart")
+                            .tooltip_value(|_, _, value| format!("{value:.2}").into())
                             .x(|d: &Rc<ChartSample>| d.label.clone())
                             .y(|d: &Rc<ChartSample>| d.rx)
                             .stroke(c_rx)
@@ -663,6 +665,7 @@ impl Render for DashboardPage {
                     .child(
                         AreaChart::new(chart_data.iter().cloned())
                             .id("dashboard-gpu-vram-chart")
+                            .tooltip_value(|_, _, value| format!("{value:.2}").into())
                             .x(|d: &Rc<ChartSample>| d.label.clone())
                             .y(|d: &Rc<ChartSample>| d.gpu)
                             .stroke(c_gpu)
@@ -750,6 +753,7 @@ impl Render for DashboardPage {
                     .child(
                         AreaChart::new(chart_data.iter().cloned())
                             .id("dashboard-disk-chart")
+                            .tooltip_value(|_, _, value| format!("{value:.2}").into())
                             .x(|d: &Rc<ChartSample>| d.label.clone())
                             .y(|d: &Rc<ChartSample>| d.disk_read)
                             .stroke(c_mem)

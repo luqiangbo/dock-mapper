@@ -137,6 +137,7 @@ pub struct LayerItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AutoLayoutSnapshot {
     pub direction: String,
+    pub wrap: bool,
     pub gap: f64,
     pub padding: [f64; 4],
     pub main_align: String,
@@ -185,6 +186,7 @@ pub struct TextNodeEditInfo {
     pub font_size: f64,
     pub color_hex: String,
     pub auto_resize: String,
+    pub annotation_style: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -200,6 +202,55 @@ pub struct RotationBadge {
     pub anchor_world: [f32; 2],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeHandleDot {
+    pub pos_world: [f32; 2],
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeBadge {
+    pub anchor_world: [f32; 2],
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FrameLabelOverlay {
+    pub node_id: u64,
+    pub name: String,
+    pub anchor_world: [f32; 2],
+    pub selected: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EllipseArcSnapshot {
+    pub start_deg: f64,
+    pub sweep_pct: f64,
+    pub inner_pct: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PolygonStarSnapshot {
+    pub is_star: bool,
+    pub point_count: u32,
+    pub inner_ratio_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelectionColorSnapshot {
+    pub hex: String,
+    pub count: usize,
+    pub targets_json: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FramePresetItem {
+    pub category: &'static str,
+    pub name: &'static str,
+    pub width: f64,
+    pub height: f64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct InspectorSnapshot {
     /// 由核心聚合的不同值与不适用字段；UI 不得根据首个节点猜测。
@@ -211,6 +262,7 @@ pub struct InspectorSnapshot {
     pub visible: bool,
     pub locked: bool,
     pub opacity: f32,
+    pub blend_mode: String,
     pub x: f64,
     pub y: f64,
     pub width: f64,
@@ -222,17 +274,32 @@ pub struct InspectorSnapshot {
     pub stroke_visible: bool,
     pub stroke_weight: f64,
     pub stroke_align: String,
+    pub stroke_cap_start: String,
     pub stroke_cap: String,
+    pub stroke_join: String,
     pub stroke_dashed: bool,
+    pub stroke_dash: f64,
+    pub stroke_gap: f64,
     pub corner_radius: f64,
     pub corner_radii: [f64; 4],
+    pub corner_smoothing: f64,
     pub supports_corners: bool,
+    pub supports_independent_corners: bool,
+    pub supports_fill: bool,
+    pub supports_stroke: bool,
+    pub is_group: bool,
     pub is_frame: bool,
+    pub has_children: bool,
+    pub clip_content: bool,
     pub is_arrow: bool,
     pub is_line: bool,
     pub is_mask: bool,
     pub has_parent_frame: bool,
     pub parent_has_auto_layout: bool,
+    pub absolute_position: bool,
+    pub supports_constraints: bool,
+    pub constraint_h: String,
+    pub constraint_v: String,
     pub sizing_h: String,
     pub sizing_v: String,
     pub auto_layout: Option<AutoLayoutSnapshot>,
@@ -245,6 +312,40 @@ pub struct InspectorSnapshot {
     pub has_background_blur: bool,
     pub background_blur_radius: f64,
     pub text: Option<TextInspectorSnapshot>,
+    pub ellipse_arc: Option<EllipseArcSnapshot>,
+    pub polygon_star: Option<PolygonStarSnapshot>,
+    pub selection_colors: Vec<SelectionColorSnapshot>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolDefaults {
+    pub text_font_family: String,
+    pub text_font_style: String,
+    pub text_font_size: f64,
+    pub text_color_hex: String,
+    pub shape_fill_hex: Option<String>,
+    pub shape_stroke_hex: Option<String>,
+    pub shape_stroke_weight: f64,
+    pub shape_corner_radius: f64,
+    pub line_color_hex: String,
+    pub line_stroke_weight: f64,
+}
+
+impl Default for ToolDefaults {
+    fn default() -> Self {
+        Self {
+            text_font_family: "Microsoft YaHei UI".to_string(),
+            text_font_style: "Regular".to_string(),
+            text_font_size: 18.0,
+            text_color_hex: "#111827".to_string(),
+            shape_fill_hex: Some("#D9D9D9".to_string()),
+            shape_stroke_hex: None,
+            shape_stroke_weight: 2.0,
+            shape_corner_radius: 0.0,
+            line_color_hex: "#EF4444".to_string(),
+            line_stroke_weight: 2.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -253,6 +354,7 @@ pub struct DocumentOverview {
     pub file_path: Option<PathBuf>,
     pub dirty: bool,
     pub active_tool: String,
+    pub tool_defaults: ToolDefaults,
     pub page_id: u64,
     pub page_background_hex: String,
     pub pages: Vec<PageSummary>,
@@ -261,6 +363,13 @@ pub struct DocumentOverview {
     pub inspector: Option<InspectorSnapshot>,
     pub can_undo: bool,
     pub can_redo: bool,
+    pub undo_labels: Vec<String>,
+    pub redo_labels: Vec<String>,
+    pub hovered_node_id: Option<u64>,
+    pub in_vector_edit: bool,
+    pub version_count: usize,
+    pub is_version_preview: bool,
+    pub is_text_preview: bool,
     pub can_boolean_ops: bool,
     pub can_ungroup: bool,
     pub primary_frame_id: Option<u64>,
@@ -416,6 +525,18 @@ pub struct OverlaySnapshot {
     pub size_badge: Option<SizeBadge>,
     /// 旋转拖动时的实时角度浮标（如 `45°`）
     pub rotation_badge: Option<RotationBadge>,
+    /// 形状生成器：悬停/拖选中的可合并区域轮廓（文档世界坐标，每个区域含外轮廓与孔洞多边形）
+    pub shape_builder_regions: Vec<Vec<Vec<[f32; 2]>>>,
+    /// 形状生成器：当前操作是删除（true）还是合并（false）
+    pub shape_builder_remove: bool,
+    /// 单选非旋转圆角节点的世界坐标圆角半径 `[tl, tr, br, bl]`，用于让绿色选区轮廓贴合圆角
+    pub selection_corner_radii: Option<[f32; 4]>,
+    /// 选中形状的圆角快捷点 / 星形内径 / 多边形边数拖拽控制点
+    pub shape_handles: Vec<ShapeHandleDot>,
+    /// 拖拽形状控制点时的实时读数浮标（如 `半径 23.3`）
+    pub shape_badge: Option<ShapeBadge>,
+    /// 顶层画框/分区左上角标题标签（支持点击/拖拽选中和移动含子元素的画框）
+    pub frame_labels: Vec<FrameLabelOverlay>,
 }
 
 #[derive(Debug, Clone)]

@@ -253,7 +253,7 @@ pub(super) fn build_llm_batches(blocks: &[TranslationBlock]) -> Vec<Vec<Translat
     let mut chars = 0usize;
     for block in blocks {
         let len = block.text.chars().count();
-        if !current.is_empty() && (current.len() >= 24 || chars + len > 2400) {
+        if !current.is_empty() && (current.len() >= 40 || chars + len > 3600) {
             batches.push(std::mem::take(&mut current));
             chars = 0;
         }
@@ -287,16 +287,15 @@ fn build_messages(
         )
     };
     let system_prompt = format!(
-        "You are a precise desktop screenshot translator and OCR text restorer.\n\
+        "You are a precise desktop screenshot translator.\n\
          Input: a JSON array of OCR lines from a software UI, checklist, or technical document, each with an integer `id` and `text`.\n\
          Tasks:\n\
-         1. In `source`, ALWAYS restore missing spaces between glued words (e.g. \"Ihavereadtheguidelines\" -> \"I have read the guidelines\"), fix wrong letter casing, and correct obvious OCR confusions (like l/I or 0/O) without changing the meaning.\n\
-         2. In `translation`, translate each item from {source_desc} into natural, concise, idiomatic {target_desc} (use standard software/technical terminology).\n\
-         3. Use the full array as context, but NEVER merge, split, drop, or reorder items. Keep exact 1-to-1 `id` correspondence.\n\
-         4. Preserve code identifiers, repo names (owner/repo), programming languages, URLs, file paths, and shortcuts (e.g. Ctrl+C) unchanged.\n\
-         5. Strip/ignore emojis and decorative UI icon symbols (e.g. ☆, ★, ●, ✓, 🚀, 🔥); NEVER invent, translate, or include icon symbols or emojis in `translation`—output clean natural language text only.{glossary_section}\n\
+         1. Translate each item from {source_desc} into natural, concise, idiomatic {target_desc} (use standard software/technical terminology).\n\
+         2. Use the full array as context, but NEVER merge, split, drop, or reorder items. Keep exact 1-to-1 `id` correspondence.\n\
+         3. Preserve code identifiers, repo names (owner/repo), programming languages, URLs, file paths, and shortcuts (e.g. Ctrl+C) unchanged.\n\
+         4. Strip/ignore emojis and decorative UI icon symbols (e.g. ☆, ★, ●, ✓, 🚀, 🔥); NEVER invent, translate, or include icon symbols or emojis in `translation`—output clean natural language text only.{glossary_section}\n\
          Output STRICT JSON ONLY with no markdown fences or explanation:\n\
-         {{\"items\":[{{\"id\":0,\"source\":\"cleaned original\",\"translation\":\"translated text\"}}]}}"
+         {{\"items\":[{{\"id\":0,\"translation\":\"translated text\"}}]}}"
     );
     let input_items = blocks
         .iter()
@@ -384,35 +383,88 @@ pub(super) async fn translate_openai_blocks(
     let endpoint = chat_completions_url(&base_url);
     let is_openrouter = base_url.to_ascii_lowercase().contains("openrouter.ai");
     let glossary = parse_glossary_entries(&config.custom_glossary);
+    let batches = build_llm_batches(blocks);
     let mut output = Vec::with_capacity(blocks.len());
-
-    for batch in build_llm_batches(blocks) {
-        let translated = resolve_llm_batches(&batch, |slice| {
-            let endpoint = endpoint.clone();
-            let model = model.to_string();
-            let token = key.to_string();
-            let glossary = glossary.clone();
-            async move {
-                let payload = json!({
-                    "model": model,
-                    "temperature": 0.1,
-                    "messages": build_messages(&slice, source, target, &glossary),
-                });
-                let mut http = client
-                    .post(&endpoint)
-                    .header("Authorization", format!("Bearer {token}"))
-                    .json(&payload);
-                if is_openrouter {
-                    http = http
-                        .header("HTTP-Referer", "https://github.com/luqiangbo/dock-mapper")
-                        .header("X-Title", "DockMapper");
+    if batches.len() <= 1 {
+        if let Some(batch) = batches.into_iter().next() {
+            let translated = resolve_llm_batches(&batch, |slice| {
+                let endpoint = endpoint.clone();
+                let model = model.to_string();
+                let token = key.to_string();
+                let glossary = glossary.clone();
+                async move {
+                    let payload = json!({
+                        "model": model,
+                        "temperature": 0.1,
+                        "response_format": { "type": "json_object" },
+                        "messages": build_messages(&slice, source, target, &glossary),
+                    });
+                    let mut http = client
+                        .post(&endpoint)
+                        .header("Authorization", format!("Bearer {token}"))
+                        .json(&payload);
+                    if is_openrouter {
+                        http = http
+                            .header("HTTP-Referer", "https://github.com/luqiangbo/dock-mapper")
+                            .header("X-Title", "DockMapper");
+                    }
+                    send(http, Provider::Openai)
+                        .await
+                        .map_err(|error| format!("翻译请求：{error}"))
                 }
-                send(http, Provider::Openai)
-                    .await
-                    .map_err(|error| format!("翻译请求：{error}"))
-            }
-        })
-        .await?;
+            })
+            .await?;
+            output.extend(translated);
+        }
+        return Ok(output);
+    }
+
+    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+    let mut join_set = tokio::task::JoinSet::new();
+    for batch in batches {
+        let client = client.clone();
+        let endpoint = endpoint.clone();
+        let model = model.to_string();
+        let token = key.to_string();
+        let glossary = glossary.clone();
+        let sem = semaphore.clone();
+        join_set.spawn(async move {
+            let _permit = sem
+                .acquire_owned()
+                .await
+                .map_err(|_| "翻译并发调度失败".to_string())?;
+            resolve_llm_batches(&batch, |slice| {
+                let client = client.clone();
+                let endpoint = endpoint.clone();
+                let model = model.clone();
+                let token = token.clone();
+                let glossary = glossary.clone();
+                async move {
+                    let payload = json!({
+                        "model": model,
+                        "temperature": 0.1,
+                        "response_format": { "type": "json_object" },
+                        "messages": build_messages(&slice, source, target, &glossary),
+                    });
+                    let mut http = client
+                        .post(&endpoint)
+                        .header("Authorization", format!("Bearer {token}"))
+                        .json(&payload);
+                    if is_openrouter {
+                        http = http
+                            .header("HTTP-Referer", "https://github.com/luqiangbo/dock-mapper")
+                            .header("X-Title", "DockMapper");
+                    }
+                    send(http, Provider::Openai)
+                        .await
+                        .map_err(|error| format!("翻译请求：{error}"))
+                }
+            })
+            .await
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        let translated = res.map_err(|_| "翻译任务执行异常".to_string())??;
         output.extend(translated);
     }
 

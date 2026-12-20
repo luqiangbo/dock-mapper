@@ -16,15 +16,12 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{
     TitleBar, WindowExt as _,
-    button::{Button, ButtonVariants as _},
-    h_flex,
     notification::Notification,
 };
 use gpui_kit::gpui::{
     AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Entity, Window,
     WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
-use gpui_kit::gpui::{ParentElement as _, Styled as _};
 use platform_win32::capture::capture::capture_active_screen_bgra_fast;
 use platform_win32::capture::dxgi_capture::shared_capture_manager;
 use platform_win32::capture::element_detection::ElementDetectMeta;
@@ -329,49 +326,7 @@ impl WindowRouter {
                 RouterCommand::NotifyUser { level, message } => {
                     self.deliver_user_notice(level, message, cx);
                 }
-                RouterCommand::Quit => {
-                    if self.focus_active_recording(cx) {
-                        continue;
-                    }
-                    self.open_or_focus_studio(cx, None).await;
-                    if let Some((handle, shell)) = self.main_window.clone() {
-                        let tx_router = self.services.router.clone();
-                        cx.update(|cx| {
-                            if let Err(err) = handle.update(cx, |_, window, cx| {
-                                if shell.read(cx).file_operation_busy(cx) {
-                                    window.push_notification(Notification::warning("文件操作进行中，请完成后再退出"), cx); return;
-                                }
-                                if shell.read(cx).has_pending_work(cx) {
-                                    let save_shell = shell.clone();
-                                    window.open_alert_dialog(cx, move |alert, _, _| {
-                                        let router = tx_router.clone();
-                                        let save_shell = save_shell.clone();
-                                        alert.title("退出 DockMapper").description("存在未保存文档。保存全部文档后退出，或放弃修改；取消将保留工作台。")
-                                            .footer(h_flex().gap_2()
-                                                .child(Button::new("exit-save").primary().label("保存全部并退出").on_click(move |_, window, cx| {
-                                                    window.close_dialog(cx);
-                                                    save_shell.update(cx, |shell, cx| shell.save_all_and_quit(window, cx));
-                                                }))
-                                                .child(Button::new("exit-discard").danger().label("放弃修改并退出").on_click(move |_, window, cx| {
-                                                    window.close_dialog(cx); router.confirm_quit();
-                                                }))
-                                                .child(Button::new("exit-cancel").label("取消").on_click(|_, window, cx| window.close_dialog(cx))))
-                                    });
-                                } else { tx_router.confirm_quit(); }
-                            }) { tracing::warn!("退出守卫无法访问主窗口：{err}"); }
-                        });
-                    }
-                }
-                RouterCommand::QuitConfirmed => {
-                    // Recheck recording and pending I/O after confirmation.
-                    if self.focus_active_recording(cx) {
-                        continue;
-                    }
-                    if self.main_window.as_ref().is_some_and(|(_, shell)| {
-                        cx.update(|cx| shell.read(cx).file_operation_busy(cx))
-                    }) {
-                        continue;
-                    }
+                RouterCommand::Quit | RouterCommand::QuitConfirmed => {
                     self.quitting.store(true, Ordering::Release);
                     self.close_all_aux_windows(cx);
                     if let Err(err) = self.services.pins.flush() {
@@ -442,11 +397,8 @@ impl WindowRouter {
     ) {
         let mut action = action;
         if let Some((handle, entity)) = self.main_window.clone() {
-            let existing_hwnd = cx.update(|cx| {
-                handle
-                    .update(cx, |_, window, _| extract_hwnd(window))
-                    .ok()
-            });
+            let existing_hwnd =
+                cx.update(|cx| handle.update(cx, |_, window, _| extract_hwnd(window)).ok());
             if let Some(hwnd_opt) = existing_hwnd {
                 // 在 App 借用之外执行 Win32 ShowWindow / SetForegroundWindow，杜绝同步 WndProc 重入。
                 if let Some(hwnd) = hwnd_opt {
@@ -673,18 +625,19 @@ impl WindowRouter {
         let screen = raw.screen;
         let backend = raw.backend;
         let t_session = std::time::Instant::now();
-        let (session, raw_source) = match canvas_bridge::fast_capture_session_from_bgra(raw.frame, scale) {
-            Ok(pair) => pair,
-            Err(err) => {
-                self.set_taskbar_widget_capture_suspended(false);
-                if self.main_hidden_for_capture {
-                    self.main_hidden_for_capture = false;
-                    self.restore_main_window_if_alive(cx);
+        let (session, raw_source) =
+            match canvas_bridge::fast_capture_session_from_bgra(raw.frame, scale) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    self.set_taskbar_widget_capture_suspended(false);
+                    if self.main_hidden_for_capture {
+                        self.main_hidden_for_capture = false;
+                        self.restore_main_window_if_alive(cx);
+                    }
+                    tracing::error!("初始化截图 Session 失败：{err}");
+                    return;
                 }
-                tracing::error!("初始化截图 Session 失败：{err}");
-                return;
-            }
-        };
+            };
         let session_ms = t_session.elapsed().as_secs_f64() * 1000.0;
 
         let t_open = std::time::Instant::now();
@@ -825,8 +778,9 @@ impl WindowRouter {
             .background_executor()
             .spawn(async move {
                 platform_win32::capture::clipboard::read_current_clipboard().map(|payload| {
-                    let hash =
-                        platform_win32::capture::clipboard::compute_clipboard_payload_hash(&payload);
+                    let hash = platform_win32::capture::clipboard::compute_clipboard_payload_hash(
+                        &payload,
+                    );
                     (payload, hash)
                 })
             })
@@ -838,9 +792,9 @@ impl WindowRouter {
                 let pin_id = make_valid_pin_id("clip", seq);
                 let services = self.services.clone();
                 let kind_label = match &payload {
-                    platform_win32::capture::clipboard::SystemClipboardPayload::Image { .. } => {
-                        "剪贴板图片"
-                    }
+                    platform_win32::capture::clipboard::SystemClipboardPayload::Image {
+                        ..
+                    } => "剪贴板图片",
                     platform_win32::capture::clipboard::SystemClipboardPayload::Text(_) => {
                         "剪贴板文本卡片"
                     }
@@ -1205,6 +1159,7 @@ impl WindowRouter {
                 window.on_window_should_close(cx, move |window, cx| {
                     weak.update(cx, |view, cx| {
                         if view.can_close() {
+                            view.cancel_preparation();
                             true
                         } else {
                             window.push_notification(
@@ -1490,7 +1445,9 @@ pub fn spawn_event_bridge(
                     let dir = cfg.save_directory;
                     let pattern = cfg.file_naming_pattern;
                     std::thread::spawn(move || {
-                        let path = match storage::config::ensure_unique_output_path(&dir, pattern, "png") {
+                        let path = match storage::config::ensure_unique_output_path(
+                            &dir, pattern, "png",
+                        ) {
                             Ok(p) => p,
                             Err(err) => {
                                 native_pin::show_toast(&pin_id, format!("保存失败：{err}"));

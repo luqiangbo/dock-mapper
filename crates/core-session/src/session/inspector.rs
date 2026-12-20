@@ -20,24 +20,58 @@ pub(super) fn finish(s: &mut Session, gesture: &mut Option<Gesture>) -> Result<(
 pub(super) fn properties(i: &InspectorSnapshot) -> Map<String, Value> {
     let mut values = json!({
         "x": i.x, "y": i.y, "width": i.width, "height": i.height,
-        "rotation": i.rotation, "rotationDelta": 0, "opacity": i.opacity, "visible": i.visible, "locked": i.locked,
-        "fill": i.fill_hex.clone().unwrap_or_else(|| "none".into()), "fillVisible": i.fill_visible,
-        "stroke": i.stroke_hex.clone().unwrap_or_else(|| "none".into()), "strokeVisible": i.stroke_visible,
-        "strokeWeight": i.stroke_weight, "strokeAlign": i.stroke_align,
+        "rotation": i.rotation, "rotationDelta": 0, "opacity": i.opacity, "blend": i.blend_mode, "visible": i.visible, "locked": i.locked,
         "isMask": i.is_mask, "effects": null,
     }).as_object().cloned().unwrap_or_default();
-    if i.supports_corners {
-        values.insert("cornerRadius".into(), json!(i.corner_radii));
+    if i.supports_fill {
+        values.insert(
+            "fill".into(),
+            json!(i.fill_hex.clone().unwrap_or_else(|| "none".into())),
+        );
+        values.insert("fillVisible".into(), json!(i.fill_visible));
     }
-    if i.is_line || i.is_arrow {
+    if i.supports_stroke {
+        values.insert(
+            "stroke".into(),
+            json!(i.stroke_hex.clone().unwrap_or_else(|| "none".into())),
+        );
+        values.insert("strokeVisible".into(), json!(i.stroke_visible));
+        values.insert("strokeWeight".into(), json!(i.stroke_weight));
+        values.insert("strokeAlign".into(), json!(i.stroke_align));
+        values.insert("startCap".into(), json!(i.stroke_cap_start));
         values.insert("endCap".into(), json!(i.stroke_cap));
+        values.insert("strokeJoin".into(), json!(i.stroke_join));
         values.insert(
             "dashes".into(),
             json!(if i.stroke_dashed {
-                vec![8.0, 4.0]
+                vec![i.stroke_dash, i.stroke_gap]
             } else {
                 vec![]
             }),
+        );
+    }
+    if let Some(arc) = &i.ellipse_arc {
+        values.insert("arcStart".into(), json!(arc.start_deg));
+        values.insert("arcSweep".into(), json!(arc.sweep_pct * 3.6));
+        values.insert("arcInner".into(), json!(arc.inner_pct / 100.0));
+    }
+    if let Some(ps) = &i.polygon_star {
+        values.insert("pointCount".into(), json!(ps.point_count));
+        if let Some(r) = ps.inner_ratio_pct {
+            values.insert("innerRadius".into(), json!(r / 100.0));
+        }
+    }
+    if i.supports_corners {
+        values.insert("cornerRadius".into(), json!(i.corner_radii));
+        values.insert("cornerSmoothing".into(), json!(i.corner_smoothing));
+    }
+    if i.parent_has_auto_layout {
+        values.insert("absolute".into(), json!(i.absolute_position));
+    }
+    if i.supports_constraints {
+        values.insert(
+            "constraints".into(),
+            json!({"horizontal": i.constraint_h, "vertical": i.constraint_v}),
         );
     }
     if i.is_frame || i.parent_has_auto_layout || i.text.is_some() {
@@ -45,6 +79,7 @@ pub(super) fn properties(i: &InspectorSnapshot) -> Map<String, Value> {
         values.insert("sizingV".into(), json!(i.sizing_v));
     }
     if i.is_frame {
+        values.insert("clip".into(), json!(i.clip_content));
         values.insert(
             "layout".into(),
             i.auto_layout
@@ -54,6 +89,7 @@ pub(super) fn properties(i: &InspectorSnapshot) -> Map<String, Value> {
         );
     }
     if let Some(al) = &i.auto_layout {
+        values.insert("wrap".into(), json!(al.wrap));
         values.insert("gap".into(), json!(al.gap));
         values.insert("padding".into(), json!(al.padding));
         for (key, value) in ["paddingTop", "paddingRight", "paddingBottom", "paddingLeft"]
@@ -95,6 +131,27 @@ pub(super) fn aggregate(doc: &Document, ids: &[NodeId]) -> Option<InspectorSnaps
         .filter_map(|id| build_inspector(doc, *id))
         .collect();
     let mut first = all.first()?.clone();
+    first.supports_corners = all.iter().all(|i| i.supports_corners);
+    first.supports_independent_corners = all.iter().all(|i| i.supports_independent_corners);
+    first.supports_fill = all.iter().all(|i| i.supports_fill);
+    first.supports_stroke = all.iter().all(|i| i.supports_stroke);
+    first.is_group = all.iter().all(|i| i.is_group);
+    first.has_children = all.iter().any(|i| i.has_children);
+    first.is_line = all.iter().all(|i| i.is_line);
+    first.is_arrow = all.iter().all(|i| i.is_arrow);
+    if !all.iter().all(|i| i.ellipse_arc.is_some()) {
+        first.ellipse_arc = None;
+    }
+    if all.iter().all(|i| i.polygon_star.is_some()) {
+        let all_stars = all
+            .iter()
+            .all(|i| i.polygon_star.as_ref().is_some_and(|p| p.is_star));
+        if let Some(ps) = &mut first.polygon_star {
+            ps.is_star = all_stars;
+        }
+    } else {
+        first.polygon_star = None;
+    }
     let maps: Vec<_> = all.iter().map(properties).collect();
     let keys: std::collections::BTreeSet<_> =
         maps.iter().flat_map(|map| map.keys().cloned()).collect();
@@ -128,6 +185,7 @@ pub(super) fn aggregate(doc: &Document, ids: &[NodeId]) -> Option<InspectorSnaps
     first.is_line = all.iter().all(|i| i.is_line);
     first.is_arrow = all.iter().all(|i| i.is_arrow);
     first.parent_has_auto_layout = all.iter().all(|i| i.parent_has_auto_layout);
+    first.supports_constraints = all.iter().all(|i| i.supports_constraints);
     if all.iter().any(|i| i.text.is_none()) {
         first.text = None;
     }
@@ -519,5 +577,77 @@ mod tests {
             .is_err()
         );
         assert_eq!(core.lock().unwrap().undo_depth(), before);
+    }
+
+    #[test]
+    fn extended_inspector_fields_roundtrip() {
+        let (core, ids, page) = scene();
+        let rect_id = ids[0];
+        // Blend, cornerSmoothing, startCap/endCap, strokeJoin, dashes
+        core.run_command(
+            "inspector.set",
+            &json!({
+                "ids": [rect_id],
+                "page": page,
+                "props": {
+                    "blend": "Multiply",
+                    "cornerSmoothing": 0.6,
+                    "startCap": "round",
+                    "endCap": "triangleFilled",
+                    "strokeJoin": "round",
+                    "dashes": [12.0, 6.0]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let s = core.lock().unwrap();
+        let insp = build_inspector(s.doc().unwrap(), NodeId(rect_id)).unwrap();
+        assert_eq!(insp.blend_mode, "Multiply");
+        assert!((insp.corner_smoothing - 0.6).abs() < 1e-4);
+        assert_eq!(insp.stroke_cap_start, "round");
+        assert_eq!(insp.stroke_cap, "triangleFilled");
+        assert_eq!(insp.stroke_join, "round");
+        assert!((insp.stroke_dash - 12.0).abs() < 1e-4);
+        assert!((insp.stroke_gap - 6.0).abs() < 1e-4);
+        drop(s);
+
+        // Frame clip, wrap, and child constraints
+        core.run_command(
+            "node.create",
+            &json!({"type":"frame","width":200,"height":120,"select":true}).to_string(),
+        )
+        .unwrap();
+        let frame_id = core.document_overview().unwrap().selection[0];
+        core.run_command(
+            "inspector.set",
+            &json!({
+                "ids": [frame_id],
+                "page": page,
+                "props": {"clip": true, "layout": "horizontal", "wrap": true}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let s = core.lock().unwrap();
+        let frame_insp = build_inspector(s.doc().unwrap(), NodeId(frame_id)).unwrap();
+        assert!(frame_insp.clip_content);
+        assert!(frame_insp.auto_layout.unwrap().wrap);
+        drop(s);
+
+        core.run_command(
+            "inspector.set",
+            &json!({
+                "ids": [rect_id],
+                "page": page,
+                "props": {"constraints": {"horizontal": "center", "vertical": "bottom"}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let s = core.lock().unwrap();
+        let c_insp = build_inspector(s.doc().unwrap(), NodeId(rect_id)).unwrap();
+        assert_eq!(c_insp.constraint_h, "center");
+        assert_eq!(c_insp.constraint_v, "bottom");
     }
 }

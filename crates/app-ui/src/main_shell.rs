@@ -13,15 +13,12 @@ use crate::studio_shell::StudioShell;
 use core_session::CoreSession;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::PopupMenuItem;
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::sidebar::{
-    Sidebar, SidebarFooter, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem,
-    SidebarToggleButton,
+    Sidebar, SidebarGroup, SidebarHeader, SidebarMenu, SidebarMenuItem, SidebarToggleButton,
 };
 use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::{
-    ActiveTheme as _, Selectable as _, Sizable as _, Size, StyledExt as _, TitleBar,
-    WindowExt as _, h_flex, v_flex,
+    ActiveTheme as _, Sizable as _, Size, StyledExt as _, TitleBar, h_flex, v_flex,
 };
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use gpui_kit::gpui::{
@@ -76,7 +73,7 @@ impl MainNav {
             Self::Clipboard => "剪贴板",
             Self::KeyMapping => "按键映射",
             Self::TaskbarWidget => "任务栏挂件",
-            Self::Studio => "工作台",
+            Self::Studio => "画板",
             Self::Settings => "常规设置",
         }
     }
@@ -313,31 +310,6 @@ impl MainShell {
         });
         cx.notify();
     }
-
-    fn toggle_light_dark(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let next = crate::toggled_theme_mode(cx.theme().is_dark());
-        match self
-            .services
-            .settings
-            .save_appearance(Some(next.into()), None, None, None)
-        {
-            Ok(saved) => {
-                self.services.router.apply_theme_and_font(
-                    saved.theme_mode.clone(),
-                    saved.light_theme_name.clone(),
-                    saved.dark_theme_name.clone(),
-                    saved.ui_font.clone(),
-                );
-                if let Some(page) = &self.settings {
-                    page.update(cx, |p, cx| p.sync_saved_appearance(saved, window, cx));
-                }
-            }
-            Err(err) => {
-                window.push_notification(Notification::error(format!("保存主题失败：{err}")), cx);
-            }
-        }
-        cx.notify();
-    }
 }
 
 impl Render for MainShell {
@@ -351,17 +323,6 @@ impl Render for MainShell {
             .sidebar_collapsed_override
             .unwrap_or_else(|| Breakpoint::from_window(window).is_compact());
         let has_unsaved = self.has_pending_work(cx);
-        let is_dark = cx.theme().is_dark();
-        let theme_icon = if is_dark {
-            ActionIcon::Sun
-        } else {
-            ActionIcon::Moon
-        };
-        let theme_tip = if is_dark {
-            "切换为浅色主题"
-        } else {
-            "切换为深色主题"
-        };
 
         let title_bar = TitleBar::new()
             .child(
@@ -377,12 +338,7 @@ impl Render for MainShell {
                             .child(self.active_nav.window_title()),
                     )
                     .when(has_unsaved, |el| {
-                        el.child(
-                            div()
-                                .text_xs()
-                                .text_color(muted)
-                                .child("· 未保存"),
-                        )
+                        el.child(div().text_xs().text_color(muted).child("· 未保存"))
                     }),
             )
             .child(
@@ -400,14 +356,14 @@ impl Render for MainShell {
                         cx.stop_propagation();
                     })
                     .child(
-                        Button::new("titlebar-theme")
+                        Button::new("titlebar-settings")
                             .ghost()
                             .with_size(Size::XSmall)
-                            .icon(icon(theme_icon))
-                            .accessibility_label(theme_tip)
-                            .tooltip(theme_tip)
+                            .icon(icon(ActionIcon::Settings))
+                            .accessibility_label("设置")
+                            .tooltip("常规设置与运行日志")
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_light_dark(window, cx);
+                                this.select_nav(MainNav::Settings, window, cx);
                             })),
                     ),
             );
@@ -444,24 +400,22 @@ impl Render for MainShell {
             .context_menu(move |mut menu, _window, _cx| {
                 for &(nav, label, action) in MainNav::CAPTURE_GROUP {
                     let shell = shell_for_ctx.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .icon(icon(action))
-                            .on_click(move |_, window, cx| {
-                                shell.update(cx, |this, cx| this.select_nav(nav, window, cx));
-                            }),
-                    );
+                    menu = menu.item(PopupMenuItem::new(label).icon(icon(action)).on_click(
+                        move |_, window, cx| {
+                            shell.update(cx, |this, cx| this.select_nav(nav, window, cx));
+                        },
+                    ));
                 }
                 menu
             });
 
-        let studio_item = SidebarMenuItem::new("工作台")
+        let studio_item = SidebarMenuItem::new("画板")
             .id("nav-studio")
             .icon(icon(ActionIcon::Studio))
             .active(self.active_nav == MainNav::Studio)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.select_nav(MainNav::Studio, window, cx)
-            }));
+            .on_click(
+                cx.listener(|this, _, window, cx| this.select_nav(MainNav::Studio, window, cx)),
+            );
 
         let menu = SidebarMenu::new()
             .child(
@@ -530,25 +484,7 @@ impl Render for MainShell {
                         ),
                 ),
             )
-            .child(SidebarGroup::new("功能导航").child(menu))
-            .footer(
-                SidebarFooter::new()
-                    .p_0()
-                    .selected(self.active_nav == MainNav::Settings)
-                    .child(
-                        Button::new("nav-settings")
-                            .ghost()
-                            .with_size(Size::Small)
-                            .w_full()
-                            .icon(icon(ActionIcon::Settings))
-                            .accessibility_label("设置")
-                            .tooltip("常规设置与运行日志")
-                            .when(!collapsed, |b| b.label("设置"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.select_nav(MainNav::Settings, window, cx)
-                            })),
-                    ),
-            );
+            .child(SidebarGroup::new("功能导航").child(menu));
 
         let page_view = match self.active_nav {
             MainNav::Dashboard => div()
@@ -617,31 +553,30 @@ impl Render for MainShell {
         };
 
         // 侧栏折叠/窄屏时，在「截图」分组顶部展示子 TabBar，确保 3 个子页面随时可切换且无溢出。
-        let capture_subbar = (collapsed && self.active_nav.is_capture_group()).then(|| {
-            h_flex()
-                .flex_shrink_0()
-                .px_3()
-                .py_1p5()
-                .border_b_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().background)
-                .child(
-                    TabBar::new("capture-collapsed-subtabs")
-                        .underline()
-                        .with_size(Size::Small)
-                        .selected_index(self.active_nav.capture_group_index().unwrap_or(0))
-                        .children(
-                            MainNav::CAPTURE_GROUP
-                                .iter()
-                                .map(|&(_, label, action)| Tab::new().icon(icon(action)).label(label)),
-                        )
-                        .on_click(cx.listener(|this, idx: &usize, window, cx| {
-                            if let Some(&(nav, _, _)) = MainNav::CAPTURE_GROUP.get(*idx) {
-                                this.select_nav(nav, window, cx);
-                            }
-                        })),
-                )
-        });
+        let capture_subbar =
+            (collapsed && self.active_nav.is_capture_group()).then(|| {
+                h_flex()
+                    .flex_shrink_0()
+                    .px_3()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().background)
+                    .child(
+                        TabBar::new("capture-collapsed-subtabs")
+                            .segmented()
+                            .with_size(Size::Small)
+                            .selected_index(self.active_nav.capture_group_index().unwrap_or(0))
+                            .children(MainNav::CAPTURE_GROUP.iter().map(|&(_, label, action)| {
+                                Tab::new().icon(icon(action)).label(label)
+                            }))
+                            .on_click(cx.listener(|this, idx: &usize, window, cx| {
+                                if let Some(&(nav, _, _)) = MainNav::CAPTURE_GROUP.get(*idx) {
+                                    this.select_nav(nav, window, cx);
+                                }
+                            })),
+                    )
+            });
 
         let content = v_flex()
             .flex_1()
