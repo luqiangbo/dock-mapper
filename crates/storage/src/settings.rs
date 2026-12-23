@@ -9,6 +9,7 @@ pub struct LocalStorage {
     pub history: HistoryStore,
     pub pins: PinArchive,
     pub logs: crate::runtime_logs::LogStore,
+    pub monitor: crate::monitor::MonitorStore,
     pub root: PathBuf,
 }
 impl LocalStorage {
@@ -21,6 +22,7 @@ impl LocalStorage {
         let pins = PinArchive::new(database.clone(), root.join("pins"))?;
         let logs = crate::runtime_logs::LogStore::new(database.clone())?;
         Ok(Self {
+            monitor: crate::monitor::MonitorStore::new(database.clone())?,
             database,
             history,
             pins,
@@ -61,12 +63,26 @@ mod tests {
             &root.join("clipboard"),
         )
         .unwrap();
+        let sample = crate::monitor::Sample {
+            timestamp_ms: crate::db::now_ms(),
+            cpu: 12.5,
+            memory: 55.0,
+            download: 1024,
+            ..Default::default()
+        };
+        services.monitor.save(&sample).unwrap();
+        services.monitor.save(&sample).unwrap();
         // All module tables are reachable through the exact same shared connection.
         let count: i64 = services.database.lock().unwrap().query_row(
             "SELECT (SELECT COUNT(*) FROM history_entries)+(SELECT COUNT(*) FROM clipboard_items)+(SELECT COUNT(*) FROM pin_groups)+(SELECT COUNT(*) FROM runtime_logs)", [], |r| r.get(0)).unwrap();
         assert_eq!(count, 4);
         drop(services);
         let reopened = LocalStorage::open(root.clone()).unwrap();
+        let daily = reopened.monitor.daily().unwrap();
+        assert_eq!(daily.len(), 1);
+        assert_eq!(daily[0].count, 1);
+        assert_eq!(daily[0].cpu, 12.5);
+        assert_eq!(daily[0].download, 1024.0);
         assert_eq!(reopened.history.image(&entry.id).unwrap(), *png.get_ref());
         assert_eq!(
             crate::pin_groups::list_groups_in(&reopened.database).unwrap()[0].id,

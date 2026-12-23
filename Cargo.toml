@@ -18,7 +18,7 @@ edition = "2024"
 publish = false
 
 [workspace.dependencies]
-gpui-kit = "=0.13.0"
+gpui-kit = "=1.1.0"
 figcraft-doc = { git = "https://github.com/storytold/figcraft", rev = "49f67aea67f2126983fb59cdf5a4783621e7ba9e" }
 figcraft-render = { git = "https://github.com/storytold/figcraft", rev = "49f67aea67f2126983fb59cdf5a4783621e7ba9e" }
 figcraft-engine = { git = "https://github.com/storytold/figcraft", rev = "49f67aea67f2126983fb59cdf5a4783621e7ba9e" }
@@ -42,6 +42,8 @@ windows = "0.62.2"
 
 # 与锁定 FigCraft 根清单一致；依赖工程的 patch 不会传递给本 workspace。
 [patch.crates-io]
+# ICU 2.3 matches craft-i18n's embedded CLDR data. Only the icu_properties constraint differs.
+gpui-fast = { path = 'vendor/gpui-fast-0.1.24' }
 krilla = { git = "https://github.com/storytold/craft-libs", rev = "6086036ba1adcaca4dc460da2810a870b02a837a" }
 
 # 保留默认 unwinding（不设 panic = "abort"），兼容 figcraft-engine 与 krilla。

@@ -9,8 +9,12 @@ gpui-kit.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 image.workspace = true
+qrcodegen = "1.8.0"
 storage = { path = "../storage" }
 core-session = { path = "../core-session" }
 canvas-bridge = { path = "../canvas-bridge" }
 recorder = { path = "../recorder" }
 platform-win32 = { path = "../platform-win32" }
+
+[dev-dependencies]
+rqrr = "0.11.0"

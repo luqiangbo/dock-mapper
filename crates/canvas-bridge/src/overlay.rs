@@ -80,16 +80,17 @@ pub fn paint_overlay(
         let sy0 = world_y_to_screen(canvas_bounds, viewport, start_w[1]);
         let sx1 = world_x_to_screen(canvas_bounds, viewport, end_w[0]);
         let sy1 = world_y_to_screen(canvas_bounds, viewport, end_w[1]);
-        let mut pb = PathBuilder::stroke(px(1.0));
-        pb.move_to(point(px(sx0), px(sy0)));
-        pb.line_to(point(px(sx1), px(sy1)));
-        if let Ok(path) = pb.build() {
-            window.paint_path(path, rgba(0x00C8_9688));
-        }
-        for (cx, cy) in [(sx0, sy0), (sx1, sy1)] {
+        let middle = snapshot.bend_handle.map(|p| {
+            (
+                world_x_to_screen(canvas_bounds, viewport, p[0]),
+                world_y_to_screen(canvas_bounds, viewport, p[1]),
+            )
+        });
+        for (cx, cy) in [(sx0, sy0), (sx1, sy1)].into_iter().chain(middle) {
             let d = 10.0_f32;
             let half = d * 0.5;
-            let handle_bounds = Bounds::new(point(px(cx - half), px(cy - half)), size(px(d), px(d)));
+            let handle_bounds =
+                Bounds::new(point(px(cx - half), px(cy - half)), size(px(d), px(d)));
             window.paint_quad(quad(
                 handle_bounds,
                 Corners::all(px(half)),
@@ -120,7 +121,7 @@ pub fn paint_overlay(
         } else {
             paint_box_outline(window, b, rgba(ACCENT_BLUE).into(), 1.5);
         }
-        if snapshot.show_resize_handles {
+        if snapshot.show_resize_handles || snapshot.capture_crop.is_some() {
             paint_eight_handles(window, b);
         }
         if snapshot.capture_crop.is_none()
@@ -131,13 +132,29 @@ pub fn paint_overlay(
             let mid_y = f32::from(b.origin.y) + f32::from(b.size.height) * 0.5;
             let right_edge = f32::from(b.origin.x) + f32::from(b.size.width);
             let bottom_edge = f32::from(b.origin.y) + f32::from(b.size.height);
-            let canvas_right = f32::from(canvas_bounds.origin.x) + f32::from(canvas_bounds.size.width);
-            let canvas_bottom = f32::from(canvas_bounds.origin.y) + f32::from(canvas_bounds.size.height);
+            let canvas_right =
+                f32::from(canvas_bounds.origin.x) + f32::from(canvas_bounds.size.width);
+            let canvas_bottom =
+                f32::from(canvas_bounds.origin.y) + f32::from(canvas_bounds.size.height);
             if right_edge < canvas_right {
-                paint_dashed_guide(window, right_edge, mid_y, canvas_right, mid_y, rgba(GUIDE_GREEN));
+                paint_dashed_guide(
+                    window,
+                    right_edge,
+                    mid_y,
+                    canvas_right,
+                    mid_y,
+                    rgba(GUIDE_GREEN),
+                );
             }
             if bottom_edge < canvas_bottom {
-                paint_dashed_guide(window, mid_x, bottom_edge, mid_x, canvas_bottom, rgba(GUIDE_GREEN));
+                paint_dashed_guide(
+                    window,
+                    mid_x,
+                    bottom_edge,
+                    mid_x,
+                    canvas_bottom,
+                    rgba(GUIDE_GREEN),
+                );
             }
         }
         for dot in &snapshot.shape_handles {
@@ -230,7 +247,10 @@ pub fn paint_overlay(
                 continue;
             }
             let color = rgba((hex << 8) | alpha_u8);
-            let b = Bounds::new(point(px(cx - r), px(cy - r)), size(px(r * 2.0), px(r * 2.0)));
+            let b = Bounds::new(
+                point(px(cx - r), px(cy - r)),
+                size(px(r * 2.0), px(r * 2.0)),
+            );
             window.paint_quad(quad(
                 b,
                 Corners::all(px(r)),
@@ -245,12 +265,7 @@ pub fn paint_overlay(
     // 7. 橡皮擦已移除圆形红圈预览光标，仅保留柔和渐隐拖尾与系统十字光标。
 }
 
-fn paint_snap_cross(
-    window: &mut Window,
-    cx: f32,
-    cy: f32,
-    color: gpui_kit::gpui::Rgba,
-) {
+fn paint_snap_cross(window: &mut Window, cx: f32, cy: f32, color: gpui_kit::gpui::Rgba) {
     let r = 2.5_f32;
     let mut pb = PathBuilder::stroke(px(1.2));
     pb.move_to(point(px(cx - r), px(cy - r)));
@@ -387,9 +402,11 @@ fn paint_draft_preview(
                 world_x_to_screen(canvas_bounds, viewport, end[0]),
                 world_y_to_screen(canvas_bounds, viewport, end[1]),
             ];
-            if let Some(poly) =
-                core_session::capture_doc::compute_arrow_polygon(s0, s1, stroke_width * viewport.zoom)
-            {
+            if let Some(poly) = core_session::capture_doc::compute_arrow_polygon(
+                s0,
+                s1,
+                stroke_width * viewport.zoom,
+            ) {
                 let mut pb = PathBuilder::fill();
                 pb.move_to(point(px(poly[0][0]), px(poly[0][1])));
                 for pt in &poly[1..] {
@@ -582,6 +599,10 @@ fn paint_eight_handles(window: &mut Window, b: Bounds<Pixels>) {
         (x + w, y),
         (x + w, y + h),
         (x, y + h),
+        (x + w * 0.5, y),
+        (x + w * 0.5, y + h),
+        (x, y + h * 0.5),
+        (x + w, y + h * 0.5),
     ];
 
     for (cx, cy) in points {
@@ -766,7 +787,10 @@ mod tests {
 
         let path = build_ellipse_bezier_path(x, y, w, h).expect("valid ellipse");
         assert_eq!(path.start, [cx, y]);
-        assert_eq!(path.segments[3].to, path.start, "ellipse path must be closed");
+        assert_eq!(
+            path.segments[3].to, path.start,
+            "ellipse path must be closed"
+        );
 
         let mut prev = path.start;
         for seg in path.segments {
@@ -794,7 +818,10 @@ mod tests {
         );
         let expected_y = cy - ry * std::f32::consts::FRAC_1_SQRT_2;
         assert!((mid_q1[1] - expected_y).abs() < 0.2);
-        assert!(mid_q1[1] > y + 8.0, "must curve downward rather than stay flat like a stadium");
+        assert!(
+            mid_q1[1] > y + 8.0,
+            "must curve downward rather than stay flat like a stadium"
+        );
 
         // 退化尺寸返回 None
         assert!(build_ellipse_bezier_path(0.0, 0.0, 0.0, 40.0).is_none());
@@ -805,7 +832,10 @@ mod tests {
     fn watercolor_trail_alpha_fades_smoothly_over_500ms() {
         assert!((watercolor_trail_alpha(0.0) - 1.0).abs() < 1e-6);
         let mid = watercolor_trail_alpha(250.0);
-        assert!(mid > 0.2 && mid < 0.3, "expected smooth quadratic decay at 250ms, got {mid}");
+        assert!(
+            mid > 0.2 && mid < 0.3,
+            "expected smooth quadratic decay at 250ms, got {mid}"
+        );
         assert!(watercolor_trail_alpha(499.0) > 0.0);
         assert_eq!(watercolor_trail_alpha(500.0), 0.0);
         assert_eq!(watercolor_trail_alpha(750.0), 0.0);

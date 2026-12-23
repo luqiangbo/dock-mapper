@@ -126,7 +126,14 @@ fn render(
 ) -> Result<RenderedFrame, String> {
     let t0 = std::time::Instant::now();
     let vp = job.viewport;
-    let scale = vp.zoom as f64 * vp.scale_factor as f64;
+    // Preserve world coverage while bounding CPU raster and texture upload during gestures.
+    let preview = if job.quality == RenderQuality::InteractiveLod && job.region_world.is_none() {
+        let area = f64::from(vp.viewport_px[0]) * f64::from(vp.viewport_px[1]);
+        (1_280_000.0 / area.max(1.0)).sqrt().min(1.0)
+    } else {
+        1.0
+    };
+    let scale = vp.zoom as f64 * vp.scale_factor as f64 * preview;
     let view = if let Some(region) = job.region_world.filter(|r| r.w > 0.5 && r.h > 0.5) {
         let pad = 24.0_f64;
         let ox = (region.x as f64 - pad).max(vp.origin_world[0] as f64);
@@ -149,8 +156,8 @@ fn render(
         figcraft_render::View {
             origin: (vp.origin_world[0] as f64, vp.origin_world[1] as f64),
             scale,
-            width: vp.viewport_px[0],
-            height: vp.viewport_px[1],
+            width: (f64::from(vp.viewport_px[0]) * preview).ceil() as u32,
+            height: (f64::from(vp.viewport_px[1]) * preview).ceil() as u32,
         }
     };
     let background = match job.background {

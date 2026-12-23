@@ -57,6 +57,8 @@ pub struct FigCanvasView {
     last_interactive_submit: Option<Instant>,
 
     space_pressed: bool,
+    zoom_target: Option<(f32, [f32; 2])>,
+    drag_needs_full_render: bool,
     pan_drag: Option<PanDragState>,
 
     focus_handle: FocusHandle,
@@ -185,6 +187,8 @@ impl FigCanvasView {
             last_applied_generation: 0,
             last_interactive_submit: None,
             space_pressed: false,
+            zoom_target: None,
+            drag_needs_full_render: false,
             pan_drag: None,
             focus_handle,
             settle_task: None,
@@ -296,12 +300,7 @@ impl FigCanvasView {
         self.error.as_deref()
     }
 
-    pub fn set_viewport(
-        &mut self,
-        origin_world: [f32; 2],
-        zoom: f32,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn set_viewport(&mut self, origin_world: [f32; 2], zoom: f32, cx: &mut Context<Self>) {
         self.viewport.origin_world = origin_world;
         self.viewport.zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         cx.emit(CanvasViewEvent::ViewportChanged {
@@ -345,10 +344,7 @@ impl FigCanvasView {
         let center_x = rect.x + rect.w * 0.5;
         let center_y = rect.y + rect.h * 0.5;
         self.viewport.zoom = zoom;
-        self.viewport.origin_world = [
-            center_x - vw * 0.5 / zoom,
-            center_y - vh * 0.5 / zoom,
-        ];
+        self.viewport.origin_world = [center_x - vw * 0.5 / zoom, center_y - vh * 0.5 / zoom];
         cx.emit(CanvasViewEvent::ViewportChanged { zoom });
         self.request_render(RenderQuality::Full, cx);
         cx.notify();
@@ -401,7 +397,7 @@ impl FigCanvasView {
             self.error = Some(e);
         }
 
-        if quality == RenderQuality::InteractiveLod {
+        if quality == RenderQuality::InteractiveLod && !self.drag_needs_full_render {
             self.schedule_settle_full_render(cx);
         } else {
             self.settle_task = None;
@@ -460,10 +456,7 @@ impl FigCanvasView {
                     let cx_w = content.x + content.w * 0.5;
                     let cy_w = content.y + content.h * 0.5;
                     self.viewport.zoom = zoom;
-                    self.viewport.origin_world = [
-                        cx_w - vw * 0.5 / zoom,
-                        cy_w - vh * 0.5 / zoom,
-                    ];
+                    self.viewport.origin_world = [cx_w - vw * 0.5 / zoom, cy_w - vh * 0.5 / zoom];
                 } else {
                     self.viewport.zoom = 1.0;
                     self.viewport.origin_world = [-60.0, -60.0];
@@ -507,6 +500,7 @@ impl FigCanvasView {
         if self.mode == CanvasMode::Studio {
             window.focus(&self.focus_handle, cx);
         }
+        self.zoom_target = None;
         let (screen_pos, world_pos) = self.to_local_and_world(event.position);
         if screen_pos[1] < 0.0 {
             return;
@@ -681,6 +675,8 @@ impl FigCanvasView {
         }
         let dirty = self.session.handle_pointer(pointer_ev, self.viewport);
         if self.pointer_result(dirty) {
+            // Submit immediately; the worker already coalesces pending frames.
+            self.drag_needs_full_render = event.dragging();
             self.request_render(RenderQuality::InteractiveLod, cx);
         }
         cx.notify();
@@ -756,17 +752,53 @@ impl FigCanvasView {
             }
         }
         let dirty = self.session.handle_pointer(pointer_ev, self.viewport);
-        if self.pointer_result(dirty) {
+        let pending = std::mem::take(&mut self.drag_needs_full_render);
+        if self.pointer_result(dirty) || pending {
             self.request_render(RenderQuality::Full, cx);
         }
         cx.emit(CanvasViewEvent::DocumentChanged);
         cx.notify();
     }
 
+    fn animate_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((target, screen_pos)) = self.zoom_target else {
+            return;
+        };
+        let elapsed_ms = self
+            .last_interactive_submit
+            .map(|t| t.elapsed().as_millis() as u64);
+        let world_before = [
+            self.viewport.origin_world[0] + screen_pos[0] / self.viewport.zoom,
+            self.viewport.origin_world[1] + screen_pos[1] / self.viewport.zoom,
+        ];
+        let remaining = (target / self.viewport.zoom).ln();
+        let next_zoom = if remaining.abs() < 0.001 {
+            self.zoom_target = None;
+            target
+        } else {
+            cx.on_next_frame(window, Self::animate_zoom);
+            self.viewport.zoom * (remaining * 0.38).exp()
+        };
+        self.viewport.zoom = next_zoom;
+        self.viewport.origin_world = [
+            world_before[0] - screen_pos[0] / next_zoom,
+            world_before[1] - screen_pos[1] / next_zoom,
+        ];
+        cx.emit(CanvasViewEvent::ViewportChanged { zoom: next_zoom });
+        // 保留上一帧 GPU 纹理即时重投影；高频滚轮期间跳过冗余全量光栅化，停手 80ms 后清晰重绘。
+        if should_submit_interactive_zoom(self.current_rendered_zoom(), next_zoom, elapsed_ms) {
+            self.last_interactive_submit = Some(Instant::now());
+            self.request_render(RenderQuality::InteractiveLod, cx);
+        } else {
+            self.schedule_settle_full_render(cx);
+        }
+        cx.notify();
+    }
+
     fn on_scroll_wheel(
         &mut self,
         event: &ScrollEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.mode != CanvasMode::Studio {
@@ -781,21 +813,11 @@ impl FigCanvasView {
             .last_interactive_submit
             .map(|t| t.elapsed().as_millis() as u64);
         if event.modifiers.control {
-            let (screen_pos, world_before) = self.to_local_and_world(event.position);
-            let factor = (1.0 + dy * 0.0025).clamp(0.5, 2.0);
-            let next_zoom = (self.viewport.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
-            self.viewport.zoom = next_zoom;
-            self.viewport.origin_world = [
-                world_before[0] - screen_pos[0] / next_zoom,
-                world_before[1] - screen_pos[1] / next_zoom,
-            ];
-            cx.emit(CanvasViewEvent::ViewportChanged { zoom: next_zoom });
-            // 保留上一帧 GPU 纹理即时重投影；高频滚轮期间跳过冗余全量光栅化，停手 80ms 后清晰重绘。
-            if should_submit_interactive_zoom(self.current_rendered_zoom(), next_zoom, elapsed_ms) {
-                self.last_interactive_submit = Some(Instant::now());
-                self.request_render(RenderQuality::InteractiveLod, cx);
-            } else {
-                self.schedule_settle_full_render(cx);
+            let (screen_pos, _) = self.to_local_and_world(event.position);
+            let base = self.zoom_target.map_or(self.viewport.zoom, |z| z.0);
+            let target = (base * (dy * 0.0025).exp()).clamp(MIN_ZOOM, MAX_ZOOM);
+            if self.zoom_target.replace((target, screen_pos)).is_none() {
+                self.animate_zoom(window, cx);
             }
         } else {
             self.viewport.origin_world[0] -= dx / self.viewport.zoom;
@@ -985,10 +1007,10 @@ impl Render for FigCanvasView {
                 .iter()
                 .filter_map(|g| {
                     let label = g.label.as_ref()?.clone();
-                    let mx = ((g.start[0] + g.end[0]) * 0.5 - viewport.origin_world[0])
-                        * viewport.zoom;
-                    let my = ((g.start[1] + g.end[1]) * 0.5 - viewport.origin_world[1])
-                        * viewport.zoom;
+                    let mx =
+                        ((g.start[0] + g.end[0]) * 0.5 - viewport.origin_world[0]) * viewport.zoom;
+                    let my =
+                        ((g.start[1] + g.end[1]) * 0.5 - viewport.origin_world[1]) * viewport.zoom;
                     Some((mx, my, label))
                 })
                 .collect()
@@ -1004,9 +1026,9 @@ impl Render for FigCanvasView {
                 let cx_screen = (sb.bounds_world.x + sb.bounds_world.w * 0.5
                     - viewport.origin_world[0])
                     * viewport.zoom;
-                let bottom_screen =
-                    (sb.bounds_world.y + sb.bounds_world.h - viewport.origin_world[1])
-                        * viewport.zoom;
+                let bottom_screen = (sb.bounds_world.y + sb.bounds_world.h
+                    - viewport.origin_world[1])
+                    * viewport.zoom;
                 let left = (cx_screen - est_w * 0.5).clamp(4.0, (canvas_w - est_w - 4.0).max(4.0));
                 let top = (bottom_screen + 8.0).clamp(4.0, (canvas_h - 24.0).max(4.0));
                 (left, top, label)
@@ -1047,8 +1069,12 @@ impl Render for FigCanvasView {
                 .iter()
                 .filter_map(|fl| {
                     let left = (fl.anchor_world[0] - viewport.origin_world[0]) * viewport.zoom;
-                    let top = (fl.anchor_world[1] - viewport.origin_world[1]) * viewport.zoom - 22.0;
-                    if left < -240.0 || left > canvas_w + 20.0 || top < -32.0 || top > canvas_h + 20.0
+                    let top =
+                        (fl.anchor_world[1] - viewport.origin_world[1]) * viewport.zoom - 22.0;
+                    if left < -240.0
+                        || left > canvas_w + 20.0
+                        || top < -32.0
+                        || top > canvas_h + 20.0
                     {
                         return None;
                     }
@@ -1212,19 +1238,23 @@ impl Render for FigCanvasView {
             .w_full()
             .flex_1(),
         )
-        .children(frame_labels_ui.into_iter().map(|(left, top, name, selected)| {
-            div()
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .text_size(px(11.5))
-                .text_color(if selected {
-                    rgb(0x059669)
-                } else {
-                    rgb(0x64748B)
-                })
-                .child(name)
-        }))
+        .children(
+            frame_labels_ui
+                .into_iter()
+                .map(|(left, top, name, selected)| {
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .text_size(px(11.5))
+                        .text_color(if selected {
+                            rgb(0x059669)
+                        } else {
+                            rgb(0x64748B)
+                        })
+                        .child(name)
+                }),
+        )
         .children(guide_badges.into_iter().map(|(mx, my, label)| {
             div()
                 .absolute()

@@ -1,6 +1,6 @@
 use super::{providers::*, settings::*, *};
 use serde_json::json;
-use std::sync::Arc;
+use storage::db::Database;
 
 fn draft(config: &TranslationConfig) -> SettingsDraft {
     SettingsDraft {
@@ -42,12 +42,8 @@ fn only_tested_credentials_can_become_default_and_replacing_key_requires_retest(
 #[test]
 fn saving_an_untested_service_preserves_the_active_service_and_credentials() {
     let root = directory();
-    let history = Arc::new(crate::history::HistoryStore::new(root.join("history")).unwrap());
-    let state = AppState::new(
-        crate::config::AppConfig::default(),
-        root.join("config.json"),
-        history,
-    );
+    let db = Database::open(&root.join("dockmapper.db")).unwrap();
+    let state = AppState::open(db.clone()).unwrap();
     let mut update = draft(&TranslationConfig::default());
     update.provider = Provider::Deepl;
     update.deepl_key = Some("saved-but-not-tested-key".into());
@@ -56,6 +52,8 @@ fn saving_an_untested_service_preserves_the_active_service_and_credentials() {
     assert_eq!(saved.provider, Provider::Deepl);
     assert!(saved.deepl_key_configured);
     assert!(!saved.deepl_verified);
+    drop(state);
+    drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }
 fn directory() -> std::path::PathBuf {
@@ -87,23 +85,19 @@ fn old_provider_choices_migrate_to_official_baidu_without_resetting_other_prefer
 #[test]
 fn credentials_are_saved_plaintext_and_survive_reopening_provider_switching_and_explicit_clear() {
     let root = directory();
-    let path = root.join("config.json");
-    let history = Arc::new(crate::history::HistoryStore::new(root.join("history")).unwrap());
-    let state = AppState::new(crate::config::AppConfig::default(), path.clone(), history);
+    let db = Database::open(&root.join("dockmapper.db")).unwrap();
+    let state = AppState::open(db.clone()).unwrap();
     let mut update = draft(&TranslationConfig::default());
     update.baidu_app_id = "123456".into();
     update.baidu_key = Some("baidu-personal-key".into());
     update.deepl_key = Some("deepl-personal-key".into());
     let view = save_settings(&state, update).unwrap();
     assert!(view.baidu_key_configured && view.deepl_key_configured);
-    let disk = std::fs::read_to_string(&path).unwrap();
-    assert!(disk.contains("baidu-personal-key") && disk.contains("deepl-personal-key"));
-    assert!(!disk.contains("Encrypted"));
-    let mut config = crate::config::load_for_mutation(&path).unwrap();
+    let mut config = crate::config::load(&db).unwrap();
     let mut update = draft(&config.translation_config);
     update.provider = Provider::Deepl;
     save_settings(&state, update).unwrap();
-    config = crate::config::load_for_mutation(&path).unwrap();
+    config = crate::config::load(&db).unwrap();
     assert_eq!(
         config.translation_config.baidu_key.as_deref(),
         Some("baidu-personal-key")
@@ -119,9 +113,11 @@ fn credentials_are_saved_plaintext_and_survive_reopening_provider_switching_and_
     let mut clear = draft(&config.translation_config);
     clear.deepl_key = Some(String::new());
     save_settings(&state, clear).unwrap();
-    let reopened = crate::config::load_for_mutation(&path).unwrap();
+    let reopened = crate::config::load(&db).unwrap();
     assert!(reopened.translation_config.deepl_key.is_none());
     assert!(reopened.translation_config.baidu_key.is_some());
+    drop(state);
+    drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -158,41 +154,44 @@ fn incompatible_old_translation_format_surfaces_warning_and_supports_one_click_r
 
     // One-click reset clears legacy warnings and restores clean defaults atomically.
     let root = directory();
-    let path = root.join("config.json");
-    let history = Arc::new(crate::history::HistoryStore::new(root.join("history")).unwrap());
-    let state = AppState::new(legacy_encrypted, path.clone(), history);
+    let db = Database::open(&root.join("dockmapper.db")).unwrap();
+    let state = AppState::open(db.clone()).unwrap();
+    *state.config.lock().unwrap() = legacy_encrypted;
     let mut reset_draft = draft(&TranslationConfig::default());
     reset_draft.reset = true;
     let reset_view = save_settings(&state, reset_draft).unwrap();
     assert_eq!(reset_view.provider, Provider::Baidu);
     assert!(reset_view.format_warning.is_none());
-    let reopened = crate::config::load_for_mutation(&path).unwrap();
+    let reopened = crate::config::load(&db).unwrap();
     assert!(reopened.translation_config.format_warning.is_none());
     assert_eq!(
         reopened.translation_config.format_version,
         CURRENT_FORMAT_VERSION
     );
+    drop(state);
+    drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
 fn failed_write_keeps_current_credentials_and_allows_retry() {
     let root = directory();
-    let history = Arc::new(crate::history::HistoryStore::new(root.join("history")).unwrap());
-    let blocker = root.join("file");
-    std::fs::write(&blocker, "block").unwrap();
-    let mut state = AppState::new(
-        crate::config::AppConfig::default(),
-        blocker.join("config.json"),
-        history,
-    );
+    let db = Database::open(&root.join("dockmapper.db")).unwrap();
+    let state = AppState::open(db.clone()).unwrap();
+    db.lock()
+        .unwrap()
+        .execute_batch("PRAGMA query_only = ON")
+        .unwrap();
     let mut update = draft(&TranslationConfig::default());
     update.provider = Provider::Deepl;
     update.deepl_key = Some("new-key".into());
     assert!(save_settings(&state, update).is_err());
     assert_eq!(snapshot(&state).unwrap().provider, Provider::Baidu);
     assert!(snapshot(&state).unwrap().deepl_key.is_none());
-    state.config_path = root.join("config.json");
+    db.lock()
+        .unwrap()
+        .execute_batch("PRAGMA query_only = OFF")
+        .unwrap();
     let mut update = draft(&TranslationConfig::default());
     update.provider = Provider::Deepl;
     update.deepl_key = Some("retry-tested-key".into());
@@ -202,6 +201,8 @@ fn failed_write_keeps_current_credentials_and_allows_retry() {
     update.deepl_key = tested.deepl_key.clone();
     save_settings(&state, update).unwrap();
     assert_eq!(snapshot(&state).unwrap().provider, Provider::Deepl);
+    drop(state);
+    drop(db);
     std::fs::remove_dir_all(root).unwrap();
 }
 

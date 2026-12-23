@@ -1,3 +1,5 @@
+mod qr_share;
+
 use crate::components::autosave::{AUTOSAVE_DEBOUNCE_MS, AutoSaveTracker};
 use crate::components::hotkey_picker::{
     HotkeyPicker, HotkeyPickerEvent, canonicalize_hotkey,
@@ -41,7 +43,7 @@ use storage::clipboard::store::{self, ClipboardItem};
 static CLIPBOARD_PIN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const CLIPBOARD_PAGE_LIMIT: usize = 300;
-const DEFAULT_QUICK_PASTE_HOTKEY: &str = "Ctrl+Shift+V";
+const DEFAULT_QUICK_PASTE_HOTKEY: &str = "Ctrl+Shift+U";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClipboardTab {
@@ -441,7 +443,7 @@ impl ClipboardPage {
 
     fn reset_clipboard_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut next = self.services.settings.load_settings();
-        next.quick_paste_shortcut = "Control+Shift+V".into();
+        next.quick_paste_shortcut = "Control+Shift+U".into();
         next.clipboard_enabled = true;
         next.clipboard_record_images = true;
         match self.services.settings.save_settings(next) {
@@ -1315,6 +1317,7 @@ impl Render for ClipboardPage {
                                     let item_for_ctx_pin = item.clone();
                                     let is_image = matches!(kind, ClipboardCardKind::Image);
                                     let id_sel = item.id.clone();
+                                    let id_qr = item.id.clone();
                                     let id_copy_img = item.id.clone();
                                     let id_fav = item.id.clone();
                                     let ctx_id = item.id.clone();
@@ -1486,6 +1489,19 @@ impl Render for ClipboardPage {
                                                                 )
                                                                 .into_any_element()
                                                         })
+                                                        .when(!is_image, |bar| {
+                                                            bar.child(
+                                                                Button::new(("clip-card-qr", idx))
+                                                                    .with_size(Size::XSmall)
+                                                                    .ghost()
+                                                                    .icon(icon(ActionIcon::Qr))
+                                                                    .tooltip("二维码分享")
+                                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.share_qr(&id_qr, window, cx);
+                                                                    })),
+                                                            )
+                                                        })
                                                         .child(
                                                             Button::new(("clip-card-pin", idx))
                                                                 .with_size(Size::XSmall)
@@ -1590,6 +1606,19 @@ impl Render for ClipboardPage {
                                                         });
                                                     }),
                                             )
+                                            .when(!is_image, |menu| {
+                                                let page = page_for_ctx.clone();
+                                                let id = ctx_id.clone();
+                                                menu.item(
+                                                    PopupMenuItem::new("二维码分享")
+                                                        .icon(icon(ActionIcon::Qr))
+                                                        .on_click(move |_, window, cx| {
+                                                            page.update(cx, |this, cx| {
+                                                                this.share_qr(&id, window, cx);
+                                                            });
+                                                        }),
+                                                )
+                                            })
                                             .item(
                                                 PopupMenuItem::new("置顶贴图")
                                                     .icon(icon(ActionIcon::Pin))

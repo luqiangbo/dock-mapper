@@ -49,10 +49,8 @@ pub fn rasterize_taskbar_icon_set(scale: f64) -> TaskbarWidgetIconSet {
 pub fn rasterize_pin_toolbar_icons(px_size: u32) -> platform_win32::pin::native_pin::PinToolbarIconSet {
     let size = px_size.clamp(12, 48);
     platform_win32::pin::native_pin::PinToolbarIconSet {
-        thumbnail: rasterize_lucide_icon(IconName::Minimize2, size),
-        opacity: rasterize_lucide_icon(IconName::Sun, size),
-        lock: rasterize_lucide_icon(IconName::Lock, size),
-        unlock: rasterize_lucide_icon(IconName::LockOpen, size),
+        thumbnail: rasterize_lucide_icon(IconName::PictureInPicture2, size),
+        opacity: rasterize_lucide_icon(IconName::SunMedium, size),
         passthrough: rasterize_lucide_icon(IconName::MousePointerClick, size),
         copy: rasterize_lucide_icon(IconName::Copy, size),
         ocr: rasterize_lucide_icon(IconName::ScanText, size),
@@ -747,8 +745,6 @@ mod tests {
         for (name, mask) in [
             ("thumbnail", &pin_set.thumbnail),
             ("opacity", &pin_set.opacity),
-            ("lock", &pin_set.lock),
-            ("unlock", &pin_set.unlock),
             ("passthrough", &pin_set.passthrough),
             ("copy", &pin_set.copy),
             ("ocr", &pin_set.ocr),

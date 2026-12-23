@@ -43,7 +43,7 @@ pub(crate) fn save_settings(
     } else {
         next.translation_config = settings::apply(&next.translation_config, draft)?;
     }
-    crate::config::save(&state.config_path, &next)?;
+    state.persist(&next)?;
     let result = SettingsView::from(&next.translation_config);
     *state.config.lock().map_err(|_| "配置状态已损坏")? = next;
     Ok(result)
@@ -79,17 +79,15 @@ pub async fn test_translation_service(
     if result.trim().is_empty() {
         return Err("翻译服务返回了空译文".into());
     }
-    settings::remember_test(&config);
     let verified_provider = config.provider;
     settings::mark_verified(&mut config, verified_provider);
-    if let Ok(_mutation) = state.lock_mutation() {
-        if let Ok(mut guard) = state.config.lock() {
-            let mut next = guard.clone();
-            next.translation_config = config;
-            let _ = crate::config::save(&state.config_path, &next);
-            *guard = next;
-        }
-    }
+    let _mutation = state.lock_mutation()?;
+    let mut guard = state.config.lock().map_err(|_| "配置状态已损坏")?;
+    let mut next = guard.clone();
+    next.translation_config = config;
+    state.persist(&next)?;
+    settings::remember_test(&next.translation_config);
+    *guard = next;
     Ok(result)
 }
 

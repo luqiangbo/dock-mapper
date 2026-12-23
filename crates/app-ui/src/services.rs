@@ -241,7 +241,7 @@ pub trait KeyMapperBridge: Send + Sync {
     fn restore_scancode_map(&self) -> Result<ScancodeMapStatusInfo, String>;
 }
 
-/// 常规设置快照（持久化在 `config.json` 并热同步到各后台服务）。
+/// 常规设置快照（持久化在 SQLite 并热同步到各后台服务）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneralSettingsSnapshot {
     pub auto_translate_after_ocr: bool,
@@ -264,6 +264,7 @@ pub struct GeneralSettingsSnapshot {
     pub clipboard_enabled: bool,
     pub clipboard_record_images: bool,
     pub clipboard_max_items: u32,
+    pub monitor_retention_days: u16,
     pub telemetry_interval_secs: u8,
     pub taskbar_widget: storage::config::TaskbarWidgetConfig,
 }

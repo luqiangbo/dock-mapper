@@ -115,6 +115,7 @@ pub struct QuickPastePopup {
     nav: QuickPasteNav,
     search_input: Entity<InputState>,
     scroll_handle: VirtualListScrollHandle,
+    scroll_target: Option<f32>,
     focus_handle: FocusHandle,
     opened_at: Instant,
     was_active: bool,
@@ -134,17 +135,18 @@ impl QuickPastePopup {
         // 打开时自动聚焦搜索框，方便即打即搜
         search_input.focus_handle(cx).focus(window, cx);
 
-        let search_sub = cx.subscribe_in(&search_input, window, |this, _, ev, window, cx| match ev {
-            InputEvent::Change => {
-                this.schedule_reload(QUICK_PASTE_DEBOUNCE_MS, cx);
-            }
-            InputEvent::PressEnter { .. } => {
-                if !this.search_input.read(cx).is_composing() {
-                    this.paste_selected(window, cx);
+        let search_sub =
+            cx.subscribe_in(&search_input, window, |this, _, ev, window, cx| match ev {
+                InputEvent::Change => {
+                    this.schedule_reload(QUICK_PASTE_DEBOUNCE_MS, cx);
                 }
-            }
-            _ => {}
-        });
+                InputEvent::PressEnter { .. } => {
+                    if !this.search_input.read(cx).is_composing() {
+                        this.paste_selected(window, cx);
+                    }
+                }
+                _ => {}
+            });
 
         let activation_sub = cx.observe_window_activation(window, |this, window, _cx| {
             if window.is_window_active() {
@@ -165,6 +167,7 @@ impl QuickPastePopup {
             nav: QuickPasteNav::new(),
             search_input,
             scroll_handle: VirtualListScrollHandle::new(),
+            scroll_target: None,
             focus_handle,
             opened_at: Instant::now(),
             was_active: window.is_window_active(),
@@ -214,6 +217,7 @@ impl QuickPastePopup {
                         view.load_error = None;
                         view.items = rows;
                         view.image_paths = paths;
+                        view.scroll_target = None;
                         view.nav.reset();
                         view.nav.clamp_to(view.items.len());
                     }
@@ -267,7 +271,25 @@ impl QuickPastePopup {
         self.paste_index(idx, window, cx);
     }
 
+    fn animate_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.scroll_target else {
+            return;
+        };
+        let mut offset = self.scroll_handle.offset();
+        let current = f32::from(offset.y);
+        if (target - current).abs() < 0.5 {
+            offset.y = px(target);
+            self.scroll_target = None;
+        } else {
+            offset.y = px(current + (target - current) * 0.38);
+            cx.on_next_frame(window, Self::animate_scroll);
+        }
+        self.scroll_handle.set_offset(offset);
+        cx.notify();
+    }
+
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.scroll_target = None;
         let ime_composing = self.search_input.read(cx).is_composing();
         if !should_intercept_quick_paste_key(ev.keystroke.key.as_str(), ime_composing) {
             return;
@@ -393,6 +415,29 @@ impl Render for QuickPastePopup {
 
                                     h_flex()
                                         .id(("qp-row", idx))
+                                        .on_scroll(cx.listener(
+                                            |this, ev: &gpui_kit::gpui::ScrollEvent, window, cx| {
+                                                let gpui_kit::gpui::ScrollDelta::Lines(lines) =
+                                                    ev.delta
+                                                else {
+                                                    this.scroll_target = None;
+                                                    return;
+                                                };
+                                                let base =
+                                                    this.scroll_target.unwrap_or_else(|| {
+                                                        f32::from(this.scroll_handle.offset().y)
+                                                    });
+                                                let limit =
+                                                    f32::from(this.scroll_handle.max_offset().y)
+                                                        .max(0.0);
+                                                let target =
+                                                    (base + lines.y * 24.0).clamp(-limit, 0.0);
+                                                if this.scroll_target.replace(target).is_none() {
+                                                    this.animate_scroll(window, cx);
+                                                }
+                                                cx.stop_propagation();
+                                            },
+                                        ))
                                         .h(px(50.0))
                                         .w_full()
                                         .min_w_0()
@@ -495,7 +540,12 @@ impl Render for QuickPastePopup {
                     .py_1p5()
                     .gap_2()
                     .items_center()
-                    .child(div().flex_1().min_w_0().child(Alert::error("qp-load-err", err).with_size(Size::Small)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Alert::error("qp-load-err", err).with_size(Size::Small)),
+                    )
                     .child(
                         Button::new("qp-err-retry")
                             .with_size(Size::XSmall)

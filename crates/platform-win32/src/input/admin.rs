@@ -134,7 +134,7 @@ fn run_helper(id: &str) -> Result<i32, String> {
     if let Err(error) = fs::remove_file(&request_path) {
         tracing::warn!(?error, "fs::remove_file failed");
     }
-    let response = match execute_action(&app_data_dir.join("config.json"), request.action) {
+    let response = match execute_action(&app_data_dir, request.action) {
         Ok(status) => AdminResponse {
             status: Some(status),
             error: None,
@@ -149,7 +149,7 @@ fn run_helper(id: &str) -> Result<i32, String> {
 }
 
 fn execute_action(
-    config_path: &Path,
+    app_data_dir: &Path,
     action: AdminAction,
 ) -> Result<crate::ScancodeMapStatus, String> {
     let (expected_value, value) = match action {
@@ -164,10 +164,7 @@ fn execute_action(
     if crate::scancode_mapper::read()? != expected {
         return Err("系统映射已变化，请刷新后重试".into());
     }
-    let recovery = config_path
-        .parent()
-        .ok_or("数据目录不可用")?
-        .join("keyboard-recovery");
+    let recovery = app_data_dir.join("keyboard-recovery");
     fs::create_dir_all(&recovery).map_err(|e| e.to_string())?;
     let backup = recovery.join(format!("{}.json", next_request_id()));
     write_new_json(

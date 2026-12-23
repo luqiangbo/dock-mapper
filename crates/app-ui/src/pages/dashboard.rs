@@ -1,4 +1,7 @@
+mod monitor_history;
+
 use crate::components::page_header::page_header;
+use gpui_kit::component::button::Button;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
 use crate::services::{AppServices, TelemetryEntry, format_rate};
@@ -476,7 +479,7 @@ impl Render for DashboardPage {
             ))
             .child(if chart_data.len() < 2 {
                 v_flex()
-                    .h(px(196.0))
+                    .h(px(180.0))
                     .justify_center()
                     .gap_2p5()
                     .px_2()
@@ -485,7 +488,7 @@ impl Render for DashboardPage {
                     .into_any_element()
             } else {
                 div()
-                    .h(px(196.0))
+                    .h(px(180.0))
                     .w_full()
                     .child(
                         AreaChart::new(chart_data.iter().cloned())
@@ -514,10 +517,16 @@ impl Render for DashboardPage {
             })
             .child(
                 v_flex()
-                    .h(px(40.0))
+                    .h(px(56.0))
                     .justify_end()
                     .gap_1()
                     .pt_1()
+                    .child(
+                        Progress::new("dash-cpu-usage")
+                            .with_size(Size::Small)
+                            .value(cpu_val as f32)
+                            .color(c_cpu),
+                    )
                     .child(
                         Progress::new("dash-mem-breakdown")
                             .with_size(Size::Small)
@@ -833,7 +842,13 @@ impl Render for DashboardPage {
                 Some("CPU、内存、GPU / VRAM、网络与磁盘实时监控".into()),
                 None,
                 None,
-                None,
+                Some(
+                    Button::new("dashboard-history")
+                        .with_size(Size::Small)
+                        .label("监控历史")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)))
+                        .into_any_element(),
+                ),
                 cx,
             ))
             .child(body)

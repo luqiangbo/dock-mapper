@@ -440,6 +440,7 @@ impl SettingsAndLogsPage {
         let mut next = base.clone();
         next.autostart = self.draft.autostart;
         next.minimize_to_tray = self.draft.minimize_to_tray;
+        next.monitor_retention_days = self.draft.monitor_retention_days;
         next.theme_mode = self.draft.theme_mode.clone();
         next.light_theme_name = self.draft.light_theme_name.clone();
         next.dark_theme_name = self.draft.dark_theme_name.clone();
@@ -528,7 +529,7 @@ impl SettingsAndLogsPage {
             alert
                 .confirm()
                 .title("一键重置全应用默认设置")
-                .description("将把全局快捷键（Ctrl+1 / Ctrl+2 / Ctrl+Shift+V）、截图与录屏参数、剪贴板设置、翻译引擎与语言预设、按键映射本地规则、外观模式（跟随系统）及默认主题（GitHub Light / GitHub Dark）与字体一次性恢复默认（保留截图与剪贴板历史）。确认继续吗？")
+                .description("将把全局快捷键（Ctrl+1 / Ctrl+2 / Ctrl+Shift+U）、截图与录屏参数、剪贴板设置、翻译引擎与语言预设、监控记录保留期限（30 天）、按键映射本地规则、外观模式（跟随系统）及默认主题（GitHub Light / GitHub Dark）与字体一次性恢复默认（保留截图与剪贴板历史）。确认继续吗？")
                 .show_cancel(true)
                 .cancel_text("取消")
                 .ok_text("确认重置")
@@ -689,7 +690,31 @@ impl SettingsAndLogsPage {
                     ),
             );
         }
+        let periods = storage::monitor::PERIODS;
+        let selected = periods.iter()
+            .position(|&days| days == self.draft.monitor_retention_days)
+            .unwrap_or_default();
         behavior_rows = behavior_rows
+            .child(Separator::horizontal())
+            .child(
+                v_flex().gap_1p5()
+                    .child(div().text_sm().font_medium().text_color(fg).child("系统监控记录保留时长"))
+                    .child(div().text_xs().text_color(muted)
+                        .child("每分钟保存一次快照。缩短保留期后，超期记录会自动清除，无法恢复。"))
+                    .child(div().max_w(px(380.0)).child(
+                        TabBar::new("settings-monitor-retention")
+                            .segmented()
+                            .with_size(Size::Small)
+                            .selected_index(selected)
+                            .children(periods.map(|days| Tab::new().label(format!("{days} 天"))))
+                            .on_click(cx.listener(move |this, index: &usize, window, cx| {
+                                if let Some(&days) = periods.get(*index) {
+                                    this.draft.monitor_retention_days = days;
+                                    this.schedule_autosave(window, cx);
+                                }
+                            })),
+                    )),
+            )
             .child(Separator::horizontal())
             .child(
                 div()

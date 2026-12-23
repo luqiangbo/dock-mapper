@@ -1,4 +1,4 @@
-//! Business icon mappings backed by `gpui-kit-assets` 0.13.0 `AllAssets` (full Lucide catalog).
+//! Business icon mappings backed by `gpui-kit-assets` 1.1.0 `AllAssets` (full Lucide catalog).
 use gpui_kit::assets::IconName;
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +74,7 @@ pub enum ActionIcon {
     ToolLine,
     ToolArrow,
     ToolText,
+    ToolStep,
     ToolBlur,
     BlurSoft,
     Fill,
@@ -185,15 +186,16 @@ pub fn icon(action: ActionIcon) -> IconName {
         ActionIcon::Unlock => IconName::LockOpen,
         ActionIcon::ToolSelect => IconName::MousePointer2,
         ActionIcon::ToolFrame => IconName::Frame,
-        ActionIcon::ToolBrush => IconName::PenLine,
+        ActionIcon::ToolBrush => IconName::PencilLine,
         ActionIcon::ToolRect => IconName::Square,
         ActionIcon::ToolEllipse => IconName::Circle,
         ActionIcon::ToolPolygon => IconName::Pentagon,
         ActionIcon::ToolStar => IconName::Star,
         ActionIcon::ToolScale => IconName::Scaling,
         ActionIcon::ToolLine => IconName::Slash,
-        ActionIcon::ToolArrow => IconName::MoveUpRight,
+        ActionIcon::ToolArrow => IconName::ArrowUpRight,
         ActionIcon::ToolText => IconName::Type,
+        ActionIcon::ToolStep => IconName::ListOrdered,
         ActionIcon::ToolBlur => IconName::Grid3x3,
         ActionIcon::BlurSoft => IconName::Droplet,
         ActionIcon::Fill => IconName::PaintBucket,
@@ -321,6 +323,7 @@ mod tests {
             ToolLine,
             ToolArrow,
             ToolText,
+            ToolStep,
             ToolBlur,
             BlurSoft,
             Fill,

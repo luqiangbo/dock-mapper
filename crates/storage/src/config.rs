@@ -831,7 +831,9 @@ impl TaskbarWidgetConfig {
     /// 拖拽整组到目标位置重排左右顺序。
     pub fn move_group_to(&mut self, from_index: usize, to_index: usize) -> bool {
         self.normalize();
-        if from_index >= self.groups.len() || to_index >= self.groups.len() || from_index == to_index
+        if from_index >= self.groups.len()
+            || to_index >= self.groups.len()
+            || from_index == to_index
         {
             return false;
         }
@@ -862,7 +864,6 @@ pub struct AppConfig<T: Default = serde_json::Value> {
     pub screenshot_config: ScreenshotConfig,
     pub translation_config: T,
     pub key_mappings: Vec<serde_json::Value>,
-    #[serde(alias = "mapping_enabled")]
     pub key_mapping_enabled: bool,
     pub ui_font: String,
     pub theme: String,
@@ -874,6 +875,7 @@ pub struct AppConfig<T: Default = serde_json::Value> {
     pub minimize_to_tray: bool,
     pub studio: StudioConfig,
     pub recorder: RecorderConfig,
+    pub monitor_retention_days: u16,
     pub clipboard: crate::clipboard::config::ClipboardConfig,
     pub taskbar_widget: TaskbarWidgetConfig,
     pub file_naming_pattern: FileNamingPattern,
@@ -895,29 +897,68 @@ impl<T: Default> Default for AppConfig<T> {
             minimize_to_tray: true,
             studio: Default::default(),
             recorder: Default::default(),
+            monitor_retention_days: crate::monitor::DEFAULT_DAYS,
             clipboard: Default::default(),
             taskbar_widget: Default::default(),
             file_naming_pattern: FileNamingPattern::default(),
         }
     }
 }
-pub fn load<T: DeserializeOwned + Default>(path: &Path) -> Result<AppConfig<T>, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => {
-            let mut cfg: AppConfig<T> = serde_json::from_str(text.trim_start_matches('\u{FEFF}'))
-                .map_err(|e| format!("配置损坏：{e}"))?;
-            cfg.taskbar_widget.normalize();
-            Ok(cfg)
+use crate::db::{Database, now_ms};
+
+pub fn load<T: DeserializeOwned + Default>(db: &Database) -> Result<AppConfig<T>, String> {
+    let mut fields = serde_json::Map::new();
+    {
+        let conn = db.lock()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT module_id, payload FROM module_configs WHERE module_id GLOB 'settings.*'",
+            )
+            .map_err(|e| format!("查询设置失败：{e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("读取设置失败：{e}"))?;
+        for row in rows {
+            let (key, payload) = row.map_err(|e| format!("读取设置失败：{e}"))?;
+            let value =
+                serde_json::from_str(&payload).map_err(|e| format!("设置 {key} 损坏：{e}"))?;
+            fields.insert(key["settings.".len()..].to_owned(), value);
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
-        Err(e) => Err(format!("读取配置失败：{e}")),
     }
+    let mut cfg: AppConfig<T> =
+        serde_json::from_value(fields.into()).map_err(|e| format!("解析应用设置失败：{e}"))?;
+    cfg.monitor_retention_days = crate::monitor::retention_days(cfg.monitor_retention_days);
+    cfg.taskbar_widget.normalize();
+    Ok(cfg)
 }
-pub fn save<T: Serialize + Default>(path: &Path, config: &AppConfig<T>) -> Result<(), String> {
-    crate::paths::write_atomic(
-        path,
-        &serde_json::to_vec_pretty(config).map_err(|e| e.to_string())?,
-    )
+
+pub fn save<T: Serialize + Default>(db: &Database, config: &AppConfig<T>) -> Result<(), String> {
+    let serde_json::Value::Object(fields) =
+        serde_json::to_value(config).map_err(|e| format!("序列化设置失败：{e}"))?
+    else {
+        return Err("应用设置必须为对象".into());
+    };
+    let mut conn = db.lock()?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("开启设置事务失败：{e}"))?;
+    {
+        let mut stmt = tx
+            .prepare(crate::db::UPSERT_MODULE_CONFIG)
+            .map_err(|e| format!("准备保存设置失败：{e}"))?;
+        let timestamp = now_ms();
+        for (key, value) in fields {
+            stmt.execute(rusqlite::params![
+                format!("settings.{key}"),
+                value.to_string(),
+                timestamp
+            ])
+            .map_err(|e| format!("保存设置 {key} 失败：{e}"))?;
+        }
+    }
+    tx.commit().map_err(|e| format!("提交设置失败：{e}"))
 }
 
 #[cfg(test)]
@@ -927,7 +968,7 @@ mod tests {
     #[test]
     fn settings_roundtrip_persists_all_fields_and_keeps_defaults() {
         let dir = crate::test_support::temporary_directory("dockmapper-config-roundtrip");
-        let path = dir.join("config.json");
+        let path = dir.join("dockmapper.db");
 
         let mut cfg = AppConfig::<serde_json::Value>::default();
         cfg.theme = "dark".into();
@@ -944,11 +985,12 @@ mod tests {
         cfg.recorder.fps = 24;
         cfg.recorder.quality = 75.0;
         cfg.recorder.shortcut = "Ctrl+Shift+R".into();
+        cfg.monitor_retention_days = 90;
         cfg.clipboard.shortcut = "Alt+V".into();
         cfg.key_mapping_enabled = true;
 
-        save(&path, &cfg).unwrap();
-        let loaded = load::<serde_json::Value>(&path).unwrap();
+        save(&Database::open(&path).unwrap(), &cfg).unwrap();
+        let loaded = load::<serde_json::Value>(&Database::open(&path).unwrap()).unwrap();
         assert_eq!(loaded.theme, "dark");
         assert_eq!(loaded.theme_name, "Slate Ocean");
         assert_eq!(loaded.light_theme_name, "Catppuccin Latte");
@@ -958,11 +1000,15 @@ mod tests {
         assert!(!loaded.minimize_to_tray);
         assert_eq!(loaded.screenshot_config.shortcut, "Ctrl+Shift+A");
         assert_eq!(loaded.screenshot_config.quick_ocr_shortcut, "Ctrl+Alt+O");
-        assert_eq!(loaded.screenshot_config.save_directory, Some(dir.join("shots")));
+        assert_eq!(
+            loaded.screenshot_config.save_directory,
+            Some(dir.join("shots"))
+        );
         assert_eq!(loaded.recorder.format, "webp");
         assert_eq!(loaded.recorder.fps, 24);
         assert!((loaded.recorder.quality - 75.0).abs() < 1e-4);
         assert_eq!(loaded.recorder.shortcut, "Ctrl+Shift+R");
+        assert_eq!(loaded.monitor_retention_days, 90);
         assert_eq!(loaded.clipboard.shortcut, "Alt+V");
         assert!(loaded.key_mapping_enabled);
 
@@ -972,24 +1018,36 @@ mod tests {
     }
 
     #[test]
-    fn loads_config_with_utf8_bom() {
-        let dir = crate::test_support::temporary_directory("dockmapper-config-bom");
-        let path = dir.join("config.json");
-
-        let mut raw = vec![0xEF, 0xBB, 0xBF];
-        raw.extend_from_slice(br#"{"minimize_to_tray": false, "theme": "dark"}"#);
-        std::fs::write(&path, raw).unwrap();
-
-        let loaded = load::<serde_json::Value>(&path).unwrap();
-        assert!(!loaded.minimize_to_tray);
-        assert_eq!(loaded.theme, "dark");
-        assert_eq!(loaded.theme_name, "Default");
-        assert_eq!(loaded.light_theme_name, "GitHub Light");
-        assert_eq!(loaded.dark_theme_name, "GitHub Dark");
-
-        if let Err(err) = std::fs::remove_dir_all(dir) {
-            tracing::warn!(?err, "cleanup temp bom config dir failed");
-        }
+    fn fresh_settings_and_atomic_updates() {
+        let db = Database::open_in_memory().unwrap();
+        let mut cfg = load::<serde_json::Value>(&db).unwrap();
+        assert_eq!(cfg.monitor_retention_days, 30);
+        assert_eq!(cfg.clipboard.shortcut, "Control+Shift+U");
+        save(&db, &cfg).unwrap();
+        db.lock()
+            .unwrap()
+            .execute_batch(
+                "
+            CREATE TRIGGER reject_update BEFORE UPDATE ON module_configs
+            WHEN OLD.module_id IN ('settings.theme', 'settings.clipboard')
+            BEGIN SELECT RAISE(ABORT, 'blocked'); END;
+        ",
+            )
+            .unwrap();
+        cfg.monitor_retention_days = 90;
+        save(&db, &cfg).unwrap();
+        cfg.monitor_retention_days = 7;
+        cfg.theme = "custom".into();
+        assert!(save(&db, &cfg).is_err());
+        assert_eq!(
+            load::<serde_json::Value>(&db)
+                .unwrap()
+                .monitor_retention_days,
+            90
+        );
+        db.write_module_config("settings.monitor_retention_days", &"bad")
+            .unwrap();
+        assert!(load::<serde_json::Value>(&db).is_err());
     }
 
     #[test]
@@ -998,8 +1056,9 @@ mod tests {
         assert_eq!(cfg.screenshot_config.shortcut, "Control+1");
         assert_eq!(cfg.screenshot_config.pin_shortcut, "Control+2");
         assert!(cfg.screenshot_config.quick_ocr_shortcut.is_empty());
+        assert_eq!(cfg.monitor_retention_days, 30);
         assert!(cfg.recorder.shortcut.is_empty());
-        assert_eq!(cfg.clipboard.shortcut, "Control+Shift+V");
+        assert_eq!(cfg.clipboard.shortcut, "Control+Shift+U");
         assert!(cfg.clipboard.enabled);
         assert!(cfg.clipboard.record_images);
         assert_eq!(cfg.theme, "system");
@@ -1141,7 +1200,10 @@ mod tests {
                 }
                 FileNamingPattern::ShortRandom8 => {
                     assert_eq!(stem.len(), 8);
-                    assert!(stem.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+                    assert!(
+                        stem.chars()
+                            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+                    );
                 }
                 FileNamingPattern::UuidV4 => {
                     assert_eq!(stem.len(), 36);
@@ -1158,7 +1220,10 @@ mod tests {
             r#"{"screenshot_config": {"filename_prefix": "DockMapper", "file_prefix": "Capture"}}"#,
         )
         .unwrap();
-        assert_eq!(legacy.file_naming_pattern, FileNamingPattern::CompactDateTime);
+        assert_eq!(
+            legacy.file_naming_pattern,
+            FileNamingPattern::CompactDateTime
+        );
 
         // 同名文件自动追加 _1 / _2 序号防覆盖
         let dir = crate::test_support::temporary_directory("dockmapper-unique-name");

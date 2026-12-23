@@ -12,9 +12,9 @@
 2. **轻量 Figma 工作台（Studio）**：多标签 `.figcraft` 存取、无限画布缩放平移、左侧图层树、右侧上下文属性检查器、SVG 可编辑导入、PNG/WebP/SVG/PDF 导出。
 3. **无 FFmpeg 区域录屏**：静态编译 `webp-animation`（动态 WebP）+ Windows Media Foundation 原生 GPU 硬件编码（MP4 H.264）+ 4 条 2px 外扩 Win32 镂空边框窗。
 4. **复用原有纯 Rust 后端**：原生贴图（`native_pin` + 分组归档）、PP-OCRv6（`vendor/paddleocr_rs_onnx` + `resources/ocr/`）、多源/AI 块级翻译与术语表、剪贴板监听与 Quick Paste、运行时按键映射与 Scancode Map、硬件/网络遥测、SQLite 历史与日志、系统托盘。
+5. **任务栏监控（已重写保留）**：`platform-win32/src/taskbar_widget/` + `app-ui/src/pages/taskbar_widget.rs`（仅保留重写后的纯 Rust 实现，不再沿用旧 `taskbar.rs` / `widget.rs` / `widget_layout.rs`）。
 
 ### 明确删除（禁止迁移或重写）
-- ❌ 任务栏监控条（旧 `taskbar.rs` / `widget.rs` / `widget_layout.rs`）
 - ❌ 长截图拼接（旧 `screenshot/stitch.rs`）
 - ❌ GIF 录屏与 FFmpeg 外部调用（旧 `screenshot/gif_recorder.rs`，禁止调用系统 `PATH` 或捆绑 `ffmpeg.exe`）
 - ❌ 按键可视化与鼠标全屏特效（旧 `key_visualizer.rs` / `visualizer_effects.rs`）

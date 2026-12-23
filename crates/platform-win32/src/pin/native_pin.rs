@@ -16,9 +16,10 @@ pub const MAX_ACTIVE_PINS: usize = 32;
 const MAX_DISPLAY_EDGE: u32 = 4096;
 const MAX_DECODED_BUDGET_BYTES: usize = 160 * 1024 * 1024;
 const TOAST_TIMER_ID: usize = 1;
+const ZOOM_TIMER_ID: usize = 3;
 const TOAST_DURATION_MS: u32 = 1600;
 const PASSTHROUGH_ALT_TIMER_ID: usize = 2;
-const PASSTHROUGH_ALT_POLL_MS: u32 = 80;
+const PASSTHROUGH_ALT_POLL_MS: u32 = 24;
 const THUMBNAIL_SIZE: u32 = 56;
 const PEEK_OPACITY_ALPHA: u8 = 64;
 
@@ -29,8 +30,6 @@ use crate::taskbar_widget::MonochromeGlyphMask;
 pub struct PinToolbarIconSet {
     pub thumbnail: Option<MonochromeGlyphMask>,
     pub opacity: Option<MonochromeGlyphMask>,
-    pub lock: Option<MonochromeGlyphMask>,
-    pub unlock: Option<MonochromeGlyphMask>,
     pub passthrough: Option<MonochromeGlyphMask>,
     pub copy: Option<MonochromeGlyphMask>,
     pub ocr: Option<MonochromeGlyphMask>,
@@ -44,18 +43,14 @@ pub fn register_pin_toolbar_icons(icons: PinToolbarIconSet) {
     let _ = PIN_TOOLBAR_ICONS.set(icons);
 }
 
-fn pin_toolbar_icon_mask(btn: ToolbarBtn, opts: PinOptions) -> Option<&'static MonochromeGlyphMask> {
+fn pin_toolbar_icon_mask(
+    btn: ToolbarBtn,
+    _opts: PinOptions,
+) -> Option<&'static MonochromeGlyphMask> {
     let set = PIN_TOOLBAR_ICONS.get()?;
     match btn {
         ToolbarBtn::Thumbnail => set.thumbnail.as_ref(),
         ToolbarBtn::Opacity => set.opacity.as_ref(),
-        ToolbarBtn::Lock => {
-            if opts.locked {
-                set.lock.as_ref()
-            } else {
-                set.unlock.as_ref().or(set.lock.as_ref())
-            }
-        }
         ToolbarBtn::Passthrough => set.passthrough.as_ref(),
         ToolbarBtn::Copy => set.copy.as_ref(),
         ToolbarBtn::Ocr => set.ocr.as_ref(),
@@ -67,7 +62,6 @@ fn pin_toolbar_icon_mask(btn: ToolbarBtn, opts: PinOptions) -> Option<&'static M
 pub enum ToolbarBtn {
     Thumbnail,
     Opacity,
-    Lock,
     Passthrough,
     Copy,
     Ocr,
@@ -75,17 +69,10 @@ pub enum ToolbarBtn {
 }
 
 impl ToolbarBtn {
-    fn fluent_glyph(self, options: PinOptions) -> &'static str {
+    fn fluent_glyph(self, _options: PinOptions) -> &'static str {
         match self {
-            Self::Thumbnail => "\u{E921}", // ChromeMinimize
-            Self::Opacity => "\u{E793}",   // Brightness / Opacity
-            Self::Lock => {
-                if options.locked {
-                    "\u{E72E}"
-                } else {
-                    "\u{E785}"
-                }
-            }
+            Self::Thumbnail => "\u{E921}",   // ChromeMinimize
+            Self::Opacity => "\u{E793}",     // Brightness / Opacity
             Self::Passthrough => "\u{E7C9}", // TouchPointer / Click-through
             Self::Copy => "\u{E8C8}",        // Copy
             Self::Ocr => "\u{E8FE}",         // Scan / OCR
@@ -97,13 +84,6 @@ impl ToolbarBtn {
         match self {
             Self::Thumbnail => "折叠",
             Self::Opacity => "透明度",
-            Self::Lock => {
-                if options.locked {
-                    "解锁"
-                } else {
-                    "锁定"
-                }
-            }
             Self::Passthrough => {
                 if options.passthrough {
                     "解除穿透"
@@ -127,17 +107,11 @@ pub fn compute_toolbar_layout(
         return Vec::new();
     }
     let buttons: &[ToolbarBtn] = if client_w < 260 {
-        &[
-            ToolbarBtn::Lock,
-            ToolbarBtn::Passthrough,
-            ToolbarBtn::Copy,
-            ToolbarBtn::Close,
-        ]
+        &[ToolbarBtn::Passthrough, ToolbarBtn::Copy, ToolbarBtn::Close]
     } else {
         &[
             ToolbarBtn::Thumbnail,
             ToolbarBtn::Opacity,
-            ToolbarBtn::Lock,
             ToolbarBtn::Passthrough,
             ToolbarBtn::Copy,
             ToolbarBtn::Ocr,
@@ -159,6 +133,16 @@ pub fn compute_toolbar_layout(
             (btn, (left, top, left + BTN, top + BTN))
         })
         .collect()
+}
+
+fn in_toolbar(width: i32, height: i32, x: i32, y: i32) -> bool {
+    let layout = compute_toolbar_layout(width, height);
+    match (layout.first(), layout.last()) {
+        (Some((_, first)), Some((_, last))) => {
+            (first.0 - 4..last.2 + 4).contains(&x) && (first.1 - 4..last.3 + 4).contains(&y)
+        }
+        _ => false,
+    }
 }
 
 pub fn hit_test_toolbar(client_w: i32, client_h: i32, x: i32, y: i32) -> Option<ToolbarBtn> {
@@ -223,7 +207,7 @@ pub fn compute_arrow_nudge(
 
 /// Compute the next opacity step clamped to `[0.2, 1.0]`.
 pub fn clamp_opacity(current: f64, delta: f64) -> f64 {
-    (((current + delta) * 20.0).round() / 20.0).clamp(0.2, 1.0)
+    (((current + delta) * 100.0).round() / 100.0).clamp(0.2, 1.0)
 }
 
 /// Compute downscaled display dimensions if a decoded image exceeds `MAX_DISPLAY_EDGE`.
@@ -289,7 +273,6 @@ mod win {
     const CMD_COPY: u32 = 1001;
     const CMD_OCR: u32 = 1002;
     const CMD_SAVE: u32 = 1003;
-    const CMD_TOGGLE_LOCK: u32 = 1004;
     const CMD_TOGGLE_PASSTHROUGH: u32 = 1005;
     const CMD_RESET_SCALE: u32 = 1006;
     const CMD_CLOSE: u32 = 1007;
@@ -389,10 +372,26 @@ mod win {
         }
     }
 
+    fn resize_edge(x: i32, y: i32, width: i32, height: i32) -> (i32, i32) {
+        let side = |p: i32, length: i32| {
+            let margin = 7.min(length / 3);
+            if p < margin {
+                -1
+            } else if p >= length - margin {
+                1
+            } else {
+                0
+            }
+        };
+        (side(x, width), side(y, height))
+    }
+
     struct DragState {
         start_cursor: POINT,
         start_win_x: i32,
         start_win_y: i32,
+        size: (u32, u32),
+        edge: (i32, i32),
         moved: bool,
     }
 
@@ -408,9 +407,10 @@ mod win {
         focused: bool,
         hovered: bool,
         peeking: bool,
-        alt_override: bool,
+        input_override: bool,
         hovered_btn: Option<ToolbarBtn>,
         pressed_btn: Option<ToolbarBtn>,
+        wheel_zoom: Option<(f64, Option<POINT>)>,
         drag: Option<DragState>,
         toast: Option<String>,
     }
@@ -516,9 +516,9 @@ mod win {
         })
     }
 
-    fn apply_native_options_ex(hwnd: HWND, options: PinOptions, alt_override: bool) {
+    fn apply_native_options_ex(hwnd: HWND, options: PinOptions, input_override: bool) {
         let alpha = (options.opacity.clamp(0.2, 1.0) * 255.0).round() as u8;
-        let effective_passthrough = options.passthrough && !alt_override;
+        let effective_passthrough = options.passthrough && !input_override;
         unsafe {
             if let Err(error) = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA) {
                 tracing::warn!(?error, "SetLayeredWindowAttributes failed");
@@ -570,9 +570,9 @@ mod win {
     fn sync_options_to_runtime(entry: &mut PinEntry, next: PinOptions) {
         entry.options = next;
         if !next.passthrough {
-            entry.alt_override = false;
+            entry.input_override = false;
         }
-        apply_native_options_ex(entry.hwnd, next, entry.alt_override);
+        apply_native_options_ex(entry.hwnd, next, entry.input_override);
         let state = &entry.app;
         state
             .pin_runtime
@@ -587,11 +587,11 @@ mod win {
         let mut next = entry.options;
         next.passthrough = !next.passthrough;
         if !next.passthrough {
-            entry.alt_override = false;
+            entry.input_override = false;
         }
         sync_options_to_runtime(entry, next);
         if next.passthrough {
-            set_pin_toast(entry, "已开启穿透（按住 Alt 点击解除，或按 Ctrl+Alt+P）");
+            set_pin_toast(entry, "图片穿透 · 移入底部工具栏可解除");
         } else {
             set_pin_toast(entry, "已解除鼠标穿透");
         }
@@ -621,28 +621,11 @@ mod win {
         match btn {
             ToolbarBtn::Thumbnail => toggle_thumbnail(entry),
             ToolbarBtn::Opacity => cycle_opacity(entry),
-            ToolbarBtn::Lock => {
-                let mut next = entry.options;
-                next.locked = !next.locked;
-                sync_options_to_runtime(entry, next);
-                set_pin_toast(
-                    entry,
-                    if next.locked {
-                        "已锁定"
-                    } else {
-                        "已解锁"
-                    },
-                );
-            }
             ToolbarBtn::Passthrough => toggle_passthrough_with_feedback(entry),
             ToolbarBtn::Copy => run_pin_copy(entry),
             ToolbarBtn::Ocr => run_pin_ocr(entry),
             ToolbarBtn::Close => {
-                if entry.options.locked {
-                    set_pin_toast(entry, "已锁定（按 L 解锁）");
-                } else {
-                    trigger_close_async(entry.app.clone(), entry.id.clone());
-                }
+                trigger_close_async(entry.app.clone(), entry.id.clone());
             }
         }
     }
@@ -698,10 +681,6 @@ mod win {
     }
 
     fn toggle_thumbnail(entry: &mut PinEntry) {
-        if entry.options.locked {
-            set_pin_toast(entry, "已锁定（按 L 解锁）");
-            return;
-        }
         let Ok((cur_x, cur_y, cur_w, cur_h)) = get_rect_tuple(entry.hwnd) else {
             return;
         };
@@ -766,10 +745,6 @@ mod win {
         swap_axes: bool,
         label: &str,
     ) {
-        if entry.options.locked {
-            set_pin_toast(entry, "已锁定（按 L 解锁）");
-            return;
-        }
         if entry.thumbnail_saved.is_some() {
             toggle_thumbnail(entry);
         }
@@ -781,8 +756,8 @@ mod win {
         entry.bitmap = Some(bmp);
         if swap_axes {
             if let Ok((x, y, w, h)) = get_rect_tuple(entry.hwnd) {
-                let next_w = h.max(32);
-                let next_h = w.max(32);
+                let next_w = h.max(1);
+                let next_h = w.max(1);
                 let cx = x + (w as i32) / 2;
                 let cy = y + (h as i32) / 2;
                 let next_x = cx - (next_w as i32) / 2;
@@ -831,10 +806,6 @@ mod win {
     }
 
     fn reset_view(entry: &mut PinEntry) {
-        if entry.options.locked {
-            set_pin_toast(entry, "已锁定（按 L 解锁）");
-            return;
-        }
         if entry.thumbnail_saved.is_some() {
             toggle_thumbnail(entry);
         }
@@ -851,10 +822,6 @@ mod win {
         anchor: Option<POINT>,
         absolute_scale: Option<f64>,
     ) {
-        if entry.options.locked {
-            set_pin_toast(entry, "已锁定（按 L 解锁）");
-            return;
-        }
         let Ok((x, y, width, height)) = get_rect_tuple(entry.hwnd) else {
             return;
         };
@@ -876,10 +843,10 @@ mod win {
             .clamp(0.25, 4.0);
         let next_w = (runtime_geom.base_width as f64 * next_scale)
             .round()
-            .max(32.0);
+            .max(1.0);
         let next_h = (runtime_geom.base_height as f64 * next_scale)
             .round()
-            .max(32.0);
+            .max(1.0);
 
         let (next_x, next_y) = if let Some(pt) = anchor {
             let rx = ((pt.x - x) as f64 / width.max(1) as f64).clamp(0.0, 1.0);
@@ -937,10 +904,6 @@ mod win {
     }
 
     fn apply_nudge(entry: &mut PinEntry, dx: i32, dy: i32) {
-        if entry.options.locked {
-            set_pin_toast(entry, "已锁定（按 L 解锁）");
-            return;
-        }
         let Ok((x, y, width, height)) = get_rect_tuple(entry.hwnd) else {
             return;
         };
@@ -1149,17 +1112,6 @@ mod win {
                 }
             }
 
-            let lock_flag = if options.locked {
-                MF_CHECKED
-            } else {
-                MF_UNCHECKED
-            };
-            append(
-                menu,
-                MF_STRING | lock_flag,
-                CMD_TOGGLE_LOCK as usize,
-                "锁定位置与大小\tL",
-            );
             let pass_flag = if options.passthrough {
                 MF_CHECKED
             } else {
@@ -1263,19 +1215,6 @@ mod win {
                 CMD_COPY => run_pin_copy(entry),
                 CMD_OCR => run_pin_ocr(entry),
                 CMD_SAVE => run_pin_save(entry),
-                CMD_TOGGLE_LOCK => {
-                    let mut next = entry.options;
-                    next.locked = !next.locked;
-                    sync_options_to_runtime(entry, next);
-                    set_pin_toast(
-                        entry,
-                        if next.locked {
-                            "已锁定"
-                        } else {
-                            "已解锁"
-                        },
-                    );
-                }
                 CMD_TOGGLE_PASSTHROUGH => toggle_passthrough_with_feedback(entry),
                 CMD_TOGGLE_THUMBNAIL => toggle_thumbnail(entry),
                 CMD_ROTATE_CCW => {
@@ -1509,10 +1448,7 @@ mod win {
                 }
             }
 
-            // Crisp border: amber when locked, cyan when passthrough, accent blue when focused/hovered/thumbnail, subtle gray otherwise.
-            let border_color = if entry.options.locked {
-                COLORREF(0x000B9EF5) // RGB(245, 158, 11) amber
-            } else if entry.options.passthrough {
+            let border_color = if entry.options.passthrough {
                 COLORREF(0x00D4B606) // RGB(6, 182, 212) cyan
             } else if entry.focused || entry.hovered || entry.thumbnail_saved.is_some() {
                 COLORREF(0x00FF7716) // RGB(22, 119, 255) accent
@@ -1522,11 +1458,7 @@ mod win {
             let brush = CreateSolidBrush(border_color);
             if !brush.is_invalid() {
                 FrameRect(hdc, &client, brush);
-                if entry.options.locked
-                    || entry.options.passthrough
-                    || entry.focused
-                    || entry.thumbnail_saved.is_some()
-                {
+                if entry.options.passthrough || entry.focused || entry.thumbnail_saved.is_some() {
                     let inner = RECT {
                         left: client.left + 1,
                         top: client.top + 1,
@@ -1541,7 +1473,7 @@ mod win {
             }
 
             // Hover / Alt-override frosted translucent Fluent pill at bottom-center
-            if (entry.hovered || entry.alt_override) && entry.thumbnail_saved.is_none() {
+            if (entry.hovered || entry.input_override) && entry.thumbnail_saved.is_none() {
                 let layout = compute_toolbar_layout(dst_w, dst_h);
                 if let (Some((_, first)), Some((_, last))) = (layout.first(), layout.last()) {
                     let bar_rect = RECT {
@@ -1577,15 +1509,12 @@ mod win {
                             hovered_rect = Some((btn, rc));
                         }
                         let is_active = match btn {
-                            ToolbarBtn::Lock => entry.options.locked,
                             ToolbarBtn::Passthrough => entry.options.passthrough,
                             ToolbarBtn::Opacity => (entry.options.opacity * 100.0).round() < 99.0,
                             _ => false,
                         };
                         let btn_bg = if btn == ToolbarBtn::Close && is_hovered {
                             Some((225, 59, 59, 220)) // soft red
-                        } else if btn == ToolbarBtn::Lock && is_active {
-                            Some((245, 158, 11, 225)) // amber
                         } else if btn == ToolbarBtn::Passthrough && is_active {
                             Some((6, 182, 212, 225)) // cyan
                         } else if is_hovered {
@@ -1708,12 +1637,7 @@ mod win {
         }
     }
 
-    unsafe fn blend_glyph_mask(
-        hdc: HDC,
-        rc: RECT,
-        mask: &MonochromeGlyphMask,
-        rgb: (u8, u8, u8),
-    ) {
+    unsafe fn blend_glyph_mask(hdc: HDC, rc: RECT, mask: &MonochromeGlyphMask, rgb: (u8, u8, u8)) {
         let w = mask.width as i32;
         let h = mask.height as i32;
         if w <= 0 || h <= 0 || mask.alpha.len() < (w * h) as usize {
@@ -1845,6 +1769,39 @@ mod win {
                 }
                 return LRESULT(0);
             }
+            WM_TIMER if wparam.0 == ZOOM_TIMER_ID => {
+                let mut finished = true;
+                THREAD_STATE.with(|cell| {
+                    let Ok(mut state) = cell.try_borrow_mut() else {
+                        return;
+                    };
+                    let Some(st) = state.as_mut() else { return };
+                    let Some(id) = st.id_by_hwnd.get(&key) else {
+                        return;
+                    };
+                    let Some(entry) = st.pins_by_id.get_mut(id) else {
+                        return;
+                    };
+                    if let Some((remaining, anchor)) = entry.wheel_zoom.take() {
+                        let step = if remaining.abs() < 0.004 {
+                            remaining
+                        } else {
+                            remaining * 0.36
+                        };
+                        if step != remaining {
+                            entry.wheel_zoom = Some((remaining - step, anchor));
+                            finished = false;
+                        }
+                        apply_zoom(entry, step.exp(), anchor, None);
+                    }
+                });
+                if finished {
+                    if let Err(error) = KillTimer(Some(hwnd), ZOOM_TIMER_ID) {
+                        tracing::warn!(?error, "停止贴图缩放动画失败");
+                    }
+                }
+                return LRESULT(0);
+            }
             WM_TIMER => {
                 if wparam.0 == TOAST_TIMER_ID {
                     if let Err(error) = KillTimer(Some(hwnd), TOAST_TIMER_ID) {
@@ -1872,6 +1829,25 @@ mod win {
                 }
                 if wparam.0 == PASSTHROUGH_ALT_TIMER_ID {
                     let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                    // WS_EX_TRANSPARENT suppresses mouse-move messages. Poll screen coordinates
+                    // and restore hit testing only while the pointer is over the toolbar.
+                    let mut pt = POINT::default();
+                    let (inside, over_bar, button) =
+                        match (GetCursorPos(&mut pt), get_rect_tuple(hwnd)) {
+                            (Ok(()), Ok((x, y, w, h))) => {
+                                let (x, y) = (pt.x - x, pt.y - y);
+                                let inside =
+                                    (0..w as i32).contains(&x) && (0..h as i32).contains(&y);
+                                let over_bar = inside && in_toolbar(w as i32, h as i32, x, y);
+                                let button = if over_bar {
+                                    hit_test_toolbar(w as i32, h as i32, x, y)
+                                } else {
+                                    None
+                                };
+                                (inside, over_bar, button)
+                            }
+                            _ => (false, false, None),
+                        };
                     let mut update: Option<(PinOptions, bool)> = None;
                     THREAD_STATE.with(|cell| {
                         if let Ok(mut state) = cell.try_borrow_mut() {
@@ -1879,15 +1855,29 @@ mod win {
                                 if let Some(id) = st.id_by_hwnd.get(&key).cloned() {
                                     if let Some(entry) = st.pins_by_id.get_mut(&id) {
                                         if !entry.options.passthrough {
-                                            entry.alt_override = false;
+                                            entry.input_override = false;
                                             if let Err(error) =
                                                 KillTimer(Some(hwnd), PASSTHROUGH_ALT_TIMER_ID)
                                             {
                                                 tracing::warn!(?error, "KillTimer failed");
                                             }
-                                        } else if entry.alt_override != alt_down {
-                                            entry.alt_override = alt_down;
-                                            update = Some((entry.options, alt_down));
+                                        } else {
+                                            let button =
+                                                button.filter(|_| entry.thumbnail_saved.is_none());
+                                            let interactive = alt_down
+                                                || (over_bar && entry.thumbnail_saved.is_none());
+                                            if entry.input_override != interactive
+                                                || entry.hovered != inside
+                                                || entry.hovered_btn != button
+                                            {
+                                                if !interactive {
+                                                    entry.pressed_btn = None;
+                                                }
+                                                entry.input_override = interactive;
+                                                entry.hovered = inside;
+                                                entry.hovered_btn = button;
+                                                update = Some((entry.options, interactive));
+                                            }
                                         }
                                     }
                                 }
@@ -1900,8 +1890,21 @@ mod win {
                     return LRESULT(0);
                 }
             }
+            // Keep the physical bitmap size when Windows proposes a new DPI rectangle.
+            windows::Win32::UI::WindowsAndMessaging::WM_DPICHANGED => return LRESULT(0),
             WM_LBUTTONDOWN => {
-                // 返回值是先前状态、消息可用性或释放计数，不表示操作错误。
+                use windows::Win32::UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOMOVE};
+                if let Err(error) = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                ) {
+                    tracing::warn!(?error, "提升贴图失败");
+                }
                 let _previous_state = SetFocus(Some(hwnd));
                 let cx = (lparam.0 & 0xFFFF) as i16 as i32;
                 let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1926,7 +1929,7 @@ mod win {
                         if let Some(st) = state.as_mut() {
                             if let Some(id) = st.id_by_hwnd.get(&key).cloned() {
                                 if let Some(entry) = st.pins_by_id.get_mut(&id) {
-                                    if (entry.hovered || entry.alt_override)
+                                    if (entry.hovered || entry.input_override)
                                         && entry.thumbnail_saved.is_none()
                                         && hit_btn.is_some()
                                     {
@@ -1934,17 +1937,25 @@ mod win {
                                         return;
                                     }
                                     entry.pressed_btn = None;
-                                    if entry.options.locked {
-                                        set_pin_toast(entry, "已锁定（按 L 解锁）");
+                                    if entry.options.passthrough
+                                        && in_toolbar(client.right, client.bottom, cx, cy)
+                                    {
                                         return;
                                     }
+                                    entry.wheel_zoom = None;
                                     let mut pt = POINT::default();
                                     if GetCursorPos(&mut pt).is_ok() {
-                                        if let Ok((wx, wy, _, _)) = get_rect_tuple(hwnd) {
+                                        if let Ok((wx, wy, w, h)) = get_rect_tuple(hwnd) {
                                             entry.drag = Some(DragState {
                                                 start_cursor: pt,
                                                 start_win_x: wx,
                                                 start_win_y: wy,
+                                                edge: if entry.thumbnail_saved.is_none() {
+                                                    resize_edge(cx, cy, w as i32, h as i32)
+                                                } else {
+                                                    (0, 0)
+                                                },
+                                                size: (w, h),
                                                 moved: false,
                                             });
                                             should_capture = true;
@@ -1961,6 +1972,9 @@ mod win {
                 return LRESULT(0);
             }
             WM_MOUSEMOVE => {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SetCursor,
+                };
                 let cx = (lparam.0 & 0xFFFF) as i16 as i32;
                 let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
                 let mut client = RECT::default();
@@ -1978,6 +1992,17 @@ mod win {
                     cx,
                     cy,
                 );
+                let edge = resize_edge(cx, cy, client.right, client.bottom);
+                let cursor = match edge {
+                    (0, 0) => IDC_ARROW,
+                    (_, 0) => IDC_SIZEWE,
+                    (0, _) => IDC_SIZENS,
+                    (a, b) if a == b => IDC_SIZENWSE,
+                    _ => IDC_SIZENESW,
+                };
+                if let Ok(icon) = LoadCursorW(None, cursor) {
+                    SetCursor(Some(icon));
+                }
                 let mut start_track = false;
                 let mut repaint_btn = false;
                 let mut move_to: Option<(i32, i32)> = None;
@@ -2006,8 +2031,38 @@ mod win {
                                         if GetCursorPos(&mut pt).is_ok() {
                                             let dx = pt.x - drag.start_cursor.x;
                                             let dy = pt.y - drag.start_cursor.y;
-                                            if dx != 0 || dy != 0 {
+                                            if drag.moved || dx != 0 || dy != 0 {
                                                 drag.moved = true;
+                                                if drag.edge != (0, 0) {
+                                                    let (ex, ey) = drag.edge;
+                                                    let (w, h) =
+                                                        (drag.size.0 as f64, drag.size.1 as f64);
+                                                    let dw = (dx * ex) as f64;
+                                                    let dh = (dy * ey) as f64;
+                                                    let ratio = 1.0
+                                                        + (dw * w + dh * h)
+                                                            / (w * w * f64::from(ex.abs())
+                                                                + h * h * f64::from(ey.abs()));
+                                                    let anchor = POINT {
+                                                        x: drag.start_win_x
+                                                            + ((1 - ex) as f64 * w * 0.5).round()
+                                                                as i32,
+                                                        y: drag.start_win_y
+                                                            + ((1 - ey) as f64 * h * 0.5).round()
+                                                                as i32,
+                                                    };
+                                                    if let Ok((_, _, current, _)) =
+                                                        get_rect_tuple(hwnd)
+                                                    {
+                                                        apply_zoom(
+                                                            entry,
+                                                            ratio * w / current.max(1) as f64,
+                                                            Some(anchor),
+                                                            None,
+                                                        );
+                                                    }
+                                                    return;
+                                                }
                                                 move_to = Some((
                                                     drag.start_win_x + dx,
                                                     drag.start_win_y + dy,
@@ -2060,6 +2115,9 @@ mod win {
                         if let Some(st) = state.as_mut() {
                             if let Some(id) = st.id_by_hwnd.get(&key).cloned() {
                                 if let Some(entry) = st.pins_by_id.get_mut(&id) {
+                                    if entry.options.passthrough {
+                                        return;
+                                    }
                                     entry.hovered = false;
                                     entry.hovered_btn = None;
                                     entry.pressed_btn = None;
@@ -2164,11 +2222,7 @@ mod win {
                         if let Some(st) = state.as_mut() {
                             if let Some(id) = st.id_by_hwnd.get(&key).cloned() {
                                 if let Some(entry) = st.pins_by_id.get_mut(&id) {
-                                    if entry.options.locked {
-                                        set_pin_toast(entry, "已锁定（按 L 解锁）");
-                                    } else {
-                                        trigger_close_async(entry.app.clone(), entry.id.clone());
-                                    }
+                                    trigger_close_async(entry.app.clone(), entry.id.clone());
                                 }
                             }
                         }
@@ -2199,8 +2253,18 @@ mod win {
                                             ),
                                         );
                                     } else {
-                                        let factor = if delta > 0 { 1.1 } else { 1.0 / 1.1 };
-                                        apply_zoom(entry, factor, anchor, None);
+                                        let previous = entry.wheel_zoom.map_or(0.0, |z| z.0);
+                                        let remaining = (previous
+                                            + f64::from(delta) / 120.0 * 1.1_f64.ln())
+                                        .clamp(-2.0, 2.0);
+                                        if entry.wheel_zoom.is_none()
+                                            && SetTimer(Some(hwnd), ZOOM_TIMER_ID, 15, None) == 0
+                                        {
+                                            tracing::warn!("启动贴图缩放动画失败");
+                                            apply_zoom(entry, remaining.exp(), anchor, None);
+                                        } else {
+                                            entry.wheel_zoom = Some((remaining, anchor));
+                                        }
                                     }
                                 }
                             }
@@ -2267,10 +2331,33 @@ mod win {
                                             }
                                         }
                                         x if x == VK_OEM_PLUS.0 || x == VK_ADD.0 => {
-                                            apply_zoom(entry, 1.1, None, None);
+                                            apply_zoom(
+                                                entry,
+                                                if shift { 1.1 } else { 1.01 },
+                                                None,
+                                                None,
+                                            );
                                         }
                                         x if x == VK_OEM_MINUS.0 || x == VK_SUBTRACT.0 => {
-                                            apply_zoom(entry, 1.0 / 1.1, None, None);
+                                            apply_zoom(
+                                                entry,
+                                                1.0 / if shift { 1.1 } else { 1.01 },
+                                                None,
+                                                None,
+                                            );
+                                        }
+                                        0xDB | 0xDD => {
+                                            let mut next = entry.options;
+                                            let delta = if shift { 0.1 } else { 0.01 };
+                                            next.opacity = clamp_opacity(
+                                                next.opacity,
+                                                if vk == 0xDB { -delta } else { delta },
+                                            );
+                                            sync_options_to_runtime(entry, next);
+                                            set_pin_toast(
+                                                entry,
+                                                format!("透明度 {:.0}%", next.opacity * 100.0),
+                                            );
                                         }
                                         x if x == b'0' as u16 || x == VK_NUMPAD0.0 => {
                                             reset_view(entry);
@@ -2298,19 +2385,6 @@ mod win {
                                         x if x == VK_SPACE.0 && !ctrl => {
                                             set_peek_mode(entry, true);
                                         }
-                                        x if x == b'L' as u16 && !ctrl => {
-                                            let mut next = entry.options;
-                                            next.locked = !next.locked;
-                                            sync_options_to_runtime(entry, next);
-                                            set_pin_toast(
-                                                entry,
-                                                if next.locked {
-                                                    "已锁定"
-                                                } else {
-                                                    "已解锁"
-                                                },
-                                            );
-                                        }
                                         x if x == b'T' as u16 && !ctrl => {
                                             toggle_passthrough_with_feedback(entry);
                                         }
@@ -2324,14 +2398,10 @@ mod win {
                                             run_pin_ocr(entry);
                                         }
                                         x if x == VK_DELETE.0 => {
-                                            if entry.options.locked {
-                                                set_pin_toast(entry, "已锁定，无法销毁");
-                                            } else {
-                                                trigger_destroy_async(
-                                                    entry.app.clone(),
-                                                    entry.id.clone(),
-                                                );
-                                            }
+                                            trigger_destroy_async(
+                                                entry.app.clone(),
+                                                entry.id.clone(),
+                                            );
                                         }
                                         x if x == VK_ESCAPE.0 => {
                                             trigger_close_async(
@@ -2430,6 +2500,18 @@ mod win {
                         return Err("贴图内存占用已达安全上限，请先关闭部分贴图".into());
                     }
 
+                    // Fit the decoded bitmap once, in physical pixels, even on mixed-DPI desktops.
+                    let fit = (width.max(1) as f64 / bmp.width as f64)
+                        .min(height.max(1) as f64 / bmp.height as f64);
+                    let width = (bmp.width as f64 * fit).round().max(1.0) as u32;
+                    let height = (bmp.height as f64 * fit).round().max(1.0) as u32;
+                    {
+                        let mut runtime = app.pin_runtime.lock().map_err(|_| "贴图状态锁损坏")?;
+                        if let Some(base) = runtime.geometries.get_mut(&id) {
+                            base.base_width = width;
+                            base.base_height = height;
+                        }
+                    }
                     let class_w = wide_null(PIN_CLASS_NAME);
                     let title_w = wide_null("DockMapper 贴图");
                     let hinstance = unsafe { GetModuleHandleW(None) }
@@ -2448,8 +2530,8 @@ mod win {
                             WS_POPUP,
                             x,
                             y,
-                            width.max(32) as i32,
-                            height.max(32) as i32,
+                            width.max(1) as i32,
+                            height.max(1) as i32,
                             None,
                             None,
                             Some(hinstance.into()),
@@ -2458,14 +2540,10 @@ mod win {
                     }
                     .map_err(|e| format!("创建原生贴图窗口失败：{e}"))?;
 
-                    let norm = normalized_pin_options(
-                        options.opacity,
-                        options.locked,
-                        options.passthrough,
-                    );
+                    let norm = normalized_pin_options(options.opacity, false, options.passthrough);
                     apply_native_options(hwnd, norm);
 
-                    let (actual_w, actual_h) = (width.max(32), height.max(32));
+                    let (actual_w, actual_h) = (width.max(1), height.max(1));
                     let entry = PinEntry {
                         id: id.clone(),
                         app,
@@ -2478,9 +2556,10 @@ mod win {
                         focused: false,
                         hovered: false,
                         peeking: false,
-                        alt_override: false,
+                        input_override: false,
                         hovered_btn: None,
                         pressed_btn: None,
+                        wheel_zoom: None,
                         drag: None,
                         toast: None,
                     };
@@ -3034,6 +3113,7 @@ mod tests {
 
     #[test]
     fn opacity_stepping_clamps_cleanly_within_supported_range() {
+        assert!((clamp_opacity(1.0, -0.01) - 0.99).abs() < 1e-6);
         assert!((clamp_opacity(1.0, -0.1) - 0.9).abs() < 1e-6);
         assert!((clamp_opacity(0.2, -0.1) - 0.2).abs() < 1e-6);
         assert!((clamp_opacity(0.95, 0.1) - 1.0).abs() < 1e-6);
@@ -3070,10 +3150,14 @@ mod tests {
     fn hover_toolbar_layout_adapts_to_pin_width_and_hit_tests_accurately() {
         assert!(compute_toolbar_layout(56, 56).is_empty());
         let compact = compute_toolbar_layout(180, 120);
-        assert_eq!(compact.len(), 4);
+        assert_eq!(compact.len(), 3);
         let full = compute_toolbar_layout(340, 220);
-        assert_eq!(full.len(), 7);
-        let (btn, (l, t, r, b)) = full[3];
+        assert_eq!(full.len(), 6);
+        let (_, (_, t, r, _)) = full[0];
+        assert!(in_toolbar(340, 220, r + 1, t + 1));
+        assert!(!in_toolbar(340, 220, 170, 70));
+        assert!(!in_toolbar(56, 56, 28, 28));
+        let (btn, (l, t, r, b)) = full[2];
         assert_eq!(btn, ToolbarBtn::Passthrough);
         assert_eq!(
             hit_test_toolbar(340, 220, (l + r) / 2, (t + b) / 2),

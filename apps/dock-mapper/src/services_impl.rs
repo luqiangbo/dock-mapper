@@ -226,7 +226,7 @@ pub fn build_and_start_hotkeys(
         3,
         "快捷粘贴",
         &cfg.clipboard.shortcut,
-        Some("Control+Shift+V"),
+        Some("Control+Shift+U"),
         AppEvent::HotkeyQuickPaste,
     );
 
@@ -663,7 +663,7 @@ impl KeyMapperBridge for LocalKeyMapperBridge {
         let mut next = config_guard.clone();
         next.key_mappings = serialized;
         next.key_mapping_enabled = false;
-        ocr_translate::config::save(&self.translation.config_path, &next)?;
+        self.translation.persist(&next)?;
         *config_guard = next;
         drop(config_guard);
 
@@ -857,6 +857,7 @@ impl LocalSettingsBridge {
             clipboard_enabled: cfg.clipboard.enabled,
             clipboard_record_images: cfg.clipboard.record_images,
             clipboard_max_items: cfg.clipboard.max_items,
+            monitor_retention_days: cfg.monitor_retention_days,
             telemetry_interval_secs: self.telemetry_interval.load(Ordering::Acquire),
             taskbar_widget: cfg.taskbar_widget.clone().normalized(),
         }
@@ -909,6 +910,7 @@ impl SettingsBridge for LocalSettingsBridge {
         next.screenshot_config.pin_shortcut = next_ui.quick_pin_shortcut.trim().to_string();
         next.screenshot_config.quick_ocr_shortcut.clear();
         next.screenshot_config.save_directory = Some(next_ui.save_directory.clone());
+        next.monitor_retention_days = storage::monitor::retention_days(next_ui.monitor_retention_days);
         next.file_naming_pattern = next_ui.file_naming_pattern;
         next.recorder.format = match next_ui.record_format {
             RecordOutputFormat::Mp4H264 => "mp4".into(),
@@ -949,7 +951,7 @@ impl SettingsBridge for LocalSettingsBridge {
             set_autostart(AUTOSTART_APP_NAME, next.autostart)?;
         }
 
-        ocr_translate::config::save(&self.translation.config_path, &next)?;
+        self.translation.persist(&next)?;
         *self
             .translation
             .config
@@ -959,6 +961,7 @@ impl SettingsBridge for LocalSettingsBridge {
         // 热同步各后台服务
         self.minimize_to_tray
             .store(next.minimize_to_tray, Ordering::Release);
+        self.storage.monitor.set_days(next.monitor_retention_days);
         self.sync_taskbar_widget(&next.taskbar_widget);
         if let Ok(mut guard) = self.storage_clip_cfg.lock() {
             *guard = next.clipboard.clone();
@@ -1018,7 +1021,7 @@ impl SettingsBridge for LocalSettingsBridge {
         if let Some(font) = font {
             next.ui_font = font;
         }
-        ocr_translate::config::save(&self.translation.config_path, &next)?;
+        self.translation.persist(&next)?;
         *config = next;
         Ok(self.snapshot_from_config(&config))
     }
@@ -1036,7 +1039,7 @@ impl SettingsBridge for LocalSettingsBridge {
             .map_err(|_| "配置锁损坏".to_string())?;
         let mut next = config.clone();
         next.taskbar_widget = widget_cfg.clone();
-        ocr_translate::config::save(&self.translation.config_path, &next)?;
+        self.translation.persist(&next)?;
         *config = next;
         drop(config);
 
@@ -1066,7 +1069,7 @@ impl SettingsBridge for LocalSettingsBridge {
             set_autostart(AUTOSTART_APP_NAME, defaults.autostart)?;
         }
 
-        ocr_translate::config::save(&self.translation.config_path, &defaults)?;
+        self.translation.persist(&defaults)?;
         *self
             .translation
             .config
@@ -1075,6 +1078,7 @@ impl SettingsBridge for LocalSettingsBridge {
 
         self.minimize_to_tray
             .store(defaults.minimize_to_tray, Ordering::Release);
+        self.storage.monitor.set_days(defaults.monitor_retention_days);
         self.sync_taskbar_widget(&defaults.taskbar_widget);
         if let Ok(mut guard) = self.storage_clip_cfg.lock() {
             *guard = defaults.clipboard.clone();

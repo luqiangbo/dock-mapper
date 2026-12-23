@@ -25,6 +25,10 @@ pub struct ParametricLineMeta {
     pub stroke_width: f32,
     pub ref_width: f64,
     pub ref_height: f64,
+    #[serde(default)]
+    pub bend: f32,
+    #[serde(default = "middle")]
+    pub bend_at: f32,
 }
 
 pub fn is_parametric_line(node: &figcraft_doc::Node) -> Option<ParametricLineMeta> {
@@ -41,6 +45,10 @@ pub struct ParametricArrowMeta {
     pub stroke_width: f32,
     pub ref_width: f64,
     pub ref_height: f64,
+    #[serde(default)]
+    pub bend: f32,
+    #[serde(default = "middle")]
+    pub bend_at: f32,
 }
 
 /// 读取节点的参数化箭头元数据（兼容截图转入与工作台直接绘制的流线型箭头）。
@@ -49,19 +57,96 @@ pub fn is_parametric_arrow(node: &figcraft_doc::Node) -> Option<ParametricArrowM
     serde_json::from_str(raw).ok()
 }
 
+fn middle() -> f32 {
+    0.5
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Bend {
+    pub offset: f32,
+    pub at: f32,
+}
+impl Default for Bend {
+    fn default() -> Self {
+        Self {
+            offset: 0.0,
+            at: middle(),
+        }
+    }
+}
+impl Bend {
+    // Two parabolic arcs meet with a common tangent at the movable handle.
+    fn displacement(self, t: f32) -> f32 {
+        let at = self.at.clamp(0.1, 0.9);
+        let u = (t - at) / if t < at { at } else { 1.0 - at };
+        self.offset * (1.0 - u * u)
+    }
+}
+
+pub fn node_bend(doc: &Document, id: NodeId) -> Option<Bend> {
+    let node = doc.node(id)?;
+    is_parametric_arrow(node)
+        .map(|m| Bend {
+            offset: m.bend,
+            at: m.bend_at,
+        })
+        .or_else(|| {
+            is_parametric_line(node).map(|m| Bend {
+                offset: m.bend,
+                at: m.bend_at,
+            })
+        })
+}
+
+// Signed midpoint displacement as a fraction of chord length.
+pub fn curve_point(a: [f32; 2], b: [f32; 2], bend: Bend, t: f32) -> [f32; 2] {
+    let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+    let k = bend.displacement(t);
+    [a[0] + dx * t - dy * k, a[1] + dy * t + dx * k]
+}
+
+pub fn curve_samples(a: [f32; 2], b: [f32; 2], bend: Bend) -> impl Iterator<Item = [f32; 2]> {
+    let steps = if bend.offset == 0.0 { 1 } else { 64 };
+    (0..=steps).map(move |i| curve_point(a, b, bend, i as f32 / steps as f32))
+}
+
 /// 由端点与线宽构建局部坐标系 `[0..w, 0..h]` 内的流线型燕尾箭头 `VectorNetwork`、外接框原点偏移与元数据。
 pub fn build_arrow_geometry_local(
     start: [f32; 2],
     end: [f32; 2],
     stroke_width: f32,
+    bend: Bend,
 ) -> Option<(VectorNetwork, [f64; 2], [f64; 2], ParametricArrowMeta)> {
     let sw = stroke_width.clamp(1.0, 32.0);
-    let poly = compute_arrow_polygon(start, end, sw)?;
+    let outline = compute_arrow_polygon(start, end, sw)?;
+    let mut poly = Vec::new();
+    let dx = end[0] - start[0];
+    let dy = end[1] - start[1];
+    for (i, pair) in outline.windows(2).enumerate() {
+        let steps = if bend.offset != 0.0 && matches!(i, 0 | 5) {
+            64
+        } else {
+            1
+        };
+        for j in 0..steps {
+            let u = j as f32 / steps as f32;
+            poly.push(curve_point(pair[0], pair[1], Bend::default(), u));
+        }
+    }
+    poly.push(outline[6]);
+    if bend.offset != 0.0 {
+        for pt in &mut poly {
+            let t = ((pt[0] - start[0]) * dx + (pt[1] - start[1]) * dy) / (dx * dx + dy * dy);
+            let k = bend.displacement(t);
+            pt[0] -= dy * k;
+            pt[1] += dx * k;
+        }
+    }
     let mut min_x = f64::INFINITY;
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    for pt in poly {
+    for pt in &poly {
         let x = pt[0] as f64;
         let y = pt[1] as f64;
         min_x = min_x.min(x);
@@ -77,6 +162,8 @@ pub fn build_arrow_geometry_local(
         .collect();
     let network = VectorNetwork::from_points(&local_pts, true);
     let meta = ParametricArrowMeta {
+        bend: bend.offset,
+        bend_at: bend.at,
         start_local: [start[0] - min_x as f32, start[1] - min_y as f32],
         end_local: [end[0] - min_x as f32, end[1] - min_y as f32],
         stroke_width: sw,
@@ -108,9 +195,15 @@ pub fn update_parametric_arrow_stroke_weight(
     };
     let start_scaled = [meta.start_local[0] * sx, meta.start_local[1] * sy];
     let end_scaled = [meta.end_local[0] * sx, meta.end_local[1] * sy];
-    let Some((network, [dx, dy], [new_w, new_h], next_meta)) =
-        build_arrow_geometry_local(start_scaled, end_scaled, sw)
-    else {
+    let Some((network, [dx, dy], [new_w, new_h], next_meta)) = build_arrow_geometry_local(
+        start_scaled,
+        end_scaled,
+        sw,
+        Bend {
+            offset: meta.bend,
+            at: meta.bend_at,
+        },
+    ) else {
         return false;
     };
     node.kind = NodeKind::Vector {
@@ -139,7 +232,8 @@ pub fn create_streamlined_arrow_node(
     let sw = stroke_width.clamp(1.0, 32.0);
     let path = build_arrow_svg_path(start, end, sw as f32).ok_or("箭头过短")?;
     let (_, [min_x, min_y], _, mut meta) =
-        build_arrow_geometry_local(start, end, sw as f32).ok_or("箭头几何构造失败")?;
+        build_arrow_geometry_local(start, end, sw as f32, Bend::default())
+            .ok_or("箭头几何构造失败")?;
     let page = s.page().map_err(|e| e.to_string())?;
     let mut created_id = None;
     s.grouped("Create arrow", |s| {
@@ -492,6 +586,8 @@ pub fn add_line_annotation(s: &mut Session, p: &Value) -> Result<(), String> {
         let node = doc.get_mut(id)?;
         let [_, _, _, _, tx, ty] = node.transform.as_coeffs();
         let meta = ParametricLineMeta {
+            bend: 0.0,
+            bend_at: middle(),
             start_local: [start[0] - tx as f32, start[1] - ty as f32],
             end_local: [end[0] - tx as f32, end[1] - ty as f32],
             stroke_width: stroke_width as f32,
@@ -582,6 +678,7 @@ pub fn apply_parametric_endpoints_world(
     id: NodeId,
     start_world: [f32; 2],
     end_world: [f32; 2],
+    bend: Bend,
 ) -> bool {
     let len = (end_world[0] - start_world[0]).hypot(end_world[1] - start_world[1]);
     if !len.is_finite() || len < 2.0 {
@@ -611,7 +708,7 @@ pub fn apply_parametric_endpoints_world(
 
     if let Some(sw) = arrow_sw {
         let Some((network, [min_x, min_y], [w, h], next_meta)) =
-            build_arrow_geometry_local(start_p, end_p, sw)
+            build_arrow_geometry_local(start_p, end_p, sw, bend)
         else {
             return false;
         };
@@ -634,22 +731,29 @@ pub fn apply_parametric_endpoints_world(
     }
 
     if let Some(sw) = line_sw {
-        let min_x = (start_p[0].min(end_p[0])) as f64;
-        let min_y = (start_p[1].min(end_p[1])) as f64;
-        let max_x = (start_p[0].max(end_p[0])) as f64;
-        let max_y = (start_p[1].max(end_p[1])) as f64;
+        let points: Vec<_> = curve_samples(start_p, end_p, bend).collect();
+        let limits = |axis: usize| {
+            points
+                .iter()
+                .map(|p| p[axis] as f64)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), n| {
+                    (lo.min(n), hi.max(n))
+                })
+        };
+        let (min_x, max_x) = limits(0);
+        let (min_y, max_y) = limits(1);
         let w = (max_x - min_x).max(1e-3);
         let h = (max_y - min_y).max(1e-3);
         let s_loc = [start_p[0] - min_x as f32, start_p[1] - min_y as f32];
         let e_loc = [end_p[0] - min_x as f32, end_p[1] - min_y as f32];
-        let network = VectorNetwork::from_points(
-            &[
-                Point::new(s_loc[0] as f64, s_loc[1] as f64),
-                Point::new(e_loc[0] as f64, e_loc[1] as f64),
-            ],
-            false,
-        );
+        let local: Vec<_> = points
+            .iter()
+            .map(|p| Point::new(p[0] as f64 - min_x, p[1] as f64 - min_y))
+            .collect();
+        let network = VectorNetwork::from_points(&local, false);
         let next_meta = ParametricLineMeta {
+            bend: bend.offset,
+            bend_at: bend.at,
             start_local: s_loc,
             end_local: e_loc,
             stroke_width: sw,
@@ -1027,6 +1131,28 @@ pub fn text_annotation_meta(node: &figcraft_doc::Node) -> Option<Value> {
     serde_json::from_str(node.plugin_data.get(TEXT_ANNOTATION_KEY)?).ok()
 }
 
+const STEP_DIAMETER: f64 = 28.0;
+
+fn step_number(p: &Value) -> Result<u16, String> {
+    p["text"]
+        .as_str()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|v| (1..=999).contains(v))
+        .ok_or_else(|| "编号请输入 1 到 999 的整数".into())
+}
+
+fn frame_props(size: f64, style: &str, color: &str) -> Value {
+    if style == "step" {
+        return json!({
+            "layout":"horizontal", "sizingH":"fixed", "sizingV":"fixed",
+            "mainAlign":"center", "crossAlign":"center", "padding":[0,0,0,0],
+            "cornerRadius":STEP_DIAMETER/2.0, "fill":color, "strokes":[],
+            "effects":[{"type":"dropShadow","color":{"r":0,"g":0,"b":0,"a":0.22},"offset":[0,1],"radius":3}]
+        });
+    }
+    annotation_frame_props(size, style != "plain")
+}
+
 fn annotation_frame_props(size: f64, background: bool) -> Value {
     json!({
         "layout": "horizontal", "sizingH": "hug", "sizingV": "hug", "gap": 0,
@@ -1043,6 +1169,15 @@ fn annotation_frame_props(size: f64, background: bool) -> Value {
 fn annotation_glyph_props(p: &Value) -> Value {
     let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
     let size = p["fontSize"].as_f64().unwrap_or(18.0).clamp(10.0, 192.0);
+    if p["textStyle"] == "step" {
+        let rgb = u32::from_str_radix(color.trim_start_matches('#').get(..6).unwrap_or(""), 16)
+            .unwrap_or(0);
+        let light = ((rgb >> 16) * 299 + ((rgb >> 8) & 255) * 587 + (rgb & 255) * 114) > 150000;
+        let digits = p["text"].as_str().unwrap_or_default().len();
+        return json!({"fill":if light {"#111827"} else {"#FFFFFF"},
+            "fontSize": if digits >= 3 {14} else {18}, "fontWeight":700,
+            "fontFamily":"Microsoft YaHei UI","lineHeight":"110%","textAutoResize":"widthAndHeight"});
+    }
     let background = p["textStyle"].as_str() != Some("plain");
     json!({
         "fill": color,
@@ -1075,13 +1210,20 @@ pub fn add_text_annotation_with_source(
     let style = p["textStyle"].as_str().unwrap_or("background");
     let page = s.page().map_err(|e| e.to_string())?;
     let previous_selection = s.selection();
+    let side = if style == "step" {
+        step_number(p)?;
+        STEP_DIAMETER
+    } else {
+        1.0
+    };
+    let inset = if style == "step" { side * 0.5 } else { 0.0 };
     s.grouped("Add text annotation", |s| {
         let made = s.execute(
             "frame.create",
             &json!({
                 "parent": page, "name": p["name"].as_str().unwrap_or("TextAnnotation"),
-                "x": x, "y": y, "width": 1, "height": 1,
-                "props": annotation_frame_props(size, style != "plain"),
+                "x": x-inset, "y": y-inset, "width": side, "height": side,
+                "props": frame_props(size, style, color),
                 "select": p["select"].as_bool().unwrap_or(false)
             }),
         )?;
@@ -1139,13 +1281,21 @@ pub fn update_text_annotation(
     let color = p["color"].as_str().unwrap_or(DEFAULT_ANNOTATION_COLOR);
     let size = p["fontSize"].as_f64().unwrap_or(18.0).clamp(10.0, 192.0);
     let style = p["textStyle"].as_str().unwrap_or("background");
+    let mut edited = p.clone();
+    let style = if meta["style"] == "step" {
+        step_number(p)?;
+        edited["textStyle"] = json!("step");
+        "step"
+    } else {
+        style
+    };
     let frame_id = meta["frameId"].as_u64().map(NodeId).unwrap_or(id);
     s.grouped("Edit text annotation", |s| {
         s.execute(
             "node.set",
-            &json!({"id":frame_id, "props":annotation_frame_props(size,style != "plain")}),
+            &json!({"id":frame_id, "props":frame_props(size,style,color)}),
         )?;
-        let mut props = annotation_glyph_props(p);
+        let mut props = annotation_glyph_props(&edited);
         props["characters"] = p["text"].clone();
         s.execute("node.set", &json!({"id":meta["textId"], "props":props}))?;
         meta["color"] = json!(color);
@@ -1185,7 +1335,7 @@ pub fn refresh_text_glass_samples(
             .as_u64()
             .map(NodeId)
             .filter(|&tile| s.doc().ok().is_some_and(|doc| doc.node(tile).is_some()));
-        if meta["style"] == "plain" {
+        if meta["style"] == "plain" || meta["style"] == "step" {
             if let Some(tile_id) = backdrop_id {
                 let selection = s
                     .selection()
@@ -1910,6 +2060,38 @@ mod tests {
     use crate::protocol::SessionPort;
 
     #[test]
+    fn step_marker_is_centered_and_stays_round_after_edit() {
+        let core = CoreSession::new();
+        core.run_command(
+            "capture.addText",
+            r#"{"x":80,"y":60,"text":"1","textStyle":"step","select":true}"#,
+        )
+        .unwrap();
+        let info = core.text_node_at_world([80.0, 60.0]).unwrap().unwrap();
+        assert_eq!(info.annotation_style.as_deref(), Some("step"));
+        assert_eq!(info.world_size, [28.0, 28.0]);
+        assert_eq!(info.world_pos, [66.0, 46.0]);
+        let id = info.node_id;
+        core.run_command(
+            "capture.updateText",
+            &json!({"id":id,"text":"123"}).to_string(),
+        )
+        .unwrap();
+        let info = core.text_node_info(id).unwrap().unwrap();
+        assert_eq!(info.characters, "123");
+        assert_eq!(info.world_size, [28.0, 28.0]);
+        assert!(
+            core.run_command(
+                "capture.updateText",
+                &json!({"id":id,"text":"abc"}).to_string()
+            )
+            .is_err()
+        );
+        core.run_command("edit.undo", "{}").unwrap();
+        assert_eq!(core.text_node_info(id).unwrap().unwrap().characters, "1");
+    }
+
+    #[test]
     fn text_background_wraps_padding_and_reedit_preserves_identity() {
         let core = CoreSession::new();
         core.run_command("capture.addText", &json!({"x":30,"y":40,"text":"Long first line\nHi","fontSize":20,"color":"#FFFF00","select":true}).to_string()).unwrap();
@@ -2392,6 +2574,63 @@ mod tests {
     }
 
     #[test]
+    fn midpoint_drag_bends_annotations_and_undo_restores_chord() {
+        use crate::protocol::{CanvasPointerEvent as Event, ViewportState};
+        let vp = ViewportState {
+            origin_world: [0.0; 2],
+            zoom: 1.0,
+            viewport_px: [640, 480],
+            scale_factor: 1.0,
+        };
+        for cmd in ["capture.addLine", "capture.addArrow"] {
+            let core = CoreSession::new();
+            core.run_command(cmd, r#"{"start":[20,100],"end":[120,100]}"#)
+                .unwrap();
+            let (_, doc, page) = core.current_render_input().unwrap();
+            let id = *doc.node(page).unwrap().children.last().unwrap();
+            core.run_command("tool.move", "{}").unwrap();
+            core.run_command("select.set", &json!({"ids":[id.0]}).to_string())
+                .unwrap();
+            let before = core.overlay_snapshot().unwrap();
+            assert!(before.selection_bounds.is_none());
+            let m = before.bend_handle.unwrap();
+            let p = [m[0] + 20.0, m[1] + 25.0];
+            for event in [
+                Event::Down {
+                    world_pos: m,
+                    screen_pos: m,
+                    button: 0,
+                    shift: false,
+                    alt: false,
+                    ctrl: false,
+                },
+                Event::Move {
+                    world_pos: p,
+                    screen_pos: p,
+                    shift: false,
+                    alt: false,
+                    ctrl: false,
+                },
+                Event::Up {
+                    world_pos: p,
+                    screen_pos: p,
+                    button: 0,
+                    shift: false,
+                    alt: false,
+                    ctrl: false,
+                },
+            ] {
+                core.handle_pointer(event, vp).unwrap();
+            }
+            assert!((core.overlay_snapshot().unwrap().bend_handle.unwrap()[0] - p[0]).abs() < 0.01);
+            assert!((core.overlay_snapshot().unwrap().bend_handle.unwrap()[1] - p[1]).abs() < 0.01);
+            core.run_command("edit.undo", "{}").unwrap();
+            let (_, doc, _) = core.current_render_input().unwrap();
+            assert_eq!(node_bend(&doc, id), Some(Bend::default()));
+        }
+    }
+
+    #[test]
     fn parametric_arrow_and_line_endpoint_edit_preserves_stroke_width() {
         let mut s = Session::new();
         let arrow_id = create_streamlined_arrow_node(
@@ -2414,8 +2653,16 @@ mod tests {
             s.doc_mut().unwrap(),
             arrow_id,
             [10.0, 10.0],
-            [260.0, 160.0]
+            [260.0, 160.0],
+            Bend {
+                offset: 0.25,
+                at: 0.5
+            }
         ));
+        assert_eq!(
+            node_bend(s.doc().unwrap(), arrow_id).map(|b| b.offset),
+            Some(0.25)
+        );
         let (_, e1, sw1, _) = parametric_endpoints_world(s.doc().unwrap(), arrow_id).unwrap();
         assert!(
             (sw1 - 5.0).abs() < 0.01,

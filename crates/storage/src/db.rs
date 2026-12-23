@@ -158,15 +158,18 @@ impl Database {
             .map_err(|error| format!("序列化模块 {module_id} 配置失败：{error}"))?;
         let conn = self.lock()?;
         conn.execute(
-            "INSERT INTO module_configs (module_id, payload, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(module_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at",
+            UPSERT_MODULE_CONFIG,
             params![module_id, payload, now_ms()],
         )
         .map_err(|error| format!("写入模块 {module_id} 配置失败：{error}"))?;
         Ok(())
     }
 }
+
+pub(crate) const UPSERT_MODULE_CONFIG: &str = "INSERT INTO module_configs (module_id, payload, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(module_id) DO UPDATE SET payload = excluded.payload, updated_at = excluded.updated_at
+             WHERE module_configs.payload <> excluded.payload";
 
 pub fn now_ms() -> i64 {
     SystemTime::now()

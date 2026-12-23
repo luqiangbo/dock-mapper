@@ -1345,6 +1345,9 @@ pub fn spawn_event_bridge(
 ) {
     let mut rx = events.subscribe();
     runtime.spawn(async move {
+        if let Err(error) = services.storage.monitor.prune() {
+            record_log(&services.storage, &services.live, LogLevel::Warn, LogSource::Monitor, &error);
+        }
         loop {
             match rx.recv().await {
                 Ok(AppEvent::HotkeyScreenshot) => {
@@ -1406,6 +1409,19 @@ pub fn spawn_event_bridge(
                         if let Some(svc) = guard.as_ref() {
                             svc.update_telemetry(point.clone());
                         }
+                    }
+                    if let Err(error) = services.storage.monitor.save(&storage::monitor::Sample {
+                        timestamp_ms: point.timestamp_ms,
+                        cpu: point.cpu_percent,
+                        memory: point.memory_percent,
+                        gpu: point.gpu_percent,
+                        vram: point.vram_percent,
+                        download: point.net_rx_bytes_per_sec,
+                        upload: point.net_tx_bytes_per_sec,
+                        disk_read: point.disk_read_bytes_per_sec,
+                        disk_write: point.disk_write_bytes_per_sec,
+                    }) {
+                        record_log(&services.storage, &services.live, LogLevel::Warn, LogSource::Monitor, &error);
                     }
                     services.live.push_telemetry(point);
                 }

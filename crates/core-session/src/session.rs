@@ -42,6 +42,7 @@ fn configure_studio_session_defaults(session: &mut Session) {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EndpointDragKind {
+    Bend,
     Start,
     End,
     Body,
@@ -52,6 +53,8 @@ struct EndpointDragState {
     node_id: NodeId,
     kind: EndpointDragKind,
     down_world: [f32; 2],
+    orig_bend: capture_doc::Bend,
+    bend: capture_doc::Bend,
     orig_start: [f32; 2],
     orig_end: [f32; 2],
     cur_start: [f32; 2],
@@ -1019,8 +1022,7 @@ impl SessionPort for CoreSession {
                     .get("targets")
                     .cloned()
                     .ok_or_else(|| "缺少选区颜色目标".to_string())?;
-                let paint = serde_json::to_value(Paint::solid(color))
-                    .map_err(|e| e.to_string())?;
+                let paint = serde_json::to_value(Paint::solid(color)).map_err(|e| e.to_string())?;
                 s.execute(
                     "selection.setPaint",
                     &json!({"targets": targets, "paint": paint}),
@@ -1189,6 +1191,22 @@ impl SessionPort for CoreSession {
                                     capture_doc::snap_endpoint_angle(drag.orig_start, w, shift);
                                 (drag.orig_start, ne)
                             }
+                            EndpointDragKind::Bend => {
+                                let dx = drag.orig_end[0] - drag.orig_start[0];
+                                let dy = drag.orig_end[1] - drag.orig_start[1];
+                                let normal = dx * (w[1] - drag.down_world[1])
+                                    - dy * (w[0] - drag.down_world[0]);
+                                let parallel = dx * (w[0] - drag.down_world[0])
+                                    + dy * (w[1] - drag.down_world[1]);
+                                let limit = (12.0 / (vp.zoom * dx.hypot(dy))).clamp(0.1, 0.49);
+                                drag.bend.at = (drag.orig_bend.at
+                                    + parallel / (dx * dx + dy * dy).max(1.0))
+                                .clamp(limit, 1.0 - limit);
+                                drag.bend.offset = (drag.orig_bend.offset
+                                    + normal / (dx * dx + dy * dy).max(1.0))
+                                .clamp(-1.0, 1.0);
+                                (drag.orig_start, drag.orig_end)
+                            }
                             EndpointDragKind::Body => {
                                 let dx = w[0] - drag.down_world[0];
                                 let dy = w[1] - drag.down_world[1];
@@ -1210,6 +1228,7 @@ impl SessionPort for CoreSession {
                                 drag.node_id,
                                 next_start,
                                 next_end,
+                                drag.bend,
                             ) {
                                 return Ok(true);
                             }
@@ -1229,16 +1248,21 @@ impl SessionPort for CoreSession {
                             let node_id = drag.node_id;
                             if let Ok(doc) = s.doc_mut() {
                                 capture_doc::apply_parametric_endpoints_world(
-                                    doc, node_id, orig_s, orig_e,
+                                    doc,
+                                    node_id,
+                                    orig_s,
+                                    orig_e,
+                                    drag.orig_bend,
                                 );
                             }
-                            let _ = s.grouped("Edit endpoints", |s| {
+                            s.grouped("Edit endpoints", |s| {
                                 let doc = s.doc_mut()?;
                                 capture_doc::apply_parametric_endpoints_world(
-                                    doc, node_id, final_s, final_e,
+                                    doc, node_id, final_s, final_e, drag.bend,
                                 );
                                 Ok(())
-                            });
+                            })
+                            .map_err(|err| err.to_string())?;
                             return Ok(true);
                         }
                         return Ok(false);
@@ -1257,12 +1281,34 @@ impl SessionPort for CoreSession {
                         let hit_r = (10.0 / vp.zoom.max(0.1)).clamp(4.0, 20.0);
                         let d_start = (w[0] - orig_start[0]).hypot(w[1] - orig_start[1]);
                         let d_end = (w[0] - orig_end[0]).hypot(w[1] - orig_end[1]);
-                        let d_body =
-                            capture_doc::point_to_segment_distance(w, orig_start, orig_end);
+                        let bend =
+                            capture_doc::node_bend(s.doc().map_err(|e| e.to_string())?, node_id);
+                        let mid = capture_doc::curve_point(
+                            orig_start,
+                            orig_end,
+                            bend.unwrap_or_default(),
+                            bend.unwrap_or_default().at,
+                        );
+                        let d_mid = (w[0] - mid[0]).hypot(w[1] - mid[1]);
+                        let mut prev = orig_start;
+                        let mut d_body = f32::INFINITY;
+                        for pt in capture_doc::curve_samples(
+                            orig_start,
+                            orig_end,
+                            bend.unwrap_or_default(),
+                        )
+                        .skip(1)
+                        {
+                            d_body =
+                                d_body.min(capture_doc::point_to_segment_distance(w, prev, pt));
+                            prev = pt;
+                        }
                         let drag_kind = if d_start <= hit_r && d_start <= d_end {
                             Some(EndpointDragKind::Start)
                         } else if d_end <= hit_r {
                             Some(EndpointDragKind::End)
+                        } else if bend.is_some() && d_mid <= hit_r {
+                            Some(EndpointDragKind::Bend)
                         } else if d_body <= (sw * 0.6 + 6.0 / vp.zoom.max(0.1)).max(8.0) {
                             Some(EndpointDragKind::Body)
                         } else {
@@ -1273,6 +1319,8 @@ impl SessionPort for CoreSession {
                                 *g = Some(EndpointDragState {
                                     node_id,
                                     kind: dk,
+                                    orig_bend: bend.unwrap_or_default(),
+                                    bend: bend.unwrap_or_default(),
                                     down_world: w,
                                     orig_start,
                                     orig_end,
@@ -1289,29 +1337,29 @@ impl SessionPort for CoreSession {
         }
 
         // 记录选中矩形/椭圆的原始描边粗细与圆角，防止拉伸后边框变粗或圆角漂移。
-        let shape_invariants: Vec<(NodeId, f64, Option<[f64; 4]>)> = if tool_before == ToolId::Move
-        {
-            s.ds()
-                .ok()
-                .map(|ds| {
-                    ds.selection
-                        .iter()
-                        .filter_map(|&id| {
-                            let n = ds.doc.node(id)?;
-                            match n.kind {
-                                NodeKind::Rectangle => {
-                                    Some((id, n.stroke.weight, Some(n.corners.radii)))
+        let shape_invariants: Vec<(NodeId, f64, Option<[f64; 4]>)> =
+            if tool_before == ToolId::Move && matches!(kind, PointerKind::Move | PointerKind::Up) {
+                s.ds()
+                    .ok()
+                    .map(|ds| {
+                        ds.selection
+                            .iter()
+                            .filter_map(|&id| {
+                                let n = ds.doc.node(id)?;
+                                match n.kind {
+                                    NodeKind::Rectangle => {
+                                        Some((id, n.stroke.weight, Some(n.corners.radii)))
+                                    }
+                                    NodeKind::Ellipse { .. } => Some((id, n.stroke.weight, None)),
+                                    _ => None,
                                 }
-                                NodeKind::Ellipse { .. } => Some((id, n.stroke.weight, None)),
-                                _ => None,
-                            }
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
 
         let locked_frames: Vec<(NodeId, figcraft_doc::geom::Affine, f64, f64)> = s
             .ds()
@@ -1328,7 +1376,10 @@ impl SessionPort for CoreSession {
                     .collect()
             })
             .unwrap_or_default();
-        if let Ok(ds) = s.ds() {
+        // Frame labels are hit targets on press/hover. During a drag the engine
+        // already owns the gesture; avoid a full page scan on each mouse packet.
+        if !matches!(kind, PointerKind::Move) {
+            let ds = s.ds().map_err(|e| e.to_string())?;
             s.tool.labels =
                 collect_top_level_frame_labels(&ds.doc, ds.page, &ds.selection, vp.zoom as f64).0;
         }
@@ -1412,17 +1463,11 @@ impl SessionPort for CoreSession {
                 .lock()
                 .map(|d| {
                     (
-                        parse_solid_hex_color(&d.line_color_hex)
-                            .unwrap_or_else(default_studio_red),
+                        parse_solid_hex_color(&d.line_color_hex).unwrap_or_else(default_studio_red),
                         d.line_stroke_weight,
                     )
                 })
-                .unwrap_or_else(|_| {
-                    (
-                        default_studio_red(),
-                        capture_doc::DEFAULT_LINE_STROKE_WIDTH,
-                    )
-                });
+                .unwrap_or_else(|_| (default_studio_red(), capture_doc::DEFAULT_LINE_STROKE_WIDTH));
             if let Ok(doc) = s.doc_mut() {
                 for id in sel {
                     if let Some(node) = doc.node_mut(id) {
@@ -1491,6 +1536,10 @@ impl SessionPort for CoreSession {
         } else {
             None
         };
+        o.bend_handle = single_endpoints.and_then(|(a, b)| {
+            capture_doc::node_bend(doc, sel[0])
+                .map(|bend| capture_doc::curve_point(a, b, bend, bend.at))
+        });
         if let Some(ep) = single_endpoints {
             o.endpoint_handles = Some(ep);
             o.selection_bounds = None;

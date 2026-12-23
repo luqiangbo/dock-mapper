@@ -17,7 +17,7 @@ impl Default for ClipboardConfig {
             record_images: true,
             max_items: 500,
             max_age_days: 30,
-            shortcut: "Control+Shift+V".into(),
+            shortcut: "Control+Shift+U".into(),
         }
     }
 }

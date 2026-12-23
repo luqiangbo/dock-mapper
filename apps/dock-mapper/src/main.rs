@@ -81,24 +81,15 @@ fn main() {
         }
     };
 
-    let config_path = data_root.join("config.json");
-    let app_config: ocr_translate::config::AppConfig = match storage::config::load(&config_path) {
-        Ok(cfg) => cfg,
+    let translation_service = match TranslationService::open(local_storage.database.clone()) {
+        Ok(service) => Arc::new(service),
         Err(err) => {
-            tracing::warn!("读取配置失败，回退默认配置：{err}");
-            ocr_translate::config::AppConfig::default()
+            tracing::error!("读取应用设置失败：{err}");
+            std::process::exit(1);
         }
     };
-
-    let history_for_translation = Arc::new(storage::history::HistoryStore::with_database(
-        local_storage.root.join("history"),
-        local_storage.database.clone(),
-    ));
-    let translation_service = Arc::new(TranslationService::new(
-        app_config.clone(),
-        config_path,
-        history_for_translation,
-    ));
+    let app_config = translation_service.config.lock().expect("初始化配置锁损坏").clone();
+    local_storage.monitor.set_days(app_config.monitor_retention_days);
 
     let ocr_service = match OcrService::new() {
         Ok(s) => Ok(Arc::new(s)),
@@ -251,7 +242,7 @@ fn main() {
         }
     };
     platform_win32::pin::native_pin::register_pin_toolbar_icons(
-        widget_icons::rasterize_pin_toolbar_icons(18),
+        widget_icons::rasterize_pin_toolbar_icons(20),
     );
     let taskbar_widget_slot = Arc::new(Mutex::new(taskbar_widget_service));
 

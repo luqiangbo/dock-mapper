@@ -4,6 +4,7 @@ pub mod db;
 pub mod diagnostics;
 pub mod history;
 pub mod image_store;
+pub mod monitor;
 pub mod paths;
 pub mod pin_archive;
 pub mod pin_groups;

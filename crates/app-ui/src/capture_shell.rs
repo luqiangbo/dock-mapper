@@ -52,6 +52,27 @@ pub enum CaptureIntent {
     Normal,
 }
 
+fn capture_icon(action: ActionIcon) -> Icon {
+    thread_local! {
+        static ICONS: std::cell::RefCell<std::collections::HashMap<String, Icon>> = Default::default();
+    }
+    let name = icon(action);
+    let path = name.path();
+    ICONS.with_borrow_mut(|cache| {
+        cache
+            .entry(path.to_string())
+            .or_insert_with(|| {
+                let Some(svg) = gpui_kit::assets::AllAssets::get(path.as_ref()) else {
+                    return Icon::new(name);
+                };
+                let bold = String::from_utf8_lossy(svg.data.as_ref())
+                    .replace(r#"stroke-width="2""#, r#"stroke-width="2.8""#);
+                Icon::new(name).data(bold.as_bytes())
+            })
+            .clone()
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CaptureTool {
     Crop,
@@ -62,6 +83,7 @@ enum CaptureTool {
     Line,
     Arrow,
     Text,
+    Step,
     Mosaic,
     Eraser,
 }
@@ -254,6 +276,7 @@ struct PendingTextAnchor {
     screen_pos: [f32; 2],
     world_pos: [f32; 2],
     editing_node_id: Option<u64>,
+    is_step: bool,
     font_family: String,
 }
 
@@ -490,16 +513,17 @@ fn hit_test_crop_drag(crop: RectF, pos: [f32; 2]) -> Option<CropDragKind> {
     let y0 = crop.y;
     let x1 = crop.x + crop.w;
     let y1 = crop.y + crop.h;
-    let xm = crop.x + crop.w * 0.5;
-    let ym = crop.y + crop.h * 0.5;
+    // Project onto the whole edge while keeping corner precedence.
+    let xm = pos[0].clamp(x0, x1.max(x0));
+    let ym = pos[1].clamp(y0, y1.max(y0));
     let handles = [
         (CropDragKind::ResizeNW, x0, y0),
-        (CropDragKind::ResizeN, xm, y0),
         (CropDragKind::ResizeNE, x1, y0),
-        (CropDragKind::ResizeE, x1, ym),
         (CropDragKind::ResizeSE, x1, y1),
-        (CropDragKind::ResizeS, xm, y1),
         (CropDragKind::ResizeSW, x0, y1),
+        (CropDragKind::ResizeN, xm, y0),
+        (CropDragKind::ResizeE, x1, ym),
+        (CropDragKind::ResizeS, xm, y1),
         (CropDragKind::ResizeW, x0, ym),
     ];
     for (kind, hx, hy) in handles {
@@ -511,6 +535,10 @@ fn hit_test_crop_drag(crop: RectF, pos: [f32; 2]) -> Option<CropDragKind> {
         return Some(CropDragKind::Move);
     }
     None
+}
+
+fn valid_new_crop(rect: RectF) -> bool {
+    rect.w >= 8.0 && rect.h >= 8.0
 }
 
 fn apply_crop_interaction(
@@ -656,6 +684,7 @@ pub struct CaptureShell {
     rect_corner_radius: f32,
     shape_filled: bool,
     text_font_size: f32,
+    next_step: u16,
     text_background: bool,
     mosaic_mode: MosaicMode,
     mosaic_block_size: f32,
@@ -911,6 +940,7 @@ impl CaptureShell {
             shape_filled: false,
             text_background: true,
             text_font_size: 20.0,
+            next_step: 1,
             mosaic_mode: MosaicMode::Pixelate,
             mosaic_block_size: 14.0,
             eraser_radius: 16.0,
@@ -1060,6 +1090,7 @@ impl CaptureShell {
             screen_pos,
             world_pos: info.world_pos,
             editing_node_id: Some(info.node_id),
+            is_step: info.annotation_style.as_deref() == Some("step"),
             font_family: info.font_family,
         });
         let chars = info.characters;
@@ -1067,7 +1098,14 @@ impl CaptureShell {
             i.set_value(chars, window, cx);
             i.focus(window, cx);
         });
-        self.status_message = Some("双击原位编辑文字（Enter 换行，Ctrl+Enter 提交）".into());
+        self.status_message = Some(
+            if info.annotation_style.as_deref() == Some("step") {
+                "编辑编号 1–999 · Enter 确认 · Esc 取消"
+            } else {
+                "双击原位编辑文字（Enter 换行，Ctrl+Enter 提交）"
+            }
+            .into(),
+        );
         cx.notify();
     }
 
@@ -1076,6 +1114,19 @@ impl CaptureShell {
             return;
         };
         let raw_text = self.text_input.read(cx).value().to_string();
+        if anchor.is_step
+            && !raw_text
+                .parse::<u16>()
+                .is_ok_and(|n| (1..=999).contains(&n))
+        {
+            self.pending_text = Some(anchor);
+            self.status_is_error = true;
+            self.status_message = Some("编号请输入 1 到 999 的整数".into());
+            self.text_input.update(cx, |i, cx| i.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        self.status_is_error = false;
         let trimmed_empty = raw_text.trim().is_empty();
         self.text_input
             .update(cx, |i, cx| i.set_value("", window, cx));
@@ -1111,7 +1162,14 @@ impl CaptureShell {
                 Ok(()) => {
                     self.canvas
                         .update(cx, |c, cx| c.notify_document_changed(cx));
-                    self.status_message = Some("已更新文字标注".into());
+                    self.status_message = Some(
+                        if anchor.is_step {
+                            "已更新编号"
+                        } else {
+                            "已更新文字标注"
+                        }
+                        .into(),
+                    );
                 }
                 Err(err) => {
                     self.status_message = Some(format!("更新文字失败：{err}"));
@@ -1325,7 +1383,7 @@ impl CaptureShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if tool == CaptureTool::Text {
+        if matches!(tool, CaptureTool::Text | CaptureTool::Step) {
             match event {
                 CanvasPointerEvent::DoubleClick { world_pos, .. } => {
                     self.annotation_drag = None;
@@ -1334,6 +1392,9 @@ impl CaptureShell {
                             return;
                         }
                         self.commit_pending_text(window, cx);
+                        if self.pending_text.is_some() {
+                            return;
+                        }
                     }
                     if let Ok(Some(existing)) = self.session.text_node_at_world(world_pos) {
                         self.begin_reedit_text_node(existing, viewport, window, cx);
@@ -1373,10 +1434,43 @@ impl CaptureShell {
                         cx.notify();
                         return;
                     }
+                    if tool == CaptureTool::Step {
+                        if self.next_step > 999 {
+                            self.status_is_error = true;
+                            self.status_message = Some("已到 999，请重置编号".into());
+                            cx.notify();
+                            return;
+                        }
+                        self.enter_engine_if_needed(cx);
+                        let params = json!({"x":world_pos[0],"y":world_pos[1],"text":self.next_step.to_string(),
+                            "color":self.annotation_color,"textStyle":"step","name": "StepAnnotation"});
+                        match self
+                            .session
+                            .run_command("capture.addText", &params.to_string())
+                        {
+                            Ok(()) => {
+                                self.status_is_error = false;
+                                self.status_message = Some(format!(
+                                    "已标注 {} · 拖动移动 · 双击改号",
+                                    self.next_step
+                                ));
+                                self.next_step += 1;
+                                self.canvas
+                                    .update(cx, |canvas, cx| canvas.notify_document_changed(cx));
+                            }
+                            Err(err) => {
+                                self.status_is_error = true;
+                                self.status_message = Some(format!("添加编号失败：{err}"));
+                            }
+                        }
+                        cx.notify();
+                        return;
+                    }
                     self.pending_text = Some(PendingTextAnchor {
                         screen_pos,
                         world_pos,
                         editing_node_id: None,
+                        is_step: false,
                         font_family: "Microsoft YaHei UI".to_string(),
                     });
                     self.text_input.update(cx, |i, cx| {
@@ -1685,7 +1779,8 @@ impl CaptureShell {
             self.handle_eraser_pointer(event, cx);
             return;
         }
-        if uses_lightweight_draft_preview(self.active_tool) || self.active_tool == CaptureTool::Text
+        if uses_lightweight_draft_preview(self.active_tool)
+            || matches!(self.active_tool, CaptureTool::Text | CaptureTool::Step)
         {
             self.handle_annotation_draft_pointer(self.active_tool, event, _viewport, window, cx);
             return;
@@ -1718,9 +1813,6 @@ impl CaptureShell {
                     let next_handle = self
                         .crop_rect
                         .and_then(|c| hit_test_crop_drag(c, screen_pos));
-                    if matches!(next_handle, Some(CropDragKind::Move)) {
-                        platform_win32::window_style::set_cursor_size_all();
-                    }
                     if next_handle != self.hover_crop_handle {
                         self.hover_crop_handle = next_handle;
                         cx.notify();
@@ -1776,6 +1868,17 @@ impl CaptureShell {
                         }
                     }
                 }
+                // Keep the existing crop and OCR result until a real replacement drag.
+                if self.crop_confirmed {
+                    if let Some(initial_crop) = self.crop_rect {
+                        self.crop_interaction = Some(CropInteraction {
+                            kind: CropDragKind::Create,
+                            start_screen: screen_pos,
+                            initial_crop,
+                        });
+                        return;
+                    }
+                }
                 self.invalidate_results();
                 self.crop_confirmed = false;
                 let init = RectF {
@@ -1824,10 +1927,15 @@ impl CaptureShell {
                     return;
                 }
                 if let Some(inter) = self.crop_interaction {
-                    if inter.kind == CropDragKind::Move {
-                        platform_win32::window_style::set_cursor_size_all();
+                    let next = apply_crop_interaction(inter, screen_pos, vw, vh);
+                    if self.crop_confirmed && inter.kind == CropDragKind::Create {
+                        if !valid_new_crop(next) {
+                            return;
+                        }
+                        self.invalidate_results();
+                        self.crop_confirmed = false;
                     }
-                    self.crop_rect = Some(apply_crop_interaction(inter, screen_pos, vw, vh));
+                    self.crop_rect = Some(next);
                     self.sync_crop_overlay(cx);
                 }
             }
@@ -1861,6 +1969,12 @@ impl CaptureShell {
                     return;
                 };
                 let next = apply_crop_interaction(inter, screen_pos, vw, vh);
+                if inter.kind == CropDragKind::Create && self.crop_confirmed {
+                    if !valid_new_crop(next) {
+                        return;
+                    }
+                    self.invalidate_results();
+                }
                 if inter.kind != CropDragKind::Create {
                     self.crop_rect = Some(next);
                     self.crop_confirmed = true;
@@ -1868,7 +1982,7 @@ impl CaptureShell {
                     self.schedule_auto_ocr(cx);
                     return;
                 }
-                if next.w >= 8.0 && next.h >= 8.0 {
+                if valid_new_crop(next) {
                     self.crop_rect = Some(next);
                     self.confirm_crop(window, cx);
                 } else if let Ok(overlay) = self.session.overlay_snapshot() {
@@ -2097,6 +2211,9 @@ impl CaptureShell {
         }
         if self.pending_text.is_some() {
             self.commit_pending_text(window, cx);
+            if self.pending_text.is_some() {
+                return;
+            }
         }
         if self.ocr_select_mode {
             self.exit_ocr_select_mode_state();
@@ -2144,6 +2261,9 @@ impl CaptureShell {
         }
         if self.pending_text.is_some() {
             self.commit_pending_text(window, cx);
+            if self.pending_text.is_some() {
+                return;
+            }
         }
         self.cancel_uia_probe();
         self.clear_draft_preview(cx);
@@ -2178,7 +2298,9 @@ impl CaptureShell {
             return;
         }
 
-        if uses_lightweight_draft_preview(tool) || tool == CaptureTool::Text {
+        if uses_lightweight_draft_preview(tool)
+            || matches!(tool, CaptureTool::Text | CaptureTool::Step)
+        {
             let _ = self.session.clear_selection();
             self.canvas
                 .update(cx, |c, _| c.set_forward_pointer_to_session(false));
@@ -2188,6 +2310,7 @@ impl CaptureShell {
                 CaptureTool::Ellipse => "椭圆标注".into(),
                 CaptureTool::Line => "直线标注（按住 Shift 吸附角度）".into(),
                 CaptureTool::Arrow => "箭头标注（按住 Shift 吸附角度）".into(),
+                CaptureTool::Step => "单击连续编号 · 拖动移动 · 双击改号".into(),
                 CaptureTool::Text => "点击画面直接输入文字（Ctrl+Enter 提交）".into(),
                 CaptureTool::Mosaic => "拖动涂抹马赛克".into(),
                 _ => "绘制标注".into(),
@@ -2204,7 +2327,8 @@ impl CaptureShell {
         } else {
             self.canvas
                 .update(cx, |c, _| c.set_forward_pointer_to_session(true));
-            self.status_message = Some("选择并调整标注（Backspace/Delete 删除）".into());
+            self.status_message =
+                Some("选择标注 · 拖动线段或箭头中点调整弧度 · Delete 删除".into());
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -2757,6 +2881,9 @@ impl CaptureShell {
         }
         if self.pending_text.is_some() {
             self.commit_pending_text(window, cx);
+            if self.pending_text.is_some() {
+                return;
+            }
         }
         let op = match action {
             0 => CaptureAsyncOp::Copy,
@@ -2915,6 +3042,9 @@ impl CaptureShell {
         }
         if self.pending_text.is_some() {
             self.commit_pending_text(window, cx);
+            if self.pending_text.is_some() {
+                return;
+            }
         }
         self.invalidate_results();
         self.export_busy = true;
@@ -3030,6 +3160,21 @@ impl CaptureShell {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending_text.is_some() && self.text_input.focus_handle(cx).is_focused(window) {
             let composing = self.text_input.read(cx).is_composing();
+            if !composing && self.pending_text.as_ref().is_some_and(|a| a.is_step) {
+                match event.keystroke.key.as_str() {
+                    "enter" => {
+                        cx.stop_propagation();
+                        self.commit_pending_text(window, cx);
+                        return;
+                    }
+                    "escape" => {
+                        cx.stop_propagation();
+                        self.cancel_pending_text(window, cx);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             match decide_inline_text_key_action(
                 event.keystroke.key.as_str(),
                 event.keystroke.modifiers.control,
@@ -3292,11 +3437,15 @@ impl CaptureShell {
             };
         }
         match self.active_tool {
-            CaptureTool::Crop => match self.hover_crop_handle {
-                Some(CropDragKind::Move) => {
-                    platform_win32::window_style::set_cursor_size_all();
-                    CursorStyle::Arrow
+            CaptureTool::Crop => match self
+                .crop_interaction
+                .map(|d| d.kind)
+                .or(self.hover_crop_handle)
+            {
+                Some(CropDragKind::Move) if self.crop_interaction.is_some() => {
+                    CursorStyle::ClosedHand
                 }
+                Some(CropDragKind::Move) => CursorStyle::OpenHand,
                 Some(CropDragKind::ResizeN | CropDragKind::ResizeS) => CursorStyle::ResizeUpDown,
                 Some(CropDragKind::ResizeE | CropDragKind::ResizeW) => CursorStyle::ResizeLeftRight,
                 Some(CropDragKind::ResizeNW | CropDragKind::ResizeSE) => {
@@ -3309,6 +3458,7 @@ impl CaptureShell {
             },
             CaptureTool::Select => CursorStyle::Arrow,
             CaptureTool::Text => CursorStyle::IBeam,
+            CaptureTool::Step => CursorStyle::Crosshair,
             CaptureTool::Brush
             | CaptureTool::Rectangle
             | CaptureTool::Ellipse
@@ -3328,6 +3478,7 @@ impl CaptureShell {
                 | CaptureTool::Line
                 | CaptureTool::Arrow
                 | CaptureTool::Text
+                | CaptureTool::Step
                 | CaptureTool::Mosaic
                 | CaptureTool::Eraser
         )
@@ -3338,7 +3489,7 @@ impl CaptureShell {
             .px_1()
             .py_1p5()
             .cursor(CursorStyle::ClosedHand)
-            .child(Icon::new(icon(ActionIcon::DragHandle)).size(px(14.0)))
+            .child(capture_icon(ActionIcon::DragHandle).size(px(14.0)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, ev: &gpui_kit::gpui::MouseDownEvent, _, cx| {
@@ -3443,7 +3594,7 @@ impl CaptureShell {
                                 hud_ghost
                             })
                             .selected(self.shape_filled)
-                            .icon(Icon::new(icon(ActionIcon::Fill)).size(px(14.0)))
+                            .icon(capture_icon(ActionIcon::Fill).size(px(14.0)))
                             .tooltip(if self.shape_filled {
                                 "实心填充（点击切换描边）"
                             } else {
@@ -3483,6 +3634,61 @@ impl CaptureShell {
                     }
                 }
             }
+            CaptureTool::Step => {
+                bar = bar
+                    .child(
+                        ColorPicker::new(&self.color_picker)
+                            .with_size(Size::XSmall)
+                            .anchor(Anchor::TopLeft)
+                            .featured_colors(capture_featured_colors())
+                            .accessibility_label("编号底色"),
+                    )
+                    .child(make_sep())
+                    .child(
+                        Button::new("step-prev")
+                            .with_size(Size::XSmall)
+                            .ghost()
+                            .icon(capture_icon(ActionIcon::Minus).size(px(14.0)))
+                            .accessibility_label("减小编号")
+                            .tooltip("减小编号")
+                            .disabled(self.next_step <= 1)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.next_step = this.next_step.saturating_sub(1).max(1);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("step-next")
+                            .with_size(Size::XSmall)
+                            .ghost()
+                            .icon(capture_icon(ActionIcon::Add).size(px(14.0)))
+                            .accessibility_label("增大编号")
+                            .tooltip("增大编号")
+                            .disabled(self.next_step >= 999)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.next_step = (this.next_step + 1).min(999);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("step-reset")
+                            .with_size(Size::XSmall)
+                            .ghost()
+                            .icon(capture_icon(ActionIcon::Reset).size(px(14.0)))
+                            .accessibility_label("重置编号")
+                            .tooltip(if self.next_step <= 999 {
+                                format!("下一个编号为 {}，点击重置为 1", self.next_step)
+                            } else {
+                                "编号已达上限，点击重置为 1".to_string()
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.next_step = 1;
+                                this.status_is_error = false;
+                                this.status_message = Some("已重置编号".into());
+                                cx.notify();
+                            })),
+                    );
+            }
             CaptureTool::Text => {
                 bar = bar.child(
                     Button::new("cap-text-style")
@@ -3491,7 +3697,7 @@ impl CaptureShell {
                         .custom(hud_ghost)
                         .w(px(28.0))
                         .h(px(24.0))
-                        .icon(icon(if self.text_background {
+                        .icon(capture_icon(if self.text_background {
                             ActionIcon::ToolFrame
                         } else {
                             ActionIcon::ToolText
@@ -3556,7 +3762,7 @@ impl CaptureShell {
                                 hud_ghost
                             })
                             .selected(self.mosaic_mode == MosaicMode::Pixelate)
-                            .icon(Icon::new(icon(ActionIcon::ToolBlur)).size(px(14.0)))
+                            .icon(capture_icon(ActionIcon::ToolBlur).size(px(14.0)))
                             .tooltip("像素马赛克（置底不遮挡标注）")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mosaic_mode = MosaicMode::Pixelate;
@@ -3577,7 +3783,7 @@ impl CaptureShell {
                                 hud_ghost
                             })
                             .selected(self.mosaic_mode == MosaicMode::Blur)
-                            .icon(Icon::new(icon(ActionIcon::BlurSoft)).size(px(14.0)))
+                            .icon(capture_icon(ActionIcon::BlurSoft).size(px(14.0)))
                             .tooltip("高斯模糊（置底不遮挡标注）")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mosaic_mode = MosaicMode::Blur;
@@ -3702,10 +3908,17 @@ impl Render for CaptureShell {
                             this.toolbar_drag = None;
                             return;
                         }
+                        let previous = this.toolbar_offsets[index];
                         this.toolbar_offsets[index] = [
                             initial[0] + f32::from(ev.position.x) - start[0],
                             initial[1] + f32::from(ev.position.y) - start[1],
                         ];
+                        if index == 0 {
+                            for axis in 0..2 {
+                                this.toolbar_offsets[1][axis] +=
+                                    this.toolbar_offsets[0][axis] - previous[axis];
+                            }
+                        }
                         cx.stop_propagation();
                         cx.notify();
                     }
@@ -3758,7 +3971,10 @@ impl Render for CaptureShell {
                             f32::from(vp_sz.width).max(320.0),
                             f32::from(vp_sz.height).max(240.0),
                         );
-                        if next.w >= 8.0 && next.h >= 8.0 {
+                        if valid_new_crop(next) {
+                            if inter.kind == CropDragKind::Create && this.crop_confirmed {
+                                this.invalidate_results();
+                            }
                             this.crop_rect = Some(next);
                             this.crop_confirmed = true;
                             this.sync_crop_overlay(cx);
@@ -4004,7 +4220,11 @@ impl Render for CaptureShell {
             );
             let top = (anchor.screen_pos[1] - 1.0)
                 .clamp(HUD_MARGIN, (win_h - font_size - 16.0).max(HUD_MARGIN));
-            let text_color = parse_hex_to_hsla(&self.annotation_color);
+            let text_color = if anchor.is_step {
+                hud_theme::text()
+            } else {
+                parse_hex_to_hsla(&self.annotation_color)
+            };
             let font_family = anchor.font_family.clone();
             root = root.child(
                 isolate_hud_events(
@@ -4015,7 +4235,9 @@ impl Render for CaptureShell {
                         .w(px(dyn_w))
                         .px(px(pad_x))
                         .py(px(pad_y))
-                        .bg(if self.text_background {
+                        .bg(if anchor.is_step {
+                            hud_theme::surface()
+                        } else if self.text_background {
                             rgba(0xFFFFFF24).into()
                         } else {
                             transparent_black()
@@ -4089,7 +4311,7 @@ impl Render for CaptureShell {
                                 } else {
                                     "复制"
                                 })
-                                .icon(icon(if self.qr_copied_index == Some(index) {
+                                .icon(capture_icon(if self.qr_copied_index == Some(index) {
                                     ActionIcon::Check
                                 } else {
                                     ActionIcon::Copy
@@ -4124,7 +4346,7 @@ impl Render for CaptureShell {
                     .loading(loading)
                     .disabled(is_busy && !loading)
                     .when(is_busy && !loading, |b| b.text_color(hud_muted))
-                    .icon(Icon::new(icon(ic)).size(px(14.0)))
+                    .icon(capture_icon(ic).size(px(17.0)))
                     .tooltip(tip)
             };
 
@@ -4223,6 +4445,18 @@ impl Render for CaptureShell {
             )
             .child(
                 make_tool_btn(
+                    "cap-tool-step",
+                    ActionIcon::ToolStep,
+                    "步骤编号 · 单击递增，双击改号",
+                    !ext_active && self.active_tool == CaptureTool::Step,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_tool(CaptureTool::Step, window, cx);
+                })),
+            )
+            .child(
+                make_tool_btn(
                     "cap-tool-text",
                     ActionIcon::ToolText,
                     "文字标注",
@@ -4280,7 +4514,7 @@ impl Render for CaptureShell {
                     .disabled(!can_undo)
                     .when(!can_undo, |b| b.opacity(0.35).text_color(hud_muted))
                     .when(can_undo && !pulsing, |b| b.text_color(rgb(0xFFFFFF)))
-                    .icon(Icon::new(icon(ActionIcon::Undo)).size(px(14.0)))
+                    .icon(capture_icon(ActionIcon::Undo).size(px(14.0)))
                     .tooltip("撤销 (Ctrl+Z)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.run_undo_redo(false, cx);
@@ -4308,7 +4542,7 @@ impl Render for CaptureShell {
                     .disabled(!can_redo)
                     .when(!can_redo, |b| b.opacity(0.35).text_color(hud_muted))
                     .when(can_redo && !pulsing, |b| b.text_color(rgb(0xFFFFFF)))
-                    .icon(Icon::new(icon(ActionIcon::Redo)).size(px(14.0)))
+                    .icon(capture_icon(ActionIcon::Redo).size(px(14.0)))
                     .tooltip("重做 (Ctrl+Y)")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.run_undo_redo(true, cx);
@@ -4354,6 +4588,9 @@ impl Render for CaptureShell {
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.pending_text.is_some() {
                         this.commit_pending_text(window, cx);
+                        if this.pending_text.is_some() {
+                            return;
+                        }
                     }
                     this.run_inline_translate(cx);
                     window.focus(&this.focus_handle, cx);
@@ -4406,18 +4643,6 @@ impl Render for CaptureShell {
                 .on_click(|_, window, _| {
                     window.remove_window();
                 }),
-            )
-            .child(
-                make_tool_btn(
-                    "cap-pin",
-                    ActionIcon::Pin,
-                    "置顶贴图",
-                    false,
-                    self.active_async_op == Some(CaptureAsyncOp::Pin),
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.pin_capture(window, cx);
-                })),
             )
             .child(
                 make_tool_btn(
@@ -5234,6 +5459,30 @@ mod tests {
             Some(CropDragKind::Move)
         );
         assert_eq!(hit_test_crop_drag(crop, [20.0, 20.0]), None);
+        let outside = CropInteraction {
+            kind: CropDragKind::Create,
+            start_screen: [20.0, 20.0],
+            initial_crop: crop,
+        };
+        for point in [[20.0, 20.0], [22.0, 23.0], [100.0, 21.0]] {
+            assert!(!valid_new_crop(apply_crop_interaction(
+                outside, point, 640.0, 480.0
+            )));
+        }
+        assert!(valid_new_crop(apply_crop_interaction(
+            outside,
+            [28.0, 28.0],
+            640.0,
+            480.0
+        )));
+        assert_eq!(
+            hit_test_crop_drag(crop, [139.0, 98.0]),
+            Some(CropDragKind::ResizeN)
+        );
+        assert_eq!(
+            hit_test_crop_drag(crop, [298.0, 134.0]),
+            Some(CropDragKind::ResizeE)
+        );
 
         let moved = apply_crop_interaction(
             CropInteraction {
