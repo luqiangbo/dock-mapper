@@ -72,19 +72,49 @@ pub trait CaptureBridge: Send + Sync {
 /// 翻译服务提供商枚举（解耦 `ocr-translate` 直接依赖）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranslationProviderKind {
+    Bing,
+    Niutrans,
+    Volcengine,
+    Aliyun,
     Baidu,
     Deepl,
     Openai,
 }
 
 impl TranslationProviderKind {
-    pub const ALL: &'static [Self] = &[Self::Baidu, Self::Deepl, Self::Openai];
+    /// 传统/专用机器翻译 API 列表（与 AI 大模型明确区分）。
+    pub const API_PROVIDERS: &'static [Self] = &[
+        Self::Bing,
+        Self::Niutrans,
+        Self::Volcengine,
+        Self::Aliyun,
+        Self::Baidu,
+        Self::Deepl,
+    ];
+
+    pub const ALL: &'static [Self] = &[
+        Self::Bing,
+        Self::Niutrans,
+        Self::Volcengine,
+        Self::Aliyun,
+        Self::Baidu,
+        Self::Deepl,
+        Self::Openai,
+    ];
+
+    pub fn is_ai(self) -> bool {
+        matches!(self, Self::Openai)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Bing => "必应翻译",
+            Self::Niutrans => "小牛翻译",
+            Self::Volcengine => "火山翻译",
+            Self::Aliyun => "阿里云翻译",
             Self::Baidu => "百度翻译",
             Self::Deepl => "DeepL",
-            Self::Openai => "OpenAI 兼容大模型",
+            Self::Openai => "AI 大模型",
         }
     }
 }
@@ -170,14 +200,23 @@ pub struct TranslationSettingsSnapshot {
     pub target: TranslationLangKind,
     pub deepl_free: bool,
     pub baidu_app_id: String,
+    pub volcengine_access_key: String,
+    pub aliyun_access_key_id: String,
     pub openai_base_url: String,
     pub openai_model: String,
     pub active_openai_preset: String,
     pub openai_profiles: std::collections::BTreeMap<String, OpenAiProfileSnapshot>,
     pub custom_glossary: String,
+    pub bing_verified: bool,
+    pub niutrans_verified: bool,
+    pub volcengine_verified: bool,
+    pub aliyun_verified: bool,
     pub baidu_verified: bool,
     pub deepl_verified: bool,
     pub openai_verified: bool,
+    pub niutrans_key_configured: bool,
+    pub volcengine_key_configured: bool,
+    pub aliyun_key_configured: bool,
     pub baidu_key_configured: bool,
     pub deepl_key_configured: bool,
     pub openai_key_configured: bool,
@@ -191,11 +230,16 @@ pub struct TranslationSettingsUpdate {
     pub target: TranslationLangKind,
     pub deepl_free: bool,
     pub baidu_app_id: String,
+    pub volcengine_access_key: String,
+    pub aliyun_access_key_id: String,
     pub openai_base_url: String,
     pub openai_model: String,
     pub openai_preset_id: Option<String>,
     pub custom_glossary: String,
     /// `None` 保持现有密钥；`Some("")` 清除；`Some(val)` 更新。
+    pub niutrans_key: Option<String>,
+    pub volcengine_secret_key: Option<String>,
+    pub aliyun_access_key_secret: Option<String>,
     pub baidu_key: Option<String>,
     pub deepl_key: Option<String>,
     pub openai_key: Option<String>,
@@ -246,6 +290,7 @@ pub trait KeyMapperBridge: Send + Sync {
 pub struct GeneralSettingsSnapshot {
     pub auto_translate_after_ocr: bool,
     pub screenshot_shortcut: String,
+    pub custom_capture_shortcut: String,
     pub quick_pin_shortcut: String,
     pub quick_paste_shortcut: String,
     pub save_directory: PathBuf,
@@ -267,6 +312,13 @@ pub struct GeneralSettingsSnapshot {
     pub monitor_retention_days: u16,
     pub telemetry_interval_secs: u8,
     pub taskbar_widget: storage::config::TaskbarWidgetConfig,
+    pub color_formats: Vec<storage::color_format::ColorFormatEntry>,
+    pub watermark: storage::config::WatermarkConfig,
+    pub capture_beautify: storage::capture_presets::CaptureBeautifyConfig,
+    pub capture_behavior: storage::capture_presets::CaptureBehaviorConfig,
+    pub capture_presets: Vec<storage::capture_presets::CapturePreset>,
+    pub crop_region_history: Vec<storage::capture_presets::SavedCropRegion>,
+    pub pin_prefs: storage::config::PinPreferences,
 }
 
 /// 由 `apps/dock-mapper` 注入的常规设置、剪贴板回写与遥测采样控制接口。
@@ -301,6 +353,7 @@ pub trait SettingsBridge: Send + Sync {
 pub enum RecordOutputFormat {
     Mp4H264,
     AnimatedWebp,
+    AnimatedGif,
 }
 
 impl RecordOutputFormat {
@@ -308,6 +361,7 @@ impl RecordOutputFormat {
         match self {
             RecordOutputFormat::Mp4H264 => "mp4",
             RecordOutputFormat::AnimatedWebp => "webp",
+            RecordOutputFormat::AnimatedGif => "gif",
         }
     }
 
@@ -315,6 +369,7 @@ impl RecordOutputFormat {
         match self {
             RecordOutputFormat::Mp4H264 => "MP4 H.264",
             RecordOutputFormat::AnimatedWebp => "WebP 动图",
+            RecordOutputFormat::AnimatedGif => "GIF 动图",
         }
     }
 }
@@ -328,6 +383,13 @@ pub struct RecordLaunchRequest {
     pub quality: f32,
     pub format: RecordOutputFormat,
     pub include_cursor: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct LongCaptureLaunchRequest {
+    pub monitor: MonitorRect,
+    pub crop: CropRect,
+    pub save_dir: PathBuf,
 }
 
 /// 供仪表盘图表使用的固定容量遥测采样点。
@@ -483,8 +545,19 @@ pub trait HostRouter: Send + Sync {
     fn open_session_in_studio(&self, title: String, session: Arc<CoreSession>);
     fn open_image_in_studio(&self, title: String, path: PathBuf);
     fn start_region_recording(&self, req: RecordLaunchRequest);
+    fn open_record_replay(&self, _session_dir: PathBuf) {}
+    fn start_long_capture(&self, _req: LongCaptureLaunchRequest) {}
     fn trigger_screenshot(&self);
+    fn open_custom_capture(&self);
+    fn trigger_custom_capture(
+        &self,
+        params: storage::capture_presets::CustomCaptureParams,
+        delay_ms: u32,
+    );
     fn trigger_quick_pin(&self);
+    fn restore_closed_pin(&self) {}
+    fn open_pin_groups(&self) {}
+    fn switch_pin_group(&self, _group_id: String) {}
     fn trigger_quick_paste(&self);
     fn trigger_quick_paste_from_tray(&self) {
         self.trigger_quick_paste();

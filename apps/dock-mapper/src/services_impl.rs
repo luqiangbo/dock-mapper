@@ -38,6 +38,38 @@ use storage::settings::LocalStorage;
 
 pub const AUTOSTART_APP_NAME: &str = "DockMapper";
 
+/// 将持久化配置中的贴图偏好与自定义颜色格式同步到 `platform-win32` 原生贴图运行时（P01/P05/P06）。
+pub fn sync_pin_runtime_globals(cfg: &storage::config::ScreenshotConfig) {
+    let mut prefs = cfg.pin_prefs.clone();
+    prefs.normalize();
+    platform_win32::pin::native_pin::set_pin_runtime_prefs(
+        platform_win32::pin::native_pin::PinRuntimePrefs {
+            default_copy_original: prefs.default_copy_original,
+            default_save_original: prefs.default_save_original,
+            window_shadow: prefs.window_shadow,
+            wheel_viewport_zoom_content_only: prefs.wheel_viewport_zoom_content_only,
+            lock_blocks_drag: prefs.lock_blocks_drag,
+            lock_blocks_close: prefs.lock_blocks_close,
+        },
+    );
+    let mut formats = cfg.color_formats.clone();
+    storage::color_format::normalize_color_formats(&mut formats);
+    platform_win32::pin::pin_loupe::register_pin_color_formatter(move |rgb, idx| {
+        let enabled: Vec<&storage::color_format::ColorFormatEntry> =
+            formats.iter().filter(|f| f.enabled).collect();
+        let count = enabled.len().max(1);
+        if let Some(entry) = enabled.get(idx % count) {
+            (entry.name.clone(), entry.format_rgb(rgb), count)
+        } else {
+            (
+                "#HEX".into(),
+                format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]),
+                1,
+            )
+        }
+    });
+}
+
 pub fn to_platform_widget_spec(cfg: &storage::config::TaskbarWidgetConfig) -> TaskbarWidgetSpec {
     let normalized = cfg.clone().normalized();
     let map_kind = |k: storage::config::TaskbarWidgetItemKind| match k {
@@ -89,6 +121,14 @@ impl StoragePinRepository {
 
 impl PinRepository for StoragePinRepository {
     fn save(&self, snapshot: PinSnapshot) -> Result<(), String> {
+        let closed_at = if snapshot.closed {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let record = PinRecord {
             id: snapshot.id,
             closed: snapshot.closed,
@@ -103,6 +143,9 @@ impl PinRepository for StoragePinRepository {
             opacity: snapshot.options.opacity,
             locked: snapshot.options.locked,
             passthrough: snapshot.options.passthrough,
+            always_on_top: snapshot.options.always_on_top,
+            closed_at,
+            group_id: None,
         };
         self.storage.pins.save(&record, &snapshot.png)
     }
@@ -124,6 +167,7 @@ impl PinRepository for StoragePinRepository {
             out.push(PinGroup {
                 id: g.id,
                 name: g.name,
+                color: g.color,
                 member_pin_ids,
             });
         }
@@ -228,6 +272,34 @@ pub fn build_and_start_hotkeys(
         &cfg.clipboard.shortcut,
         Some("Control+Shift+U"),
         AppEvent::HotkeyQuickPaste,
+    );
+    push_binding(
+        4,
+        "自定义与延时截图",
+        &cfg.screenshot_config.custom_shortcut,
+        Some("Control+3"),
+        AppEvent::HotkeyCustomCapture,
+    );
+    push_binding(
+        5,
+        "恢复上次关闭的贴图",
+        &cfg.screenshot_config.pin_prefs.restore_pin_shortcut,
+        Some("Control+4"),
+        AppEvent::HotkeyRestorePin,
+    );
+    push_binding(
+        6,
+        "切换贴图分组",
+        &cfg.screenshot_config.pin_prefs.switch_group_shortcut,
+        Some("Control+5"),
+        AppEvent::HotkeySwitchPinGroup,
+    );
+    push_binding(
+        7,
+        "切换贴图鼠标穿透",
+        &cfg.screenshot_config.pin_prefs.passthrough_shortcut,
+        None,
+        AppEvent::HotkeyTogglePinPassthrough,
     );
 
     if bindings.is_empty() {
@@ -425,6 +497,10 @@ impl LocalTranslationBridge {
 
 fn map_provider_to_ui(p: Provider) -> TranslationProviderKind {
     match p {
+        Provider::Bing => TranslationProviderKind::Bing,
+        Provider::Niutrans => TranslationProviderKind::Niutrans,
+        Provider::Volcengine => TranslationProviderKind::Volcengine,
+        Provider::Aliyun => TranslationProviderKind::Aliyun,
         Provider::Baidu => TranslationProviderKind::Baidu,
         Provider::Deepl => TranslationProviderKind::Deepl,
         Provider::Openai => TranslationProviderKind::Openai,
@@ -433,6 +509,10 @@ fn map_provider_to_ui(p: Provider) -> TranslationProviderKind {
 
 fn map_provider_from_ui(p: TranslationProviderKind) -> Provider {
     match p {
+        TranslationProviderKind::Bing => Provider::Bing,
+        TranslationProviderKind::Niutrans => Provider::Niutrans,
+        TranslationProviderKind::Volcengine => Provider::Volcengine,
+        TranslationProviderKind::Aliyun => Provider::Aliyun,
         TranslationProviderKind::Baidu => Provider::Baidu,
         TranslationProviderKind::Deepl => Provider::Deepl,
         TranslationProviderKind::Openai => Provider::Openai,
@@ -481,14 +561,23 @@ fn map_settings_view(v: SettingsView) -> TranslationSettingsSnapshot {
         target: map_lang_to_ui(v.target),
         deepl_free: v.deepl_free,
         baidu_app_id: v.baidu_app_id,
+        volcengine_access_key: v.volcengine_access_key,
+        aliyun_access_key_id: v.aliyun_access_key_id,
         openai_base_url: v.openai_base_url,
         openai_model: v.openai_model,
         active_openai_preset: v.active_openai_preset,
         openai_profiles,
         custom_glossary: v.custom_glossary,
+        bing_verified: v.bing_verified,
+        niutrans_verified: v.niutrans_verified,
+        volcengine_verified: v.volcengine_verified,
+        aliyun_verified: v.aliyun_verified,
         baidu_verified: v.baidu_verified,
         deepl_verified: v.deepl_verified,
         openai_verified: v.openai_verified,
+        niutrans_key_configured: v.niutrans_key_configured,
+        volcengine_key_configured: v.volcengine_key_configured,
+        aliyun_key_configured: v.aliyun_key_configured,
         baidu_key_configured: v.baidu_key_configured,
         deepl_key_configured: v.deepl_key_configured,
         openai_key_configured: v.openai_key_configured,
@@ -504,10 +593,15 @@ fn map_settings_draft(u: TranslationSettingsUpdate, reset: bool) -> SettingsDraf
         target: map_lang_from_ui(u.target),
         deepl_free: u.deepl_free,
         baidu_app_id: u.baidu_app_id,
+        volcengine_access_key: u.volcengine_access_key,
+        aliyun_access_key_id: u.aliyun_access_key_id,
         openai_base_url: u.openai_base_url,
         openai_model: u.openai_model,
         openai_preset_id: u.openai_preset_id,
         custom_glossary: u.custom_glossary,
+        niutrans_key: u.niutrans_key,
+        volcengine_secret_key: u.volcengine_secret_key,
+        aliyun_access_key_secret: u.aliyun_access_key_secret,
         baidu_key: u.baidu_key,
         deepl_key: u.deepl_key,
         openai_key: u.openai_key,
@@ -558,10 +652,15 @@ impl TranslationBridge for LocalTranslationBridge {
             target: Language::Zh,
             deepl_free: true,
             baidu_app_id: String::new(),
+            volcengine_access_key: String::new(),
+            aliyun_access_key_id: String::new(),
             openai_base_url: String::new(),
             openai_model: String::new(),
             openai_preset_id: None,
             custom_glossary: String::new(),
+            niutrans_key: None,
+            volcengine_secret_key: None,
+            aliyun_access_key_secret: None,
             baidu_key: None,
             deepl_key: None,
             openai_key: None,
@@ -811,6 +910,8 @@ impl LocalSettingsBridge {
             .unwrap_or_else(storage::config::default_save_dir);
         let record_format = if cfg.recorder.format.eq_ignore_ascii_case("webp") {
             RecordOutputFormat::AnimatedWebp
+        } else if cfg.recorder.format.eq_ignore_ascii_case("gif") {
+            RecordOutputFormat::AnimatedGif
         } else {
             RecordOutputFormat::Mp4H264
         };
@@ -821,6 +922,11 @@ impl LocalSettingsBridge {
             } else {
                 cfg.screenshot_config.shortcut.clone()
             },
+            custom_capture_shortcut: if cfg.screenshot_config.custom_shortcut.trim().is_empty() {
+                "Control+3".into()
+            } else {
+                cfg.screenshot_config.custom_shortcut.clone()
+            },
             quick_pin_shortcut: if cfg.screenshot_config.pin_shortcut.trim().is_empty() {
                 "Control+2".into()
             } else {
@@ -830,7 +936,7 @@ impl LocalSettingsBridge {
             save_directory,
             file_naming_pattern: cfg.file_naming_pattern,
             record_format,
-            record_fps: cfg.recorder.fps.clamp(15, 60),
+            record_fps: cfg.recorder.fps.clamp(5, 60),
             record_quality: cfg.recorder.quality.clamp(40.0, 100.0),
             record_include_cursor: cfg.recorder.include_cursor,
             minimize_to_tray: cfg.minimize_to_tray,
@@ -860,6 +966,37 @@ impl LocalSettingsBridge {
             monitor_retention_days: cfg.monitor_retention_days,
             telemetry_interval_secs: self.telemetry_interval.load(Ordering::Acquire),
             taskbar_widget: cfg.taskbar_widget.clone().normalized(),
+            color_formats: {
+                let mut formats = cfg.screenshot_config.color_formats.clone();
+                storage::color_format::normalize_color_formats(&mut formats);
+                formats
+            },
+            watermark: {
+                let mut wm = cfg.screenshot_config.watermark.clone();
+                wm.normalize();
+                wm
+            },
+            capture_beautify: {
+                let mut b = cfg.screenshot_config.beautify.clone();
+                b.normalize();
+                b
+            },
+            capture_behavior: {
+                let mut beh = cfg.screenshot_config.behavior.clone();
+                beh.normalize();
+                beh
+            },
+            capture_presets: {
+                let mut p = cfg.screenshot_config.presets.clone();
+                storage::capture_presets::normalize_capture_presets(&mut p);
+                p
+            },
+            crop_region_history: cfg.screenshot_config.crop_region_history.clone(),
+            pin_prefs: {
+                let mut pp = cfg.screenshot_config.pin_prefs.clone();
+                pp.normalize();
+                pp
+            },
         }
     }
 
@@ -907,16 +1044,40 @@ impl SettingsBridge for LocalSettingsBridge {
 
         next.screenshot_config.auto_translate_after_ocr = next_ui.auto_translate_after_ocr;
         next.screenshot_config.shortcut = next_ui.screenshot_shortcut.trim().to_string();
+        next.screenshot_config.custom_shortcut = next_ui.custom_capture_shortcut.trim().to_string();
         next.screenshot_config.pin_shortcut = next_ui.quick_pin_shortcut.trim().to_string();
         next.screenshot_config.quick_ocr_shortcut.clear();
         next.screenshot_config.save_directory = Some(next_ui.save_directory.clone());
+        next.screenshot_config.color_formats = next_ui.color_formats.clone();
+        storage::color_format::normalize_color_formats(&mut next.screenshot_config.color_formats);
+        next.screenshot_config.watermark = next_ui.watermark.clone();
+        next.screenshot_config.watermark.normalize();
+        next.screenshot_config.beautify = next_ui.capture_beautify.clone();
+        next.screenshot_config.beautify.normalize();
+        next.screenshot_config.behavior = next_ui.capture_behavior.clone();
+        next.screenshot_config.behavior.normalize();
+        next.screenshot_config.presets = next_ui.capture_presets.clone();
+        storage::capture_presets::normalize_capture_presets(&mut next.screenshot_config.presets);
+        next.screenshot_config.crop_region_history = next_ui.crop_region_history.clone();
+        next.screenshot_config.pin_prefs = next_ui.pin_prefs.clone();
+        next.screenshot_config.pin_prefs.normalize();
+        if next.screenshot_config.behavior.crop_history_limit == 0 {
+            next.screenshot_config.crop_region_history.clear();
+        } else if next.screenshot_config.crop_region_history.len()
+            > next.screenshot_config.behavior.crop_history_limit
+        {
+            next.screenshot_config
+                .crop_region_history
+                .truncate(next.screenshot_config.behavior.crop_history_limit);
+        }
         next.monitor_retention_days = storage::monitor::retention_days(next_ui.monitor_retention_days);
         next.file_naming_pattern = next_ui.file_naming_pattern;
         next.recorder.format = match next_ui.record_format {
             RecordOutputFormat::Mp4H264 => "mp4".into(),
             RecordOutputFormat::AnimatedWebp => "webp".into(),
+            RecordOutputFormat::AnimatedGif => "gif".into(),
         };
-        next.recorder.fps = next_ui.record_fps.clamp(15, 60);
+        next.recorder.fps = next_ui.record_fps.clamp(5, 60);
         next.recorder.quality = next_ui.record_quality.clamp(40.0, 100.0);
         next.recorder.include_cursor = next_ui.record_include_cursor;
         next.recorder.shortcut.clear();
@@ -959,6 +1120,7 @@ impl SettingsBridge for LocalSettingsBridge {
             .map_err(|_| "配置锁损坏".to_string())? = next.clone();
 
         // 热同步各后台服务
+        sync_pin_runtime_globals(&next.screenshot_config);
         self.minimize_to_tray
             .store(next.minimize_to_tray, Ordering::Release);
         self.storage.monitor.set_days(next.monitor_retention_days);

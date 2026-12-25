@@ -1,3 +1,4 @@
+use gpui_kit::component::ColorName;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::gpui::ParentElement as _;
 
@@ -66,9 +67,9 @@ impl AutoSaveTracker {
 
     pub fn status_tag(&self) -> Tag {
         match &self.state {
-            AutoSaveState::Saved => Tag::success().child("已自动保存"),
-            AutoSaveState::Saving => Tag::info().child("保存中…"),
-            AutoSaveState::Conflict(_) => Tag::warning().child("存在冲突未保存"),
+            AutoSaveState::Saved => Tag::color(ColorName::Green).child("已自动保存"),
+            AutoSaveState::Saving => Tag::color(ColorName::Blue).child("保存中…"),
+            AutoSaveState::Conflict(_) => Tag::color(ColorName::Amber).child("存在冲突未保存"),
         }
     }
 }

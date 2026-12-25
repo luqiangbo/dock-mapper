@@ -1,7 +1,8 @@
 mod monitor_history;
 
+use crate::components::antd::badge::{BadgeStatus, StatusBadge};
 use crate::components::page_header::page_header;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
 use crate::services::{AppServices, TelemetryEntry, format_rate};
@@ -9,6 +10,8 @@ use gpui_kit::component::chart::AreaChart;
 use gpui_kit::component::progress::{Progress, ProgressCircle};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::skeleton::Skeleton;
+use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::ColorName;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
 use gpui_kit::component::{
@@ -17,7 +20,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement, Render, Styled, Task, Window,
-    div, px,
+    div, prelude::FluentBuilder as _, px,
 };
 use std::rc::Rc;
 use std::time::Duration;
@@ -81,8 +84,17 @@ fn format_kb_tick(v_kb: f64) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum DashboardViewMode {
+    #[default]
+    Live,
+    History,
+}
+
 pub struct DashboardPage {
     services: AppServices,
+    mode: DashboardViewMode,
+    history: monitor_history::MonitorHistoryState,
     samples: Vec<TelemetryEntry>,
     chart_samples: Vec<Rc<ChartSample>>,
     capacity: usize,
@@ -126,6 +138,8 @@ impl DashboardPage {
 
         Self {
             services,
+            mode: DashboardViewMode::Live,
+            history: monitor_history::MonitorHistoryState::default(),
             chart_samples: samples
                 .iter()
                 .map(|entry| Rc::new(ChartSample::from(entry)))
@@ -430,7 +444,7 @@ impl Render for DashboardPage {
                             .gap_1p5()
                             .flex_shrink_0()
                             .child(
-                                Tag::secondary().xsmall().child(
+                                Tag::color(ColorName::Gray).xsmall().child(
                                     h_flex()
                                         .items_center()
                                         .gap_1()
@@ -445,7 +459,7 @@ impl Render for DashboardPage {
                                 ),
                             )
                             .child(
-                                Tag::secondary().xsmall().child(
+                                Tag::color(ColorName::Gray).xsmall().child(
                                     h_flex()
                                         .items_center()
                                         .gap_1()
@@ -833,25 +847,71 @@ impl Render for DashboardPage {
                     .child(disk_card),
             );
 
+        let header_actions = h_flex()
+            .gap_3()
+            .items_center()
+            .when(self.mode == DashboardViewMode::Live, |el| {
+                el.child(StatusBadge::new(BadgeStatus::Success, "实时采集中"))
+            })
+            .child(
+                TabBar::new("dashboard-mode-tabs")
+                    .pill()
+                    .with_size(Size::Small)
+                    .selected_index(usize::from(self.mode == DashboardViewMode::History))
+                    .child(Tab::new().label("实时监控"))
+                    .child(Tab::new().label("历史记录"))
+                    .on_click(cx.listener(|this, idx: &usize, window, cx| {
+                        let next = if *idx == 1 {
+                            DashboardViewMode::History
+                        } else {
+                            DashboardViewMode::Live
+                        };
+                        if this.mode != next {
+                            this.mode = next;
+                            if next == DashboardViewMode::History {
+                                this.load_history_days(window, cx);
+                            } else {
+                                cx.notify();
+                            }
+                        }
+                    })),
+            )
+            .when(self.mode == DashboardViewMode::History, |el| {
+                el.child(
+                    Button::new("dashboard-history-refresh")
+                        .with_size(Size::Small)
+                        .ghost()
+                        .icon(icon(ActionIcon::Refresh))
+                        .tooltip("刷新历史记录")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.load_history_days(window, cx);
+                        })),
+                )
+            })
+            .into_any_element();
+
+        let content_body = match self.mode {
+            DashboardViewMode::Live => body.into_any_element(),
+            DashboardViewMode::History => self.render_history_body(breakpoint, cx),
+        };
+
         v_flex()
             .size_full()
             .min_w_0()
             .overflow_hidden()
             .child(page_header(
                 "系统监控",
-                Some("CPU、内存、GPU / VRAM、网络与磁盘实时监控".into()),
+                Some(if self.mode == DashboardViewMode::Live {
+                    "CPU、内存、GPU / VRAM、网络与磁盘实时监控".into()
+                } else {
+                    "按本地日期切换查看每分钟采集的历史趋势与每日汇总".into()
+                }),
                 None,
                 None,
-                Some(
-                    Button::new("dashboard-history")
-                        .with_size(Size::Small)
-                        .label("监控历史")
-                        .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)))
-                        .into_any_element(),
-                ),
+                Some(header_actions),
                 cx,
             ))
-            .child(body)
+            .child(content_body)
     }
 }
 

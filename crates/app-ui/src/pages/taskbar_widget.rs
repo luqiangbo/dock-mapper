@@ -9,6 +9,7 @@ use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::ColorName;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, IndexPath, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex,
@@ -562,13 +563,13 @@ impl Render for TaskbarWidgetPage {
                             h_flex()
                                 .items_center()
                                 .gap_1p5()
-                                .child(Tag::secondary().small().child(format!("{group_count} 组")))
-                                .child(Tag::secondary().small().child("固定宽度"))
-                                .child(Tag::secondary().small().child(format!("预计宽 {est_width}px"))),
+                                .child(Tag::color(ColorName::Gray).small().child(format!("{group_count} 组")))
+                                .child(Tag::color(ColorName::Gray).small().child("固定宽度"))
+                                .child(Tag::color(ColorName::Gray).small().child(format!("预计宽 {est_width}px"))),
                         )
                         .child(
                             TabBar::new("preview-theme-tabs")
-                                .segmented()
+                                .pill()
                                 .xsmall()
                                 .selected_index(if preview_dark { 0 } else { 1 })
                                 .on_click(cx.listener(|this, idx: &usize, _, cx| {
@@ -921,7 +922,7 @@ impl Render for TaskbarWidgetPage {
                             let is_single_row = !self.config.groups.is_empty()
                                 && self.config.groups.iter().all(|g| g.items.len() == 1);
                             TabBar::new("taskbar-row-preset")
-                                .segmented()
+                                .pill()
                                 .xsmall()
                                 .selected_index(if is_single_row { 1 } else { 0 })
                                 .on_click(cx.listener(|this, idx: &usize, window, cx| {
@@ -990,7 +991,7 @@ impl Render for TaskbarWidgetPage {
                                 1
                             };
                             TabBar::new("taskbar-density-preset")
-                                .segmented()
+                                .pill()
                                 .xsmall()
                                 .selected_index(selected_density)
                                 .on_click(cx.listener(|this, idx: &usize, window, cx| {

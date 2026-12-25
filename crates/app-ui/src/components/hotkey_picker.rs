@@ -119,6 +119,7 @@ pub const PRIMARY_KEYS: &[(&str, &str)] = &[
     ("PageUp", "PageUp"),
     ("PageDown", "PageDown"),
     ("PrintScreen", "PrintScreen (PrtSc)"),
+    ("Grave", "` (反引号)"),
 ];
 
 /// 规范化主键名（匹配标准 Windows 按键表；不区分大小写，兼容 `PrtSc`）。
@@ -134,6 +135,9 @@ pub fn normalize_primary_key(raw: &str) -> Option<&'static str> {
         .unwrap_or(&lowered);
     if stripped.eq_ignore_ascii_case("prtsc") {
         return Some("PrintScreen");
+    }
+    if stripped == "`" || stripped == "~" || stripped.eq_ignore_ascii_case("backquote") {
+        return Some("Grave");
     }
     if stripped.eq_ignore_ascii_case("pgup") {
         return Some("PageUp");

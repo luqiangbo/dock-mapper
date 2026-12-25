@@ -116,6 +116,7 @@ fn main() {
     let live = Arc::new(LiveStateHub::new(90));
     let pin_repo = Arc::new(StoragePinRepository::new(local_storage.clone()));
     let pins = PinContext::new(events.clone(), pin_repo);
+    services_impl::sync_pin_runtime_globals(&app_config.screenshot_config);
 
     // 后台遥测采样线程（每秒采集 CPU / 内存 / GPU / 网络，写入环形缓冲供仪表盘渲染）
     let sys_monitor_ctrl = Arc::new(SysMonitorControl::new(1));
@@ -288,6 +289,8 @@ fn main() {
         .unwrap_or_else(storage::config::default_save_dir);
     let record_format = if app_config.recorder.format.eq_ignore_ascii_case("webp") {
         RecordOutputFormat::AnimatedWebp
+    } else if app_config.recorder.format.eq_ignore_ascii_case("gif") {
+        RecordOutputFormat::AnimatedGif
     } else {
         RecordOutputFormat::Mp4H264
     };

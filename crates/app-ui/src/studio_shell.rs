@@ -4,6 +4,7 @@ mod inspector_editing;
 use crate::capture_shell::{
     InlineTextKeyAction, compute_inline_text_width, decide_inline_text_key_action,
 };
+use crate::components::antd::empty_state::EmptyState;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
 use crate::services::{AppServices, timestamped_filename};
@@ -18,7 +19,6 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonGroup, ButtonVariants as _};
 use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::combobox::{Combobox, ComboboxEvent, ComboboxState};
-use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader};
 use gpui_kit::component::input::{
     Input, InputEvent, InputState, NumberInput, Textarea, TextareaState,
 };
@@ -32,6 +32,7 @@ use gpui_kit::component::separator::Separator;
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tab::{Tab, TabBar};
+use gpui_kit::component::ColorName;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::toolbar::{Toolbar, ToolbarGroup};
 use gpui_kit::component::{
@@ -273,7 +274,7 @@ impl Render for StudioExportDialog {
                     )
                     .child(
                         TabBar::new("studio-export-format")
-                            .segmented()
+                            .pill()
                             .with_size(Size::Small)
                             .selected_index(fmt_idx)
                             .children(formats.iter().map(|(_, label)| {
@@ -306,7 +307,7 @@ impl Render for StudioExportDialog {
                                     .text_color(fg)
                                     .child("分辨率倍率"),
                             )
-                            .child(Tag::secondary().small().child(if supports_scale {
+                            .child(Tag::color(ColorName::Gray).small().child(if supports_scale {
                                 format!("{out_w} × {out_h} px")
                             } else {
                                 "矢量输出（无损缩放）".into()
@@ -314,7 +315,7 @@ impl Render for StudioExportDialog {
                     )
                     .child(
                         TabBar::new("studio-export-scale")
-                            .segmented()
+                            .pill()
                             .with_size(Size::Small)
                             .selected_index(scale_idx)
                             .children(scales.iter().map(|s| {
@@ -373,7 +374,7 @@ impl Render for StudioExportDialog {
                     )
                     .child(
                         TabBar::new("studio-export-scope")
-                            .segmented()
+                            .pill()
                             .with_size(Size::Small)
                             .selected_index(usize::from(
                                 self.config.scope == ExportScope::Selection,
@@ -3498,9 +3499,10 @@ impl StudioShell {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(Empty::new().p_3().header(EmptyHeader::new().description(
-                    EmptyDescription::new().child("画板暂无图层，请使用顶部工具创建或导入 SVG"),
-                )))
+                .child(
+                    EmptyState::new(ActionIcon::Studio, "画板暂无图层")
+                        .description("请使用顶部工具创建图形或导入 SVG"),
+                )
                 .into_any_element()
         } else {
             let item_sizes = Rc::new(vec![size(px(220.0), px(28.0)); visible_count]);
@@ -4012,7 +4014,7 @@ impl Render for StudioShell {
         let is_busy = self.busy_op.is_some();
 
         let tab_bar = TabBar::new("studio-doc-tabs")
-            .segmented()
+            .folder()
             .selected_index(self.active_tab)
             .on_click(cx.listener(|this, idx: &usize, window, cx| {
                 if *idx < this.tabs.len() {

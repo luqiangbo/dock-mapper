@@ -1,4 +1,6 @@
+pub mod capture_presets;
 pub mod clipboard;
+pub mod color_format;
 pub mod config;
 pub mod db;
 pub mod diagnostics;

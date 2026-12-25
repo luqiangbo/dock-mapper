@@ -41,6 +41,14 @@ pub(super) fn client() -> Result<Client, String> {
 pub(super) fn language_code(provider: Provider, language: Language, target: bool) -> &'static str {
     match (provider, language, target) {
         (_, Language::Auto, _) => "auto",
+        (Provider::Bing, Language::Zh, _) => "zh-Hans",
+        (Provider::Bing, Language::En, _) => "en",
+        (Provider::Bing, Language::Ja, _) => "ja",
+        (Provider::Bing, Language::Ko, _) => "ko",
+        (Provider::Niutrans | Provider::Volcengine | Provider::Aliyun, Language::Zh, _) => "zh",
+        (Provider::Niutrans | Provider::Volcengine | Provider::Aliyun, Language::En, _) => "en",
+        (Provider::Niutrans | Provider::Volcengine | Provider::Aliyun, Language::Ja, _) => "ja",
+        (Provider::Niutrans | Provider::Volcengine | Provider::Aliyun, Language::Ko, _) => "ko",
         (Provider::Baidu, Language::Zh, _) => "zh",
         (Provider::Baidu, Language::En, _) => "en",
         (Provider::Baidu, Language::Ja, _) => "jp",

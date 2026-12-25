@@ -4,7 +4,11 @@ use tokio::sync::broadcast;
 #[derive(Debug, Clone)]
 pub enum AppEvent {
     HotkeyScreenshot,
+    HotkeyCustomCapture,
     HotkeyQuickPin,
+    HotkeyRestorePin,
+    HotkeySwitchPinGroup,
+    HotkeyTogglePinPassthrough,
     HotkeyQuickPaste,
     ClipboardCaptured {
         item_id: String,
@@ -54,9 +58,32 @@ pub enum PinEvent {
     Closed {
         pin_id: String,
     },
+    AutoOcrRequested {
+        pin_id: String,
+        png: std::sync::Arc<[u8]>,
+    },
     OcrRequested {
         pin_id: String,
         png: std::sync::Arc<[u8]>,
+    },
+    QrRequested {
+        pin_id: String,
+        png: std::sync::Arc<[u8]>,
+    },
+    TranslateRequested {
+        pin_id: String,
+        png: std::sync::Arc<[u8]>,
+    },
+    AnnotateRequested {
+        pin_id: String,
+        png: std::sync::Arc<[u8]>,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+    MoveToNewGroupRequested {
+        pin_ids: Vec<String>,
     },
     SaveRequested {
         pin_id: String,

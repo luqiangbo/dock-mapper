@@ -78,6 +78,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             format: RecordFormat::AnimatedWebp { quality: 80.0 },
             output_path: webp_path.clone(),
             include_cursor: true,
+            audio: Default::default(),
         },
         monitor,
     )?;
@@ -104,6 +105,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             },
             output_path: mp4_path.clone(),
             include_cursor: true,
+            audio: Default::default(),
         },
         monitor,
     )?;

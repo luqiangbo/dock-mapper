@@ -1,14 +1,28 @@
 use crate::services_impl::record_log;
 use app_ui::capture_shell::{CaptureIntent, CaptureShell};
+use app_ui::custom_capture_popup::{
+    COUNTDOWN_HUD_HEIGHT, COUNTDOWN_HUD_WIDTH, CUSTOM_CAPTURE_POPUP_HEIGHT,
+    CUSTOM_CAPTURE_POPUP_WIDTH, CountdownHudPopup, CustomCapturePopup,
+};
+use app_ui::long_capture_window::{
+    LONG_CAPTURE_PANEL_HEIGHT, LONG_CAPTURE_PANEL_WIDTH, LongCaptureView,
+    compute_long_capture_window_rect,
+};
 use app_ui::main_shell::MainShell;
+use app_ui::pin_group_popup::{
+    PIN_GROUP_POPUP_HEIGHT, PIN_GROUP_POPUP_WIDTH, PinGroupSwitcherPopup,
+};
 use app_ui::quick_paste_popup::QuickPastePopup;
 use app_ui::record_capsule::{
     RECORD_CAPSULE_LOGICAL_HEIGHT, RECORD_CAPSULE_LOGICAL_WIDTH, RecordCapsuleView,
     compute_record_capsule_rect,
 };
+use app_ui::record_replay_window::{
+    REPLAY_WINDOW_HEIGHT, REPLAY_WINDOW_WIDTH, RecordReplayView,
+};
 use app_ui::services::{
-    AppServices, HistoryPinCursor, HostRouter, RecordLaunchRequest, SmartQuickPinChoice,
-    SmartQuickPinTracker, UserNoticeLevel, make_valid_pin_id,
+    AppServices, HistoryPinCursor, HostRouter, LongCaptureLaunchRequest, RecordLaunchRequest,
+    SmartQuickPinChoice, SmartQuickPinTracker, UserNoticeLevel, make_valid_pin_id,
 };
 use app_ui::tray_menu_popup::TrayMenuPopup;
 use core_session::CoreSession;
@@ -53,9 +67,22 @@ pub enum RouterCommand {
         path: PathBuf,
     },
     TriggerCapture(CaptureIntent),
+    OpenCustomCapture,
+    TriggerCustomCapture {
+        params: storage::capture_presets::CustomCaptureParams,
+        delay_ms: u32,
+    },
     CaptureWindowClosed,
     TriggerQuickPin,
+    RestoreClosedPin,
+    OpenPinGroups {
+        cycle_next: bool,
+    },
+    SwitchPinGroup(String),
+    ToggleAllPinPassthrough,
     StartRegionRecording(RecordLaunchRequest),
+    OpenRecordReplay(PathBuf),
+    StartLongCapture(LongCaptureLaunchRequest),
     OpenQuickPaste {
         use_tray_origin: bool,
     },
@@ -115,12 +142,44 @@ impl HostRouter for ChannelHostRouter {
         self.send(RouterCommand::StartRegionRecording(req));
     }
 
+    fn open_record_replay(&self, session_dir: PathBuf) {
+        self.send(RouterCommand::OpenRecordReplay(session_dir));
+    }
+
+    fn start_long_capture(&self, req: LongCaptureLaunchRequest) {
+        self.send(RouterCommand::StartLongCapture(req));
+    }
+
     fn trigger_screenshot(&self) {
         self.send(RouterCommand::TriggerCapture(CaptureIntent::Normal));
     }
 
+    fn open_custom_capture(&self) {
+        self.send(RouterCommand::OpenCustomCapture);
+    }
+
+    fn trigger_custom_capture(
+        &self,
+        params: storage::capture_presets::CustomCaptureParams,
+        delay_ms: u32,
+    ) {
+        self.send(RouterCommand::TriggerCustomCapture { params, delay_ms });
+    }
+
     fn trigger_quick_pin(&self) {
         self.send(RouterCommand::TriggerQuickPin);
+    }
+
+    fn restore_closed_pin(&self) {
+        self.send(RouterCommand::RestoreClosedPin);
+    }
+
+    fn open_pin_groups(&self) {
+        self.send(RouterCommand::OpenPinGroups { cycle_next: false });
+    }
+
+    fn switch_pin_group(&self, group_id: String) {
+        self.send(RouterCommand::SwitchPinGroup(group_id));
     }
 
     fn trigger_quick_paste(&self) {
@@ -171,6 +230,8 @@ pub fn apply_theme_and_font_to_app(
     cx: &mut App,
 ) {
     app_ui::apply_theme_and_font(theme_mode, light_theme_name, dark_theme_name, ui_font, cx);
+    let is_dark = cx.theme().mode.is_dark();
+    platform_win32::pin::native_pin::set_pin_menu_dark_mode(is_dark);
 }
 
 /// 统一管理全应用 4 类窗口的创建、复用、前置唤醒、托盘隐藏与 Win32 样式补设。
@@ -183,7 +244,12 @@ pub struct WindowRouter {
     main_window: Option<(AnyWindowHandle, Entity<MainShell>)>,
     main_hidden_for_capture: bool,
     capture_window: Option<AnyWindowHandle>,
+    custom_capture_window: Option<AnyWindowHandle>,
+    pin_group_window: Option<AnyWindowHandle>,
+    countdown_cancel: Option<Arc<AtomicBool>>,
     capsule_window: Option<(AnyWindowHandle, Entity<RecordCapsuleView>)>,
+    replay_window: Option<AnyWindowHandle>,
+    long_capture_window: Option<AnyWindowHandle>,
     quick_paste_window: Option<AnyWindowHandle>,
     tray_menu_window: Option<AnyWindowHandle>,
     tray_menu_hwnd: Option<isize>,
@@ -210,7 +276,12 @@ impl WindowRouter {
             main_window: None,
             main_hidden_for_capture: false,
             capture_window: None,
+            custom_capture_window: None,
+            pin_group_window: None,
+            countdown_cancel: None,
             capsule_window: None,
+            replay_window: None,
+            long_capture_window: None,
             quick_paste_window: None,
             tray_menu_window: None,
             tray_menu_hwnd: None,
@@ -285,6 +356,12 @@ impl WindowRouter {
                 RouterCommand::TriggerCapture(intent) => {
                     self.open_capture_overlay(intent, cx).await;
                 }
+                RouterCommand::OpenCustomCapture => {
+                    self.open_custom_capture_popup(cx).await;
+                }
+                RouterCommand::TriggerCustomCapture { params, delay_ms } => {
+                    self.trigger_custom_capture_flow(params, delay_ms, cx).await;
+                }
                 RouterCommand::CaptureWindowClosed => {
                     self.capture_window = None;
                     self.set_taskbar_widget_capture_suspended(false);
@@ -296,10 +373,30 @@ impl WindowRouter {
                 RouterCommand::TriggerQuickPin => {
                     self.trigger_quick_pin_from_history(cx).await;
                 }
+                RouterCommand::RestoreClosedPin => {
+                    self.restore_closed_pin_from_archive(cx).await;
+                }
+                RouterCommand::OpenPinGroups { cycle_next } => {
+                    self.open_pin_groups_popup(cycle_next, cx).await;
+                }
+                RouterCommand::SwitchPinGroup(group_id) => {
+                    self.switch_active_pin_group(group_id, cx).await;
+                }
+                RouterCommand::ToggleAllPinPassthrough => {
+                    native_pin::toggle_all_passthrough();
+                }
                 RouterCommand::StartRegionRecording(req) => {
                     self.main_hidden_for_capture = false;
                     self.set_taskbar_widget_capture_suspended(false);
                     self.open_record_capsule(req, cx).await;
+                }
+                RouterCommand::OpenRecordReplay(session_dir) => {
+                    self.open_record_replay_window(session_dir, cx).await;
+                }
+                RouterCommand::StartLongCapture(req) => {
+                    self.main_hidden_for_capture = false;
+                    self.set_taskbar_widget_capture_suspended(false);
+                    self.open_long_capture_window(req, cx).await;
                 }
                 RouterCommand::OpenQuickPaste { use_tray_origin } => {
                     self.open_quick_paste_popup(use_tray_origin, cx).await;
@@ -347,9 +444,16 @@ impl WindowRouter {
     }
 
     fn close_all_aux_windows(&mut self, cx: &mut AsyncApp) {
+        if let Some(cancel) = self.countdown_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
         let handles = [
             self.capture_window.take(),
+            self.custom_capture_window.take(),
+            self.pin_group_window.take(),
             self.capsule_window.take().map(|(handle, _)| handle),
+            self.replay_window.take(),
+            self.long_capture_window.take(),
             self.quick_paste_window.take(),
             self.tray_menu_window.take(),
         ];
@@ -574,6 +678,11 @@ impl WindowRouter {
                 }
             }
         }
+        // 截图前先记录业务前台窗口（供 S08 复制后自动粘贴到原焦点使用）。
+        let mut prev_fg = QuickPaste::default();
+        prev_fg.remember_target();
+        let prev_foreground = prev_fg.has_target().then(|| Arc::new(prev_fg));
+
         if hid_any_app_window {
             // 同步等待 DWM 完成至少 3 帧桌面合成刷新，确保主窗、托盘弹窗与任务栏挂件零残影退出画面后再抓屏。
             cx.background_executor()
@@ -623,6 +732,8 @@ impl WindowRouter {
         let scale = (raw.scale_factor as f32).max(0.5);
         let detect_meta = ElementDetectMeta::from_raw(&raw);
         let screen = raw.screen;
+        let monitors = raw.monitors;
+        let captured_cursor = raw.cursor;
         let backend = raw.backend;
         let t_session = std::time::Instant::now();
         let (session, raw_source) =
@@ -645,20 +756,24 @@ impl WindowRouter {
         let close_tx = self.cmd_tx.clone();
         let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
         let opened_hwnd_slot = opened_hwnd.clone();
+        let multi_monitor = monitors.len() > 1;
         let open_task = cx.update(|cx| {
-            // 混合 DPI 多屏关键修复：按物理/逻辑坐标匹配目标显示器的 GPUI DisplayId，
-            // 让 GPUI 直接在目标显示器上创建窗口并继承该屏真实 scale_factor，避免外接屏按主屏 150% 缩放错位。
-            let target_display = cx.displays().into_iter().min_by(|a, b| {
-                let ab = a.bounds();
-                let bb = b.bounds();
-                let da = (f32::from(ab.origin.x) - screen.bounds.x as f32).abs()
-                    + (f32::from(ab.origin.y) - screen.bounds.y as f32).abs()
-                    + (f32::from(ab.size.width) - screen.bounds.width as f32).abs();
-                let db = (f32::from(bb.origin.x) - screen.bounds.x as f32).abs()
-                    + (f32::from(bb.origin.y) - screen.bounds.y as f32).abs()
-                    + (f32::from(bb.size.width) - screen.bounds.width as f32).abs();
-                da.total_cmp(&db)
-            });
+            // 单屏精准匹配目标显示器 DisplayId 继承真实 DPI；多屏使用虚拟桌面完整物理覆盖。
+            let target_display = if multi_monitor {
+                None
+            } else {
+                cx.displays().into_iter().min_by(|a, b| {
+                    let ab = a.bounds();
+                    let bb = b.bounds();
+                    let da = (f32::from(ab.origin.x) - screen.bounds.x as f32).abs()
+                        + (f32::from(ab.origin.y) - screen.bounds.y as f32).abs()
+                        + (f32::from(ab.size.width) - screen.bounds.width as f32).abs();
+                    let db = (f32::from(bb.origin.x) - screen.bounds.x as f32).abs()
+                        + (f32::from(bb.origin.y) - screen.bounds.y as f32).abs()
+                        + (f32::from(bb.size.width) - screen.bounds.width as f32).abs();
+                    da.total_cmp(&db)
+                })
+            };
             let (display_id, bounds) = if let Some(disp) = target_display {
                 (
                     Some(disp.id()),
@@ -694,7 +809,8 @@ impl WindowRouter {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                if let Some(hwnd) = extract_hwnd(window) {
+                let cap_hwnd = extract_hwnd(window);
+                if let Some(hwnd) = cap_hwnd {
                     if let Ok(mut guard) = opened_hwnd_slot.lock() {
                         *guard = Some(hwnd);
                     }
@@ -710,6 +826,10 @@ impl WindowRouter {
                         session,
                         raw_source,
                         screen,
+                        monitors,
+                        captured_cursor,
+                        prev_foreground,
+                        cap_hwnd,
                         scale,
                         detect_meta,
                         intent,
@@ -792,17 +912,119 @@ impl WindowRouter {
                 let pin_id = make_valid_pin_id("clip", seq);
                 let services = self.services.clone();
                 let kind_label = match &payload {
+                    platform_win32::capture::clipboard::SystemClipboardPayload::Files(paths) => {
+                        if paths.len() == 1 {
+                            "剪贴板文件/动图"
+                        } else {
+                            "剪贴板文件列表"
+                        }
+                    }
                     platform_win32::capture::clipboard::SystemClipboardPayload::Image {
                         ..
                     } => "剪贴板图片",
-                    platform_win32::capture::clipboard::SystemClipboardPayload::Text(_) => {
-                        "剪贴板文本卡片"
+                    platform_win32::capture::clipboard::SystemClipboardPayload::Text { .. } => {
+                        "剪贴板文本/颜色"
                     }
                 };
                 let pin_res = cx
                     .background_executor()
                     .spawn(async move {
-                        let (png_bytes, w, h) = match payload {
+                        let scale = area.scale_factor.clamp(1.0, 2.5);
+                        let max_w = (area.width().max(64) as u32).min(1280);
+                        let max_h = (area.height().max(64) as u32).min(960);
+                        let mut extra_notice: Option<String> = None;
+
+                        let (png_bytes, w, h, kind_data, detail_label): (
+                            Vec<u8>,
+                            u32,
+                            u32,
+                            native_pin::PinKindData,
+                            &'static str,
+                        ) = match payload {
+                            platform_win32::capture::clipboard::SystemClipboardPayload::Files(
+                                paths,
+                            ) => {
+                                // 单文件优先检测动图（GIF / APNG / 动态 WebP，P14）与静态图片，其余走文件贴图（P13）
+                                let single_animated = if paths.len() == 1 {
+                                    platform_win32::pin::animated_pin::try_decode_animated_file(
+                                        &paths[0],
+                                    )
+                                    .ok()
+                                    .flatten()
+                                } else {
+                                    None
+                                };
+                                if let Some(seq_anim) = single_animated {
+                                    let mut first_buf = std::io::Cursor::new(Vec::new());
+                                    seq_anim.frames[0]
+                                        .rgba
+                                        .write_to(&mut first_buf, image::ImageFormat::Png)
+                                        .map_err(|e| format!("编码动图首帧 PNG 失败：{e}"))?;
+                                    let first_png = first_buf.into_inner();
+                                    let w = seq_anim.width.clamp(32, max_w);
+                                    let h = seq_anim.height.clamp(32, max_h);
+                                    (
+                                        first_png,
+                                        w,
+                                        h,
+                                        native_pin::PinKindData::Animated(seq_anim),
+                                        "动态图贴图",
+                                    )
+                                } else {
+                                    let single_static_img = if paths.len() == 1 {
+                                        let ext = paths[0]
+                                            .extension()
+                                            .and_then(|s| s.to_str())
+                                            .map(|s| s.to_ascii_lowercase())
+                                            .unwrap_or_default();
+                                        if matches!(
+                                            ext.as_str(),
+                                            "png" | "jpg" | "jpeg" | "bmp" | "webp" | "ico"
+                                        ) {
+                                            image::open(&paths[0]).ok()
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(img) = single_static_img {
+                                        let rgba = img.to_rgba8();
+                                        let mut buf = std::io::Cursor::new(Vec::new());
+                                        rgba.write_to(&mut buf, image::ImageFormat::Png)
+                                            .map_err(|e| format!("编码文件图片失败：{e}"))?;
+                                        let w = rgba.width().clamp(32, max_w);
+                                        let h = rgba.height().clamp(32, max_h);
+                                        (
+                                            buf.into_inner(),
+                                            w,
+                                            h,
+                                            native_pin::PinKindData::Image,
+                                            "单图文件贴图",
+                                        )
+                                    } else {
+                                        let screen_h_logical =
+                                            ((area.height().max(480) as f32) / scale).round()
+                                                as u32;
+                                        let (png, lw, lh, meta) =
+                                            platform_win32::pin::file_card::render_file_card_png(
+                                                &paths,
+                                                is_dark,
+                                                scale,
+                                                screen_h_logical,
+                                            )?;
+                                        let pw = ((lw as f32) * scale).round() as u32;
+                                        let ph = ((lh as f32) * scale).round() as u32;
+                                        (
+                                            png,
+                                            pw.clamp(64, max_w),
+                                            ph.clamp(48, max_h),
+                                            native_pin::PinKindData::Files(meta),
+                                            "文件卡片贴图",
+                                        )
+                                    }
+                                }
+                            }
                             platform_win32::capture::clipboard::SystemClipboardPayload::Image {
                                 width,
                                 height,
@@ -813,17 +1035,88 @@ impl WindowRouter {
                                 let mut buf = std::io::Cursor::new(Vec::new());
                                 img.write_to(&mut buf, image::ImageFormat::Png)
                                     .map_err(|e| format!("编码剪贴板图片失败：{e}"))?;
-                                let w = width.clamp(32, (area.width().max(64) as u32).min(960));
-                                let h = height.clamp(32, (area.height().max(64) as u32).min(720));
-                                (buf.into_inner(), w, h)
+                                let w = width.clamp(32, max_w);
+                                let h = height.clamp(32, max_h);
+                                (
+                                    buf.into_inner(),
+                                    w,
+                                    h,
+                                    native_pin::PinKindData::Image,
+                                    "剪贴板图片",
+                                )
                             }
-                            platform_win32::capture::clipboard::SystemClipboardPayload::Text(
-                                text,
-                            ) => platform_win32::pin::text_card::render_text_card_png(
-                                &text,
-                                is_dark,
-                                area.scale_factor,
-                            )?,
+                            platform_win32::capture::clipboard::SystemClipboardPayload::Text {
+                                plain,
+                                html,
+                            } => {
+                                // P11：单行有效颜色值优先渲染为颜色贴图卡片
+                                let trimmed = plain.trim();
+                                let parsed_color = if !trimmed.contains('\n')
+                                    && !trimmed.contains('\r')
+                                    && trimmed.len() <= 64
+                                {
+                                    storage::color_format::parse_color_text(trimmed)
+                                } else {
+                                    None
+                                };
+                                if let Some(rgba) = parsed_color {
+                                    let meta = platform_win32::pin::color_card::ColorPinMeta {
+                                        rgba,
+                                        raw_text: trimmed.to_string(),
+                                    };
+                                    let (png, lw, lh) =
+                                        platform_win32::pin::color_card::render_color_card_png(
+                                            &meta, is_dark, scale,
+                                        )?;
+                                    let pw = ((lw as f32) * scale).round() as u32;
+                                    let ph = ((lh as f32) * scale).round() as u32;
+                                    (
+                                        png,
+                                        pw.clamp(64, max_w),
+                                        ph.clamp(48, max_h),
+                                        native_pin::PinKindData::Color(meta),
+                                        "颜色贴图",
+                                    )
+                                } else {
+                                    // P12：交互式文本/富文本贴图（支持 CF_HTML、F 切格式、划选与完整原文复制）
+                                    if plain.chars().count()
+                                        > platform_win32::pin::text_card::TEXT_CARD_WARN_CHARS
+                                    {
+                                        extra_notice = Some(
+                                            "长文本已按预览尺寸贴出（Ctrl+Shift+C 可复制完整原文）"
+                                                .into(),
+                                        );
+                                    }
+                                    let meta = platform_win32::pin::text_card::TextPinMeta {
+                                        plain,
+                                        html: html.clone(),
+                                        use_html: html.is_some(),
+                                        dark: is_dark,
+                                        scale_factor: scale,
+                                    };
+                                    let (png, lw, lh, initial_blocks) =
+                                        platform_win32::pin::text_card::render_interactive_text_card(
+                                            &meta,
+                                        )?;
+                                    let pw = ((lw as f32) * scale).round() as u32;
+                                    let ph = ((lh as f32) * scale).round() as u32;
+                                    let label = if meta.use_html {
+                                        "富文本贴图"
+                                    } else {
+                                        "文本贴图"
+                                    };
+                                    (
+                                        png,
+                                        pw.clamp(64, max_w),
+                                        ph.clamp(48, max_h),
+                                        native_pin::PinKindData::RichText {
+                                            meta,
+                                            initial_blocks,
+                                        },
+                                        label,
+                                    )
+                                }
+                            }
                         };
                         let x = (cur_x - (w as i32) / 2)
                             .clamp(area.left, (area.right - w as i32).max(area.left));
@@ -837,18 +1130,32 @@ impl WindowRouter {
                             scale: 1.0,
                             sequence: seq,
                         };
-                        services.pins.create(
+                        let pin_prefs = services.settings.load_settings().pin_prefs;
+                        native_pin::set_pin_toolbar_position(pin_prefs.toolbar_position.as_u8());
+                        let default_opts = platform_win32::pin::pin_runtime::PinOptions {
+                            opacity: (pin_prefs.default_opacity.clamp(30, 100) as f64) / 100.0,
+                            always_on_top: pin_prefs.default_always_on_top,
+                            ..Default::default()
+                        };
+                        services.pins.create_with_kind(
                             pin_id.clone(),
                             Arc::from(png_bytes),
                             geom,
-                            platform_win32::pin::pin_runtime::PinOptions::default(),
+                            default_opts,
+                            kind_data,
                         )?;
-                        Ok::<(String, u32, u32), String>((pin_id, w, h))
+                        Ok::<(String, u32, u32, &'static str, Option<String>), String>((
+                            pin_id,
+                            w,
+                            h,
+                            detail_label,
+                            extra_notice,
+                        ))
                     })
                     .await;
 
                 match pin_res {
-                    Ok((pin_id, w, h)) => {
+                    Ok((pin_id, w, h, detail_label, extra_notice)) => {
                         self.smart_pin_tracker.mark_clipboard_pinned(hash);
                         record_log(
                             &self.services.storage,
@@ -856,9 +1163,12 @@ impl WindowRouter {
                             LogLevel::Info,
                             LogSource::Screenshot,
                             &format!(
-                                "Ctrl+2 智能贴图成功（{kind_label}）：pin_id={pin_id}，hash={hash:#x}，尺寸={w}×{h}"
+                                "Ctrl+2 智能贴图成功（{detail_label}）：pin_id={pin_id}，hash={hash:#x}，尺寸={w}×{h}"
                             ),
                         );
+                        if let Some(msg) = extra_notice {
+                            self.deliver_user_notice(UserNoticeLevel::Info, msg, cx);
+                        }
                         return;
                     }
                     Err(err) => {
@@ -1147,13 +1457,14 @@ impl WindowRouter {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                if let Some(hwnd) = extract_hwnd(window) {
+                let hwnd = extract_hwnd(window);
+                if let Some(h) = hwnd {
                     if let Ok(mut guard) = opened_hwnd_slot.lock() {
-                        *guard = Some(hwnd);
+                        *guard = Some(h);
                     }
                 }
                 let entity = cx.new(|cx| {
-                    RecordCapsuleView::new(aligned_req, preview_border, services, window, cx)
+                    RecordCapsuleView::new(aligned_req, hwnd, preview_border, services, window, cx)
                 });
                 let weak = entity.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
@@ -1188,6 +1499,138 @@ impl WindowRouter {
             }
             Err(err) => {
                 tracing::error!("等待录屏控制胶囊打开失败：{err}");
+            }
+        }
+    }
+
+    async fn open_record_replay_window(&mut self, session_dir: PathBuf, cx: &mut AsyncApp) {
+        if let Some(prev) = self.replay_window.take() {
+            cx.update(|cx| {
+                let _ = prev.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+        let (cur_x, cur_y) = cursor_screen_pos();
+        let area = monitor_work_area_at(cur_x, cur_y);
+        let phys_w = (REPLAY_WINDOW_WIDTH * area.scale_factor).round() as i32;
+        let phys_h = (REPLAY_WINDOW_HEIGHT * area.scale_factor).round() as i32;
+        let desired_x = area.left + (area.width() - phys_w) / 2;
+        let desired_y = area.top + (area.height() - phys_h) / 2;
+        let (pos_x, pos_y, phys_w, phys_h) =
+            clamp_popup_rect(desired_x, desired_y, phys_w, phys_h, area);
+        let services = self.services.clone();
+        let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
+        let opened_hwnd_slot = opened_hwnd.clone();
+
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds::centered(
+                None,
+                size(px(REPLAY_WINDOW_WIDTH), px(REPLAY_WINDOW_HEIGHT)),
+                cx,
+            );
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                if let Some(hwnd) = extract_hwnd(window) {
+                    if let Ok(mut guard) = opened_hwnd_slot.lock() {
+                        *guard = Some(hwnd);
+                    }
+                }
+                cx.new(|cx| RecordReplayView::new(session_dir, services, window, cx))
+            })
+        });
+        match open_task.await {
+            Ok((handle, _)) => {
+                if let Some(hwnd) = opened_hwnd.lock().ok().and_then(|g| *g) {
+                    let _ = position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, false);
+                }
+                self.replay_window = Some(handle);
+            }
+            Err(err) => {
+                tracing::error!("打开录屏回放剪辑窗失败：{err}");
+            }
+        }
+    }
+
+    async fn open_long_capture_window(&mut self, req: LongCaptureLaunchRequest, cx: &mut AsyncApp) {
+        if let Some(prev) = self.long_capture_window.take() {
+            cx.update(|cx| {
+                if let Err(err) = prev.update(cx, |_, window, _| window.remove_window()) {
+                    tracing::debug!("关闭旧长截图窗口忽略：{err}");
+                }
+            });
+        }
+
+        let center_x = req.monitor.x.saturating_add((req.crop.x + req.crop.width / 2) as i32);
+        let center_y = req.monitor.y.saturating_add((req.crop.y + req.crop.height / 2) as i32);
+        let area = monitor_work_area_at(center_x, center_y);
+        let (pos_x, pos_y, phys_w, phys_h) = compute_long_capture_window_rect(
+            &req,
+            LONG_CAPTURE_PANEL_WIDTH,
+            LONG_CAPTURE_PANEL_HEIGHT,
+            area,
+        );
+        // 在 cx.update 持有 App 可变借用前于主线程创建 4 条 2px 外扩镂空外框，避免重入 GPUI
+        let border = LongCaptureView::create_preview_border(&req);
+        let services = self.services.clone();
+        let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
+        let opened_hwnd_slot = opened_hwnd.clone();
+
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds::centered(
+                None,
+                size(px(LONG_CAPTURE_PANEL_WIDTH), px(LONG_CAPTURE_PANEL_HEIGHT)),
+                cx,
+            );
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                let hwnd = extract_hwnd(window);
+                if let Some(h) = hwnd {
+                    if let Ok(mut guard) = opened_hwnd_slot.lock() {
+                        *guard = Some(h);
+                    }
+                }
+                let entity = cx.new(|cx| LongCaptureView::new(req, hwnd, border, services, window, cx));
+                let weak = entity.downgrade();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    let _ = weak.update(cx, |view, _cx| {
+                        view.cleanup_resources();
+                    });
+                    true
+                });
+                entity
+            })
+        });
+
+        match open_task.await {
+            Ok((handle, _entity)) => {
+                if let Some(hwnd) = opened_hwnd.lock().ok().and_then(|g| *g) {
+                    if let Err(err) =
+                        position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, true)
+                    {
+                        tracing::warn!("定位长截图侧边预览浮窗失败：{err}");
+                    }
+                }
+                self.long_capture_window = Some(handle);
+            }
+            Err(err) => {
+                tracing::error!("打开长截图侧边预览浮窗失败：{err}");
             }
         }
     }
@@ -1266,6 +1709,136 @@ impl WindowRouter {
         }
     }
 
+    async fn open_custom_capture_popup(&mut self, cx: &mut AsyncApp) {
+        if let Some(prev) = self.custom_capture_window.take() {
+            cx.update(|cx| {
+                let _ = prev.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+        let (cur_x, cur_y) = cursor_screen_pos();
+        let area = monitor_work_area_at(cur_x, cur_y);
+        let phys_w = (CUSTOM_CAPTURE_POPUP_WIDTH * area.scale_factor).round() as i32;
+        let phys_h = (CUSTOM_CAPTURE_POPUP_HEIGHT * area.scale_factor).round() as i32;
+        let desired_x = area.left + (area.width() - phys_w) / 2;
+        let desired_y = area.top + (area.height() - phys_h) / 2;
+        let (pos_x, pos_y, phys_w, phys_h) =
+            clamp_popup_rect(desired_x, desired_y, phys_w, phys_h, area);
+
+        let services = self.services.clone();
+        let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
+        let opened_hwnd_slot = opened_hwnd.clone();
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(CUSTOM_CAPTURE_POPUP_WIDTH), px(CUSTOM_CAPTURE_POPUP_HEIGHT)),
+            );
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                if let Some(hwnd) = extract_hwnd(window) {
+                    if let Ok(mut guard) = opened_hwnd_slot.lock() {
+                        *guard = Some(hwnd);
+                    }
+                }
+                cx.new(|cx| CustomCapturePopup::new(services, window, cx))
+            })
+        });
+
+        match open_task.await {
+            Ok((handle, _)) => {
+                if let Some(hwnd) = opened_hwnd.lock().ok().and_then(|g| *g) {
+                    if let Err(err) =
+                        position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, false)
+                    {
+                        tracing::warn!("定位自定义截图浮窗失败：{err}");
+                    }
+                }
+                self.custom_capture_window = Some(handle);
+            }
+            Err(err) => tracing::error!("打开自定义截图浮窗失败：{err}"),
+        }
+    }
+
+    async fn trigger_custom_capture_flow(
+        &mut self,
+        params: storage::capture_presets::CustomCaptureParams,
+        delay_ms: u32,
+        cx: &mut AsyncApp,
+    ) {
+        if let Some(prev_cancel) = self.countdown_cancel.take() {
+            prev_cancel.store(true, Ordering::Release);
+        }
+        if delay_ms == 0 {
+            self.open_capture_overlay(CaptureIntent::Custom(params), cx)
+                .await;
+            return;
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.countdown_cancel = Some(cancelled.clone());
+        let (cur_x, cur_y) = cursor_screen_pos();
+        let area = monitor_work_area_at(cur_x, cur_y);
+        let phys_w = (COUNTDOWN_HUD_WIDTH * area.scale_factor).round() as i32;
+        let phys_h = (COUNTDOWN_HUD_HEIGHT * area.scale_factor).round() as i32;
+        let desired_x = area.left + (area.width() - phys_w) / 2;
+        let desired_y = area.top + (24.0 * area.scale_factor).round() as i32;
+        let (pos_x, pos_y, phys_w, phys_h) =
+            clamp_popup_rect(desired_x, desired_y, phys_w, phys_h, area);
+
+        let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
+        let opened_hwnd_slot = opened_hwnd.clone();
+        let cancel_hud = cancelled.clone();
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds::new(
+                point(px(0.0), px(0.0)),
+                size(px(COUNTDOWN_HUD_WIDTH), px(COUNTDOWN_HUD_HEIGHT)),
+            );
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: false,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                if let Some(hwnd) = extract_hwnd(window) {
+                    if let Ok(mut guard) = opened_hwnd_slot.lock() {
+                        *guard = Some(hwnd);
+                    }
+                }
+                cx.new(|cx| CountdownHudPopup::new(delay_ms, cancel_hud, window, cx))
+            })
+        });
+        if let Ok(_) = open_task.await {
+            if let Some(hwnd) = opened_hwnd.lock().ok().and_then(|g| *g) {
+                let _ = position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, false);
+            }
+        }
+
+        let cmd_tx = self.cmd_tx.clone();
+        let cancel_wait = cancelled;
+        cx.background_executor()
+            .spawn(async move {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms as u64 + 80));
+                if !cancel_wait.load(Ordering::Acquire) {
+                    let _ = cmd_tx.try_send(RouterCommand::TriggerCapture(CaptureIntent::Custom(
+                        params,
+                    )));
+                }
+            })
+            .detach();
+    }
+
     async fn open_tray_menu_popup(&mut self, screen_x: i32, screen_y: i32, cx: &mut AsyncApp) {
         // 在打开托盘菜单前先记录当前业务前台窗口，避免从托盘打开 Quick Paste 时误把托盘浮窗当成目标窗口。
         let mut origin = QuickPaste::default();
@@ -1333,6 +1906,177 @@ impl WindowRouter {
             }
         }
     }
+
+    /// P03：`Ctrl+3` 从 SQLite 贴图归档栈恢复最近一次关闭的贴图。
+    async fn restore_closed_pin_from_archive(&mut self, cx: &mut AsyncApp) {
+        let services = self.services.clone();
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                let Some((rec, png)) = services.storage.pins.latest_closed()? else {
+                    return Ok::<Option<String>, String>(None);
+                };
+                let geom = platform_win32::pin::pin_geometry::PinWindowGeometry {
+                    x: rec.x,
+                    y: rec.y,
+                    width: rec.width.max(16),
+                    height: rec.height.max(16),
+                    scale: rec.scale,
+                    sequence: rec.sequence,
+                };
+                let opts = platform_win32::pin::pin_runtime::PinOptions {
+                    opacity: rec.opacity,
+                    locked: rec.locked,
+                    passthrough: rec.passthrough,
+                    always_on_top: rec.always_on_top,
+                };
+                services.storage.pins.mark_open(&rec.id)?;
+                if native_pin::exists(&rec.id) {
+                    native_pin::set_visible(&rec.id, true)?;
+                } else {
+                    services.pins.create(rec.id.clone(), Arc::from(png), geom, opts)?;
+                }
+                Ok(Some(rec.id))
+            })
+            .await;
+        match res {
+            Ok(Some(id)) => {
+                record_log(
+                    &self.services.storage,
+                    &self.services.live,
+                    LogLevel::Info,
+                    LogSource::Screenshot,
+                    &format!("Ctrl+3 已恢复上次关闭的贴图：{id}"),
+                );
+            }
+            Ok(None) => {
+                self.deliver_user_notice(
+                    UserNoticeLevel::Info,
+                    "暂无已关闭的贴图可供恢复".into(),
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.deliver_user_notice(
+                    UserNoticeLevel::Error,
+                    format!("恢复贴图失败：{err}"),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// P04：`Ctrl+\`` 呼出贴图分组工作空间快速切换与管理浮窗。
+    async fn open_pin_groups_popup(&mut self, cycle_next: bool, cx: &mut AsyncApp) {
+        if let Some(prev) = self.pin_group_window.take() {
+            cx.update(|cx| {
+                let _ = prev.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+        let (cur_x, cur_y) = cursor_screen_pos();
+        let area = monitor_work_area_at(cur_x, cur_y);
+        let phys_w = (PIN_GROUP_POPUP_WIDTH * area.scale_factor).round() as i32;
+        let phys_h = (PIN_GROUP_POPUP_HEIGHT * area.scale_factor).round() as i32;
+        let (pos_x, pos_y, phys_w, phys_h) = clamp_popup_rect(
+            cur_x - phys_w / 2,
+            cur_y - phys_h / 3,
+            phys_w,
+            phys_h,
+            area,
+        );
+        let services = self.services.clone();
+        let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
+        let opened_hwnd_slot = opened_hwnd.clone();
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds::centered(
+                None,
+                size(px(PIN_GROUP_POPUP_WIDTH), px(PIN_GROUP_POPUP_HEIGHT)),
+                cx,
+            );
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                if let Some(hwnd) = extract_hwnd(window) {
+                    if let Ok(mut guard) = opened_hwnd_slot.lock() {
+                        *guard = Some(hwnd);
+                    }
+                }
+                cx.new(|cx| PinGroupSwitcherPopup::new(services, cycle_next, window, cx))
+            })
+        });
+        match open_task.await {
+            Ok((handle, _)) => {
+                if let Some(hwnd) = opened_hwnd.lock().ok().and_then(|g| *g) {
+                    let _ = position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, false);
+                }
+                self.pin_group_window = Some(handle);
+            }
+            Err(err) => {
+                tracing::error!("打开贴图分组浮窗失败：{err}");
+            }
+        }
+    }
+
+    /// P04：切换活动贴图分组，收起旧组贴图并展示目标组未关闭贴图。
+    async fn switch_active_pin_group(&mut self, group_id: String, cx: &mut AsyncApp) {
+        let services = self.services.clone();
+        let target_gid = group_id.clone();
+        let res = cx
+            .background_executor()
+            .spawn(async move {
+                let mut snap = services.settings.load_settings();
+                snap.pin_prefs.active_group_id = target_gid.clone();
+                let _ = services.settings.save_settings(snap);
+
+                let active_ids = native_pin::active_pin_ids();
+                let groups = storage::pin_groups::list_groups_in(&services.storage.database)?;
+                let mut visible_ids = std::collections::HashSet::new();
+                if target_gid == storage::pin_groups::DEFAULT_PIN_GROUP_ID {
+                    let assigned: std::collections::HashSet<String> = groups
+                        .iter()
+                        .flat_map(|g| g.member_pin_ids.iter().cloned())
+                        .collect();
+                    for pid in active_ids {
+                        if !assigned.contains(&pid) {
+                            visible_ids.insert(pid);
+                        }
+                    }
+                } else if let Some(g) = groups.iter().find(|g| g.id == target_gid) {
+                    for pid in &g.member_pin_ids {
+                        visible_ids.insert(pid.clone());
+                    }
+                }
+                native_pin::apply_active_group(visible_ids);
+                let label = if target_gid == storage::pin_groups::DEFAULT_PIN_GROUP_ID {
+                    services.settings.load_settings().pin_prefs.default_group_name
+                } else {
+                    groups
+                        .into_iter()
+                        .find(|g| g.id == target_gid)
+                        .map(|g| g.name)
+                        .unwrap_or_else(|| target_gid.clone())
+                };
+                Ok::<String, String>(label)
+            })
+            .await;
+        if let Ok(label) = res {
+            record_log(
+                &self.services.storage,
+                &self.services.live,
+                LogLevel::Info,
+                LogSource::Screenshot,
+                &format!("已切换贴图分组工作空间：「{label}」"),
+            );
+        }
+    }
 }
 
 /// 订阅底层 `EventBus`，把热键、托盘、遥测、剪贴板与原生贴图事件桥接到 `WindowRouter` 与 `LiveStateHub`。
@@ -1363,6 +2107,16 @@ pub fn spawn_event_bridge(
                         RouterCommand::TriggerCapture(CaptureIntent::Normal),
                     );
                 }
+                Ok(AppEvent::HotkeyCustomCapture) => {
+                    record_log(
+                        &services.storage,
+                        &services.live,
+                        LogLevel::Info,
+                        LogSource::Screenshot,
+                        "收到自定义/延时截图热键事件（Ctrl+3）",
+                    );
+                    send_router(&cmd_tx, RouterCommand::OpenCustomCapture);
+                }
                 Ok(AppEvent::HotkeyQuickPin) => {
                     record_log(
                         &services.storage,
@@ -1372,6 +2126,15 @@ pub fn spawn_event_bridge(
                         "收到全局快速贴图热键事件（Ctrl+2）",
                     );
                     send_router(&cmd_tx, RouterCommand::TriggerQuickPin);
+                }
+                Ok(AppEvent::HotkeyRestorePin) => {
+                    send_router(&cmd_tx, RouterCommand::RestoreClosedPin);
+                }
+                Ok(AppEvent::HotkeySwitchPinGroup) => {
+                    send_router(&cmd_tx, RouterCommand::OpenPinGroups { cycle_next: true });
+                }
+                Ok(AppEvent::HotkeyTogglePinPassthrough) => {
+                    send_router(&cmd_tx, RouterCommand::ToggleAllPinPassthrough);
                 }
                 Ok(AppEvent::HotkeyQuickPaste) => {
                     send_router(
@@ -1437,10 +2200,42 @@ pub fn spawn_event_bridge(
                         },
                     );
                 }
+                Ok(AppEvent::PinAction(PinEvent::AutoOcrRequested { pin_id, png })) => {
+                    // P07：后台离线运行 PP-OCRv6 并将坐标回传原生贴图支持悬停划选与高亮
+                    let ocr = services.ocr.clone();
+                    std::thread::spawn(move || {
+                        if let Ok(out) = ocr.recognize_png(png.to_vec()) {
+                            let blocks = out
+                                .blocks
+                                .into_iter()
+                                .map(|b| platform_win32::pin::pin_text_overlay::PinOcrBlock {
+                                    x: b.x,
+                                    y: b.y,
+                                    width: b.width,
+                                    height: b.height,
+                                    text: b.text,
+                                })
+                                .collect();
+                            native_pin::set_ocr_blocks(&pin_id, blocks);
+                        }
+                    });
+                }
                 Ok(AppEvent::PinAction(PinEvent::OcrRequested { pin_id, png })) => {
                     let ocr = services.ocr.clone();
                     std::thread::spawn(move || match ocr.recognize_png(png.to_vec()) {
                         Ok(out) => {
+                            let blocks = out
+                                .blocks
+                                .into_iter()
+                                .map(|b| platform_win32::pin::pin_text_overlay::PinOcrBlock {
+                                    x: b.x,
+                                    y: b.y,
+                                    width: b.width,
+                                    height: b.height,
+                                    text: b.text,
+                                })
+                                .collect();
+                            native_pin::set_ocr_blocks(&pin_id, blocks);
                             if out.text.trim().is_empty() {
                                 native_pin::show_toast(&pin_id, "未识别到文字");
                             } else if let Err(err) =
@@ -1448,13 +2243,154 @@ pub fn spawn_event_bridge(
                             {
                                 native_pin::show_toast(&pin_id, format!("复制失败：{err}"));
                             } else {
-                                native_pin::show_toast(&pin_id, "已复制识别文字");
+                                native_pin::show_toast(&pin_id, "已复制识别文字（也可直接划选）");
                             }
                         }
                         Err(err) => {
                             native_pin::show_toast(&pin_id, format!("OCR 失败：{err}"));
                         }
                     });
+                }
+                Ok(AppEvent::PinAction(PinEvent::QrRequested { pin_id, png })) => {
+                    // P10：Shift+D 识别贴图二维码
+                    let ocr = services.ocr.clone();
+                    std::thread::spawn(move || match ocr.decode_qr_png(png.as_ref()) {
+                        Ok(items) if items.is_empty() => {
+                            native_pin::show_toast(&pin_id, "未检测到二维码");
+                        }
+                        Ok(items) => {
+                            let joined = items
+                                .iter()
+                                .map(|i| i.content.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            match platform_win32::capture::clipboard::write_text(joined) {
+                                Ok(()) => native_pin::show_toast(
+                                    &pin_id,
+                                    format!("已解码 {} 个二维码并复制内容", items.len()),
+                                ),
+                                Err(err) => {
+                                    native_pin::show_toast(&pin_id, format!("复制二维码失败：{err}"))
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            native_pin::show_toast(&pin_id, format!("二维码识别失败：{err}"));
+                        }
+                    });
+                }
+                Ok(AppEvent::PinAction(PinEvent::TranslateRequested { pin_id, png })) => {
+                    // P10：右键翻译贴图文字并生成原位译文覆盖图回写贴图
+                    let ocr = services.ocr.clone();
+                    std::thread::spawn(move || {
+                        let ocr_out = match ocr.recognize_png(png.to_vec()) {
+                            Ok(o) => o,
+                            Err(err) => {
+                                native_pin::show_toast(&pin_id, format!("识别失败：{err}"));
+                                return;
+                            }
+                        };
+                        if ocr_out.blocks.is_empty() {
+                            native_pin::show_toast(&pin_id, "贴图中未发现可翻译文字");
+                            return;
+                        }
+                        let heights: Vec<f32> = ocr_out.blocks.iter().map(|b| b.height).collect();
+                        let paragraphs =
+                            app_ui::capture_translate_layout::cluster_ocr_blocks(&ocr_out.blocks);
+                        let translated = match ocr.translate_blocks(
+                            paragraphs,
+                            app_ui::services::TranslationLangKind::Zh,
+                        ) {
+                            Ok(t) => t,
+                            Err(err) => {
+                                native_pin::show_toast(&pin_id, format!("翻译失败：{err}"));
+                                return;
+                            }
+                        };
+                        let Ok(rgba) = image::load_from_memory(png.as_ref()).map(|i| i.to_rgba8())
+                        else {
+                            native_pin::show_toast(&pin_id, "解码原图失败");
+                            return;
+                        };
+                        let crop = core_session::protocol::RectF {
+                            x: 0.0,
+                            y: 0.0,
+                            w: rgba.width() as f32,
+                            h: rgba.height() as f32,
+                        };
+                        let overlays =
+                            app_ui::capture_translate_layout::build_translation_overlay_blocks(
+                                &translated,
+                                &heights,
+                                [0.0, 0.0],
+                                crop,
+                                1.0,
+                                Some(&rgba),
+                                &ocr_out.blocks,
+                            );
+                        let mut composed = rgba;
+                        if let Err(err) = core_session::session::paint_translation_overlays_onto_rgba(
+                            &mut composed,
+                            crop,
+                            1.0,
+                            &overlays,
+                        ) {
+                            native_pin::show_toast(&pin_id, format!("合成译文失败：{err}"));
+                            return;
+                        }
+                        let mut buf = std::io::Cursor::new(Vec::new());
+                        if composed.write_to(&mut buf, image::ImageFormat::Png).is_ok() {
+                            native_pin::set_translated_png(
+                                &pin_id,
+                                Arc::from(buf.into_inner().into_boxed_slice()),
+                            );
+                        }
+                    });
+                }
+                Ok(AppEvent::PinAction(PinEvent::AnnotateRequested {
+                    pin_id,
+                    x,
+                    y,
+                    width,
+                    height,
+                    ..
+                })) => {
+                    // P08：Space 原地标注——复用极速截图 FigCraft 标注壳精准覆盖贴图原位，确认后写回
+                    send_router(
+                        &cmd_tx,
+                        RouterCommand::TriggerCapture(CaptureIntent::AnnotatePin {
+                            pin_id,
+                            rect_phys: [x, y, width as i32, height as i32],
+                        }),
+                    );
+                }
+                Ok(AppEvent::PinAction(PinEvent::MoveToNewGroupRequested { pin_ids })) => {
+                    // P04：G 键自动创建新分组并归入所选贴图
+                    let existing = storage::pin_groups::list_groups_in(&services.storage.database)
+                        .unwrap_or_default();
+                    let next_num = existing.len() + 1;
+                    let name = format!("分组 {next_num}");
+                    match storage::pin_groups::create_group_in(
+                        &services.storage.database,
+                        &name,
+                        Some("#10b981"),
+                    ) {
+                        Ok(g) => {
+                            for pid in &pin_ids {
+                                let _ = storage::pin_groups::assign_pin_in(
+                                    &services.storage.database,
+                                    pid,
+                                    Some(&g.id),
+                                );
+                                native_pin::show_toast(pid, format!("已移入新分组「{}」", g.name));
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(first) = pin_ids.first() {
+                                native_pin::show_toast(first, format!("新建分组失败：{err}"));
+                            }
+                        }
+                    }
                 }
                 Ok(AppEvent::PinAction(PinEvent::SaveRequested { pin_id, png })) => {
                     let cfg = services.settings.load_settings();

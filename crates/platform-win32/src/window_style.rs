@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CYICON, SM_CYSMICON, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SWP_FRAMECHANGED,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW, SetCursor,
     SetCursorPos, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WM_SETICON, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WM_SETICON, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
     WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{PCWSTR, w};
@@ -93,6 +93,21 @@ pub fn apply_tool_window(
             SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
                 .map_err(|e| format!("设置浮窗防录屏属性失败：{e}"))?;
         }
+    }
+    Ok(())
+}
+
+/// 动态开关窗口的 `WDA_EXCLUDEFROMCAPTURE` 属性（用于长截图预览栏与录屏工具栏排除设置，L01/R01）。
+pub fn set_window_exclude_from_capture(hwnd_raw: isize, exclude: bool) -> Result<(), String> {
+    let hwnd = hwnd_from_raw(hwnd_raw)?;
+    let affinity = if exclude {
+        WDA_EXCLUDEFROMCAPTURE
+    } else {
+        WDA_NONE
+    };
+    unsafe {
+        SetWindowDisplayAffinity(hwnd, affinity)
+            .map_err(|e| format!("切换窗口防捕获属性失败：{e}"))?;
     }
     Ok(())
 }
@@ -803,6 +818,7 @@ fn parse_virtual_key(token: &str) -> Option<u32> {
         "end" => Some(0x23),
         "pageup" | "pgup" => Some(0x21),
         "pagedown" | "pgdn" => Some(0x22),
+        "grave" | "backquote" | "`" | "~" => Some(0xC0),
         _ => None,
     }
 }

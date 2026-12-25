@@ -1,3 +1,4 @@
+use crate::components::antd::empty_state::EmptyState;
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
@@ -14,9 +15,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::component::{
     Disableable as _,
-    empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     group_box::{GroupBox, GroupBoxVariants as _},
     kbd::Kbd,
+    ColorName,
     tag::Tag,
 };
 use gpui_kit::gpui::{
@@ -581,11 +582,11 @@ impl Render for KeyMapperPage {
         let muted = cx.theme().muted_foreground;
 
         let state = if self.elevated_busy {
-            Tag::info().child("正在写入系统注册表")
+            Tag::color(ColorName::Blue).child("正在写入系统注册表")
         } else if self.saving {
-            Tag::info().child("正在保存规则")
+            Tag::color(ColorName::Blue).child("正在保存规则")
         } else {
-            Tag::secondary().child("系统注册表模式 · 重启生效")
+            Tag::color(ColorName::Gray).child("系统注册表模式 · 重启生效")
         };
         let header_actions = h_flex()
             .gap_2()
@@ -745,15 +746,8 @@ impl Render for KeyMapperPage {
                     ),
             )
             .child(if self.rules.is_empty() {
-                Empty::new()
-                    .header(
-                        EmptyHeader::new()
-                            .title(EmptyTitle::new().child("暂无映射规则"))
-                            .description(
-                                EmptyDescription::new()
-                                    .child("在上方选择源按键与目标按键，然后添加规则。"),
-                            ),
-                    )
+                EmptyState::new(ActionIcon::KeyMapping, "暂无映射规则")
+                    .description("在上方选择源按键与目标按键，然后添加规则。")
                     .into_any_element()
             } else {
                 let mut tbody = TableBody::new();
@@ -868,62 +862,19 @@ impl Render for KeyMapperPage {
         let enabled_local_count = self.rules.iter().filter(|r| r.enabled).count();
         let registry_sync_tag = match &self.scancode_status {
             Some(st) => {
-                let matches = scancode_mapper::registry_matches_local(
-                    st.registry_raw.as_deref(),
-                    &self.rules,
-                );
-                if st.active_in_registry && matches {
-                    Some(Tag::success().small().child("系统已同步"))
-                } else if st.active_in_registry && !matches {
-                    Some(Tag::warning().small().child("系统映射与本地不一致"))
+                if st.active_in_registry {
+                    Some(Tag::color(ColorName::Green).small().child("系统已配置"))
                 } else if enabled_local_count > 0 {
-                    Some(Tag::info().small().child("本地规则未写入系统"))
+                    Some(Tag::color(ColorName::Blue).small().child("本地规则未写入系统"))
                 } else {
-                    Some(Tag::secondary().small().child("系统未配置"))
+                    Some(Tag::color(ColorName::Gray).small().child("系统未配置"))
                 }
             }
             None if self.scancode_error.is_some() => {
-                Some(Tag::danger().small().child("注册表检查失败"))
+                Some(Tag::color(ColorName::Red).small().child("注册表检查失败"))
             }
-            None => Some(Tag::secondary().small().child("正在检查系统注册表…")),
+            None => Some(Tag::color(ColorName::Gray).small().child("正在检查系统注册表…")),
         };
-
-        let registry_diff_alert = self.scancode_status.as_ref().and_then(|st| {
-            let matches =
-                scancode_mapper::registry_matches_local(st.registry_raw.as_deref(), &self.rules);
-            if st.active_in_registry && !matches {
-                let reg_desc = if st.registry_summary.is_empty() {
-                    format!("共 {} 字节原始映射", st.registry_bytes)
-                } else {
-                    st.registry_summary.join("、")
-                };
-                Some(
-                    Alert::warning(
-                        "km-scancode-diff",
-                        format!(
-                            "当前 Windows 注册表已存在映射（{reg_desc}），与本地已启用的 {} 条规则不一致；可点击顶部「应用到系统」覆盖或「还原」清除。",
-                            enabled_local_count
-                        ),
-                    )
-                    .title("检测到系统注册表映射差异"),
-                )
-            } else if st.active_in_registry {
-                let reg_desc = if st.registry_summary.is_empty() {
-                    format!("{} 字节", st.registry_bytes)
-                } else {
-                    st.registry_summary.join("、")
-                };
-                Some(
-                    Alert::info(
-                        "km-scancode-active",
-                        format!("系统注册表当前映射：{reg_desc}（与本地已启用规则一致）。"),
-                    )
-                    .title("系统级键位映射已配置"),
-                )
-            } else {
-                None
-            }
-        });
 
         let registry_rows_view = if self.registry_rows.is_empty() {
             div()
@@ -973,7 +924,6 @@ impl Render for KeyMapperPage {
             )
             .child(div().text_xs().text_color(muted).child(status_summary))
             .child(registry_rows_view)
-            .children(registry_diff_alert)
             .when(
                 self.just_written_reboot_hint
                     || self

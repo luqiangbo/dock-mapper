@@ -495,6 +495,16 @@ pub enum DraftPreview {
 pub struct OverlaySnapshot {
     /// 截图选区（画布局部逻辑坐标）
     pub capture_crop: Option<RectF>,
+    /// 截图美化实时预览：选区逻辑圆角半径（S05）
+    pub capture_crop_corner_radius: f32,
+    /// 截图美化实时预览：边框颜色(RGBA)与逻辑宽度（S05）
+    pub capture_border_preview: Option<(u32, f32)>,
+    /// 辅助定位：全屏鼠标十字指示线（画布局部逻辑坐标，S06）
+    pub capture_cursor_guides: Option<[f32; 2]>,
+    /// 辅助定位：选区中心线与延长边框辅助线（S06）
+    pub capture_crop_guides: bool,
+    /// 辅助定位：选区三分法九宫格（S06）
+    pub capture_rule_of_thirds: bool,
     /// 截图未落框前：element_detection 探测到的窗口/控件框（画布局部逻辑坐标）
     pub detected_window_rect: Option<RectF>,
     /// 选中节点包围盒（文档世界坐标）

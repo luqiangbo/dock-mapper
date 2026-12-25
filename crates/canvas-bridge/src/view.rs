@@ -214,6 +214,19 @@ impl FigCanvasView {
         }
     }
 
+    /// 原子替换极速截图底层 GPU 纹理（严格调用 `cx.drop_image` 释放旧 Sprite Atlas 显存，防止显存泄漏）。
+    pub fn replace_base_capture(
+        &mut self,
+        new_image: Arc<RenderImage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(old) = self.base_capture.replace(new_image) {
+            cx.drop_image(old, Some(window));
+        }
+        cx.notify();
+    }
+
     fn refresh_page_backdrop(&mut self) {
         self.page_backdrop_rgba = read_page_backdrop_rgba(self.session.as_ref());
     }

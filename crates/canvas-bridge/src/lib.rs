@@ -68,6 +68,30 @@ pub fn fast_capture_session_from_bgra(
     ))
 }
 
+/// 将新 BGRA 帧构造成 `(RenderImage, CaptureBgraSource)`，供截图态 `F5` 刷新、开关光标或切换历史底图复用。
+pub fn build_raw_capture_from_bgra(
+    frame: platform_win32::capture::dxgi_capture::BgraFrame,
+    scale: f32,
+) -> Result<
+    (
+        std::sync::Arc<gpui_kit::gpui::RenderImage>,
+        std::sync::Arc<dyn core_session::CaptureBgraSource>,
+    ),
+    String,
+> {
+    let width = frame.width;
+    let height = frame.height;
+    let image = pixel::bgra_to_render_image(width, height, frame.bytes)?;
+    let source: std::sync::Arc<dyn core_session::CaptureBgraSource> =
+        std::sync::Arc::new(RenderImageBgraSource {
+            image: std::sync::Arc::clone(&image),
+            width,
+            height,
+            scale: scale.max(0.5),
+        });
+    Ok((image, source))
+}
+
 /// 接收 DXGI 已完成回读的截图首帧；RawCapture 可先上屏，文档只存于 CoreSession。
 pub fn session_from_bgra(
     frame: platform_win32::capture::dxgi_capture::BgraFrame,

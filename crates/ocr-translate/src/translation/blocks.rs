@@ -331,6 +331,32 @@ async fn run(
         .await;
     }
     let key = match request.provider {
+        Provider::Bing => "",
+        Provider::Niutrans => config
+            .niutrans_key
+            .as_deref()
+            .filter(|key| !key.trim().is_empty())
+            .ok_or("请在翻译设置中填写小牛翻译 API Key")?,
+        Provider::Volcengine => {
+            if config.volcengine_access_key.trim().is_empty() {
+                return Err("请在翻译设置中填写火山引擎 Access Key ID".into());
+            }
+            config
+                .volcengine_secret_key
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+                .ok_or("请在翻译设置中填写火山引擎 Secret Access Key")?
+        }
+        Provider::Aliyun => {
+            if config.aliyun_access_key_id.trim().is_empty() {
+                return Err("请在翻译设置中填写阿里云 AccessKey ID".into());
+            }
+            config
+                .aliyun_access_key_secret
+                .as_deref()
+                .filter(|key| !key.trim().is_empty())
+                .ok_or("请在翻译设置中填写阿里云 AccessKey Secret")?
+        }
         Provider::Baidu => config
             .baidu_key
             .as_deref()
@@ -392,23 +418,67 @@ async fn run(
             .iter()
             .map(|(_, text)| text.clone())
             .collect::<Vec<_>>();
-        let mut payload = json!({"text":texts,"target_lang":target});
-        if request.source != Language::Auto {
-            payload["source_lang"] = json!(source);
-        }
-        let http = client
-            .post(if config.deepl_free {
-                "https://api-free.deepl.com/v2/translate"
-            } else {
-                "https://api.deepl.com/v2/translate"
-            })
-            .header("Authorization", format!("DeepL-Auth-Key {key}"))
-            .json(&payload);
-        let value = send(http, request.provider)
-            .await
-            .map_err(|error| format!("翻译请求：{error}"))?;
-        let results = parse_batch(request.provider, &value, &texts)
-            .map_err(|error| format!("解析译文：{error}"))?;
+        let results = match request.provider {
+            Provider::Bing => {
+                super::domestic::translate_bing_batch(
+                    &client,
+                    request.source,
+                    request.target,
+                    &texts,
+                )
+                .await?
+            }
+            Provider::Niutrans => {
+                super::domestic::translate_niutrans_batch(
+                    &client,
+                    config,
+                    request.source,
+                    request.target,
+                    &texts,
+                )
+                .await?
+            }
+            Provider::Volcengine => {
+                super::domestic::translate_volcengine_batch(
+                    &client,
+                    config,
+                    request.source,
+                    request.target,
+                    &texts,
+                )
+                .await?
+            }
+            Provider::Aliyun => {
+                super::domestic::translate_aliyun_batch(
+                    &client,
+                    config,
+                    request.source,
+                    request.target,
+                    &texts,
+                )
+                .await?
+            }
+            Provider::Deepl => {
+                let mut payload = json!({"text":texts,"target_lang":target});
+                if request.source != Language::Auto {
+                    payload["source_lang"] = json!(source);
+                }
+                let http = client
+                    .post(if config.deepl_free {
+                        "https://api-free.deepl.com/v2/translate"
+                    } else {
+                        "https://api.deepl.com/v2/translate"
+                    })
+                    .header("Authorization", format!("DeepL-Auth-Key {key}"))
+                    .json(&payload);
+                let value = send(http, request.provider)
+                    .await
+                    .map_err(|error| format!("翻译请求：{error}"))?;
+                parse_batch(request.provider, &value, &texts)
+                    .map_err(|error| format!("解析译文：{error}"))?
+            }
+            Provider::Baidu | Provider::Openai => unreachable!(),
+        };
         for ((index, _), text) in batch.iter().zip(results) {
             translated[*index] = text;
         }

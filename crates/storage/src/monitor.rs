@@ -4,12 +4,16 @@ use rusqlite::params;
 use std::sync::atomic::{AtomicI64, AtomicU16, Ordering};
 
 pub const DEFAULT_DAYS: u16 = 30;
-pub const PERIODS: [u16; 5] = [1, 7, 30, 90, 365];
+pub const PERIODS: [u16; 3] = [7, 14, 30];
 const DAY_MS: i64 = 86_400_000;
 
 pub fn retention_days(days: u16) -> u16 {
     if PERIODS.contains(&days) {
         days
+    } else if days > 0 && days < 14 {
+        7
+    } else if days >= 14 && days < 30 {
+        14
     } else {
         DEFAULT_DAYS
     }
@@ -155,6 +159,34 @@ impl MonitorStore {
         .and_then(|rows| rows.collect())
         .map_err(|e| format!("读取监控历史失败：{e}"))
     }
+
+    /// 读取指定本地日期（`YYYY-MM-DD`）的分钟级监控快照，按时间升序排列。
+    pub fn samples_for_date(&self, date: &str) -> Result<Vec<Sample>, String> {
+        let db = self.db.lock()?;
+        let mut stmt = db
+            .prepare(
+                "SELECT timestamp_ms, cpu, memory, gpu, vram, download_bps, upload_bps, disk_read_bps, disk_write_bps
+                 FROM monitor_samples
+                 WHERE date(timestamp_ms / 1000, 'unixepoch', 'localtime') = ?1
+                 ORDER BY timestamp_ms ASC",
+            )
+            .map_err(|e| format!("查询单日监控记录失败：{e}"))?;
+        stmt.query_map([date], |r| {
+            Ok(Sample {
+                timestamp_ms: r.get(0)?,
+                cpu: r.get(1)?,
+                memory: r.get(2)?,
+                gpu: r.get(3)?,
+                vram: r.get(4)?,
+                download: r.get::<_, i64>(5)?.max(0) as u64,
+                upload: r.get::<_, i64>(6)?.max(0) as u64,
+                disk_read: r.get(7)?,
+                disk_write: r.get(8)?,
+            })
+        })
+        .and_then(|rows| rows.collect())
+        .map_err(|e| format!("读取单日监控记录失败：{e}"))
+    }
 }
 
 #[cfg(test)]
@@ -166,8 +198,8 @@ mod tests {
         let db = Database::open_in_memory().unwrap();
         let store = MonitorStore::new(db.clone()).unwrap();
         let now = 1_800_000_000_000;
-        store.set_days(90);
-        for age in [0, 7 * DAY_MS, 30 * DAY_MS, 30 * DAY_MS + 1] {
+        store.set_days(30);
+        for age in [0, 7 * DAY_MS, 14 * DAY_MS, 30 * DAY_MS, 30 * DAY_MS + 1] {
             let sample = Sample {
                 timestamp_ms: now - age,
                 cpu: 42.0,
@@ -180,14 +212,19 @@ mod tests {
         assert_eq!(reopened.days(), 30);
         reopened.prune_at(now).unwrap();
         let rows = reopened.daily_at(now).unwrap();
-        assert_eq!(rows.len(), 3);
+        assert_eq!(rows.len(), 4);
         assert!(
             rows.iter()
                 .all(|r| r.count == 1 && r.cpu == 42.0 && r.gpu.is_none())
         );
+        let first_date = rows[0].date.clone();
+        let day_samples = reopened.samples_for_date(&first_date).unwrap();
+        assert_eq!(day_samples.len(), 1);
+        assert_eq!(day_samples[0].cpu, 42.0);
+
         reopened.set_days(7);
         reopened.prune_at(now).unwrap();
-        reopened.set_days(90);
+        reopened.set_days(30);
         assert_eq!(reopened.daily_at(now).unwrap().len(), 2);
         reopened.set_days(0);
         assert_eq!(reopened.days(), 30);

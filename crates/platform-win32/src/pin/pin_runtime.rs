@@ -1,6 +1,10 @@
 use super::*;
 use std::collections::HashMap;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PinOptions {
@@ -8,6 +12,8 @@ pub struct PinOptions {
     pub locked: bool,
     #[serde(default)]
     pub passthrough: bool,
+    #[serde(default = "default_true")]
+    pub always_on_top: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,14 +156,25 @@ impl Default for PinOptions {
             opacity: 1.0,
             locked: false,
             passthrough: false,
+            always_on_top: true,
         }
     }
 }
 
 pub fn normalized_pin_options(opacity: f64, locked: bool, passthrough: bool) -> PinOptions {
+    normalized_pin_options_ex(opacity, locked, passthrough, true)
+}
+
+pub fn normalized_pin_options_ex(
+    opacity: f64,
+    locked: bool,
+    passthrough: bool,
+    always_on_top: bool,
+) -> PinOptions {
     PinOptions {
         opacity: opacity.clamp(0.2, 1.0),
         locked,
         passthrough,
+        always_on_top,
     }
 }

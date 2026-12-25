@@ -266,27 +266,278 @@ pub fn ensure_unique_output_path(
     Ok(unique_output_path_for_name(dir, &filename))
 }
 
+/// 水印显示位置（平铺或 7 种固定位置）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WatermarkPosition {
+    #[default]
+    Tile,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    Center,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl WatermarkPosition {
+    pub const ALL: &'static [Self] = &[
+        Self::Tile,
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::Center,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Tile => "平铺",
+            Self::TopLeft => "左上角",
+            Self::TopCenter => "顶部居中",
+            Self::TopRight => "右上角",
+            Self::Center => "居中",
+            Self::BottomLeft => "左下角",
+            Self::BottomCenter => "底部居中",
+            Self::BottomRight => "右下角",
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Tile => "tile",
+            Self::TopLeft => "top_left",
+            Self::TopCenter => "top_center",
+            Self::TopRight => "top_right",
+            Self::Center => "center",
+            Self::BottomLeft => "bottom_left",
+            Self::BottomCenter => "bottom_center",
+            Self::BottomRight => "bottom_right",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top_left" | "topleft" => Self::TopLeft,
+            "top_center" | "topcenter" => Self::TopCenter,
+            "top_right" | "topright" => Self::TopRight,
+            "center" => Self::Center,
+            "bottom_left" | "bottomleft" => Self::BottomLeft,
+            "bottom_center" | "bottomcenter" => Self::BottomCenter,
+            "bottom_right" | "bottomright" => Self::BottomRight,
+            _ => Self::Tile,
+        }
+    }
+}
+
+/// 截图水印持久化配置（记住上次输入内容、样式以及是否自动添加）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WatermarkConfig {
+    pub auto_apply: bool,
+    pub text: String,
+    pub position: WatermarkPosition,
+    /// 不透明度 10..=100，默认 30。
+    pub opacity: u8,
+    /// 字号 8..=80，默认 18。
+    pub font_size: u8,
+    /// 平铺间距 0..=100，默认 20。
+    pub spacing: u8,
+    pub color: String,
+    pub stroke_enabled: bool,
+    pub font_family: String,
+}
+
+impl Default for WatermarkConfig {
+    fn default() -> Self {
+        Self {
+            auto_apply: false,
+            text: "$yyyy-MM-dd HH:mm$".into(),
+            position: WatermarkPosition::Tile,
+            opacity: 35,
+            font_size: 20,
+            spacing: 45,
+            color: "#64748B".into(),
+            stroke_enabled: true,
+            font_family: "Microsoft YaHei UI".into(),
+        }
+    }
+}
+
+impl WatermarkConfig {
+    pub fn normalize(&mut self) {
+        self.opacity = self.opacity.clamp(10, 100);
+        self.font_size = self.font_size.clamp(8, 80);
+        self.spacing = self.spacing.clamp(0, 100);
+        if !self.color.trim().starts_with('#') {
+            self.color = "#FFFFFF".into();
+        }
+        if self.font_family.trim().is_empty() {
+            self.font_family = "Microsoft YaHei UI".into();
+        }
+    }
+}
+
+/// 将水印文本中的日期时间占位符按给定 Unix 秒（东八区 UTC+8）展开为实际时间。
+pub fn expand_watermark_time_tokens_at(raw: &str, unix_secs: u64) -> String {
+    let (y, mo, d, h, mi, s) = format_utc_plus8_components(unix_secs);
+    let date = format!("{y:04}-{mo:02}-{d:02}");
+    let slash_date = format!("{y:04}/{mo:02}/{d:02}");
+    let time_hms = format!("{h:02}:{mi:02}:{s:02}");
+    let time_hm = format!("{h:02}:{mi:02}");
+    let iso24 = format!("{date} {time_hms}");
+    let compact_md = format!("{mo:02}-{d:02} {time_hm}");
+    raw.replace("$yyyy-MM-dd HH:mm:ss$", &iso24)
+        .replace("$yyyy-MM-dd$", &date)
+        .replace("$yyyy/MM/dd$", &slash_date)
+        .replace("$HH:mm:ss$", &time_hms)
+        .replace("$HH:mm$", &time_hm)
+        .replace("$MM-dd HH:mm$", &compact_md)
+}
+
+/// 将水印文本中的日期时间占位符按当前本地时间展开。
+pub fn expand_watermark_time_tokens(raw: &str) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    expand_watermark_time_tokens_at(raw, secs)
+}
+
+/// 贴图外部悬浮工具条默认弹出方位（默认在贴图外侧下方，空间不足时自动翻转）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PinToolbarPosition {
+    #[default]
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+impl PinToolbarPosition {
+    pub const ALL: &'static [Self] = &[Self::Bottom, Self::Top, Self::Left, Self::Right];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bottom => "下方",
+            Self::Top => "上方",
+            Self::Left => "左侧",
+            Self::Right => "右侧",
+        }
+    }
+
+    pub fn as_u8(self) -> u8 {
+        match self {
+            Self::Bottom => 0,
+            Self::Top => 1,
+            Self::Left => 2,
+            Self::Right => 3,
+        }
+    }
+}
+
+/// 贴图系统偏好配置（P01–P06：快捷键、锁定细项、原图分离、分组工作空间、阴影与默认外观）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PinPreferences {
+    pub restore_pin_shortcut: String,
+    pub switch_group_shortcut: String,
+    pub passthrough_shortcut: String,
+    pub default_copy_original: bool,
+    pub default_save_original: bool,
+    pub window_shadow: bool,
+    /// 新贴图默认不透明度（30..=100，默认 100%）。
+    pub default_opacity: u8,
+    /// 新贴图默认置顶（默认 true）。
+    pub default_always_on_top: bool,
+    /// 贴图外部工具条默认方位（默认下方，空间不足自动翻转）。
+    pub toolbar_position: PinToolbarPosition,
+    pub wheel_viewport_zoom_content_only: bool,
+    pub lock_blocks_drag: bool,
+    pub lock_blocks_close: bool,
+    pub default_group_name: String,
+    pub default_group_color: String,
+    pub active_group_id: String,
+}
+
+impl Default for PinPreferences {
+    fn default() -> Self {
+        Self {
+            restore_pin_shortcut: "Control+4".into(),
+            switch_group_shortcut: "Control+5".into(),
+            passthrough_shortcut: String::new(),
+            default_copy_original: false,
+            default_save_original: false,
+            window_shadow: true,
+            default_opacity: 100,
+            default_always_on_top: true,
+            toolbar_position: PinToolbarPosition::Bottom,
+            wheel_viewport_zoom_content_only: false,
+            lock_blocks_drag: true,
+            lock_blocks_close: true,
+            default_group_name: "默认分组".into(),
+            default_group_color: "#1677ff".into(),
+            active_group_id: crate::pin_groups::DEFAULT_PIN_GROUP_ID.into(),
+        }
+    }
+}
+
+impl PinPreferences {
+    pub fn normalize(&mut self) {
+        self.default_opacity = self.default_opacity.clamp(30, 100);
+        if self.default_group_name.trim().is_empty() {
+            self.default_group_name = "默认分组".into();
+        }
+        if !self.default_group_color.trim().starts_with('#') {
+            self.default_group_color = "#1677ff".into();
+        }
+        if self.active_group_id.trim().is_empty() {
+            self.active_group_id = crate::pin_groups::DEFAULT_PIN_GROUP_ID.into();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ScreenshotConfig {
     pub shortcut: String,
+    pub custom_shortcut: String,
     pub save_directory: Option<PathBuf>,
     pub pin_shortcut: String,
     pub quick_ocr_shortcut: String,
     pub restore_pins: bool,
     pub pin_history_limit: usize,
     pub auto_translate_after_ocr: bool,
+    pub color_formats: Vec<crate::color_format::ColorFormatEntry>,
+    pub watermark: WatermarkConfig,
+    pub beautify: crate::capture_presets::CaptureBeautifyConfig,
+    pub behavior: crate::capture_presets::CaptureBehaviorConfig,
+    pub presets: Vec<crate::capture_presets::CapturePreset>,
+    pub crop_region_history: Vec<crate::capture_presets::SavedCropRegion>,
+    pub pin_prefs: PinPreferences,
 }
 impl Default for ScreenshotConfig {
     fn default() -> Self {
         Self {
             shortcut: "Control+1".into(),
+            custom_shortcut: "Control+3".into(),
             pin_shortcut: "Control+2".into(),
             quick_ocr_shortcut: String::new(),
             save_directory: None,
             restore_pins: true,
             pin_history_limit: 20,
             auto_translate_after_ocr: false,
+            color_formats: crate::color_format::default_color_formats(),
+            watermark: WatermarkConfig::default(),
+            beautify: crate::capture_presets::CaptureBeautifyConfig::default(),
+            behavior: crate::capture_presets::CaptureBehaviorConfig::default(),
+            presets: crate::capture_presets::default_capture_presets(),
+            crop_region_history: Vec::new(),
+            pin_prefs: PinPreferences::default(),
         }
     }
 }
@@ -931,6 +1182,20 @@ pub fn load<T: DeserializeOwned + Default>(db: &Database) -> Result<AppConfig<T>
         serde_json::from_value(fields.into()).map_err(|e| format!("解析应用设置失败：{e}"))?;
     cfg.monitor_retention_days = crate::monitor::retention_days(cfg.monitor_retention_days);
     cfg.taskbar_widget.normalize();
+    crate::color_format::normalize_color_formats(&mut cfg.screenshot_config.color_formats);
+    cfg.screenshot_config.watermark.normalize();
+    cfg.screenshot_config.beautify.normalize();
+    cfg.screenshot_config.behavior.normalize();
+    crate::capture_presets::normalize_capture_presets(&mut cfg.screenshot_config.presets);
+    if cfg.screenshot_config.behavior.crop_history_limit == 0 {
+        cfg.screenshot_config.crop_region_history.clear();
+    } else if cfg.screenshot_config.crop_region_history.len()
+        > cfg.screenshot_config.behavior.crop_history_limit
+    {
+        cfg.screenshot_config
+            .crop_region_history
+            .truncate(cfg.screenshot_config.behavior.crop_history_limit);
+    }
     Ok(cfg)
 }
 
@@ -985,7 +1250,7 @@ mod tests {
         cfg.recorder.fps = 24;
         cfg.recorder.quality = 75.0;
         cfg.recorder.shortcut = "Ctrl+Shift+R".into();
-        cfg.monitor_retention_days = 90;
+        cfg.monitor_retention_days = 14;
         cfg.clipboard.shortcut = "Alt+V".into();
         cfg.key_mapping_enabled = true;
 
@@ -1008,7 +1273,7 @@ mod tests {
         assert_eq!(loaded.recorder.fps, 24);
         assert!((loaded.recorder.quality - 75.0).abs() < 1e-4);
         assert_eq!(loaded.recorder.shortcut, "Ctrl+Shift+R");
-        assert_eq!(loaded.monitor_retention_days, 90);
+        assert_eq!(loaded.monitor_retention_days, 14);
         assert_eq!(loaded.clipboard.shortcut, "Alt+V");
         assert!(loaded.key_mapping_enabled);
 
@@ -1034,7 +1299,7 @@ mod tests {
         ",
             )
             .unwrap();
-        cfg.monitor_retention_days = 90;
+        cfg.monitor_retention_days = 14;
         save(&db, &cfg).unwrap();
         cfg.monitor_retention_days = 7;
         cfg.theme = "custom".into();
@@ -1043,7 +1308,7 @@ mod tests {
             load::<serde_json::Value>(&db)
                 .unwrap()
                 .monitor_retention_days,
-            90
+            14
         );
         db.write_module_config("settings.monitor_retention_days", &"bad")
             .unwrap();

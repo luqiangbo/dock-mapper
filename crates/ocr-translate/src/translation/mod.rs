@@ -1,4 +1,5 @@
 mod blocks;
+mod domestic;
 mod openai;
 mod providers;
 pub mod screenshot;

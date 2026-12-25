@@ -5,6 +5,10 @@ use std::path::PathBuf;
 pub const MIGRATIONS: &[Migration] = &[Migration { version: 1, sql: "
 CREATE TABLE pin_archive (id TEXT PRIMARY KEY, closed INTEGER NOT NULL, metadata TEXT NOT NULL, png BLOB NOT NULL);
 " }];
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PinRecord {
     pub id: String,
@@ -20,6 +24,12 @@ pub struct PinRecord {
     pub opacity: f64,
     pub locked: bool,
     pub passthrough: bool,
+    #[serde(default = "default_true")]
+    pub always_on_top: bool,
+    #[serde(default)]
+    pub closed_at: i64,
+    #[serde(default)]
+    pub group_id: Option<String>,
 }
 #[derive(Clone)]
 pub struct PinArchive {
@@ -52,6 +62,53 @@ impl PinArchive {
             serde_json::from_str(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
         })
         .collect()
+    }
+    /// 按最近关闭优先返回已关闭贴图栈（供 `Ctrl+3` 恢复上次关闭的贴图使用，P03）。
+    pub fn list_closed_stack(&self) -> Result<Vec<PinRecord>, String> {
+        let conn = self.db.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT metadata FROM pin_archive WHERE closed = 1 ORDER BY rowid DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut records: Vec<PinRecord> = rows
+            .map(|row| {
+                serde_json::from_str(&row.map_err(|e| e.to_string())?).map_err(|e| e.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        records.sort_by(|a, b| b.closed_at.cmp(&a.closed_at));
+        Ok(records)
+    }
+    /// 返回最近一次关闭的贴图记录与 PNG 字节（供 `Ctrl+3` 恢复使用）。
+    pub fn latest_closed(&self) -> Result<Option<(PinRecord, Vec<u8>)>, String> {
+        let stack = self.list_closed_stack()?;
+        let Some(first) = stack.into_iter().next() else {
+            return Ok(None);
+        };
+        let png = self.image(&first.id)?;
+        Ok(Some((first, png)))
+    }
+    /// 将指定归档贴图重新标记为开启状态。
+    pub fn mark_open(&self, id: &str) -> Result<(), String> {
+        let conn = self.db.lock()?;
+        let raw: String = conn
+            .query_row(
+                "SELECT metadata FROM pin_archive WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rec: PinRecord = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        rec.closed = false;
+        rec.closed_at = 0;
+        let json = serde_json::to_string(&rec).map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE pin_archive SET closed = 0, metadata = ?1 WHERE id = ?2",
+            rusqlite::params![json, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
     }
     pub fn image(&self, id: &str) -> Result<Vec<u8>, String> {
         self.db
@@ -109,6 +166,9 @@ mod tests {
             opacity: 0.8,
             locked: true,
             passthrough: false,
+            always_on_top: true,
+            closed_at: 1000,
+            group_id: None,
         };
         let mut png = std::io::Cursor::new(Vec::new());
         image::DynamicImage::new_rgba8(20, 30)
@@ -117,7 +177,13 @@ mod tests {
         archive.save(&record, png.get_ref()).unwrap();
         let reopened =
             PinArchive::new(Database::open(&db_path).unwrap(), root.join("pins")).unwrap();
-        assert_eq!(reopened.list().unwrap(), vec![record]);
+        assert_eq!(reopened.list().unwrap(), vec![record.clone()]);
+        assert_eq!(
+            reopened.latest_closed().unwrap().map(|(r, _)| r.id),
+            Some("pin-1".to_string())
+        );
+        reopened.mark_open("pin-1").unwrap();
+        assert!(reopened.latest_closed().unwrap().is_none());
         assert_eq!(
             std::fs::read(reopened.export_image("pin-1").unwrap()).unwrap(),
             *png.get_ref()

@@ -2574,11 +2574,8 @@ impl StudioShell {
                         cx,
                     ))
                     .child(div().px_3().py_3().child(
-                        Empty::new().child(EmptyHeader::new().description(
-                            EmptyDescription::new().child(
-                                "点击画布上的对象，或从图层树选择图层以编辑属性。当前可修改页面背景。",
-                            ),
-                        )),
+                        EmptyState::new(ActionIcon::ToolSelect, "未选中图层")
+                            .description("点击画布上的对象或从图层树选择以编辑属性，当前可修改页面背景。"),
                     ));
             }
         }

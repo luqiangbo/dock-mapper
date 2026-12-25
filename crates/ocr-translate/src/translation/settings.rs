@@ -19,6 +19,14 @@ pub const BAIDU_CONSOLE_URL: &str = "https://fanyi-api.baidu.com/manage/develope
 pub const BAIDU_CONSOLE_LABEL: &str = "打开百度翻译开放平台";
 pub const DEEPL_CONSOLE_URL: &str = "https://www.deepl.com/pro-api";
 pub const DEEPL_CONSOLE_LABEL: &str = "打开 DeepL API 官网";
+pub const BING_CONSOLE_URL: &str = "https://www.bing.com/translator";
+pub const BING_CONSOLE_LABEL: &str = "了解必应翻译";
+pub const NIUTRANS_CONSOLE_URL: &str = "https://niutrans.com/cloud/account_info/info";
+pub const NIUTRANS_CONSOLE_LABEL: &str = "打开小牛翻译控制台";
+pub const VOLCENGINE_CONSOLE_URL: &str = "https://console.volcengine.com/iam/keymanage/";
+pub const VOLCENGINE_CONSOLE_LABEL: &str = "打开火山引擎密钥管理";
+pub const ALIYUN_CONSOLE_URL: &str = "https://ram.console.aliyun.com/manage/ak";
+pub const ALIYUN_CONSOLE_LABEL: &str = "打开阿里云 AccessKey 管理";
 
 pub const OPENAI_PRESETS: &[OpenAiPreset] = &[
     OpenAiPreset {
@@ -134,6 +142,10 @@ pub fn developer_console_url(
     preset_id_or_base_url: &str,
 ) -> (&'static str, &'static str) {
     match provider {
+        Provider::Bing => (BING_CONSOLE_LABEL, BING_CONSOLE_URL),
+        Provider::Niutrans => (NIUTRANS_CONSOLE_LABEL, NIUTRANS_CONSOLE_URL),
+        Provider::Volcengine => (VOLCENGINE_CONSOLE_LABEL, VOLCENGINE_CONSOLE_URL),
+        Provider::Aliyun => (ALIYUN_CONSOLE_LABEL, ALIYUN_CONSOLE_URL),
         Provider::Baidu => (BAIDU_CONSOLE_LABEL, BAIDU_CONSOLE_URL),
         Provider::Deepl => (DEEPL_CONSOLE_LABEL, DEEPL_CONSOLE_URL),
         Provider::Openai => {
@@ -166,6 +178,10 @@ pub struct OpenAiProfileView {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
+    Bing,
+    Niutrans,
+    Volcengine,
+    Aliyun,
     #[default]
     Baidu,
     Deepl,
@@ -188,6 +204,10 @@ fn deserialize_raw_provider<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<RawSavedProvider, D::Error> {
     Ok(match String::deserialize(deserializer)?.as_str() {
+        "bing" => RawSavedProvider::Known(Provider::Bing),
+        "niutrans" => RawSavedProvider::Known(Provider::Niutrans),
+        "volcengine" => RawSavedProvider::Known(Provider::Volcengine),
+        "aliyun" => RawSavedProvider::Known(Provider::Aliyun),
         "baidu" => RawSavedProvider::Known(Provider::Baidu),
         "deepl" => RawSavedProvider::Known(Provider::Deepl),
         "openai" => RawSavedProvider::Known(Provider::Openai),
@@ -232,14 +252,23 @@ pub struct TranslationConfig {
     pub target: Language,
     pub deepl_free: bool,
     pub baidu_app_id: String,
+    pub volcengine_access_key: String,
+    pub aliyun_access_key_id: String,
     pub openai_base_url: String,
     pub openai_model: String,
     pub active_openai_preset: String,
     pub openai_profiles: BTreeMap<String, OpenAiProfile>,
     pub custom_glossary: String,
+    pub bing_verified: bool,
+    pub niutrans_verified: bool,
+    pub volcengine_verified: bool,
+    pub aliyun_verified: bool,
     pub baidu_verified: bool,
     pub deepl_verified: bool,
     pub openai_verified: bool,
+    pub niutrans_key: Option<String>,
+    pub volcengine_secret_key: Option<String>,
+    pub aliyun_access_key_secret: Option<String>,
     pub baidu_key: Option<String>,
     pub deepl_key: Option<String>,
     pub openai_key: Option<String>,
@@ -275,14 +304,23 @@ impl Default for TranslationConfig {
             target: Language::Zh,
             deepl_free: true,
             baidu_app_id: String::new(),
+            volcengine_access_key: String::new(),
+            aliyun_access_key_id: String::new(),
             openai_base_url: String::new(),
             openai_model: String::new(),
             active_openai_preset: "deepseek".into(),
             openai_profiles: BTreeMap::new(),
             custom_glossary: String::new(),
+            bing_verified: false,
+            niutrans_verified: false,
+            volcengine_verified: false,
+            aliyun_verified: false,
             baidu_verified: false,
             deepl_verified: false,
             openai_verified: false,
+            niutrans_key: None,
+            volcengine_secret_key: None,
+            aliyun_access_key_secret: None,
             baidu_key: None,
             deepl_key: None,
             openai_key: None,
@@ -359,14 +397,23 @@ pub struct SettingsView {
     pub target: Language,
     pub deepl_free: bool,
     pub baidu_app_id: String,
+    pub volcengine_access_key: String,
+    pub aliyun_access_key_id: String,
     pub openai_base_url: String,
     pub openai_model: String,
     pub active_openai_preset: String,
     pub openai_profiles: BTreeMap<String, OpenAiProfileView>,
     pub custom_glossary: String,
+    pub bing_verified: bool,
+    pub niutrans_verified: bool,
+    pub volcengine_verified: bool,
+    pub aliyun_verified: bool,
     pub baidu_verified: bool,
     pub deepl_verified: bool,
     pub openai_verified: bool,
+    pub niutrans_key_configured: bool,
+    pub volcengine_key_configured: bool,
+    pub aliyun_key_configured: bool,
     pub baidu_key_configured: bool,
     pub deepl_key_configured: bool,
     pub openai_key_configured: bool,
@@ -418,14 +465,23 @@ impl From<&TranslationConfig> for SettingsView {
             target: config.target,
             deepl_free: config.deepl_free,
             baidu_app_id: config.baidu_app_id.clone(),
+            volcengine_access_key: config.volcengine_access_key.clone(),
+            aliyun_access_key_id: config.aliyun_access_key_id.clone(),
             openai_base_url: config.openai_base_url.clone(),
             openai_model: config.openai_model.clone(),
             active_openai_preset: active_preset,
             openai_profiles: profiles,
             custom_glossary: config.custom_glossary.clone(),
+            bing_verified: config.bing_verified,
+            niutrans_verified: config.niutrans_verified,
+            volcengine_verified: config.volcengine_verified,
+            aliyun_verified: config.aliyun_verified,
             baidu_verified: config.baidu_verified,
             deepl_verified: config.deepl_verified,
             openai_verified: config.openai_verified,
+            niutrans_key_configured: config.niutrans_key.is_some(),
+            volcengine_key_configured: config.volcengine_secret_key.is_some(),
+            aliyun_key_configured: config.aliyun_access_key_secret.is_some(),
             baidu_key_configured: config.baidu_key.is_some(),
             deepl_key_configured: config.deepl_key.is_some(),
             openai_key_configured: config.openai_key.is_some(),
@@ -447,6 +503,10 @@ pub struct SettingsDraft {
     pub deepl_free: bool,
     pub baidu_app_id: String,
     #[serde(default)]
+    pub volcengine_access_key: String,
+    #[serde(default)]
+    pub aliyun_access_key_id: String,
+    #[serde(default)]
     pub openai_base_url: String,
     #[serde(default)]
     pub openai_model: String,
@@ -454,6 +514,12 @@ pub struct SettingsDraft {
     pub openai_preset_id: Option<String>,
     #[serde(default)]
     pub custom_glossary: String,
+    #[serde(default)]
+    pub niutrans_key: Option<String>,
+    #[serde(default)]
+    pub volcengine_secret_key: Option<String>,
+    #[serde(default)]
+    pub aliyun_access_key_secret: Option<String>,
     pub baidu_key: Option<String>,
     pub deepl_key: Option<String>,
     #[serde(default)]
@@ -527,13 +593,34 @@ pub fn apply(
     let resolved_openai_key = update_key(prev_key_for_preset, &draft.openai_key)?;
 
     next.baidu_app_id = app_id.into();
+    next.volcengine_access_key = draft.volcengine_access_key.trim().into();
+    next.aliyun_access_key_id = draft.aliyun_access_key_id.trim().into();
     next.openai_base_url = openai_base_url.into();
     next.openai_model = openai_model.into();
     next.active_openai_preset = preset_id.clone();
     next.custom_glossary = custom_glossary;
+    next.niutrans_key = update_key(&next.niutrans_key, &draft.niutrans_key)?;
+    next.volcengine_secret_key =
+        update_key(&next.volcengine_secret_key, &draft.volcengine_secret_key)?;
+    next.aliyun_access_key_secret = update_key(
+        &next.aliyun_access_key_secret,
+        &draft.aliyun_access_key_secret,
+    )?;
     next.baidu_key = update_key(&next.baidu_key, &draft.baidu_key)?;
     next.deepl_key = update_key(&next.deepl_key, &draft.deepl_key)?;
     next.openai_key = resolved_openai_key.clone();
+    next.bing_verified = current.bing_verified || tested(&next, Provider::Bing);
+    next.niutrans_verified =
+        (current.niutrans_verified && current.niutrans_key == next.niutrans_key)
+            || tested(&next, Provider::Niutrans);
+    next.volcengine_verified = (current.volcengine_verified
+        && current.volcengine_access_key == next.volcengine_access_key
+        && current.volcengine_secret_key == next.volcengine_secret_key)
+        || tested(&next, Provider::Volcengine);
+    next.aliyun_verified = (current.aliyun_verified
+        && current.aliyun_access_key_id == next.aliyun_access_key_id
+        && current.aliyun_access_key_secret == next.aliyun_access_key_secret)
+        || tested(&next, Provider::Aliyun);
     next.baidu_verified = (current.baidu_verified
         && current.baidu_app_id == next.baidu_app_id
         && current.baidu_key == next.baidu_key)
@@ -569,9 +656,13 @@ pub fn apply(
 impl Provider {
     pub(super) fn label(self) -> &'static str {
         match self {
+            Self::Bing => "必应翻译",
+            Self::Niutrans => "小牛翻译",
+            Self::Volcengine => "火山翻译",
+            Self::Aliyun => "阿里云翻译",
             Self::Baidu => "百度翻译",
             Self::Deepl => "DeepL",
-            Self::Openai => "大模型 (OpenAI 兼容)",
+            Self::Openai => "AI 大模型",
         }
     }
 }
@@ -591,6 +682,18 @@ pub(super) fn validate_pair(
 static TESTED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 fn fingerprint(config: &TranslationConfig, provider: Provider) -> String {
     let values = match provider {
+        Provider::Bing => serde_json::json!(["bing"]),
+        Provider::Niutrans => serde_json::json!(["niutrans", config.niutrans_key]),
+        Provider::Volcengine => serde_json::json!([
+            "volcengine",
+            config.volcengine_access_key,
+            config.volcengine_secret_key
+        ]),
+        Provider::Aliyun => serde_json::json!([
+            "aliyun",
+            config.aliyun_access_key_id,
+            config.aliyun_access_key_secret
+        ]),
         Provider::Baidu => serde_json::json!(["baidu", config.baidu_app_id, config.baidu_key]),
         Provider::Deepl => serde_json::json!(["deepl", config.deepl_free, config.deepl_key]),
         Provider::Openai => serde_json::json!([
@@ -647,6 +750,10 @@ pub(super) fn parse_glossary_entries(raw: &str) -> Vec<(String, String)> {
 
 pub(super) fn verified(config: &TranslationConfig, provider: Provider) -> bool {
     match provider {
+        Provider::Bing => config.bing_verified,
+        Provider::Niutrans => config.niutrans_verified,
+        Provider::Volcengine => config.volcengine_verified,
+        Provider::Aliyun => config.aliyun_verified,
         Provider::Baidu => config.baidu_verified,
         Provider::Deepl => config.deepl_verified,
         Provider::Openai => config.openai_verified,
@@ -655,6 +762,25 @@ pub(super) fn verified(config: &TranslationConfig, provider: Provider) -> bool {
 
 pub(super) fn has_credentials(config: &TranslationConfig, provider: Provider) -> bool {
     match provider {
+        Provider::Bing => true,
+        Provider::Niutrans => config
+            .niutrans_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty()),
+        Provider::Volcengine => {
+            !config.volcengine_access_key.trim().is_empty()
+                && config
+                    .volcengine_secret_key
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty())
+        }
+        Provider::Aliyun => {
+            !config.aliyun_access_key_id.trim().is_empty()
+                && config
+                    .aliyun_access_key_secret
+                    .as_deref()
+                    .is_some_and(|k| !k.trim().is_empty())
+        }
         Provider::Baidu => {
             !config.baidu_app_id.trim().is_empty()
                 && config
@@ -683,6 +809,10 @@ pub(super) fn is_ready(config: &TranslationConfig, provider: Provider) -> bool {
 
 pub(super) fn mark_verified(config: &mut TranslationConfig, provider: Provider) {
     match provider {
+        Provider::Bing => config.bing_verified = true,
+        Provider::Niutrans => config.niutrans_verified = true,
+        Provider::Volcengine => config.volcengine_verified = true,
+        Provider::Aliyun => config.aliyun_verified = true,
         Provider::Baidu => config.baidu_verified = true,
         Provider::Deepl => config.deepl_verified = true,
         Provider::Openai => {

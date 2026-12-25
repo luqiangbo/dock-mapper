@@ -1,3 +1,5 @@
+use crate::components::antd::empty_state::EmptyState;
+use crate::components::antd::setting_row::{SettingRow, SettingSection};
 use crate::components::autosave::{AUTOSAVE_DEBOUNCE_MS, AutoSaveTracker};
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
@@ -20,10 +22,10 @@ use gpui_kit::component::{
     VirtualListScrollHandle, WindowExt as _, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::component::{
-    empty::{Empty, EmptyHeader, EmptyTitle},
     group_box::{GroupBox, GroupBoxVariants as _},
     separator::Separator,
     tab::{Tab, TabBar},
+    ColorName,
     tag::Tag,
 };
 use gpui_kit::gpui::{
@@ -178,6 +180,35 @@ fn build_theme_select_items(catalog: &[ThemeCatalogEntry]) -> Vec<ThemeSelectIte
         .collect()
 }
 
+#[derive(Clone, Debug)]
+struct RetentionOption {
+    days: u16,
+    label: SharedString,
+}
+
+impl SelectItem for RetentionOption {
+    type Value = u16;
+
+    fn title(&self) -> SharedString {
+        self.label.clone()
+    }
+
+    fn value(&self) -> &Self::Value {
+        &self.days
+    }
+}
+
+fn build_retention_options() -> Vec<RetentionOption> {
+    storage::monitor::PERIODS
+        .iter()
+        .copied()
+        .map(|days| RetentionOption {
+            days,
+            label: format!("最近 {days} 天").into(),
+        })
+        .collect()
+}
+
 /// 常规设置与运行日志页：开机自启、关闭到托盘、外观模式与全量亮/暗双组主题、UI 字体、
 /// 恢复默认，以及实时运行日志查看/筛选/清空/导出。
 pub struct SettingsAndLogsPage {
@@ -188,6 +219,7 @@ pub struct SettingsAndLogsPage {
     selected_log: Option<LogLine>,
 
     // Appearance & general inputs
+    monitor_retention_select: Entity<SelectState<Vec<RetentionOption>>>,
     light_theme_select: Entity<SelectState<SearchableVec<ThemeSelectItem>>>,
     dark_theme_select: Entity<SelectState<SearchableVec<ThemeSelectItem>>>,
     font_select: Entity<SelectState<SearchableVec<FontSelectItem>>>,
@@ -213,6 +245,16 @@ pub struct SettingsAndLogsPage {
 impl SettingsAndLogsPage {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let draft = services.settings.load_settings();
+
+        let retention_opts = build_retention_options();
+        let norm_days = storage::monitor::retention_days(draft.monitor_retention_days);
+        let retention_idx = retention_opts
+            .iter()
+            .position(|o| o.days == norm_days)
+            .unwrap_or(retention_opts.len().saturating_sub(1));
+        let monitor_retention_select = cx.new(|cx| {
+            SelectState::new(retention_opts, Some(IndexPath::new(retention_idx)), window, cx)
+        });
 
         let light_items = build_theme_select_items(LIGHT_THEME_CATALOG);
         let initial_light = resolve_light_theme_name(&draft.light_theme_name);
@@ -332,12 +374,23 @@ impl SettingsAndLogsPage {
             }
         });
 
+        subs.push(cx.subscribe_in(
+            &monitor_retention_select,
+            window,
+            |this, _, ev: &SelectEvent<Vec<RetentionOption>>, window, cx| {
+                if let SelectEvent::Confirm(Some(days)) = ev {
+                    this.draft.monitor_retention_days = *days;
+                    this.schedule_autosave(window, cx);
+                }
+            },
+        ));
         let mut page = Self {
             services,
             active_tab: SettingsTab::General,
             saved_snapshot: draft.clone(),
             selected_log: None,
             draft,
+            monitor_retention_select,
             light_theme_select,
             dark_theme_select,
             font_select,
@@ -457,6 +510,9 @@ impl SettingsAndLogsPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let norm_days = storage::monitor::retention_days(snap.monitor_retention_days);
+        self.monitor_retention_select
+            .update(cx, |s, cx| s.set_selected_value(&norm_days, window, cx));
         let light_val = resolve_light_theme_name(&snap.light_theme_name).to_string();
         let dark_val = resolve_dark_theme_name(&snap.dark_theme_name).to_string();
         self.light_theme_select
@@ -650,6 +706,7 @@ impl SettingsAndLogsPage {
         let muted = cx.theme().muted_foreground;
 
         let mut behavior_rows = v_flex().gap_2p5();
+        let mut toggle_section = SettingSection::new().title("启动与托盘");
         for (idx, (title, desc, checked)) in [
             ("开机自动启动", "登录 Windows 后自动在后台启动 DockMapper", self.draft.autostart),
             ("关闭到托盘", "点击主窗口关闭按钮时隐藏至系统托盘继续常驻", self.draft.minimize_to_tray),
@@ -658,62 +715,38 @@ impl SettingsAndLogsPage {
         .enumerate()
         {
             if idx > 0 {
-                behavior_rows = behavior_rows.child(Separator::horizontal());
+                toggle_section = toggle_section.child(Separator::horizontal());
             }
-            behavior_rows = behavior_rows.child(
-                h_flex()
-                    .gap_3()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(div().text_sm().font_medium().text_color(fg).child(title))
-                            .child(div().text_xs().text_color(muted).child(desc)),
-                    )
-                    .child(
-                        Switch::new(("settings-behavior", idx))
-                            .accessibility_label(title)
-                            .tooltip(desc)
-                            .with_size(Size::Small)
-                            .checked(checked)
-                            .on_change(cx.listener(move |this, value, window, cx| {
-                                if idx == 0 {
-                                    this.draft.autostart = *value;
-                                } else {
-                                    this.draft.minimize_to_tray = *value;
-                                }
-                                this.schedule_autosave(window, cx);
-                            })),
-                    ),
+            toggle_section = toggle_section.child(
+                SettingRow::new(title).description(desc).control(
+                    Switch::new(("settings-behavior", idx))
+                        .accessibility_label(title)
+                        .tooltip(desc)
+                        .with_size(Size::Small)
+                        .checked(checked)
+                        .on_change(cx.listener(move |this, value, window, cx| {
+                            if idx == 0 {
+                                this.draft.autostart = *value;
+                            } else {
+                                this.draft.minimize_to_tray = *value;
+                            }
+                            this.schedule_autosave(window, cx);
+                        })),
+                ),
             );
         }
-        let periods = storage::monitor::PERIODS;
-        let selected = periods.iter()
-            .position(|&days| days == self.draft.monitor_retention_days)
-            .unwrap_or_default();
         behavior_rows = behavior_rows
-            .child(Separator::horizontal())
+            .child(toggle_section)
             .child(
-                v_flex().gap_1p5()
-                    .child(div().text_sm().font_medium().text_color(fg).child("系统监控记录保留时长"))
-                    .child(div().text_xs().text_color(muted)
-                        .child("每分钟保存一次快照。缩短保留期后，超期记录会自动清除，无法恢复。"))
-                    .child(div().max_w(px(380.0)).child(
-                        TabBar::new("settings-monitor-retention")
-                            .segmented()
-                            .with_size(Size::Small)
-                            .selected_index(selected)
-                            .children(periods.map(|days| Tab::new().label(format!("{days} 天"))))
-                            .on_click(cx.listener(move |this, index: &usize, window, cx| {
-                                if let Some(&days) = periods.get(*index) {
-                                    this.draft.monitor_retention_days = days;
-                                    this.schedule_autosave(window, cx);
-                                }
-                            })),
-                    )),
+                SettingSection::new().title("系统监控").child(
+                    SettingRow::new("监控记录保留时长")
+                        .description("每分钟保存一次快照，缩短保留期后超期记录会自动清除。")
+                        .control(
+                            div()
+                                .w(px(150.0))
+                                .child(Select::new(&self.monitor_retention_select).with_size(Size::Small)),
+                        ),
+                ),
             )
             .child(Separator::horizontal())
             .child(
@@ -811,7 +844,7 @@ impl SettingsAndLogsPage {
                     .child(
                         div().max_w(px(360.0)).child(
                             TabBar::new("settings-theme")
-                                .segmented()
+                                .pill()
                                 .with_size(Size::Small)
                                 .selected_index(theme_index)
                                 .children(
@@ -925,7 +958,7 @@ impl SettingsAndLogsPage {
             )
             .child(
                 TabBar::new("log-level")
-                    .segmented()
+                    .pill()
                     .with_size(Size::Small)
                     .selected_index(
                         LogLevelFilter::ALL
@@ -939,7 +972,7 @@ impl SettingsAndLogsPage {
                         this.apply_log_filter(cx);
                     })),
             )
-            .child(Tag::secondary().child(format!("{} 条", self.filtered_logs.len())))
+            .child(Tag::color(ColorName::Gray).child(format!("{} 条", self.filtered_logs.len())))
             .child(
                 Button::new("log-refresh")
                     .with_size(Size::Small)
@@ -979,25 +1012,33 @@ impl SettingsAndLogsPage {
                 )
                 .into_any_element()
         } else if self.filtered_logs.is_empty() {
-            Empty::new()
-                .header(EmptyHeader::new().title(EmptyTitle::new().child(
-                    if self.log_lines.is_empty() {
-                        "暂无运行日志"
-                    } else {
-                        "当前筛选条件无匹配"
-                    },
-                )))
-                .when(!self.log_lines.is_empty(), |e| {
-                    e.child(Button::new("log-reset-filter").label("重置筛选").on_click(
-                        cx.listener(|this, _, window, cx| {
+            let mut empty = EmptyState::new(
+                if self.log_lines.is_empty() {
+                    ActionIcon::List
+                } else {
+                    ActionIcon::Search
+                },
+                if self.log_lines.is_empty() {
+                    "暂无运行日志"
+                } else {
+                    "当前筛选条件无匹配"
+                },
+            );
+            if !self.log_lines.is_empty() {
+                empty = empty.action(
+                    Button::new("log-reset-filter")
+                        .with_size(Size::Small)
+                        .secondary()
+                        .label("重置筛选")
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.log_level_filter = LogLevelFilter::All;
                             this.log_search
                                 .update(cx, |i, cx| i.set_value("", window, cx));
                             this.apply_log_filter(cx);
-                        }),
-                    ))
-                })
-                .into_any_element()
+                        })),
+                );
+            }
+            empty.into_any_element()
         } else {
             let sizes = Rc::new(vec![size(px(100.0), px(34.0)); self.filtered_logs.len()]);
             div()
@@ -1015,9 +1056,9 @@ impl SettingsAndLogsPage {
                                 .map(|idx| {
                                     let row = &view.filtered_logs[idx];
                                     let tag = match row.level {
-                                        LogLevel::Info => Tag::info(),
-                                        LogLevel::Warn => Tag::warning(),
-                                        LogLevel::Error => Tag::danger(),
+                                        LogLevel::Info => Tag::color(ColorName::Blue),
+                                        LogLevel::Warn => Tag::color(ColorName::Amber),
+                                        LogLevel::Error => Tag::color(ColorName::Red),
                                     };
                                     h_flex()
                                         .id(("log-row", idx))
@@ -1135,7 +1176,7 @@ impl SettingsAndLogsPage {
 impl Render for SettingsAndLogsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = TabBar::new("settings-tabs")
-            .segmented()
+            .pill()
             .with_size(Size::Small)
             .selected_index(usize::from(self.active_tab == SettingsTab::Logs))
             .children(["常规设置", "运行日志"])

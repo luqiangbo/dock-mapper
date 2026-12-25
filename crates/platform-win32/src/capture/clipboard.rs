@@ -1,5 +1,18 @@
 use arboard::{Clipboard, ImageData};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::{borrow::Cow, thread, time::Duration};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
+use windows::Win32::Graphics::Gdi::{BI_RGB, BITMAPINFOHEADER};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
+use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::{CF_DIB, CF_HDROP, CF_UNICODETEXT};
+use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP};
+use windows::core::PCWSTR;
 
 const CLIPBOARD_RETRY_ATTEMPTS: usize = 5;
 const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(40);
@@ -23,6 +36,231 @@ fn with_clipboard_retry<T>(
         }
     }
     Err(last_error)
+}
+
+fn cf_html_format_id() -> u32 {
+    let name: Vec<u16> = OsStr::new("HTML Format")
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe { RegisterClipboardFormatW(PCWSTR(name.as_ptr())) }
+}
+
+/// 读取当前 Windows 剪贴板中的 `CF_HDROP` 文件路径列表（P13/P14）。
+pub fn read_clipboard_files() -> Vec<PathBuf> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP.0 as u32).is_err() {
+            return Vec::new();
+        }
+        if OpenClipboard(None).is_err() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Ok(handle) = GetClipboardData(CF_HDROP.0 as u32) {
+            let hdrop = HDROP(handle.0);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len as usize) + 1];
+                    let copied = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if copied > 0 {
+                        let s = String::from_utf16_lossy(&buf[..copied as usize]);
+                        out.push(PathBuf::from(s));
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// 读取当前 Windows 剪贴板中的 `CF_HTML` 原始内容（P12）。
+pub fn read_clipboard_html() -> Option<String> {
+    let fmt = cf_html_format_id();
+    if fmt == 0 {
+        return None;
+    }
+    unsafe {
+        if IsClipboardFormatAvailable(fmt).is_err() {
+            return None;
+        }
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut result = None;
+        if let Ok(handle) = GetClipboardData(fmt) {
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u8;
+            if !ptr.is_null() {
+                let mut len = 0usize;
+                while len < 512 * 1024 && *ptr.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr, len);
+                let text = String::from_utf8_lossy(slice).to_string();
+                if !text.trim().is_empty() {
+                    result = Some(text);
+                }
+                let _ = GlobalUnlock(hglobal);
+            }
+        }
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+fn alloc_hdrop_bytes(paths: &[PathBuf]) -> Result<HGLOBAL, String> {
+    let mut wide_list: Vec<u16> = Vec::new();
+    for p in paths {
+        wide_list.extend(OsStr::new(p).encode_wide());
+        wide_list.push(0);
+    }
+    wide_list.push(0);
+    let header_sz = std::mem::size_of::<DROPFILES>();
+    let total_sz = header_sz + wide_list.len() * 2;
+    unsafe {
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE, total_sz)
+            .map_err(|e| format!("分配 CF_HDROP 内存失败：{e}"))?;
+        let ptr = GlobalLock(hglobal) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hglobal));
+            return Err("锁定 CF_HDROP 内存失败".into());
+        }
+        let dropfiles = DROPFILES {
+            pFiles: header_sz as u32,
+            pt: Default::default(),
+            fNC: false.into(),
+            fWide: true.into(),
+        };
+        std::ptr::write(ptr as *mut DROPFILES, dropfiles);
+        std::ptr::copy_nonoverlapping(
+            wide_list.as_ptr(),
+            ptr.add(header_sz) as *mut u16,
+            wide_list.len(),
+        );
+        let _ = GlobalUnlock(hglobal);
+        Ok(hglobal)
+    }
+}
+
+fn alloc_dib_bytes(width: u32, height: u32, rgba: &[u8]) -> Result<HGLOBAL, String> {
+    let header_sz = std::mem::size_of::<BITMAPINFOHEADER>();
+    let px_bytes = (width as usize) * (height as usize) * 4;
+    unsafe {
+        let hglobal = GlobalAlloc(GMEM_MOVEABLE, header_sz + px_bytes)
+            .map_err(|e| format!("分配 CF_DIB 内存失败：{e}"))?;
+        let ptr = GlobalLock(hglobal) as *mut u8;
+        if ptr.is_null() {
+            let _ = GlobalFree(Some(hglobal));
+            return Err("锁定 CF_DIB 内存失败".into());
+        }
+        let bih = BITMAPINFOHEADER {
+            biSize: header_sz as u32,
+            biWidth: width as i32,
+            biHeight: -(height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: px_bytes as u32,
+            ..Default::default()
+        };
+        std::ptr::write(ptr as *mut BITMAPINFOHEADER, bih);
+        let dst = std::slice::from_raw_parts_mut(ptr.add(header_sz), px_bytes);
+        for (d, s) in dst.chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+        let _ = GlobalUnlock(hglobal);
+        Ok(hglobal)
+    }
+}
+
+/// 将一个或多个文件路径以 `CF_HDROP` 写入系统剪贴板（P13 复制此文件/全部文件）。
+pub fn write_files(paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Err("没有可复制的文件".into());
+    }
+    with_clipboard_retry(CLIPBOARD_RETRY_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || unsafe {
+        OpenClipboard(None).map_err(|e| format!("打开剪贴板失败：{e}"))?;
+        let _ = EmptyClipboard();
+        let hdrop = alloc_hdrop_bytes(paths)?;
+        if let Err(e) = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hdrop.0))) {
+            let _ = GlobalFree(Some(hdrop));
+            let _ = CloseClipboard();
+            return Err(format!("写入文件剪贴板失败：{e}"));
+        }
+        let _ = CloseClipboard();
+        Ok(())
+    })
+}
+
+/// 同时将动图文件（`CF_HDROP`）与当前帧图像（`CF_DIB`）写入剪贴板（P14 `Ctrl+C`）。
+pub fn write_file_and_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let paths = vec![path.to_path_buf()];
+    with_clipboard_retry(CLIPBOARD_RETRY_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || unsafe {
+        OpenClipboard(None).map_err(|e| format!("打开剪贴板失败：{e}"))?;
+        let _ = EmptyClipboard();
+        let hdrop = alloc_hdrop_bytes(&paths)?;
+        if let Err(e) = SetClipboardData(CF_HDROP.0 as u32, Some(HANDLE(hdrop.0))) {
+            let _ = GlobalFree(Some(hdrop));
+            let _ = CloseClipboard();
+            return Err(format!("写入动图文件剪贴板失败：{e}"));
+        }
+        if let Ok(hdib) = alloc_dib_bytes(width, height, rgba) {
+            if SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hdib.0))).is_err() {
+                let _ = GlobalFree(Some(hdib));
+            }
+        }
+        let _ = CloseClipboard();
+        Ok(())
+    })
+}
+
+/// 同时写入 `CF_HTML` 与 `CF_UNICODETEXT`（P12 `Ctrl+Alt+C`）。
+pub fn write_html_and_text(html: &str, plain: &str) -> Result<(), String> {
+    let fmt = cf_html_format_id();
+    with_clipboard_retry(CLIPBOARD_RETRY_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || unsafe {
+        OpenClipboard(None).map_err(|e| format!("打开剪贴板失败：{e}"))?;
+        let _ = EmptyClipboard();
+        let wide: Vec<u16> = OsStr::new(plain)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        if let Ok(htext) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+            let ptr = GlobalLock(htext) as *mut u16;
+            if !ptr.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+                let _ = GlobalUnlock(htext);
+                if SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(htext.0))).is_err() {
+                    let _ = GlobalFree(Some(htext));
+                }
+            } else {
+                let _ = GlobalFree(Some(htext));
+            }
+        }
+        if fmt != 0 {
+            let mut bytes = html.as_bytes().to_vec();
+            bytes.push(0);
+            if let Ok(hhtml) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) {
+                let ptr = GlobalLock(hhtml) as *mut u8;
+                if !ptr.is_null() {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+                    let _ = GlobalUnlock(hhtml);
+                    if SetClipboardData(fmt, Some(HANDLE(hhtml.0))).is_err() {
+                        let _ = GlobalFree(Some(hhtml));
+                    }
+                } else {
+                    let _ = GlobalFree(Some(hhtml));
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        Ok(())
+    })
 }
 
 pub fn write_rgba(width: u32, height: u32, raw: &[u8]) -> Result<(), String> {
@@ -49,16 +287,24 @@ pub fn write_png(data: &[u8]) -> Result<(), String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SystemClipboardPayload {
+    Files(Vec<PathBuf>),
     Image {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
     },
-    Text(String),
+    Text {
+        plain: String,
+        html: Option<String>,
+    },
 }
 
-/// 读取当前系统剪贴板内容（图片优先于非空纯文本）。
+/// 读取当前系统剪贴板内容（优先级：`CF_HDROP` 文件列表 > 位图图片 > 非空文本/富文本）。
 pub fn read_current_clipboard() -> Option<SystemClipboardPayload> {
+    let files = read_clipboard_files();
+    if !files.is_empty() {
+        return Some(SystemClipboardPayload::Files(files));
+    }
     let mut cb = Clipboard::new().ok()?;
     if let Ok(img) = cb.get_image() {
         let expected = img.width.saturating_mul(img.height).saturating_mul(4);
@@ -72,7 +318,8 @@ pub fn read_current_clipboard() -> Option<SystemClipboardPayload> {
     }
     if let Ok(text) = cb.get_text() {
         if !text.trim().is_empty() {
-            return Some(SystemClipboardPayload::Text(text));
+            let html = read_clipboard_html();
+            return Some(SystemClipboardPayload::Text { plain: text, html });
         }
     }
     None
@@ -90,6 +337,13 @@ pub fn compute_clipboard_payload_hash(payload: &SystemClipboardPayload) -> u64 {
         }
     };
     match payload {
+        SystemClipboardPayload::Files(paths) => {
+            feed(b"files:");
+            for p in paths {
+                feed(p.to_string_lossy().as_bytes());
+                feed(&[0]);
+            }
+        }
         SystemClipboardPayload::Image {
             width,
             height,
@@ -100,9 +354,13 @@ pub fn compute_clipboard_payload_hash(payload: &SystemClipboardPayload) -> u64 {
             feed(&height.to_le_bytes());
             feed(rgba);
         }
-        SystemClipboardPayload::Text(text) => {
+        SystemClipboardPayload::Text { plain, html } => {
             feed(b"txt:");
-            feed(text.as_bytes());
+            feed(plain.as_bytes());
+            if let Some(h) = html {
+                feed(b"|html:");
+                feed(h.as_bytes());
+            }
         }
     }
     hash

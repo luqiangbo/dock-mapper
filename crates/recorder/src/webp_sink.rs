@@ -121,6 +121,33 @@ impl WebpSink {
         Ok(true)
     }
 
+    /// 直接写入 RGBA8 帧（供回放剪辑导出复用）。
+    pub fn push_rgba_buffer(&mut self, rgba: &[u8], timestamp_ms: i32) -> Result<bool, RecordError> {
+        let expected = (self.width as usize) * (self.height as usize) * 4;
+        if rgba.len() != expected {
+            return Err(RecordError::Webp("WebP RGBA 帧字节长度不匹配".into()));
+        }
+        if self.has_first_frame && self.prev_rgba.as_slice() == rgba {
+            return Ok(false);
+        }
+        let ts = if self.has_first_frame {
+            timestamp_ms.max(self.last_ts_ms.saturating_add(1))
+        } else {
+            timestamp_ms.max(0)
+        };
+        self.encoder
+            .add_frame(rgba, ts)
+            .map_err(|e| RecordError::Webp(e.to_string()))?;
+        if self.prev_rgba.len() != expected {
+            self.prev_rgba.resize(expected, 0);
+        }
+        self.prev_rgba.copy_from_slice(rgba);
+        self.has_first_frame = true;
+        self.last_ts_ms = ts;
+        self.encoded_frames += 1;
+        Ok(true)
+    }
+
     pub fn encoded_frames(&self) -> u64 {
         self.encoded_frames
     }
@@ -144,7 +171,7 @@ impl WebpSink {
     }
 }
 
-fn blend_cursor_rgba(dst: &mut [u8], dst_w: u32, dst_h: u32, cursor: &CursorRgbaOverlay) {
+pub(crate) fn blend_cursor_rgba(dst: &mut [u8], dst_w: u32, dst_h: u32, cursor: &CursorRgbaOverlay) {
     let cw = cursor.width as i32;
     let ch = cursor.height as i32;
     let dw = dst_w as i32;

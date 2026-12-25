@@ -21,17 +21,91 @@ pub fn paint_overlay(
     viewport: ViewportState,
     snapshot: &OverlaySnapshot,
 ) {
-    // 1. 截图模式：4 块矩形暗色蒙版 + 选区框 + 8 手柄（或未落框前的窗口探测框）
+    // 1. 截图模式：4 块矩形暗色蒙版 + 选区框 + 美化实时预览 + 辅助定位线/九宫格 + 8 手柄
     if let Some(crop) = snapshot.capture_crop {
         let crop_screen = logical_rect_to_bounds(canvas_bounds, crop);
         paint_four_quad_dim_mask(window, canvas_bounds, crop_screen);
-        paint_box_outline(window, crop_screen, rgba(ACCENT_BLUE).into(), 1.5);
+
+        let cr = snapshot
+            .capture_crop_corner_radius
+            .clamp(0.0, crop.w.min(crop.h) * 0.5);
+        if let Some((border_rgba, border_w)) = snapshot.capture_border_preview {
+            let bw = border_w.clamp(1.0, 24.0);
+            window.paint_quad(quad(
+                crop_screen,
+                Corners::all(px(cr)),
+                transparent_black(),
+                Edges::all(px(bw)),
+                rgba(border_rgba),
+                BorderStyle::Solid,
+            ));
+        }
+        if cr > 0.5 {
+            window.paint_quad(quad(
+                crop_screen,
+                Corners::all(px(cr)),
+                transparent_black(),
+                Edges::all(px(1.5)),
+                rgba(ACCENT_BLUE),
+                BorderStyle::Solid,
+            ));
+        } else {
+            paint_box_outline(window, crop_screen, rgba(ACCENT_BLUE).into(), 1.5);
+        }
+
+        // S06：选区中心线、边框延长辅助线与三分法九宫格
+        let cx0 = f32::from(crop_screen.origin.x);
+        let cy0 = f32::from(crop_screen.origin.y);
+        let cw = f32::from(crop_screen.size.width);
+        let ch = f32::from(crop_screen.size.height);
+        let cx1 = cx0 + cw;
+        let cy1 = cy0 + ch;
+        let canvas_x0 = f32::from(canvas_bounds.origin.x);
+        let canvas_y0 = f32::from(canvas_bounds.origin.y);
+        let canvas_x1 = canvas_x0 + f32::from(canvas_bounds.size.width);
+        let canvas_y1 = canvas_y0 + f32::from(canvas_bounds.size.height);
+
+        if snapshot.capture_crop_guides && cw > 4.0 && ch > 4.0 {
+            let guide_col = rgba(0x38BD_F8AA);
+            // 选区中心十字虚线
+            paint_dashed_guide(window, cx0 + cw * 0.5, cy0, cx0 + cw * 0.5, cy1, guide_col);
+            paint_dashed_guide(window, cx0, cy0 + ch * 0.5, cx1, cy0 + ch * 0.5, guide_col);
+            // 选区四边延长辅助线
+            let edge_col = rgba(0xFFFF_FF48);
+            paint_dashed_guide(window, canvas_x0, cy0, canvas_x1, cy0, edge_col);
+            paint_dashed_guide(window, canvas_x0, cy1, canvas_x1, cy1, edge_col);
+            paint_dashed_guide(window, cx0, canvas_y0, cx0, canvas_y1, edge_col);
+            paint_dashed_guide(window, cx1, canvas_y0, cx1, canvas_y1, edge_col);
+        }
+        if snapshot.capture_rule_of_thirds && cw > 24.0 && ch > 24.0 {
+            let thirds_col = rgba(0xFFFF_FF88);
+            for k in [1.0_f32 / 3.0, 2.0_f32 / 3.0] {
+                let vx = cx0 + cw * k;
+                let hy = cy0 + ch * k;
+                paint_dashed_guide(window, vx, cy0, vx, cy1, thirds_col);
+                paint_dashed_guide(window, cx0, hy, cx1, hy, thirds_col);
+            }
+        }
+
         if snapshot.show_resize_handles {
             paint_eight_handles(window, crop_screen);
         }
     } else if let Some(win_rect) = snapshot.detected_window_rect {
         let win_bounds = logical_rect_to_bounds(canvas_bounds, win_rect);
         paint_box_outline(window, win_bounds, rgba(ACCENT_BLUE).into(), 2.0);
+    }
+
+    // S06：鼠标全屏十字指示线
+    if let Some(cur) = snapshot.capture_cursor_guides {
+        let mx = f32::from(canvas_bounds.origin.x) + cur[0];
+        let my = f32::from(canvas_bounds.origin.y) + cur[1];
+        let canvas_x0 = f32::from(canvas_bounds.origin.x);
+        let canvas_y0 = f32::from(canvas_bounds.origin.y);
+        let canvas_x1 = canvas_x0 + f32::from(canvas_bounds.size.width);
+        let canvas_y1 = canvas_y0 + f32::from(canvas_bounds.size.height);
+        let cursor_col = rgba(0x00C8_96BB);
+        paint_dashed_guide(window, canvas_x0, my, canvas_x1, my, cursor_col);
+        paint_dashed_guide(window, mx, canvas_y0, mx, canvas_y1, cursor_col);
     }
 
     // 2. 只读 OCR 文本高亮覆盖层（与 figcraft-doc 完全隔离）

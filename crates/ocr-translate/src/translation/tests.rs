@@ -10,10 +10,15 @@ fn draft(config: &TranslationConfig) -> SettingsDraft {
         target: config.target,
         deepl_free: config.deepl_free,
         baidu_app_id: config.baidu_app_id.clone(),
+        volcengine_access_key: config.volcengine_access_key.clone(),
+        aliyun_access_key_id: config.aliyun_access_key_id.clone(),
         openai_base_url: config.openai_base_url.clone(),
         openai_model: config.openai_model.clone(),
         openai_preset_id: Some(config.active_openai_preset.clone()),
         custom_glossary: config.custom_glossary.clone(),
+        niutrans_key: None,
+        volcengine_secret_key: None,
+        aliyun_access_key_secret: None,
         baidu_key: None,
         deepl_key: None,
         openai_key: None,
@@ -69,16 +74,29 @@ fn directory() -> std::path::PathBuf {
 
 #[test]
 fn old_provider_choices_migrate_to_official_baidu_without_resetting_other_preferences() {
-    for old in ["bing", "google", "tencent", "mymemory", "microsoft"] {
+    for old in ["google", "tencent", "mymemory", "microsoft"] {
         let mut config: crate::config::AppConfig = serde_json::from_value(json!({"screenshot_config":{"filename_prefix":"Keep","shortcut":"Alt+Q"},"translation_config":{"provider":old,"source":"ja","target":"zh"}})).unwrap();
         crate::config::normalize_loaded_config(&mut config);
         assert_eq!(config.translation_config.provider, Provider::Baidu);
         assert_eq!(config.translation_config.source, Language::Ja);
         assert_eq!(config.screenshot_config.shortcut, "Alt+Q");
     }
+    for (raw, expected) in [
+        ("bing", Provider::Bing),
+        ("niutrans", Provider::Niutrans),
+        ("volcengine", Provider::Volcengine),
+        ("aliyun", Provider::Aliyun),
+    ] {
+        let mut config: crate::config::AppConfig = serde_json::from_value(
+            json!({"translation_config":{"provider":raw,"source":"en","target":"zh"}}),
+        )
+        .unwrap();
+        crate::config::normalize_loaded_config(&mut config);
+        assert_eq!(config.translation_config.provider, expected);
+    }
     assert_eq!(TranslationConfig::default().provider, Provider::Baidu);
     let invalid_draft =
-        json!({"provider":"bing","source":"auto","target":"zh","deeplFree":true,"baiduAppId":""});
+        json!({"provider":"google","source":"auto","target":"zh","deeplFree":true,"baiduAppId":""});
     assert!(serde_json::from_value::<SettingsDraft>(invalid_draft).is_err());
 }
 

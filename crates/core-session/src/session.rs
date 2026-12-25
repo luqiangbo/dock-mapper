@@ -1,6 +1,6 @@
 mod inspector;
 
-use crate::{capture_doc, protocol::*};
+use crate::{capture_doc, protocol::*, spotlight_watermark};
 use figcraft_doc::{
     Document, EffectKind, HConstraint, NodeId, NodeKind, StrokeCap, StrokeJoin, VConstraint,
     color::{Color, Paint, PaintKind},
@@ -24,6 +24,109 @@ pub fn ensure_system_fonts_scanned() {
             eprintln!("core-session: 初始化 FigCraft 系统字体扫描失败：{err}");
         }
     });
+}
+
+/// 将原位译文覆盖块以 FigCraft 高清排版合成到给定的 RGBA 图像上（截图导出与贴图翻译共用）。
+pub fn paint_translation_overlays_onto_rgba(
+    base: &mut image::RgbaImage,
+    crop_world: RectF,
+    scale: f64,
+    overlays: &[crate::protocol::TranslationOverlayBlock],
+) -> Result<(), String> {
+    if overlays.is_empty() {
+        return Ok(());
+    }
+    ensure_system_fonts_scanned();
+    let mut temp = Session::new();
+    let page = temp.page().map_err(|e| e.to_string())?;
+    for blk in overlays {
+        let masks = if blk.masks_world.is_empty() {
+            std::slice::from_ref(&blk.bounds_world)
+        } else {
+            &blk.masks_world
+        };
+        for mask in masks {
+            temp.execute(
+                "shape.rectangle",
+                &json!({
+                    "parent": page,
+                    "x": mask.x, "y": mask.y,
+                    "width": mask.w.max(1.0), "height": mask.h.max(1.0),
+                    "props": {
+                        "fill": format!("#{:02X}{:02X}{:02X}", blk.bg_rgba[0], blk.bg_rgba[1], blk.bg_rgba[2]),
+                        "opacity": blk.bg_rgba[3] as f64 / 255.0,
+                    },
+                    "select": false,
+                }),
+            )
+            .map_err(|error| format!("创建译文遮罩失败：{error}"))?;
+        }
+    }
+    for blk in overlays {
+        temp.execute(
+            "text.create",
+            &json!({
+                "parent": page,
+                "x": blk.bounds_world.x as f64 + 3.0, "y": blk.bounds_world.y as f64 + 2.0,
+                "width": (blk.bounds_world.w as f64 - 6.0).max(1.0),
+                "characters": blk.translated,
+                "props": {
+                    "height": (blk.bounds_world.h as f64 - 4.0).max(1.0),
+                    "fontSize": blk.font_size_px.max(4.0),
+                    "fontFamily": "Microsoft YaHei UI",
+                    "fontWeight": if blk.is_heading { 600 } else { 400 },
+                    "lineHeight": blk.font_size_px * 1.32,
+                    "fill": format!("#{:02X}{:02X}{:02X}", blk.text_rgba[0], blk.text_rgba[1], blk.text_rgba[2]),
+                    "textAutoResize": "none",
+                },
+                "select": false,
+            }),
+        )
+        .map_err(|error| format!("创建译文文字失败：{error}"))?;
+    }
+    let doc = temp.doc().map_err(|e| e.to_string())?;
+    let view = figcraft_render::View {
+        origin: (crop_world.x as f64, crop_world.y as f64),
+        scale,
+        width: base.width(),
+        height: base.height(),
+    };
+    let opts = figcraft_render::Options {
+        background: Some(Color::TRANSPARENT),
+        lod: false,
+        ..Default::default()
+    };
+    let mut pix = figcraft_render::render_view(&doc, page, &view, &opts)
+        .ok_or("译文导出渲染失败，请缩小选区后重试")?;
+    figcraft_render::to_srgb(&mut pix, doc.color_profile);
+    let src = pix.data();
+    let bw = base.width() as usize;
+    let bh = base.height() as usize;
+    let raw = base.as_mut();
+    for y in 0..bh {
+        for x in 0..bw {
+            let idx = (y * bw + x) * 4;
+            let src_px = &src[idx..idx + 4];
+            let a = src_px[3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let dst = &mut raw[idx..idx + 4];
+            if a == 255 {
+                dst[0] = src_px[0];
+                dst[1] = src_px[1];
+                dst[2] = src_px[2];
+                dst[3] = 255;
+            } else {
+                let inv_a = 255 - a;
+                dst[0] = (src_px[0] as u32 + (dst[0] as u32 * inv_a + 127) / 255).min(255) as u8;
+                dst[1] = (src_px[1] as u32 + (dst[1] as u32 * inv_a + 127) / 255).min(255) as u8;
+                dst[2] = (src_px[2] as u32 + (dst[2] as u32 * inv_a + 127) / 255).min(255) as u8;
+                dst[3] = 255;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub type RenderInput = (u64, Arc<Document>, NodeId);
@@ -218,6 +321,20 @@ impl CoreSession {
         let mut s = self.lock()?;
         let ids: Vec<NodeId> = node_ids.iter().copied().map(NodeId).collect();
         capture_doc::delete_nodes_single_undo(&mut s, &ids)
+    }
+
+    /// 读取当前页聚光灯只读快照（`app-ui` 禁止缓存可写副本，仅消费只读状态）。
+    pub fn spotlight_snapshot(&self) -> Option<spotlight_watermark::SpotlightMeta> {
+        let s = self.lock().ok()?;
+        let ds = s.ds().ok()?;
+        spotlight_watermark::find_spotlight_root(&ds.doc, ds.page).map(|(_, meta)| meta)
+    }
+
+    /// 读取当前页水印只读配置快照。
+    pub fn watermark_snapshot(&self) -> Option<storage::config::WatermarkConfig> {
+        let s = self.lock().ok()?;
+        let ds = s.ds().ok()?;
+        spotlight_watermark::find_watermark_root(&ds.doc, ds.page).map(|(_, cfg)| cfg)
     }
 
     /// 当前是否有选中的标注/图层节点。
@@ -674,98 +791,7 @@ impl CoreSession {
         overlays: &[crate::protocol::TranslationOverlayBlock],
     ) -> Result<image::RgbaImage, String> {
         let mut base = self.export_crop_rgba(crop_world, scale)?;
-        if overlays.is_empty() {
-            return Ok(base);
-        }
-        ensure_system_fonts_scanned();
-        let mut temp = Session::new();
-        let page = temp.page().map_err(|e| e.to_string())?;
-        // 所有遮罩先于文字，避免相邻块遮罩擦掉已绘制译文。
-        for blk in overlays {
-            let masks = if blk.masks_world.is_empty() {
-                std::slice::from_ref(&blk.bounds_world)
-            } else {
-                &blk.masks_world
-            };
-            for mask in masks {
-                temp.execute("shape.rectangle", &json!({
-                "parent": page,
-                "x": mask.x, "y": mask.y,
-                "width": mask.w.max(1.0), "height": mask.h.max(1.0),
-                "props": {
-                    "fill": format!("#{:02X}{:02X}{:02X}", blk.bg_rgba[0], blk.bg_rgba[1], blk.bg_rgba[2]),
-                    "opacity": blk.bg_rgba[3] as f64 / 255.0,
-                },
-                "select": false,
-            })).map_err(|error| format!("创建译文遮罩失败：{error}"))?;
-            }
-        }
-        for blk in overlays {
-            temp.execute("text.create", &json!({
-                "parent": page,
-                "x": blk.bounds_world.x as f64 + 3.0, "y": blk.bounds_world.y as f64 + 2.0,
-                "width": (blk.bounds_world.w as f64 - 6.0).max(1.0),
-                "characters": blk.translated,
-                "props": {
-                    "height": (blk.bounds_world.h as f64 - 4.0).max(1.0),
-                    "fontSize": blk.font_size_px.max(4.0),
-                    "fontFamily": "Microsoft YaHei UI",
-                    "fontWeight": if blk.is_heading { 600 } else { 400 },
-                    "lineHeight": blk.font_size_px * 1.32,
-                    "fill": format!("#{:02X}{:02X}{:02X}", blk.text_rgba[0], blk.text_rgba[1], blk.text_rgba[2]),
-                    "textAutoResize": "none",
-                },
-                "select": false,
-            })).map_err(|error| format!("创建译文文字失败：{error}"))?;
-        }
-        let doc = temp.doc().map_err(|e| e.to_string())?;
-        let view = figcraft_render::View {
-            origin: (crop_world.x as f64, crop_world.y as f64),
-            scale,
-            width: base.width(),
-            height: base.height(),
-        };
-        let opts = figcraft_render::Options {
-            // 锁定版本的 None 会回退到页面底色，必须显式透明，避免覆盖整张截图。
-            background: Some(Color::TRANSPARENT),
-            lod: false,
-            ..Default::default()
-        };
-        {
-            let mut pix = figcraft_render::render_view(&doc, page, &view, &opts)
-                .ok_or("译文导出渲染失败，请缩小选区后重试")?;
-            figcraft_render::to_srgb(&mut pix, doc.color_profile);
-            let src = pix.data();
-            let bw = base.width() as usize;
-            let bh = base.height() as usize;
-            let raw = base.as_mut();
-            for y in 0..bh {
-                for x in 0..bw {
-                    let idx = (y * bw + x) * 4;
-                    let src_px = &src[idx..idx + 4];
-                    let a = src_px[3] as u32;
-                    if a == 0 {
-                        continue;
-                    }
-                    let dst = &mut raw[idx..idx + 4];
-                    if a == 255 {
-                        dst[0] = src_px[0];
-                        dst[1] = src_px[1];
-                        dst[2] = src_px[2];
-                        dst[3] = 255;
-                    } else {
-                        let inv_a = 255 - a;
-                        dst[0] =
-                            (src_px[0] as u32 + (dst[0] as u32 * inv_a + 127) / 255).min(255) as u8;
-                        dst[1] =
-                            (src_px[1] as u32 + (dst[1] as u32 * inv_a + 127) / 255).min(255) as u8;
-                        dst[2] =
-                            (src_px[2] as u32 + (dst[2] as u32 * inv_a + 127) / 255).min(255) as u8;
-                        dst[3] = 255;
-                    }
-                }
-            }
-        }
+        paint_translation_overlays_onto_rgba(&mut base, crop_world, scale, overlays)?;
         Ok(base)
     }
 
@@ -775,7 +801,33 @@ impl CoreSession {
         scale: f64,
         overlays: &[crate::protocol::TranslationOverlayBlock],
     ) -> Result<Vec<u8>, String> {
-        let rgba = self.export_crop_rgba_with_translations(crop_world, scale, overlays)?;
+        self.export_crop_png_bytes_with_effects(crop_world, scale, overlays, None)
+    }
+
+    /// 导出选区 RGBA（含译文覆盖层与可选圆角/阴影/边框美化，S05）。
+    pub fn export_crop_rgba_with_effects(
+        &self,
+        crop_world: RectF,
+        scale: f64,
+        overlays: &[crate::protocol::TranslationOverlayBlock],
+        beautify: Option<&storage::capture_presets::CaptureBeautifyConfig>,
+    ) -> Result<image::RgbaImage, String> {
+        let mut rgba = self.export_crop_rgba_with_translations(crop_world, scale, overlays)?;
+        if let Some(cfg) = beautify.filter(|c| c.is_active()) {
+            rgba = capture_doc::apply_capture_beautify_rgba(rgba, cfg, scale);
+        }
+        Ok(rgba)
+    }
+
+    /// 导出选区 PNG 字节（含译文覆盖层与可选圆角/阴影/边框美化，S05）。
+    pub fn export_crop_png_bytes_with_effects(
+        &self,
+        crop_world: RectF,
+        scale: f64,
+        overlays: &[crate::protocol::TranslationOverlayBlock],
+        beautify: Option<&storage::capture_presets::CaptureBeautifyConfig>,
+    ) -> Result<Vec<u8>, String> {
+        let rgba = self.export_crop_rgba_with_effects(crop_world, scale, overlays, beautify)?;
         let mut buf = std::io::Cursor::new(Vec::new());
         rgba.write_to(&mut buf, image::ImageFormat::Png)
             .map_err(|e| format!("编码 PNG 失败：{e}"))?;
@@ -907,6 +959,21 @@ impl SessionPort for CoreSession {
                 capture_doc::add_mosaic_or_blur(&mut s, &p, false, false, src.as_deref())
             }
             "capture.addBlur" => capture_doc::add_mosaic_or_blur(&mut s, &p, true, true, None),
+            "capture.addSpotlight" => {
+                spotlight_watermark::add_spotlight_hole(&mut s, &p).map(|_| ())
+            }
+            "capture.updateSpotlightStyle" => {
+                spotlight_watermark::update_spotlight_style(&mut s, &p)
+            }
+            "capture.updateSpotlightHole" => {
+                spotlight_watermark::update_spotlight_hole(&mut s, &p)
+            }
+            "capture.deleteSpotlightHole" => {
+                spotlight_watermark::delete_spotlight_hole(&mut s, &p)
+            }
+            "capture.clearSpotlight" => spotlight_watermark::clear_spotlight(&mut s),
+            "capture.setWatermark" => spotlight_watermark::set_watermark(&mut s, &p),
+            "capture.clearWatermark" => spotlight_watermark::clear_watermark(&mut s),
             "shape.line" => execute_line_with_defaults(&mut s, "shape.line", &p),
             "shape.arrow" => execute_arrow_with_defaults(&mut s, &p),
             "text.create" => execute_text_create_with_defaults(&mut s, &p),
@@ -2268,7 +2335,9 @@ fn find_primary_frame(doc: &Document, page: NodeId) -> Option<NodeId> {
     let page_node = doc.node(page)?;
     page_node.children.iter().copied().find(|&id| {
         doc.node(id).is_some_and(|n| {
-            matches!(n.kind, NodeKind::Frame) && capture_doc::text_annotation_meta(n).is_none()
+            matches!(n.kind, NodeKind::Frame)
+                && capture_doc::text_annotation_meta(n).is_none()
+                && spotlight_watermark::is_watermark_root(n).is_none()
         })
     })
 }

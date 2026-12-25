@@ -6,6 +6,7 @@ use windows::Win32::Media::MediaFoundation::*;
 use windows::core::{HSTRING, Interface};
 
 use crate::RecordError;
+use crate::wasapi_audio::{AUDIO_BITS_PER_SAMPLE, AUDIO_CHANNELS, AUDIO_SAMPLE_RATE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mp4InputFormat {
@@ -16,9 +17,11 @@ pub enum Mp4InputFormat {
 pub struct Mp4HardwareSink {
     writer: IMFSinkWriter,
     stream_index: u32,
+    audio_stream_index: Option<u32>,
     default_frame_duration_hns: i64,
     input_format: Mp4InputFormat,
     last_timestamp_hns: Option<i64>,
+    last_audio_ts_hns: i64,
     written_samples: u64,
 }
 
@@ -31,6 +34,18 @@ impl Mp4HardwareSink {
         bitrate_bps: u32,
         output_path: &Path,
     ) -> Result<Self, RecordError> {
+        Self::new_with_audio(d3d_device, width, height, fps, bitrate_bps, output_path, false)
+    }
+
+    pub fn new_with_audio(
+        d3d_device: &ID3D11Device,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        output_path: &Path,
+        enable_audio: bool,
+    ) -> Result<Self, RecordError> {
         if let Some(parent) = output_path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -39,25 +54,25 @@ impl Mp4HardwareSink {
 
         unsafe {
             let mt: ID3D10Multithread = d3d_device.cast()?;
-            // 返回先前多线程保护状态，非错误码。
             let _prev_mt_protected = mt.SetMultithreadProtected(true);
 
             let mut reset_token = 0u32;
             let mut dxgi_mgr: Option<IMFDXGIDeviceManager> = None;
             MFCreateDXGIDeviceManager(&mut reset_token, &mut dxgi_mgr)?;
-            let dxgi_mgr =
-                dxgi_mgr.ok_or_else(|| RecordError::Capture("MFCreateDXGIDeviceManager 返回空".into()))?;
+            let dxgi_mgr = dxgi_mgr
+                .ok_or_else(|| RecordError::Capture("MFCreateDXGIDeviceManager 返回空".into()))?;
             dxgi_mgr.ResetDevice(d3d_device, reset_token)?;
 
             let url = HSTRING::from(output_path.as_os_str());
-            let (writer, stream_index, input_format) = match build_sink_writer(
+            let (writer, stream_index, audio_stream_index, input_format) = match build_sink_writer(
                 &url,
-                &dxgi_mgr,
+                Some(&dxgi_mgr),
                 width,
                 height,
                 fps.max(1),
                 bitrate_bps.max(250_000),
                 true,
+                enable_audio,
             ) {
                 Ok(ok) => ok,
                 Err(hw_err) => {
@@ -73,12 +88,13 @@ impl Mp4HardwareSink {
                     }
                     build_sink_writer(
                         &url,
-                        &dxgi_mgr,
+                        Some(&dxgi_mgr),
                         width,
                         height,
                         fps.max(1),
                         bitrate_bps.max(250_000),
                         false,
+                        enable_audio,
                     )
                     .map_err(|sw_err| {
                         RecordError::Capture(format!(
@@ -91,9 +107,11 @@ impl Mp4HardwareSink {
             Ok(Self {
                 writer,
                 stream_index,
+                audio_stream_index,
                 default_frame_duration_hns: 10_000_000 / (fps.max(1) as i64),
                 input_format,
                 last_timestamp_hns: None,
+                last_audio_ts_hns: 0,
                 written_samples: 0,
             })
         }
@@ -101,6 +119,10 @@ impl Mp4HardwareSink {
 
     pub fn input_format(&self) -> Mp4InputFormat {
         self.input_format
+    }
+
+    pub fn has_audio_stream(&self) -> bool {
+        self.audio_stream_index.is_some()
     }
 
     pub fn written_samples(&self) -> u64 {
@@ -120,7 +142,6 @@ impl Mp4HardwareSink {
         let dur = duration_hns.unwrap_or(self.default_frame_duration_hns).max(1);
 
         unsafe {
-            // MFCreateDXGISurfaceBuffer 要求 riid 为 ID3D11Texture2D::IID（传 IDXGISurface::IID 会返回 E_INVALIDARG）。
             let buffer = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, cropped_tex, 0, false)?;
             let buf_2d: IMF2DBuffer = buffer.cast()?;
             let len = buf_2d.GetContiguousLength()?;
@@ -139,6 +160,19 @@ impl Mp4HardwareSink {
         Ok(())
     }
 
+    /// 将 48kHz 立体声 16-bit PCM 样本写入 MP4 AAC 音轨（R03）。
+    pub fn push_audio_pcm_i16(&mut self, pcm: &[i16]) -> Result<(), RecordError> {
+        let Some(audio_idx) = self.audio_stream_index else {
+            return Ok(());
+        };
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        let written_hns = write_audio_pcm_sample(&self.writer, audio_idx, pcm, self.last_audio_ts_hns)?;
+        self.last_audio_ts_hns = self.last_audio_ts_hns.saturating_add(written_hns);
+        Ok(())
+    }
+
     pub fn finalize(self) -> Result<(), RecordError> {
         unsafe {
             self.writer.Finalize()?;
@@ -147,21 +181,214 @@ impl Mp4HardwareSink {
     }
 }
 
+/// 供 R04 回放剪辑窗使用的 Media Foundation CPU 帧导出器（支持任意偶数裁边、倍速时间戳与 AAC 混音音轨）。
+pub struct Mp4ExportSink {
+    writer: IMFSinkWriter,
+    video_stream: u32,
+    audio_stream: Option<u32>,
+    width: u32,
+    height: u32,
+    last_video_ts_hns: Option<i64>,
+    last_audio_ts_hns: i64,
+    written_video: u64,
+}
+
+impl Mp4ExportSink {
+    pub fn new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        output_path: &Path,
+        enable_audio: bool,
+    ) -> Result<Self, RecordError> {
+        let w = (width & !1).max(2);
+        let h = (height & !1).max(2);
+        if let Some(parent) = output_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let url = HSTRING::from(output_path.as_os_str());
+        let (writer, video_stream, audio_stream, _fmt) = unsafe {
+            build_sink_writer(
+                &url,
+                None,
+                w,
+                h,
+                fps.max(1),
+                bitrate_bps.max(400_000),
+                false,
+                enable_audio,
+            )?
+        };
+        Ok(Self {
+            writer,
+            video_stream,
+            audio_stream,
+            width: w,
+            height: h,
+            last_video_ts_hns: None,
+            last_audio_ts_hns: 0,
+            written_video: 0,
+        })
+    }
+
+    /// 将行优先 RGBA8 帧（已裁边）编码写入 MP4 视频轨（自动转为 MF RGB32 底部向上布局）。
+    pub fn push_rgba_frame(
+        &mut self,
+        rgba: &[u8],
+        timestamp_hns: i64,
+        duration_hns: i64,
+    ) -> Result<(), RecordError> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let row_bytes = w * 4;
+        let total_bytes = row_bytes * h;
+        if rgba.len() != total_bytes {
+            return Err(RecordError::Capture("MP4 导出帧字节长度不匹配".into()));
+        }
+        let ts = match self.last_video_ts_hns {
+            Some(prev) => timestamp_hns.max(prev + 1),
+            None => timestamp_hns.max(0),
+        };
+        let dur = duration_hns.max(1);
+        unsafe {
+            let buffer = MFCreateMemoryBuffer(total_bytes as u32)?;
+            let mut dst_ptr = std::ptr::null_mut();
+            buffer.Lock(&mut dst_ptr, None, None)?;
+            let dst = std::slice::from_raw_parts_mut(dst_ptr, total_bytes);
+            // Media Foundation RGB32 默认 bottom-up BGRA32
+            for y in 0..h {
+                let src_row = &rgba[y * row_bytes..(y + 1) * row_bytes];
+                let dst_y = h - 1 - y;
+                let dst_row = &mut dst[dst_y * row_bytes..(dst_y + 1) * row_bytes];
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            }
+            buffer.Unlock()?;
+            buffer.SetCurrentLength(total_bytes as u32)?;
+
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&buffer)?;
+            sample.SetSampleTime(ts)?;
+            sample.SetSampleDuration(dur)?;
+            self.writer.WriteSample(self.video_stream, &sample)?;
+        }
+        self.last_video_ts_hns = Some(ts);
+        self.written_video += 1;
+        Ok(())
+    }
+
+    pub fn push_audio_pcm_i16(&mut self, pcm: &[i16]) -> Result<(), RecordError> {
+        let Some(audio_idx) = self.audio_stream else {
+            return Ok(());
+        };
+        if pcm.is_empty() {
+            return Ok(());
+        }
+        // 分块（每次 100ms = 4800 帧立体声 = 9600 samples）写入避免超大单包
+        let chunk_samples = (AUDIO_SAMPLE_RATE as usize / 10) * (AUDIO_CHANNELS as usize);
+        for chunk in pcm.chunks(chunk_samples) {
+            let dur = write_audio_pcm_sample(&self.writer, audio_idx, chunk, self.last_audio_ts_hns)?;
+            self.last_audio_ts_hns = self.last_audio_ts_hns.saturating_add(dur);
+        }
+        Ok(())
+    }
+
+    pub fn finalize(self) -> Result<(), RecordError> {
+        if self.written_video == 0 {
+            return Err(RecordError::Capture("回放导出不包含任何有效视频帧".into()));
+        }
+        unsafe {
+            self.writer.Finalize()?;
+            Ok(())
+        }
+    }
+}
+
+unsafe fn add_aac_audio_stream(writer: &IMFSinkWriter) -> Result<u32, RecordError> {
+    unsafe {
+        let out_type = MFCreateMediaType()?;
+        out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        out_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)?;
+        out_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, u32::from(AUDIO_BITS_PER_SAMPLE))?;
+        out_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)?;
+        out_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(AUDIO_CHANNELS))?;
+        // 128 kbps AAC -> 16,000 bytes/sec
+        out_type.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16_000)?;
+        let audio_idx = writer.AddStream(&out_type)?;
+
+        let in_type = MFCreateMediaType()?;
+        in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+        in_type.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)?;
+        in_type.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, u32::from(AUDIO_BITS_PER_SAMPLE))?;
+        in_type.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, AUDIO_SAMPLE_RATE)?;
+        in_type.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, u32::from(AUDIO_CHANNELS))?;
+        let block_align = u32::from(AUDIO_CHANNELS * (AUDIO_BITS_PER_SAMPLE / 8));
+        in_type.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, block_align)?;
+        in_type.SetUINT32(
+            &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+            AUDIO_SAMPLE_RATE * block_align,
+        )?;
+        writer.SetInputMediaType(audio_idx, &in_type, None)?;
+        Ok(audio_idx)
+    }
+}
+
+fn write_audio_pcm_sample(
+    writer: &IMFSinkWriter,
+    audio_stream_index: u32,
+    pcm: &[i16],
+    timestamp_hns: i64,
+) -> Result<i64, RecordError> {
+    let channels = AUDIO_CHANNELS as usize;
+    let frames = pcm.len() / channels;
+    if frames == 0 {
+        return Ok(0);
+    }
+    let byte_len = frames * channels * 2;
+    let dur_hns = ((frames as i64) * 10_000_000) / (AUDIO_SAMPLE_RATE as i64);
+    unsafe {
+        let buffer = MFCreateMemoryBuffer(byte_len as u32)?;
+        let mut dst_ptr = std::ptr::null_mut();
+        buffer.Lock(&mut dst_ptr, None, None)?;
+        let src_bytes = std::slice::from_raw_parts(pcm.as_ptr() as *const u8, byte_len);
+        std::ptr::copy_nonoverlapping(src_bytes.as_ptr(), dst_ptr, byte_len);
+        buffer.Unlock()?;
+        buffer.SetCurrentLength(byte_len as u32)?;
+
+        let sample = MFCreateSample()?;
+        sample.AddBuffer(&buffer)?;
+        sample.SetSampleTime(timestamp_hns)?;
+        sample.SetSampleDuration(dur_hns.max(1))?;
+        writer.WriteSample(audio_stream_index, &sample)?;
+    }
+    Ok(dur_hns.max(1))
+}
+
 unsafe fn build_sink_writer(
     url: &HSTRING,
-    dxgi_mgr: &IMFDXGIDeviceManager,
+    dxgi_mgr: Option<&IMFDXGIDeviceManager>,
     width: u32,
     height: u32,
     fps: u32,
     bitrate_bps: u32,
     enable_hardware_transforms: bool,
-) -> Result<(IMFSinkWriter, u32, Mp4InputFormat), RecordError> {
+    enable_audio: bool,
+) -> Result<(IMFSinkWriter, u32, Option<u32>, Mp4InputFormat), RecordError> {
     unsafe {
         let mut attrs: Option<IMFAttributes> = None;
         MFCreateAttributes(&mut attrs, 4)?;
         let attrs =
             attrs.ok_or_else(|| RecordError::Capture("MFCreateAttributes 返回空".into()))?;
-        attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, dxgi_mgr)?;
+        if let Some(mgr) = dxgi_mgr {
+            attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, mgr)?;
+        }
         attrs.SetUINT32(
             &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
             u32::from(enable_hardware_transforms),
@@ -208,8 +435,20 @@ unsafe fn build_sink_writer(
             }
         };
 
+        let audio_stream_index = if enable_audio {
+            match add_aac_audio_stream(&writer) {
+                Ok(idx) => Some(idx),
+                Err(err) => {
+                    tracing::warn!(%err, "初始化 MP4 AAC 音轨失败，回退为无声视频录制");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         writer.BeginWriting()?;
-        Ok((writer, stream_index, input_format))
+        Ok((writer, stream_index, audio_stream_index, input_format))
     }
 }
 

@@ -1,3 +1,5 @@
+use crate::components::antd::badge::{BadgeStatus, StatusBadge};
+use crate::components::antd::empty_state::EmptyState;
 use crate::components::autosave::AutoSaveTracker;
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
@@ -11,27 +13,105 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
+use gpui_kit::component::separator::Separator;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::{Tab, TabBar};
 use gpui_kit::component::table::{Table, TableBody, TableCell, TableHead, TableHeader, TableRow};
+use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
-    ActiveTheme as _, IndexPath, Sizable as _, Size, StyledExt as _, WindowExt as _, h_flex, v_flex,
-};
-use gpui_kit::component::{
-    empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
-    group_box::{GroupBox, GroupBoxVariants as _},
-    separator::Separator,
-    tag::Tag,
+    ActiveTheme as _, ColorName, IndexPath, Sizable as _, Size, StyledExt as _, WindowExt as _,
+    h_flex, v_flex,
 };
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
-    SharedString, Styled, Subscription, Window, div, prelude::FluentBuilder as _, px,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ApiProviderSpec {
+    pub provider: TranslationProviderKind,
+    pub label: &'static str,
+    pub quota_badge: &'static str,
+    pub summary: &'static str,
+    pub console_url: &'static str,
+    pub console_label: &'static str,
+}
+
+pub const BING_CONSOLE_URL: &str = "https://www.bing.com/translator";
+pub const BING_CONSOLE_LABEL: &str = "打开必应翻译网页";
+pub const NIUTRANS_CONSOLE_URL: &str = "https://niutrans.com/cloud/account_info/info";
+pub const NIUTRANS_CONSOLE_LABEL: &str = "打开小牛翻译控制台";
+pub const VOLCENGINE_CONSOLE_URL: &str = "https://console.volcengine.com/iam/keymanage/";
+pub const VOLCENGINE_CONSOLE_LABEL: &str = "打开火山引擎密钥管理";
+pub const ALIYUN_CONSOLE_URL: &str = "https://ram.console.aliyun.com/manage/ak";
+pub const ALIYUN_CONSOLE_LABEL: &str = "打开阿里云 AccessKey 管理";
+pub const BAIDU_CONSOLE_URL: &str = "https://fanyi-api.baidu.com/manage/developer";
+pub const BAIDU_CONSOLE_LABEL: &str = "打开百度翻译开放平台";
+pub const DEEPL_CONSOLE_URL: &str = "https://www.deepl.com/pro-api";
+pub const DEEPL_CONSOLE_LABEL: &str = "打开 DeepL API 官网";
+
+pub const API_PROVIDER_SPECS: &[ApiProviderSpec] = &[
+    ApiProviderSpec {
+        provider: TranslationProviderKind::Bing,
+        label: "必应翻译",
+        quota_badge: "免 Key",
+        summary: "微软 Edge 免费翻译通道，国内直连无需注册与密钥，开箱即用。",
+        console_url: BING_CONSOLE_URL,
+        console_label: BING_CONSOLE_LABEL,
+    },
+    ApiProviderSpec {
+        provider: TranslationProviderKind::Niutrans,
+        label: "小牛翻译",
+        quota_badge: "20万/天",
+        summary: "每日 20 万字符免费（约 600 万/月），单 API Key 极简接入，支持 450+ 语种。",
+        console_url: NIUTRANS_CONSOLE_URL,
+        console_label: NIUTRANS_CONSOLE_LABEL,
+    },
+    ApiProviderSpec {
+        provider: TranslationProviderKind::Volcengine,
+        label: "火山翻译",
+        quota_badge: "200万/月",
+        summary: "字节跳动机器翻译，每月 200 万字符免费；建议在费用中心设置低额消费预警。",
+        console_url: VOLCENGINE_CONSOLE_URL,
+        console_label: VOLCENGINE_CONSOLE_LABEL,
+    },
+    ApiProviderSpec {
+        provider: TranslationProviderKind::Aliyun,
+        label: "阿里云翻译",
+        quota_badge: "100万/月",
+        summary: "阿里云机器翻译通用版，每月 100 万字符免费；建议使用子账号最小权限 AK。",
+        console_url: ALIYUN_CONSOLE_URL,
+        console_label: ALIYUN_CONSOLE_LABEL,
+    },
+    ApiProviderSpec {
+        provider: TranslationProviderKind::Baidu,
+        label: "百度翻译",
+        quota_badge: "100万/月",
+        summary: "个人认证高级版每月 100 万字符免费（标准版 5 万/月），需开通通用文本翻译。",
+        console_url: BAIDU_CONSOLE_URL,
+        console_label: BAIDU_CONSOLE_LABEL,
+    },
+    ApiProviderSpec {
+        provider: TranslationProviderKind::Deepl,
+        label: "DeepL",
+        quota_badge: "50万/月",
+        summary: "支持 DeepL API Free（每月 50 万字符，末尾带 :fx）与 Pro，欧美语种准确度高。",
+        console_url: DEEPL_CONSOLE_URL,
+        console_label: DEEPL_CONSOLE_LABEL,
+    },
+];
+
+pub fn find_api_provider_spec(provider: TranslationProviderKind) -> Option<&'static ApiProviderSpec> {
+    API_PROVIDER_SPECS.iter().find(|s| s.provider == provider)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpenAiPresetSpec {
@@ -45,16 +125,11 @@ pub struct OpenAiPresetSpec {
     pub console_label: &'static str,
 }
 
-pub const BAIDU_CONSOLE_URL: &str = "https://fanyi-api.baidu.com/manage/developer";
-pub const BAIDU_CONSOLE_LABEL: &str = "打开百度翻译开放平台";
-pub const DEEPL_CONSOLE_URL: &str = "https://www.deepl.com/pro-api";
-pub const DEEPL_CONSOLE_LABEL: &str = "打开 DeepL API 官网";
-
 pub const OPENAI_MODEL_PRESETS: &[OpenAiPresetSpec] = &[
     OpenAiPresetSpec {
         id: "deepseek",
         label: "DeepSeek",
-        tag: "性价比推荐",
+        tag: "性价比",
         summary: "deepseek-chat · 英文文档与技术术语最准，国内直连稳定",
         base_url: "https://api.deepseek.com/v1",
         model: "deepseek-chat",
@@ -64,7 +139,7 @@ pub const OPENAI_MODEL_PRESETS: &[OpenAiPresetSpec] = &[
     OpenAiPresetSpec {
         id: "qwen",
         label: "通义千问",
-        tag: "极速推荐",
+        tag: "极速",
         summary: "qwen-turbo · 阿里云百炼国内直连，响应极快",
         base_url: "https://dashscope.aliyuncs.com/compatible-mode/v1",
         model: "qwen-turbo",
@@ -74,7 +149,7 @@ pub const OPENAI_MODEL_PRESETS: &[OpenAiPresetSpec] = &[
     OpenAiPresetSpec {
         id: "zhipu",
         label: "智谱 BigModel",
-        tag: "国内免费",
+        tag: "免费",
         summary: "glm-4-flash · 国内直连免代理，官方免费调用",
         base_url: "https://open.bigmodel.cn/api/paas/v4",
         model: "glm-4-flash",
@@ -84,7 +159,7 @@ pub const OPENAI_MODEL_PRESETS: &[OpenAiPresetSpec] = &[
     OpenAiPresetSpec {
         id: "siliconflow",
         label: "硅基流动",
-        tag: "免费可用",
+        tag: "免费模型",
         summary: "Qwen2.5-7B · 国内多模型聚合，支持免费小模型",
         base_url: "https://api.siliconflow.cn/v1",
         model: "Qwen/Qwen2.5-7B-Instruct",
@@ -94,7 +169,7 @@ pub const OPENAI_MODEL_PRESETS: &[OpenAiPresetSpec] = &[
     OpenAiPresetSpec {
         id: "gemini",
         label: "Google Gemini",
-        tag: "海外推荐",
+        tag: "海外",
         summary: "gemini-2.5-flash-lite · Google AI Studio OpenAI 兼容端点",
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
         model: "gemini-2.5-flash-lite",
@@ -164,17 +239,14 @@ pub fn developer_console_link(
     preset_id: &str,
     base_url: &str,
 ) -> (&'static str, &'static str) {
-    match provider {
-        TranslationProviderKind::Baidu => (BAIDU_CONSOLE_LABEL, BAIDU_CONSOLE_URL),
-        TranslationProviderKind::Deepl => (DEEPL_CONSOLE_LABEL, DEEPL_CONSOLE_URL),
-        TranslationProviderKind::Openai => {
-            let preset = find_openai_model_preset(preset_id)
-                .filter(|p| p.id != "custom")
-                .or_else(|| find_openai_model_preset(infer_openai_preset_id(base_url)))
-                .unwrap_or(&OPENAI_MODEL_PRESETS[0]);
-            (preset.console_label, preset.console_url)
-        }
+    if let Some(spec) = find_api_provider_spec(provider) {
+        return (spec.console_label, spec.console_url);
     }
+    let preset = find_openai_model_preset(preset_id)
+        .filter(|p| p.id != "custom")
+        .or_else(|| find_openai_model_preset(infer_openai_preset_id(base_url)))
+        .unwrap_or(&OPENAI_MODEL_PRESETS[0]);
+    (preset.console_label, preset.console_url)
 }
 
 #[derive(Clone, Debug)]
@@ -296,41 +368,41 @@ struct TestRunOutcome {
     result: Result<String, String>,
 }
 
-/// 翻译与术语表设置页：支持 Baidu / DeepL / OpenAI 兼容三类翻译源配置、
-/// 中英日韩语言选择与互换、双多行富文本试译与长文本样本预设以及术语表管理。
-#[derive(Clone, Debug)]
-struct ServiceSelectItem {
-    id: String,
-    label: SharedString,
-}
-impl SelectItem for ServiceSelectItem {
-    type Value = String;
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-    fn value(&self) -> &String {
-        &self.id
-    }
-}
-fn service_id(provider: TranslationProviderKind, preset: &str) -> String {
-    match provider {
-        TranslationProviderKind::Baidu => "baidu".into(),
-        TranslationProviderKind::Deepl => "deepl".into(),
-        TranslationProviderKind::Openai => preset.into(),
+const KEY_MASK_NIUTRANS: usize = 0;
+const KEY_MASK_VOLCENGINE: usize = 1;
+const KEY_MASK_ALIYUN: usize = 2;
+const KEY_MASK_BAIDU: usize = 3;
+const KEY_MASK_DEEPL: usize = 4;
+const KEY_MASK_OPENAI: usize = 5;
+const MASKED_KEY_SENTINEL: &str = "••••••••••••••••";
+
+fn provider_status_key(provider: TranslationProviderKind, openai_preset: &str) -> String {
+    if provider.is_ai() {
+        format!("openai:{openai_preset}")
+    } else {
+        format!("{provider:?}")
     }
 }
 
+/// 翻译与术语表设置页：将「翻译 API」与「AI 大模型」明确分栏，支持网格选择、双栏试译与术语表管理。
 pub struct TranslationSettingsPage {
     services: AppServices,
     snapshot: TranslationSettingsSnapshot,
     provider: TranslationProviderKind,
+    last_api_provider: TranslationProviderKind,
     source_lang: TranslationLangKind,
     target_lang: TranslationLangKind,
     deepl_free: bool,
-    service_select: Entity<SelectState<SearchableVec<ServiceSelectItem>>>,
+    editing_config: bool,
+    failed_providers: HashSet<String>,
     source_select: Entity<SelectState<SearchableVec<LangSelectItem>>>,
     target_select: Entity<SelectState<SearchableVec<LangSelectItem>>>,
     sample_select: Entity<SelectState<SearchableVec<SampleSelectItem>>>,
+    niutrans_key: Entity<InputState>,
+    volcengine_access_key: Entity<InputState>,
+    volcengine_secret_key: Entity<InputState>,
+    aliyun_access_key_id: Entity<InputState>,
+    aliyun_access_key_secret: Entity<InputState>,
     baidu_app_id: Entity<InputState>,
     baidu_key: Entity<InputState>,
     deepl_key: Entity<InputState>,
@@ -346,11 +418,10 @@ pub struct TranslationSettingsPage {
     glossary_dst_input: Entity<InputState>,
     editing_glossary_idx: Option<usize>,
     testing: bool,
-    keys_visible: [bool; 3],
+    keys_visible: [bool; 6],
     tested_config: Option<String>,
     last_test_outcome: Option<TestRunOutcome>,
     autosave: AutoSaveTracker,
-    key_locked: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -359,19 +430,28 @@ impl TranslationSettingsPage {
         let snapshot = services.translation.get_settings().unwrap_or_else(|err| {
             tracing::warn!("读取翻译设置失败：{err}");
             TranslationSettingsSnapshot {
-                provider: TranslationProviderKind::Baidu,
+                provider: TranslationProviderKind::Bing,
                 source: TranslationLangKind::Auto,
                 target: TranslationLangKind::Zh,
                 deepl_free: true,
                 baidu_app_id: String::new(),
+                volcengine_access_key: String::new(),
+                aliyun_access_key_id: String::new(),
                 openai_base_url: String::new(),
                 openai_model: String::new(),
                 active_openai_preset: "deepseek".into(),
                 openai_profiles: BTreeMap::new(),
                 custom_glossary: String::new(),
+                bing_verified: false,
+                niutrans_verified: false,
+                volcengine_verified: false,
+                aliyun_verified: false,
                 baidu_verified: false,
                 deepl_verified: false,
                 openai_verified: false,
+                niutrans_key_configured: false,
+                volcengine_key_configured: false,
+                aliyun_key_configured: false,
                 baidu_key_configured: false,
                 deepl_key_configured: false,
                 openai_key_configured: false,
@@ -421,53 +501,7 @@ impl TranslationSettingsPage {
             )
         });
 
-        let mut service_items = vec![
-            ServiceSelectItem {
-                id: "baidu".into(),
-                label: "百度翻译".into(),
-            },
-            ServiceSelectItem {
-                id: "deepl".into(),
-                label: "DeepL".into(),
-            },
-        ];
-        service_items.extend(OPENAI_MODEL_PRESETS.iter().map(|p| ServiceSelectItem {
-            id: p.id.into(),
-            label: p.label.into(),
-        }));
-        let selected_service = service_id(snapshot.provider, &snapshot.active_openai_preset);
-        let service_idx = service_items
-            .iter()
-            .position(|p| p.id == selected_service)
-            .map(IndexPath::new);
-        let service_select = cx
-            .new(|cx| SelectState::new(SearchableVec::new(service_items), service_idx, window, cx));
         let mut subs = Vec::new();
-        subs.push(
-            cx.subscribe_in(&service_select, window, |this, _, ev, window, cx| {
-                if this.testing {
-                    return;
-                }
-                if let SelectEvent::Confirm(Some(id)) = ev {
-                    match id.as_str() {
-                        "baidu" => this.provider = TranslationProviderKind::Baidu,
-                        "deepl" => this.provider = TranslationProviderKind::Deepl,
-                        _ => {
-                            this.provider = TranslationProviderKind::Openai;
-                            this.select_openai_preset(id, window, cx);
-                        }
-                    }
-                    let key_input = match this.provider {
-                        TranslationProviderKind::Baidu => &this.baidu_key,
-                        TranslationProviderKind::Deepl => &this.deepl_key,
-                        TranslationProviderKind::Openai => &this.openai_key,
-                    };
-                    this.key_locked = this.selected_key_configured()
-                        && key_input.read(cx).value().trim().is_empty();
-                    cx.notify();
-                }
-            }),
-        );
         subs.push(
             cx.subscribe_in(&source_select, window, |this, _, ev, _, cx| {
                 if let SelectEvent::Confirm(Some(lang)) = ev {
@@ -492,28 +526,65 @@ impl TranslationSettingsPage {
             }),
         );
 
+        let niutrans_key = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .masked(true)
+                .placeholder("请输入小牛翻译 API Key");
+            if snapshot.niutrans_key_configured {
+                s = s.default_value(MASKED_KEY_SENTINEL);
+            }
+            s
+        });
+        let volcengine_access_key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("请输入火山引擎 Access Key ID")
+                .default_value(snapshot.volcengine_access_key.clone())
+        });
+        let volcengine_secret_key = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .masked(true)
+                .placeholder("请输入火山引擎 Secret Access Key");
+            if snapshot.volcengine_key_configured {
+                s = s.default_value(MASKED_KEY_SENTINEL);
+            }
+            s
+        });
+        let aliyun_access_key_id = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("请输入阿里云 AccessKey ID")
+                .default_value(snapshot.aliyun_access_key_id.clone())
+        });
+        let aliyun_access_key_secret = cx.new(|cx| {
+            let mut s = InputState::new(window, cx)
+                .masked(true)
+                .placeholder("请输入阿里云 AccessKey Secret");
+            if snapshot.aliyun_key_configured {
+                s = s.default_value(MASKED_KEY_SENTINEL);
+            }
+            s
+        });
         let baidu_app_id = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("百度开放平台数字 App ID")
+                .placeholder("请输入百度开放平台数字 App ID")
                 .default_value(snapshot.baidu_app_id.clone())
         });
         let baidu_key = cx.new(|cx| {
-            InputState::new(window, cx)
+            let mut s = InputState::new(window, cx)
                 .masked(true)
-                .placeholder(if snapshot.baidu_key_configured {
-                    "已配置密钥（留空保持不变）"
-                } else {
-                    "输入百度翻译密钥"
-                })
+                .placeholder("请输入百度翻译密钥");
+            if snapshot.baidu_key_configured {
+                s = s.default_value(MASKED_KEY_SENTINEL);
+            }
+            s
         });
         let deepl_key = cx.new(|cx| {
-            InputState::new(window, cx)
+            let mut s = InputState::new(window, cx)
                 .masked(true)
-                .placeholder(if snapshot.deepl_key_configured {
-                    "已配置 API Key（留空保持不变）"
-                } else {
-                    "输入 DeepL Auth Key"
-                })
+                .placeholder("请输入 DeepL Auth Key");
+            if snapshot.deepl_key_configured {
+                s = s.default_value(MASKED_KEY_SENTINEL);
+            }
+            s
         });
         let active_openai_preset =
             if find_openai_model_preset(&snapshot.active_openai_preset).is_some() {
@@ -547,14 +618,18 @@ impl TranslationSettingsPage {
                 .placeholder("例如 deepseek-chat / qwen-turbo / gpt-4o-mini")
                 .default_value(initial_model)
         });
+        let initial_openai_configured = snapshot
+            .openai_profiles
+            .get(&active_openai_preset)
+            .map_or(snapshot.openai_key_configured, |p| p.key_configured);
         let openai_key = cx.new(|cx| {
-            InputState::new(window, cx).masked(true).placeholder(
-                if snapshot.openai_key_configured {
-                    "已配置 API Key（留空保持不变）"
-                } else {
-                    "输入大模型 API Key"
-                },
-            )
+            let mut s = InputState::new(window, cx)
+                .masked(true)
+                .placeholder("请输入大模型 API Key");
+            if initial_openai_configured {
+                s = s.default_value(MASKED_KEY_SENTINEL);
+            }
+            s
         });
         let test_source_input = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -570,6 +645,11 @@ impl TranslationSettingsPage {
             cx.new(|cx| InputState::new(window, cx).placeholder("固定译文，如 画布"));
 
         for input in [
+            &niutrans_key,
+            &volcengine_access_key,
+            &volcengine_secret_key,
+            &aliyun_access_key_id,
+            &aliyun_access_key_secret,
             &baidu_app_id,
             &baidu_key,
             &deepl_key,
@@ -591,23 +671,46 @@ impl TranslationSettingsPage {
             }));
         }
         let glossary_rows = parse_glossary_rows(&snapshot.custom_glossary);
-        let init_ready = match snapshot.provider {
-            TranslationProviderKind::Baidu => snapshot.baidu_key_configured,
+        let last_api_provider = if snapshot.provider.is_ai() {
+            TranslationProviderKind::Bing
+        } else {
+            snapshot.provider
+        };
+        let init_configured = match snapshot.provider {
+            TranslationProviderKind::Bing => true,
+            TranslationProviderKind::Niutrans => snapshot.niutrans_key_configured,
+            TranslationProviderKind::Volcengine => {
+                !snapshot.volcengine_access_key.trim().is_empty()
+                    && snapshot.volcengine_key_configured
+            }
+            TranslationProviderKind::Aliyun => {
+                !snapshot.aliyun_access_key_id.trim().is_empty() && snapshot.aliyun_key_configured
+            }
+            TranslationProviderKind::Baidu => {
+                !snapshot.baidu_app_id.trim().is_empty() && snapshot.baidu_key_configured
+            }
             TranslationProviderKind::Deepl => snapshot.deepl_key_configured,
-            TranslationProviderKind::Openai => snapshot.openai_key_configured,
+            TranslationProviderKind::Openai => initial_openai_configured,
         };
 
         Self {
             services,
             provider: snapshot.provider,
+            last_api_provider,
             source_lang: snapshot.source,
             target_lang: snapshot.target,
             deepl_free: snapshot.deepl_free,
+            editing_config: !init_configured,
+            failed_providers: HashSet::new(),
             snapshot,
-            service_select,
             source_select,
             target_select,
             sample_select,
+            niutrans_key,
+            volcengine_access_key,
+            volcengine_secret_key,
+            aliyun_access_key_id,
+            aliyun_access_key_secret,
             baidu_app_id,
             baidu_key,
             deepl_key,
@@ -623,11 +726,10 @@ impl TranslationSettingsPage {
             glossary_dst_input,
             editing_glossary_idx: None,
             testing: false,
-            keys_visible: [false; 3],
+            keys_visible: [false; 6],
             tested_config: None,
             last_test_outcome: None,
             autosave: AutoSaveTracker::default(),
-            key_locked: init_ready,
             _subs: subs,
         }
     }
@@ -663,33 +765,138 @@ impl TranslationSettingsPage {
         cx.notify();
     }
 
-    fn dirty(&self, cx: &Context<Self>) -> bool {
+    /// 判断左侧「翻译引擎配置」是否有未保存的修改（与术语表、试译区样本切换彻底解耦）。
+    fn config_dirty(&self, cx: &Context<Self>) -> bool {
         let update = self.build_update(cx);
         let saved = &self.snapshot;
-        update.provider != saved.provider
-            || update.source != saved.source
-            || update.target != saved.target
-            || update.deepl_free != saved.deepl_free
-            || update.baidu_app_id != saved.baidu_app_id
-            || update.openai_base_url != saved.openai_base_url
-            || update.openai_model != saved.openai_model
-            || self.active_openai_preset != saved.active_openai_preset
-            || update.custom_glossary
-                != serialize_glossary_rows(&parse_glossary_rows(&saved.custom_glossary))
+        if update.provider != saved.provider
+            || update.niutrans_key.is_some()
+            || update.volcengine_secret_key.is_some()
+            || update.aliyun_access_key_secret.is_some()
             || update.baidu_key.is_some()
             || update.deepl_key.is_some()
             || update.openai_key.is_some()
-            || !self.glossary_src_input.read(cx).value().trim().is_empty()
-            || !self.glossary_dst_input.read(cx).value().trim().is_empty()
+        {
+            return true;
+        }
+        match self.provider {
+            TranslationProviderKind::Bing | TranslationProviderKind::Niutrans => false,
+            TranslationProviderKind::Volcengine => {
+                update.volcengine_access_key.trim() != saved.volcengine_access_key.trim()
+            }
+            TranslationProviderKind::Aliyun => {
+                update.aliyun_access_key_id.trim() != saved.aliyun_access_key_id.trim()
+            }
+            TranslationProviderKind::Baidu => {
+                update.baidu_app_id.trim() != saved.baidu_app_id.trim()
+            }
+            TranslationProviderKind::Deepl => update.deepl_free != saved.deepl_free,
+            TranslationProviderKind::Openai => {
+                let preset_spec = find_openai_model_preset(&self.active_openai_preset)
+                    .unwrap_or(&OPENAI_MODEL_PRESETS[0]);
+                let saved_profile = saved.openai_profiles.get(&self.active_openai_preset);
+                let expected_base = saved_profile
+                    .map(|p| p.base_url.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(preset_spec.base_url);
+                let expected_model = saved_profile
+                    .map(|p| p.model.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(preset_spec.model);
+                self.active_openai_preset != saved.active_openai_preset
+                    || update.openai_base_url.trim().trim_end_matches('/')
+                        != expected_base.trim().trim_end_matches('/')
+                    || update.openai_model.trim() != expected_model.trim()
+            }
+        }
+    }
+
+    fn discard_config_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.testing {
+            return;
+        }
+        let snap = self.snapshot.clone();
+        self.sync_from_snapshot(snap, window, cx);
+    }
+
+    /// 单独保存术语表变更，不覆盖左侧尚未保存的引擎配置草稿。
+    fn persist_glossary_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved = &self.snapshot;
+        let update = TranslationSettingsUpdate {
+            provider: saved.provider,
+            source: saved.source,
+            target: saved.target,
+            deepl_free: saved.deepl_free,
+            baidu_app_id: saved.baidu_app_id.clone(),
+            volcengine_access_key: saved.volcengine_access_key.clone(),
+            aliyun_access_key_id: saved.aliyun_access_key_id.clone(),
+            openai_base_url: saved.openai_base_url.clone(),
+            openai_model: saved.openai_model.clone(),
+            openai_preset_id: Some(saved.active_openai_preset.clone()),
+            custom_glossary: serialize_glossary_rows(&self.glossary_rows),
+            niutrans_key: None,
+            volcengine_secret_key: None,
+            aliyun_access_key_secret: None,
+            baidu_key: None,
+            deepl_key: None,
+            openai_key: None,
+        };
+        match self.services.translation.save_settings(update) {
+            Ok(fresh) => {
+                self.snapshot.custom_glossary = fresh.custom_glossary;
+                window.push_notification(Notification::success("术语表已更新并生效"), cx);
+            }
+            Err(err) => {
+                window.push_notification(
+                    Notification::error(format!("术语表保存失败：{err}")),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// 清除当前选中提供商已保存的密钥。
+    fn clear_current_provider_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.testing {
+            return;
+        }
+        let mut update = self.build_update(cx);
+        match self.provider {
+            TranslationProviderKind::Bing => return,
+            TranslationProviderKind::Niutrans => update.niutrans_key = Some(String::new()),
+            TranslationProviderKind::Volcengine => {
+                update.volcengine_secret_key = Some(String::new())
+            }
+            TranslationProviderKind::Aliyun => {
+                update.aliyun_access_key_secret = Some(String::new())
+            }
+            TranslationProviderKind::Baidu => update.baidu_key = Some(String::new()),
+            TranslationProviderKind::Deepl => update.deepl_key = Some(String::new()),
+            TranslationProviderKind::Openai => update.openai_key = Some(String::new()),
+        }
+        match self.services.translation.save_settings(update) {
+            Ok(snap) => {
+                self.sync_from_snapshot(snap, window, cx);
+                window.push_notification(Notification::info("已清除当前服务的密钥"), cx);
+            }
+            Err(err) => {
+                window.push_notification(Notification::error(format!("清除密钥失败：{err}")), cx);
+            }
+        }
     }
 
     fn config_fingerprint(&self, cx: &Context<Self>) -> String {
         format!(
-            "{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.provider,
             self.source_lang,
             self.target_lang,
             self.deepl_free,
+            self.niutrans_key.read(cx).value(),
+            self.volcengine_access_key.read(cx).value(),
+            self.volcengine_secret_key.read(cx).value(),
+            self.aliyun_access_key_id.read(cx).value(),
+            self.aliyun_access_key_secret.read(cx).value(),
             self.baidu_app_id.read(cx).value(),
             self.baidu_key.read(cx).value(),
             self.deepl_key.read(cx).value(),
@@ -701,9 +908,13 @@ impl TranslationSettingsPage {
     }
 
     fn build_update(&self, cx: &Context<Self>) -> TranslationSettingsUpdate {
-        let non_empty = |input: &Entity<InputState>| -> Option<String> {
+        let parse_secret = |input: &Entity<InputState>| -> Option<String> {
             let v = input.read(cx).value().trim().to_string();
-            if v.is_empty() { None } else { Some(v) }
+            if v.is_empty() || v == MASKED_KEY_SENTINEL {
+                None
+            } else {
+                Some(v)
+            }
         };
         TranslationSettingsUpdate {
             provider: self.provider,
@@ -711,14 +922,116 @@ impl TranslationSettingsPage {
             target: self.target_lang,
             deepl_free: self.deepl_free,
             baidu_app_id: self.baidu_app_id.read(cx).value().to_string(),
+            volcengine_access_key: self.volcengine_access_key.read(cx).value().to_string(),
+            aliyun_access_key_id: self.aliyun_access_key_id.read(cx).value().to_string(),
             openai_base_url: self.openai_base_url.read(cx).value().to_string(),
             openai_model: self.openai_model.read(cx).value().to_string(),
             openai_preset_id: Some(self.active_openai_preset.clone()),
             custom_glossary: serialize_glossary_rows(&self.glossary_rows),
-            baidu_key: non_empty(&self.baidu_key),
-            deepl_key: non_empty(&self.deepl_key),
-            openai_key: non_empty(&self.openai_key),
+            niutrans_key: parse_secret(&self.niutrans_key),
+            volcengine_secret_key: parse_secret(&self.volcengine_secret_key),
+            aliyun_access_key_secret: parse_secret(&self.aliyun_access_key_secret),
+            baidu_key: parse_secret(&self.baidu_key),
+            deepl_key: parse_secret(&self.deepl_key),
+            openai_key: parse_secret(&self.openai_key),
         }
+    }
+
+    fn current_provider_configured(&self) -> bool {
+        match self.provider {
+            TranslationProviderKind::Bing => true,
+            TranslationProviderKind::Niutrans => self.snapshot.niutrans_key_configured,
+            TranslationProviderKind::Volcengine => {
+                !self.snapshot.volcengine_access_key.trim().is_empty()
+                    && self.snapshot.volcengine_key_configured
+            }
+            TranslationProviderKind::Aliyun => {
+                !self.snapshot.aliyun_access_key_id.trim().is_empty()
+                    && self.snapshot.aliyun_key_configured
+            }
+            TranslationProviderKind::Baidu => {
+                !self.snapshot.baidu_app_id.trim().is_empty() && self.snapshot.baidu_key_configured
+            }
+            TranslationProviderKind::Deepl => self.snapshot.deepl_key_configured,
+            TranslationProviderKind::Openai => self.current_openai_key_configured(),
+        }
+    }
+
+    fn validate_before_save(&self, cx: &Context<Self>) -> Result<(), String> {
+        let non_empty_field = |input: &Entity<InputState>| !input.read(cx).value().trim().is_empty();
+        match self.provider {
+            TranslationProviderKind::Bing => Ok(()),
+            TranslationProviderKind::Niutrans => {
+                if !non_empty_field(&self.niutrans_key) {
+                    return Err("请填写小牛翻译 API Key".into());
+                }
+                Ok(())
+            }
+            TranslationProviderKind::Volcengine => {
+                if !non_empty_field(&self.volcengine_access_key)
+                    || !non_empty_field(&self.volcengine_secret_key)
+                {
+                    return Err("请填写火山引擎 Access Key ID 与 Secret Access Key".into());
+                }
+                Ok(())
+            }
+            TranslationProviderKind::Aliyun => {
+                if !non_empty_field(&self.aliyun_access_key_id)
+                    || !non_empty_field(&self.aliyun_access_key_secret)
+                {
+                    return Err("请填写阿里云 AccessKey ID 与 AccessKey Secret".into());
+                }
+                Ok(())
+            }
+            TranslationProviderKind::Baidu => {
+                if !non_empty_field(&self.baidu_app_id) || !non_empty_field(&self.baidu_key) {
+                    return Err("请填写百度翻译 App ID 与密钥".into());
+                }
+                Ok(())
+            }
+            TranslationProviderKind::Deepl => {
+                if !non_empty_field(&self.deepl_key) {
+                    return Err("请填写 DeepL API Key".into());
+                }
+                Ok(())
+            }
+            TranslationProviderKind::Openai => {
+                if !non_empty_field(&self.openai_base_url)
+                    || !non_empty_field(&self.openai_model)
+                    || !non_empty_field(&self.openai_key)
+                {
+                    return Err("请填写 Base URL、模型名称与 API Key".into());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn enter_edit_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.testing || self.provider == TranslationProviderKind::Bing {
+            return;
+        }
+        self.editing_config = true;
+        // 进入编辑态时清空密码占位符，方便直接粘贴新密钥
+        let secret_input = match self.provider {
+            TranslationProviderKind::Niutrans => Some(&self.niutrans_key),
+            TranslationProviderKind::Volcengine => Some(&self.volcengine_secret_key),
+            TranslationProviderKind::Aliyun => Some(&self.aliyun_access_key_secret),
+            TranslationProviderKind::Baidu => Some(&self.baidu_key),
+            TranslationProviderKind::Deepl => Some(&self.deepl_key),
+            TranslationProviderKind::Openai => Some(&self.openai_key),
+            TranslationProviderKind::Bing => None,
+        };
+        if let Some(input) = secret_input {
+            if input.read(cx).value() == MASKED_KEY_SENTINEL {
+                input.update(cx, |i, cx| {
+                    i.set_value(String::new(), window, cx);
+                    i.set_masked(true, window, cx);
+                });
+            }
+        }
+        self.keys_visible = [false; 6];
+        cx.notify();
     }
 
     pub fn reload_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -736,6 +1049,9 @@ impl TranslationSettingsPage {
         cx: &mut Context<Self>,
     ) {
         self.provider = snap.provider;
+        if !snap.provider.is_ai() {
+            self.last_api_provider = snap.provider;
+        }
         self.source_lang = snap.source;
         self.target_lang = snap.target;
         self.deepl_free = snap.deepl_free;
@@ -746,6 +1062,12 @@ impl TranslationSettingsPage {
             .update(cx, |s, cx| s.set_selected_value(&snap.target, window, cx));
         self.baidu_app_id.update(cx, |i, cx| {
             i.set_value(snap.baidu_app_id.clone(), window, cx)
+        });
+        self.volcengine_access_key.update(cx, |i, cx| {
+            i.set_value(snap.volcengine_access_key.clone(), window, cx)
+        });
+        self.aliyun_access_key_id.update(cx, |i, cx| {
+            i.set_value(snap.aliyun_access_key_id.clone(), window, cx)
         });
         let next_preset = if find_openai_model_preset(&snap.active_openai_preset).is_some() {
             snap.active_openai_preset.clone()
@@ -770,12 +1092,24 @@ impl TranslationSettingsPage {
             .update(cx, |i, cx| i.set_value(next_base, window, cx));
         self.openai_model
             .update(cx, |i, cx| i.set_value(next_model, window, cx));
-        self.baidu_key
-            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
-        self.deepl_key
-            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
-        self.openai_key
-            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        let openai_configured = snap
+            .openai_profiles
+            .get(&self.active_openai_preset)
+            .map_or(snap.openai_key_configured, |p| p.key_configured);
+        for (secret, configured) in [
+            (&self.niutrans_key, snap.niutrans_key_configured),
+            (&self.volcengine_secret_key, snap.volcengine_key_configured),
+            (&self.aliyun_access_key_secret, snap.aliyun_key_configured),
+            (&self.baidu_key, snap.baidu_key_configured),
+            (&self.deepl_key, snap.deepl_key_configured),
+            (&self.openai_key, openai_configured),
+        ] {
+            let val = if configured { MASKED_KEY_SENTINEL } else { "" };
+            secret.update(cx, |i, cx| {
+                i.set_value(val, window, cx);
+                i.set_masked(true, window, cx);
+            });
+        }
         self.glossary_src_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.glossary_dst_input
@@ -783,35 +1117,22 @@ impl TranslationSettingsPage {
         self.editing_glossary_idx = None;
         self.last_test_outcome = None;
         self.tested_config = None;
-        self.keys_visible = [false; 3];
-        for input in [&self.baidu_key, &self.deepl_key, &self.openai_key] {
-            input.update(cx, |i, cx| i.set_masked(true, window, cx));
-        }
-        self.service_select.update(cx, |s, cx| {
-            s.set_selected_value(
-                &service_id(snap.provider, &self.active_openai_preset),
-                window,
-                cx,
-            )
-        });
+        self.keys_visible = [false; 6];
         self.snapshot = snap;
-        self.key_locked = self.selected_key_configured();
+        self.editing_config = !self.current_provider_configured();
         self.autosave.reset_saved();
         cx.notify();
-    }
-
-    fn selected_key_configured(&self) -> bool {
-        match self.provider {
-            TranslationProviderKind::Baidu => self.snapshot.baidu_key_configured,
-            TranslationProviderKind::Deepl => self.snapshot.deepl_key_configured,
-            TranslationProviderKind::Openai => self.current_openai_key_configured(),
-        }
     }
 
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.testing {
             return;
         }
+        if let Err(msg) = self.validate_before_save(cx) {
+            window.push_notification(Notification::warning(msg), cx);
+            return;
+        }
+        let status_key = provider_status_key(self.provider, &self.active_openai_preset);
         let generation = self.autosave.mark_pending();
         match self
             .services
@@ -819,13 +1140,11 @@ impl TranslationSettingsPage {
             .save_settings(self.build_update(cx))
         {
             Ok(snap) => {
+                self.failed_providers.remove(&status_key);
                 self.sync_from_snapshot(snap, window, cx);
+                self.editing_config = false;
                 self.autosave.mark_saved(generation);
-                self.key_locked = true;
-                window.push_notification(
-                    Notification::success("翻译设置已保存；点击编辑密钥可修改 Key"),
-                    cx,
-                );
+                window.push_notification(Notification::success("翻译配置已保存"), cx);
             }
             Err(err) => {
                 self.autosave.mark_conflict(generation, err.clone());
@@ -855,6 +1174,7 @@ impl TranslationSettingsPage {
         cx.notify();
 
         let started = Instant::now();
+        let status_key = provider_status_key(self.provider, &self.active_openai_preset);
         cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -870,23 +1190,23 @@ impl TranslationSettingsPage {
                 }
                 match &res {
                     Ok(translated) => {
+                        view.failed_providers.remove(&status_key);
                         view.test_result_output.update(cx, |ta, cx| {
                             ta.set_value(translated.clone(), window, cx);
                         });
                         match view.services.translation.get_settings() {
                             Ok(fresh) => {
                                 view.sync_from_snapshot(fresh, window, cx);
+                                view.editing_config = false;
                                 view.autosave.reset_saved();
-                                view.key_locked = true;
                                 window.push_notification(
                                     Notification::success(format!(
-                                        "试译完成（{elapsed_ms} ms），配置已保存并就绪"
+                                        "试译完成（{elapsed_ms} ms），配置已保存并验证通过"
                                     )),
                                     cx,
                                 );
                             }
                             Err(err) => {
-                                view.key_locked = false;
                                 window.push_notification(
                                     Notification::warning(format!(
                                         "试译成功，但读取保存结果失败：{err}；请重试保存"
@@ -897,6 +1217,7 @@ impl TranslationSettingsPage {
                         }
                     }
                     Err(err) => {
+                        view.failed_providers.insert(status_key);
                         window.push_notification(
                             Notification::error(format!("连通性测试失败：{err}")),
                             cx,
@@ -976,6 +1297,7 @@ impl TranslationSettingsPage {
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
         self.glossary_dst_input
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        self.persist_glossary_only(window, cx);
         cx.notify();
     }
 
@@ -1007,6 +1329,7 @@ impl TranslationSettingsPage {
             }
             self.glossary_rows.remove(idx);
             self.editing_glossary_idx = editing_index_after_delete(self.editing_glossary_idx, idx);
+            self.persist_glossary_only(window, cx);
             cx.notify();
         }
     }
@@ -1020,7 +1343,6 @@ impl TranslationSettingsPage {
         if self.testing || self.active_openai_preset == preset_id {
             return;
         }
-        // 保存当前预设未提交草稿
         let cur_base = self.openai_base_url.read(cx).value().to_string();
         let cur_model = self.openai_model.read(cx).value().to_string();
         let cur_key = self.openai_key.read(cx).value().to_string();
@@ -1029,28 +1351,48 @@ impl TranslationSettingsPage {
             (cur_base, cur_model, cur_key),
         );
 
-        let (next_base, next_model, next_key) =
+        let (next_base, next_model, next_key, next_configured) =
             if let Some(draft) = self.openai_drafts.get(preset_id).cloned() {
-                draft
+                let configured = self
+                    .snapshot
+                    .openai_profiles
+                    .get(preset_id)
+                    .is_some_and(|p| p.key_configured);
+                (draft.0, draft.1, draft.2, configured)
             } else if let Some(saved) = self.snapshot.openai_profiles.get(preset_id) {
-                (saved.base_url.clone(), saved.model.clone(), String::new())
+                let key = if saved.key_configured {
+                    MASKED_KEY_SENTINEL.to_string()
+                } else {
+                    String::new()
+                };
+                (
+                    saved.base_url.clone(),
+                    saved.model.clone(),
+                    key,
+                    saved.key_configured,
+                )
             } else if let Some(spec) = find_openai_model_preset(preset_id) {
                 (
                     spec.base_url.to_string(),
                     spec.model.to_string(),
                     String::new(),
+                    false,
                 )
             } else {
-                (String::new(), String::new(), String::new())
+                (String::new(), String::new(), String::new(), false)
             };
 
         self.active_openai_preset = preset_id.to_string();
+        self.editing_config = !next_configured;
         self.openai_base_url
             .update(cx, |i, cx| i.set_value(next_base, window, cx));
         self.openai_model
             .update(cx, |i, cx| i.set_value(next_model, window, cx));
-        self.openai_key
-            .update(cx, |i, cx| i.set_value(next_key, window, cx));
+        self.openai_key.update(cx, |i, cx| {
+            i.set_value(next_key, window, cx);
+            i.set_masked(true, window, cx);
+        });
+        self.keys_visible[KEY_MASK_OPENAI] = false;
         cx.notify();
     }
 
@@ -1076,8 +1418,62 @@ impl TranslationSettingsPage {
         }
     }
 
+    fn api_provider_badge_status(&self, p: TranslationProviderKind) -> BadgeStatus {
+        let key = provider_status_key(p, "");
+        if self.failed_providers.contains(&key) {
+            return BadgeStatus::Danger;
+        }
+        if self.provider_verified(p) {
+            return BadgeStatus::Success;
+        }
+        let configured = match p {
+            TranslationProviderKind::Bing => true,
+            TranslationProviderKind::Niutrans => self.snapshot.niutrans_key_configured,
+            TranslationProviderKind::Volcengine => {
+                !self.snapshot.volcengine_access_key.trim().is_empty()
+                    && self.snapshot.volcengine_key_configured
+            }
+            TranslationProviderKind::Aliyun => {
+                !self.snapshot.aliyun_access_key_id.trim().is_empty()
+                    && self.snapshot.aliyun_key_configured
+            }
+            TranslationProviderKind::Baidu => {
+                !self.snapshot.baidu_app_id.trim().is_empty() && self.snapshot.baidu_key_configured
+            }
+            TranslationProviderKind::Deepl => self.snapshot.deepl_key_configured,
+            TranslationProviderKind::Openai => self.current_openai_key_configured(),
+        };
+        if configured {
+            BadgeStatus::Info
+        } else {
+            BadgeStatus::Default
+        }
+    }
+
+    fn openai_preset_badge_status(&self, preset_id: &str) -> BadgeStatus {
+        let key = provider_status_key(TranslationProviderKind::Openai, preset_id);
+        if self.failed_providers.contains(&key) {
+            return BadgeStatus::Danger;
+        }
+        if let Some(prof) = self.snapshot.openai_profiles.get(preset_id) {
+            if prof.verified {
+                BadgeStatus::Success
+            } else if prof.key_configured {
+                BadgeStatus::Info
+            } else {
+                BadgeStatus::Default
+            }
+        } else {
+            BadgeStatus::Default
+        }
+    }
+
     fn provider_verified(&self, p: TranslationProviderKind) -> bool {
         match p {
+            TranslationProviderKind::Bing => self.snapshot.bing_verified,
+            TranslationProviderKind::Niutrans => self.snapshot.niutrans_verified,
+            TranslationProviderKind::Volcengine => self.snapshot.volcengine_verified,
+            TranslationProviderKind::Aliyun => self.snapshot.aliyun_verified,
             TranslationProviderKind::Baidu => self.snapshot.baidu_verified,
             TranslationProviderKind::Deepl => self.snapshot.deepl_verified,
             TranslationProviderKind::Openai => self
@@ -1086,6 +1482,93 @@ impl TranslationSettingsPage {
                 .get(&self.active_openai_preset)
                 .map_or(self.snapshot.openai_verified, |prof| prof.verified),
         }
+    }
+
+    fn active_engine_badge_text(&self) -> String {
+        if self.provider.is_ai() {
+            let label = find_openai_model_preset(&self.active_openai_preset)
+                .map_or("AI 大模型", |p| p.label);
+            format!("AI 模型 · {label}")
+        } else {
+            format!("翻译 API · {}", self.provider.label())
+        }
+    }
+
+    fn secret_input(
+        &self,
+        id: &'static str,
+        label: impl Into<SharedString>,
+        configured: bool,
+        input: &Entity<InputState>,
+        mask_idx: usize,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let visible = self.keys_visible[mask_idx];
+        let val = input.read(cx).value();
+        let locked = self.testing || !self.editing_config;
+        let can_toggle_eye = self.editing_config && !val.is_empty() && val != MASKED_KEY_SENTINEL;
+        let target = input.clone();
+        v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().text_xs().font_medium().text_color(fg).child(label.into()))
+                            .when(configured && !self.editing_config, |el| {
+                                el.child(Tag::color(ColorName::Green).small().child("已保存"))
+                            }),
+                    )
+                    .when(configured && self.editing_config, |el| {
+                        el.child(
+                            Button::new((id, 1usize))
+                                .ghost()
+                                .danger()
+                                .with_size(Size::XSmall)
+                                .disabled(self.testing)
+                                .label("清除密钥")
+                                .tooltip("清空该服务已保存的密钥")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.clear_current_provider_key(window, cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(
+                Input::new(input)
+                    .disabled(locked)
+                    .when(can_toggle_eye, |inp| {
+                        inp.suffix(
+                            Button::new(id)
+                                .ghost()
+                                .with_size(Size::XSmall)
+                                .icon(icon(if visible {
+                                    ActionIcon::EyeOff
+                                } else {
+                                    ActionIcon::Eye
+                                }))
+                                .accessibility_label("切换密钥可见性")
+                                .tooltip(if visible { "隐藏密钥" } else { "显示密钥" })
+                                .disabled(self.testing)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if this.testing {
+                                        return;
+                                    }
+                                    this.keys_visible[mask_idx] = !this.keys_visible[mask_idx];
+                                    target.update(cx, |i, cx| i.toggle_masked(window, cx));
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .with_size(Size::Small),
+            )
     }
 }
 
@@ -1101,14 +1584,16 @@ impl Render for TranslationSettingsPage {
         }
         let win_w: f32 = window.viewport_size().width.into();
         let compact = Breakpoint::from_width(win_w).is_compact();
-        let wide = win_w >= 1200.0;
-        let dirty = self.dirty(cx);
+        let wide = win_w >= 1160.0;
+        let dirty = self.config_dirty(cx);
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
-
-        let provider_bar = Select::new(&self.service_select)
-            .disabled(self.testing)
-            .with_size(Size::Small);
+        let border = cx.theme().border;
+        let primary = cx.theme().primary;
+        let radius = cx.theme().radius;
+        let list_hover = cx.theme().list_hover;
+        let list_active = cx.theme().list_active;
+        let is_ai_tab = self.provider.is_ai();
 
         let current_base_url = self.openai_base_url.read(cx).value().to_string();
         let (console_label, console_url) =
@@ -1123,255 +1608,538 @@ impl Render for TranslationSettingsPage {
                 this.open_console_url(console_url, window, cx);
             }));
 
-        let provider_fields = match self.provider {
-            TranslationProviderKind::Baidu => v_flex()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(div().text_xs().text_color(muted).child(
-                            "需在百度翻译开放平台开通「通用文本翻译 API」获取 App ID 与密钥。",
-                        ))
-                        .child(console_link_btn),
-                )
-                .child(
-                    v_flex()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_medium()
-                                .text_color(fg)
-                                .child("百度翻译 App ID"),
+        // 一级引擎模式分栏：翻译 API vs AI 大模型
+        let mode_tabs = TabBar::new("tr-engine-mode-tabs")
+            .pill()
+            .with_size(Size::Small)
+            .selected_index(usize::from(is_ai_tab))
+            .child(Tab::new().label("翻译 API"))
+            .child(Tab::new().label("AI 大模型"))
+            .on_click(cx.listener(|this, idx: &usize, _, cx| {
+                if this.testing {
+                    return;
+                }
+                match *idx {
+                    0 => this.provider = this.last_api_provider,
+                    1 => this.provider = TranslationProviderKind::Openai,
+                    _ => {}
+                }
+                this.editing_config = !this.current_provider_configured();
+                cx.notify();
+            }));
+
+        let status_label = |s: BadgeStatus| -> &'static str {
+            match s {
+                BadgeStatus::Success => "验证通过",
+                BadgeStatus::Info => "已保存，未验证",
+                BadgeStatus::Danger => "验证失败",
+                BadgeStatus::Warning => "编辑中",
+                BadgeStatus::Default => "未配置",
+            }
+        };
+
+        // 2 列服务商网格选择器（替代混合下拉框）
+        let provider_grid = if !is_ai_tab {
+            let mut grid = v_flex().gap_2();
+            for row_chunk in API_PROVIDER_SPECS.chunks(2) {
+                let mut row = h_flex().gap_2().w_full();
+                for spec in row_chunk {
+                    let selected = self.provider == spec.provider;
+                    let is_in_use = self.snapshot.provider == spec.provider;
+                    let badge_status = self.api_provider_badge_status(spec.provider);
+                    let target_provider = spec.provider;
+                    let tip = if is_in_use {
+                        format!(
+                            "{} · {}（当前使用中）",
+                            spec.label,
+                            status_label(badge_status)
                         )
-                        .child(
-                            Input::new(&self.baidu_app_id)
-                                .disabled(self.testing)
-                                .with_size(Size::Small),
-                        ),
-                )
-                .child(
-                    v_flex()
-                        .gap_1p5()
-                        .child(div().text_sm().font_medium().text_color(fg).child(
-                            if self.snapshot.baidu_key_configured {
-                                "百度密钥（已配置，留空保持不变）"
+                    } else {
+                        format!("{} · {}", spec.label, status_label(badge_status))
+                    };
+                    row = row.child(
+                        div()
+                            .id(("tr-api-card", target_provider as usize))
+                            .flex_1()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(if selected { primary } else { border })
+                            .bg(if selected {
+                                list_active
                             } else {
-                                "百度密钥（Secret Key）"
-                            },
-                        ))
-                        .child(
-                            Input::new(&self.baidu_key)
-                                .disabled(self.testing || self.key_locked)
-                                .suffix(
-                                    Button::new("tr-mask-0")
-                                        .ghost()
-                                        .with_size(Size::XSmall)
-                                        .icon(icon(if self.keys_visible[0] {
-                                            ActionIcon::EyeOff
-                                        } else {
-                                            ActionIcon::Eye
-                                        }))
-                                        .accessibility_label("切换密钥可见性")
-                                        .tooltip(if self.keys_visible[0] {
-                                            "隐藏密钥"
-                                        } else {
-                                            "显示密钥"
-                                        })
-                                        .disabled(self.testing)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if this.testing {
-                                                return;
-                                            }
-                                            this.keys_visible[0] = !this.keys_visible[0];
-                                            this.baidu_key
-                                                .update(cx, |i, cx| i.toggle_masked(window, cx));
-                                            cx.notify();
-                                        })),
-                                )
-                                .with_size(Size::Small),
-                        ),
+                                cx.theme().background
+                            })
+                            .hover(move |s| s.bg(if selected { list_active } else { list_hover }))
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.testing {
+                                    return;
+                                }
+                                this.provider = target_provider;
+                                this.last_api_provider = target_provider;
+                                this.editing_config = !this.current_provider_configured();
+                                cx.notify();
+                            }))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .child(StatusBadge::dot(badge_status))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .when(selected, |d| {
+                                                        d.font_semibold().text_color(primary)
+                                                    })
+                                                    .when(!selected, |d| {
+                                                        d.font_medium().text_color(fg)
+                                                    })
+                                                    .truncate()
+                                                    .child(spec.label),
+                                            ),
+                                    )
+                                    .child(if is_in_use {
+                                        Tag::color(ColorName::Green)
+                                            .xsmall()
+                                            .child("使用中")
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(if selected { primary } else { muted })
+                                            .child(spec.quota_badge)
+                                            .into_any_element()
+                                    }),
+                            ),
+                    );
+                }
+                if row_chunk.len() == 1 {
+                    row = row.child(div().flex_1());
+                }
+                grid = grid.child(row);
+            }
+            grid.into_any_element()
+        } else {
+            let mut grid = v_flex().gap_2();
+            for (row_idx, row_chunk) in OPENAI_MODEL_PRESETS.chunks(2).enumerate() {
+                let mut row = h_flex().gap_2().w_full();
+                for (col_idx, spec) in row_chunk.iter().enumerate() {
+                    let selected = self.active_openai_preset == spec.id;
+                    let is_in_use = self.snapshot.provider.is_ai()
+                        && self.snapshot.active_openai_preset == spec.id;
+                    let badge_status = self.openai_preset_badge_status(spec.id);
+                    let preset_id = spec.id;
+                    let card_idx = row_idx * 2 + col_idx;
+                    let tip = if is_in_use {
+                        format!(
+                            "{} · {}（当前使用中）",
+                            spec.label,
+                            status_label(badge_status)
+                        )
+                    } else {
+                        format!("{} · {}", spec.label, status_label(badge_status))
+                    };
+                    row = row.child(
+                        div()
+                            .id(("tr-ai-card", card_idx))
+                            .flex_1()
+                            .min_w_0()
+                            .px_2p5()
+                            .py_2()
+                            .rounded(radius)
+                            .border_1()
+                            .border_color(if selected { primary } else { border })
+                            .bg(if selected {
+                                list_active
+                            } else {
+                                cx.theme().background
+                            })
+                            .hover(move |s| s.bg(if selected { list_active } else { list_hover }))
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                                    .build(window, cx)
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.testing {
+                                    return;
+                                }
+                                this.provider = TranslationProviderKind::Openai;
+                                this.select_openai_preset(preset_id, window, cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .min_w_0()
+                                            .child(StatusBadge::dot(badge_status))
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .when(selected, |d| {
+                                                        d.font_semibold().text_color(primary)
+                                                    })
+                                                    .when(!selected, |d| {
+                                                        d.font_medium().text_color(fg)
+                                                    })
+                                                    .truncate()
+                                                    .child(spec.label),
+                                            ),
+                                    )
+                                    .child(if is_in_use {
+                                        Tag::color(ColorName::Green)
+                                            .xsmall()
+                                            .child("使用中")
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(if selected { primary } else { muted })
+                                            .child(spec.tag)
+                                            .into_any_element()
+                                    }),
+                            ),
+                    );
+                }
+                if row_chunk.len() == 1 {
+                    row = row.child(div().flex_1());
+                }
+                grid = grid.child(row);
+            }
+            grid.into_any_element()
+        };
+
+        // 极简 4 色圆点图例行，帮助用户一眼对应连通与配置状态
+        let status_legend = h_flex()
+            .w_full()
+            .items_center()
+            .gap_3()
+            .flex_wrap()
+            .child(StatusBadge::new(BadgeStatus::Success, "已验证"))
+            .child(StatusBadge::new(BadgeStatus::Info, "未验证"))
+            .child(StatusBadge::new(BadgeStatus::Danger, "验证失败"))
+            .child(StatusBadge::new(BadgeStatus::Default, "未配置"));
+
+        let fields_disabled = self.testing || !self.editing_config;
+        let provider_fields = match self.provider {
+            TranslationProviderKind::Bing => v_flex()
+                .gap_2p5()
+                .child(
+                    Alert::info(
+                        "tr-bing-ready",
+                        "必应翻译采用免密免费通道，无需注册或填写 API Key，启用或直接点击右侧「开始试译」即可使用。",
+                    )
+                    .title("免 Key 开箱即用"),
                 )
                 .into_any_element(),
-            TranslationProviderKind::Deepl => v_flex()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .items_center()
-                        .gap_2()
-                        .flex_wrap()
-                        .child(div().text_xs().text_color(muted).child(
-                            "支持 DeepL API Free（每月 50 万字符，密钥末尾带 :fx）与 API Pro。",
-                        ))
-                        .child(console_link_btn),
-                )
-                .child(
-                    v_flex()
-                        .gap_1p5()
-                        .child(div().text_sm().font_medium().text_color(fg).child(
-                            if self.snapshot.deepl_key_configured {
-                                "DeepL API Key（已配置，留空保持不变）"
-                            } else {
-                                "DeepL API Key"
-                            },
-                        ))
-                        .child(
-                            Input::new(&self.deepl_key)
-                                .disabled(self.testing || self.key_locked)
-                                .suffix(
-                                    Button::new("tr-mask-1")
-                                        .ghost()
-                                        .with_size(Size::XSmall)
-                                        .icon(icon(if self.keys_visible[1] {
-                                            ActionIcon::EyeOff
-                                        } else {
-                                            ActionIcon::Eye
-                                        }))
-                                        .accessibility_label("切换密钥可见性")
-                                        .tooltip(if self.keys_visible[1] {
-                                            "隐藏密钥"
-                                        } else {
-                                            "显示密钥"
-                                        })
-                                        .disabled(self.testing)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            if this.testing {
-                                                return;
-                                            }
-                                            this.keys_visible[1] = !this.keys_visible[1];
-                                            this.deepl_key
-                                                .update(cx, |i, cx| i.toggle_masked(window, cx));
-                                            cx.notify();
-                                        })),
-                                )
-                                .with_size(Size::Small),
-                        ),
-                )
-                .child(
-                    Switch::new("tr-deepl-free")
-                        .disabled(self.testing)
-                        .with_size(Size::Small)
-                        .checked(self.deepl_free)
-                        .label("使用 DeepL Free API（api-free.deepl.com）")
-                        .on_change(cx.listener(|this, val, _, cx| {
-                            this.deepl_free = *val;
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
+            TranslationProviderKind::Niutrans => {
+                let spec = find_api_provider_spec(TranslationProviderKind::Niutrans);
+                v_flex()
+                    .gap_2p5()
+                    .when_some(spec, |el, s| {
+                        el.child(div().text_xs().text_color(muted).child(s.summary))
+                    })
+                    .child(self.secret_input(
+                        "tr-mask-niutrans",
+                        "小牛翻译 API Key",
+                        self.snapshot.niutrans_key_configured,
+                        &self.niutrans_key,
+                        KEY_MASK_NIUTRANS,
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+            TranslationProviderKind::Volcengine => {
+                let spec = find_api_provider_spec(TranslationProviderKind::Volcengine);
+                v_flex()
+                    .gap_2p5()
+                    .when_some(spec, |el, s| {
+                        el.child(div().text_xs().text_color(muted).child(s.summary))
+                    })
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .child("Access Key ID"),
+                            )
+                            .child(
+                                Input::new(&self.volcengine_access_key)
+                                    .disabled(fields_disabled)
+                                    .with_size(Size::Small),
+                            ),
+                    )
+                    .child(self.secret_input(
+                        "tr-mask-volc",
+                        "Secret Access Key",
+                        self.snapshot.volcengine_key_configured,
+                        &self.volcengine_secret_key,
+                        KEY_MASK_VOLCENGINE,
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+            TranslationProviderKind::Aliyun => {
+                let spec = find_api_provider_spec(TranslationProviderKind::Aliyun);
+                v_flex()
+                    .gap_2p5()
+                    .when_some(spec, |el, s| {
+                        el.child(div().text_xs().text_color(muted).child(s.summary))
+                    })
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .child("AccessKey ID"),
+                            )
+                            .child(
+                                Input::new(&self.aliyun_access_key_id)
+                                    .disabled(fields_disabled)
+                                    .with_size(Size::Small),
+                            ),
+                    )
+                    .child(self.secret_input(
+                        "tr-mask-aliyun",
+                        "AccessKey Secret",
+                        self.snapshot.aliyun_key_configured,
+                        &self.aliyun_access_key_secret,
+                        KEY_MASK_ALIYUN,
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+            TranslationProviderKind::Baidu => {
+                let spec = find_api_provider_spec(TranslationProviderKind::Baidu);
+                v_flex()
+                    .gap_2p5()
+                    .when_some(spec, |el, s| {
+                        el.child(div().text_xs().text_color(muted).child(s.summary))
+                    })
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(fg)
+                                    .child("百度翻译 App ID"),
+                            )
+                            .child(
+                                Input::new(&self.baidu_app_id)
+                                    .disabled(fields_disabled)
+                                    .with_size(Size::Small),
+                            ),
+                    )
+                    .child(self.secret_input(
+                        "tr-mask-baidu",
+                        "百度密钥（Secret Key）",
+                        self.snapshot.baidu_key_configured,
+                        &self.baidu_key,
+                        KEY_MASK_BAIDU,
+                        cx,
+                    ))
+                    .into_any_element()
+            }
+            TranslationProviderKind::Deepl => {
+                let spec = find_api_provider_spec(TranslationProviderKind::Deepl);
+                v_flex()
+                    .gap_2p5()
+                    .when_some(spec, |el, s| {
+                        el.child(div().text_xs().text_color(muted).child(s.summary))
+                    })
+                    .child(self.secret_input(
+                        "tr-mask-deepl",
+                        "DeepL API Key",
+                        self.snapshot.deepl_key_configured,
+                        &self.deepl_key,
+                        KEY_MASK_DEEPL,
+                        cx,
+                    ))
+                    .child(
+                        Switch::new("tr-deepl-free")
+                            .disabled(fields_disabled)
+                            .with_size(Size::Small)
+                            .checked(self.deepl_free)
+                            .label("使用 DeepL Free API（api-free.deepl.com）")
+                            .on_change(cx.listener(|this, val, _, cx| {
+                                this.deepl_free = *val;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            }
             TranslationProviderKind::Openai => {
                 let active_spec = find_openai_model_preset(&self.active_openai_preset)
                     .unwrap_or(&OPENAI_MODEL_PRESETS[0]);
                 let key_configured = self.current_openai_key_configured();
                 v_flex()
-                    .gap_3()
+                    .gap_2p5()
+                    .child(div().text_xs().text_color(muted).child(active_spec.summary))
                     .child(
                         v_flex()
-                            .gap_1p5()
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .items_center()
-                                    .gap_2()
-                                    .flex_wrap()
-                                    .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_medium()
-                                                    .text_color(fg)
-                                                    .child("大模型服务商预设"),
-                                            )
-                                            .child(Tag::info().small().child(active_spec.tag)),
-                                    )
-                                    .child(console_link_btn),
-                            )
-                            .child(div().text_xs().text_color(muted).child(active_spec.summary)),
-                    )
-                    .child(
-                        v_flex()
-                            .gap_1p5()
+                            .gap_1()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .font_medium()
                                     .text_color(fg)
                                     .child("OpenAI 兼容接口 Base URL"),
                             )
                             .child(
                                 Input::new(&self.openai_base_url)
-                                    .disabled(self.testing)
+                                    .disabled(fields_disabled)
                                     .with_size(Size::Small),
                             ),
                     )
                     .child(
                         v_flex()
-                            .gap_1p5()
+                            .gap_1()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .font_medium()
                                     .text_color(fg)
                                     .child("模型名称（Model）"),
                             )
                             .child(
                                 Input::new(&self.openai_model)
-                                    .disabled(self.testing)
+                                    .disabled(fields_disabled)
                                     .with_size(Size::Small),
                             ),
                     )
-                    .child(
-                        v_flex()
-                            .gap_1p5()
-                            .child(div().text_sm().font_medium().text_color(fg).child(
-                                if key_configured {
-                                    "API Key（当前预设已配置，留空保持不变）"
-                                } else {
-                                    "API Key"
-                                },
-                            ))
-                            .child(
-                                Input::new(&self.openai_key)
-                                    .disabled(self.testing || self.key_locked)
-                                    .suffix(
-                                        Button::new("tr-mask-2")
-                                            .ghost()
-                                            .with_size(Size::XSmall)
-                                            .icon(icon(if self.keys_visible[2] {
-                                                ActionIcon::EyeOff
-                                            } else {
-                                                ActionIcon::Eye
-                                            }))
-                                            .accessibility_label("切换密钥可见性")
-                                            .tooltip(if self.keys_visible[2] {
-                                                "隐藏密钥"
-                                            } else {
-                                                "显示密钥"
-                                            })
-                                            .disabled(self.testing)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                if this.testing {
-                                                    return;
-                                                }
-                                                this.keys_visible[2] = !this.keys_visible[2];
-                                                this.openai_key.update(cx, |i, cx| {
-                                                    i.toggle_masked(window, cx)
-                                                });
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .with_size(Size::Small),
-                            ),
-                    )
+                    .child(self.secret_input(
+                        "tr-mask-openai",
+                        "API Key",
+                        key_configured,
+                        &self.openai_key,
+                        KEY_MASK_OPENAI,
+                        cx,
+                    ))
                     .into_any_element()
             }
+        };
+
+        let is_bing = self.provider == TranslationProviderKind::Bing;
+        let current_configured = self.current_provider_configured();
+        let current_status_key = provider_status_key(self.provider, &self.active_openai_preset);
+        let current_failed = self.failed_providers.contains(&current_status_key);
+        let is_active_saved_engine = self.provider == self.snapshot.provider
+            && (!self.provider.is_ai()
+                || self.active_openai_preset == self.snapshot.active_openai_preset);
+
+        let status_tag = if self.editing_config && !is_bing {
+            Tag::color(ColorName::Amber).small().child("编辑中")
+        } else if current_failed {
+            Tag::color(ColorName::Red).small().child("验证失败")
+        } else if self.provider_verified(self.provider) {
+            Tag::color(ColorName::Green).small().child("验证成功")
+        } else if current_configured {
+            Tag::color(ColorName::Blue).small().child("未验证")
+        } else {
+            Tag::color(ColorName::Gray).small().child("未配置")
+        };
+
+        let footer_right = if is_bing {
+            h_flex().items_center().gap_1p5().child(
+                Button::new("tr-save-settings")
+                    .with_size(Size::Small)
+                    .when(!is_active_saved_engine, |b| b.primary())
+                    .disabled(self.testing || is_active_saved_engine)
+                    .icon(icon(ActionIcon::Check))
+                    .label(if is_active_saved_engine {
+                        "当前已启用"
+                    } else {
+                        "启用必应翻译"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.save_settings(window, cx))),
+            )
+        } else if self.editing_config {
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .when(current_configured || dirty, |el| {
+                    el.child(
+                        Button::new("tr-discard-settings")
+                            .with_size(Size::Small)
+                            .ghost()
+                            .disabled(self.testing)
+                            .label("取消")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.discard_config_changes(window, cx);
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("tr-save-settings")
+                        .with_size(Size::Small)
+                        .primary()
+                        .disabled(self.testing)
+                        .icon(icon(ActionIcon::Save))
+                        .label("保存")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_settings(window, cx)),
+                        ),
+                )
+        } else {
+            h_flex()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    Button::new("tr-edit-settings")
+                        .with_size(Size::Small)
+                        .ghost()
+                        .disabled(self.testing)
+                        .icon(icon(ActionIcon::Edit))
+                        .label("编辑")
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.enter_edit_mode(window, cx)),
+                        ),
+                )
+                .child(
+                    Button::new("tr-activate-settings")
+                        .with_size(Size::Small)
+                        .when(!is_active_saved_engine, |b| b.primary())
+                        .disabled(self.testing || is_active_saved_engine)
+                        .icon(icon(ActionIcon::Check))
+                        .label(if is_active_saved_engine {
+                            "当前已启用"
+                        } else {
+                            "设为启用"
+                        })
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.save_settings(window, cx)),
+                        ),
+                )
         };
 
         let config_card = GroupBox::new()
@@ -1379,65 +2147,33 @@ impl Render for TranslationSettingsPage {
             .fill()
             .min_w_0()
             .bg(cx.theme().tokens.group_box)
-            .rounded(cx.theme().radius)
-            .when(wide, |card| card.flex_1())
+            .rounded(radius)
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
                     .gap_2()
-                    .child(div().text_sm().font_semibold().child("翻译服务"))
-                    .child(if self.provider_verified(self.provider) && !dirty {
-                        Tag::success().small().child("已验证")
-                    } else {
-                        Tag::warning().small().child("未验证")
-                    }),
+                    .child(div().text_sm().font_semibold().child("翻译引擎配置"))
+                    .child(status_tag),
             )
             .when_some(self.snapshot.format_warning.clone(), |el, warn| {
                 el.child(Alert::warning("tr-format-warn", warn).title("配置格式提示"))
             })
+            .child(mode_tabs)
+            .child(provider_grid)
+            .child(status_legend)
+            .child(Separator::horizontal())
+            .child(provider_fields)
             .child(
                 h_flex()
-                    .gap_2()
+                    .pt_1()
+                    .justify_between()
                     .items_center()
+                    .gap_2()
                     .flex_wrap()
-                    .child(
-                        Button::new("tr-save-settings")
-                            .with_size(Size::Small)
-                            .disabled(self.testing)
-                            .icon(icon(if self.key_locked && !dirty {
-                                ActionIcon::Check
-                            } else {
-                                ActionIcon::Save
-                            }))
-                            .label(if self.key_locked && !dirty {
-                                "已保存"
-                            } else {
-                                "保存设置"
-                            })
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.save_settings(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("tr-edit-key")
-                            .with_size(Size::Small)
-                            .ghost()
-                            .disabled(self.testing)
-                            .icon(icon(ActionIcon::Edit))
-                            .label(if self.key_locked {
-                                "编辑密钥"
-                            } else {
-                                "密钥编辑中"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.key_locked = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(provider_bar)
-            .child(provider_fields);
+                    .child(console_link_btn)
+                    .child(footer_right),
+            );
 
         let src_chars = self.test_source_input.read(cx).value().chars().count();
         let result_entity = self.test_result_output.clone();
@@ -1446,21 +2182,34 @@ impl Render for TranslationSettingsPage {
             .fill()
             .min_w_0()
             .bg(cx.theme().tokens.group_box)
-            .rounded(cx.theme().radius)
-            .when(wide, |card| card.flex_1())
+            .rounded(radius)
             .child(
                 h_flex()
                     .justify_between()
                     .items_center()
                     .gap_2()
                     .flex_wrap()
-                    .child(div().text_sm().font_semibold().child("试译与连通性测试"))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_sm().font_semibold().child("试译与连通性测试"))
+                            .child(
+                                Tag::color(if is_ai_tab {
+                                    ColorName::Indigo
+                                } else {
+                                    ColorName::Blue
+                                })
+                                .small()
+                                .child(self.active_engine_badge_text()),
+                            ),
+                    )
                     .child(
                         h_flex()
                             .gap_2()
                             .items_center()
                             .child(
-                                div().w(px(184.0)).child(
+                                div().w(px(172.0)).child(
                                     Select::new(&self.sample_select)
                                         .disabled(self.testing)
                                         .with_size(Size::Small)
@@ -1496,8 +2245,8 @@ impl Render for TranslationSettingsPage {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1p5()
-                            .child(div().text_sm().font_medium().text_color(fg).child("源语言"))
+                            .gap_1()
+                            .child(div().text_xs().font_medium().text_color(fg).child("源语言"))
                             .child(
                                 Select::new(&self.source_select)
                                     .disabled(self.testing)
@@ -1520,10 +2269,10 @@ impl Render for TranslationSettingsPage {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1p5()
+                            .gap_1()
                             .child(
                                 div()
-                                    .text_sm()
+                                    .text_xs()
                                     .font_medium()
                                     .text_color(fg)
                                     .child("目标语言"),
@@ -1545,7 +2294,7 @@ impl Render for TranslationSettingsPage {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1p5()
+                            .gap_1()
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -1566,7 +2315,7 @@ impl Render for TranslationSettingsPage {
                             )
                             .child(
                                 Textarea::new(&self.test_source_input)
-                                    .h(px(328.0))
+                                    .h(px(340.0))
                                     .with_size(Size::Small)
                                     .disabled(self.testing),
                             ),
@@ -1575,7 +2324,7 @@ impl Render for TranslationSettingsPage {
                         v_flex()
                             .flex_1()
                             .min_w_0()
-                            .gap_1p5()
+                            .gap_1()
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -1599,7 +2348,7 @@ impl Render for TranslationSettingsPage {
                             )
                             .child(
                                 Textarea::new(&self.test_result_output)
-                                    .h(px(328.0))
+                                    .h(px(340.0))
                                     .with_size(Size::Small)
                                     .readonly(true),
                             ),
@@ -1623,14 +2372,8 @@ impl Render for TranslationSettingsPage {
             });
 
         let glossary_table = if self.glossary_rows.is_empty() {
-            Empty::new()
-                .header(
-                    EmptyHeader::new()
-                        .title(EmptyTitle::new().child("暂无自定义术语"))
-                        .description(EmptyDescription::new().child(
-                            "添加专有名词对照后点击顶部「保存设置」，块级翻译将优先遵循术语表。",
-                        )),
-                )
+            EmptyState::new(ActionIcon::Translation, "暂无自定义术语")
+                .description("添加专有名词对照后立即生效，AI 与块级翻译将优先遵循术语表。")
                 .into_any_element()
         } else {
             let mut tbody = TableBody::new();
@@ -1699,7 +2442,7 @@ impl Render for TranslationSettingsPage {
                         div()
                             .text_sm()
                             .font_semibold()
-                            .child("自定义术语表（草稿，点击「保存设置」后生效）"),
+                            .child("自定义术语表"),
                     )
                     .child(
                         div()
@@ -1731,12 +2474,12 @@ impl Render for TranslationSettingsPage {
                     .child(
                         Button::new("gl-add-btn")
                             .icon(icon(ActionIcon::Add))
-                            .tooltip("添加或更新术语草稿；点击顶部「保存设置」后落盘")
+                            .tooltip("添加或更新术语并立即保存生效")
                             .disabled(self.testing)
                             .with_size(Size::Small)
                             .primary()
                             .label(if self.editing_glossary_idx.is_some() {
-                                "更新草稿"
+                                "更新术语"
                             } else {
                                 "添加术语"
                             })
@@ -1783,6 +2526,7 @@ impl Render for TranslationSettingsPage {
                     .on_click(cx.listener(|this, _, window, cx| this.confirm_reset(window, cx))),
             )
             .into_any_element();
+
         v_flex()
             .size_full()
             .min_w_0()
@@ -1814,24 +2558,19 @@ impl Render for TranslationSettingsPage {
                                     .w_full()
                                     .min_w_0()
                                     .gap_4()
-                                    .items_stretch()
-                                    .when(!wide, |e| e.flex_col())
+                                    .items_start()
+                                    .when(!wide, |e| e.flex_col().items_stretch())
                                     .child(
                                         v_flex()
                                             .min_w_0()
-                                            .when(wide, |e| e.flex_1())
+                                            .when(wide, |e| e.w(px(404.0)).flex_shrink_0())
                                             .when(!wide, |e| e.w_full())
                                             .child(config_card),
                                     )
                                     .child(
                                         v_flex()
                                             .min_w_0()
-                                            .when(wide, |e| {
-                                                e.flex_1().map(|mut e| {
-                                                    e.style().flex_grow = Some(2.0);
-                                                    e
-                                                })
-                                            })
+                                            .when(wide, |e| e.flex_1())
                                             .when(!wide, |e| e.w_full())
                                             .child(test_card),
                                     ),
@@ -1853,6 +2592,7 @@ fn editing_index_after_delete(editing: Option<usize>, removed: usize) -> Option<
         }
     })
 }
+
 #[cfg(test)]
 mod index_tests {
     use super::*;
@@ -1916,13 +2656,30 @@ mod index_tests {
         ] {
             assert!(ids.contains(&expected), "missing preset: {expected}");
         }
+        assert_eq!(API_PROVIDER_SPECS.len(), 6);
+        assert_eq!(
+            developer_console_link(TranslationProviderKind::Bing, "", "").1,
+            BING_CONSOLE_URL
+        );
+        assert_eq!(
+            developer_console_link(TranslationProviderKind::Niutrans, "", "").1,
+            NIUTRANS_CONSOLE_URL
+        );
+        assert_eq!(
+            developer_console_link(TranslationProviderKind::Volcengine, "", "").1,
+            VOLCENGINE_CONSOLE_URL
+        );
+        assert_eq!(
+            developer_console_link(TranslationProviderKind::Aliyun, "", "").1,
+            ALIYUN_CONSOLE_URL
+        );
         assert_eq!(
             developer_console_link(TranslationProviderKind::Baidu, "", "").1,
-            "https://fanyi-api.baidu.com/manage/developer"
+            BAIDU_CONSOLE_URL
         );
         assert_eq!(
             developer_console_link(TranslationProviderKind::Deepl, "", "").1,
-            "https://www.deepl.com/pro-api"
+            DEEPL_CONSOLE_URL
         );
         assert_eq!(
             developer_console_link(TranslationProviderKind::Openai, "deepseek", "").1,

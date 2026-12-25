@@ -7,8 +7,11 @@
 
 pub mod border_window;
 pub mod d3d_crop;
+pub mod gif_sink;
 pub mod mp4_sink;
+pub mod replay_editor;
 pub mod session;
+pub mod wasapi_audio;
 pub mod webp_sink;
 
 use std::path::PathBuf;
@@ -58,10 +61,13 @@ impl CropRect {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RecordFormat {
     AnimatedWebp { quality: f32 },
+    AnimatedGif { quality: f32 },
     Mp4H264 { bitrate_bps: u32 },
+    /// 普通录制模式：落盘到崩溃安全会话缓存目录，结束后转入回放剪辑窗（R04）。
+    NormalBundle,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +77,7 @@ pub struct RecordConfig {
     pub format: RecordFormat,
     pub output_path: PathBuf,
     pub include_cursor: bool,
+    pub audio: wasapi_audio::AudioCaptureConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -83,6 +90,10 @@ pub enum RecordError {
     InvalidConfig(String),
     #[error("WebP 编码错误: {0}")]
     Webp(String),
+    #[error("GIF 编码错误: {0}")]
+    Gif(String),
+    #[error("音频采集错误: {0}")]
+    Audio(String),
     #[error("文件写入失败: {0}")]
     Io(#[from] std::io::Error),
 }

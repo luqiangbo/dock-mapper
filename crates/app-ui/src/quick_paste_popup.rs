@@ -1,11 +1,13 @@
+use crate::components::antd::badge::CountBadge;
+use crate::components::antd::empty_state::EmptyState;
 use crate::icons::{ActionIcon, icon};
 use crate::services::{AppServices, UserNoticeLevel};
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::kbd::Kbd;
 use gpui_kit::component::separator::Separator;
+use gpui_kit::component::ColorName;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, Size, StyledExt as _, VirtualListScrollHandle, h_flex,
@@ -92,10 +94,10 @@ impl QuickPasteNav {
 
 fn kind_tag(kind: &str) -> Tag {
     match kind {
-        "image" => Tag::info().small().child("图片"),
-        "code" => Tag::primary().small().child("代码"),
-        "ocr" => Tag::success().small().child("OCR"),
-        _ => Tag::secondary().small().child("文本"),
+        "image" => Tag::color(ColorName::Blue).small().child("图片"),
+        "code" => Tag::color(ColorName::Indigo).small().child("代码"),
+        "ocr" => Tag::color(ColorName::Green).small().child("OCR"),
+        _ => Tag::color(ColorName::Gray).small().child("文本"),
     }
 }
 
@@ -354,29 +356,29 @@ impl Render for QuickPastePopup {
                     .gap_1p5()
                     .items_center()
                     .when(hit_limit, |el| {
-                        el.child(Tag::warning().small().child("最近 80 条"))
+                        el.child(Tag::color(ColorName::Amber).small().child("最近 80 条"))
                     })
-                    .child(
-                        Tag::secondary()
-                            .small()
-                            .child(format!("{} 条", self.items.len())),
-                    ),
+                    .child(CountBadge::new(self.items.len())),
             );
 
         let list = if self.items.is_empty() {
-            let empty = Empty::new().header(
-                EmptyHeader::new()
-                    .title(EmptyTitle::new().child(if has_query {
-                        "无匹配的剪贴板记录"
-                    } else {
-                        "剪贴板历史为空"
-                    }))
-                    .description(EmptyDescription::new().child(if has_query {
-                        "尝试修改关键词或清空搜索框"
-                    } else {
-                        "复制文本或图片后即可通过快捷粘贴快速回贴"
-                    })),
-            );
+            let empty = EmptyState::new(
+                if has_query {
+                    ActionIcon::Search
+                } else {
+                    ActionIcon::Clipboard
+                },
+                if has_query {
+                    "无匹配的剪贴板记录"
+                } else {
+                    "剪贴板历史为空"
+                },
+            )
+            .description(if has_query {
+                "尝试修改关键词或清空搜索框"
+            } else {
+                "复制文本或图片后即可通过快捷粘贴快速回贴"
+            });
             div()
                 .flex_1()
                 .min_w_0()
@@ -492,7 +494,7 @@ impl Render for QuickPastePopup {
                                                         .child(kind_tag(&item.kind))
                                                         .when(item.favorite, |el| {
                                                             el.child(
-                                                                Tag::warning()
+                                                                Tag::color(ColorName::Amber)
                                                                     .small()
                                                                     .child("收藏"),
                                                             )

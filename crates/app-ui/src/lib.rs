@@ -4,10 +4,14 @@
 
 pub mod capture_shell;
 pub mod capture_translate_layout;
+pub mod custom_capture_popup;
+pub mod long_capture_window;
 pub mod main_shell;
 pub mod pages;
+pub mod pin_group_popup;
 pub mod quick_paste_popup;
 pub mod record_capsule;
+pub mod record_replay_window;
 pub mod services;
 pub mod studio_shell;
 pub mod tray_menu_popup;

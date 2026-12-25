@@ -938,8 +938,13 @@ pub fn find_annotations_hit_by_eraser(
         let Some(node) = doc.node(child_id) else {
             continue;
         };
-        // 严禁擦除底层截屏原图 Frame
+        // 严禁擦除底层截屏原图 Frame、聚光灯与水印容器
         if matches!(node.kind, NodeKind::Frame) && node.name == "Screenshot" {
+            continue;
+        }
+        if crate::spotlight_watermark::is_spotlight_root(node).is_some()
+            || crate::spotlight_watermark::is_watermark_root(node).is_some()
+        {
             continue;
         }
         if matches!(node.kind, NodeKind::Frame)
@@ -2053,6 +2058,267 @@ fn sample_surrounding(image: &RgbaImage, r: [f32; 4]) -> [u8; 4] {
     ]
 }
 
+/// 对导出的截图 RGBA8 施加圆角裁剪、纯色边框或柔和投影（S05，后台线程执行、零主线程阻塞）。
+pub fn apply_capture_beautify_rgba(
+    mut img: RgbaImage,
+    cfg: &storage::capture_presets::CaptureBeautifyConfig,
+    scale: f64,
+) -> RgbaImage {
+    use storage::capture_presets::CaptureBorderMode;
+    if !cfg.is_active() {
+        return img;
+    }
+    let scale = scale.clamp(0.5, 4.0);
+    let w = img.width();
+    let h = img.height();
+    if w == 0 || h == 0 {
+        return img;
+    }
+
+    let radius = (cfg.effective_corner_radius() as f64 * scale)
+        .clamp(0.0, (w.min(h) as f64) * 0.5);
+
+    // 1. 圆角抗锯齿 SDF 蒙版
+    if radius > 0.5 {
+        let wf = w as f64;
+        let hf = h as f64;
+        for y in 0..h {
+            let py = y as f64 + 0.5;
+            let dy = if py < radius {
+                radius - py
+            } else if py > hf - radius {
+                py - (hf - radius)
+            } else {
+                0.0
+            };
+            if dy == 0.0 {
+                continue;
+            }
+            for x in 0..w {
+                let px = x as f64 + 0.5;
+                let dx = if px < radius {
+                    radius - px
+                } else if px > wf - radius {
+                    px - (wf - radius)
+                } else {
+                    0.0
+                };
+                if dx == 0.0 {
+                    continue;
+                }
+                let dist = dx.hypot(dy) - radius;
+                if dist >= 0.5 {
+                    img.get_pixel_mut(x, y).0[3] = 0;
+                } else if dist > -0.5 {
+                    let cov = (0.5 - dist).clamp(0.0, 1.0);
+                    let px_mut = img.get_pixel_mut(x, y);
+                    px_mut.0[3] = (px_mut.0[3] as f64 * cov).round() as u8;
+                }
+            }
+        }
+    }
+
+    let parse_rgb = |hex: &str, fallback: [u8; 3]| -> [u8; 3] {
+        let s = hex.trim().trim_start_matches('#');
+        if s.len() >= 6 {
+            if let Ok(v) = u32::from_str_radix(&s[..6], 16) {
+                return [((v >> 16) & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, (v & 0xFF) as u8];
+            }
+        }
+        fallback
+    };
+
+    match cfg.effect_mode {
+        CaptureBorderMode::None => img,
+        CaptureBorderMode::Border => {
+            if cfg.strength == 0 {
+                return img;
+            }
+            let bw = ((1.0 + (cfg.strength as f64 / 100.0) * 11.0) * scale)
+                .round()
+                .clamp(1.0, 48.0) as u32;
+            let border_rgb = parse_rgb(&cfg.color, [0x3B, 0x82, 0xF6]);
+            let out_w = w + bw * 2;
+            let out_h = h + bw * 2;
+            let outer_r = if radius > 0.5 {
+                radius + bw as f64
+            } else {
+                0.0
+            };
+            let mut out = RgbaImage::from_pixel(out_w, out_h, image::Rgba([0, 0, 0, 0]));
+            let owf = out_w as f64;
+            let ohf = out_h as f64;
+            for y in 0..out_h {
+                let py = y as f64 + 0.5;
+                let dy = if outer_r > 0.5 {
+                    if py < outer_r {
+                        outer_r - py
+                    } else if py > ohf - outer_r {
+                        py - (ohf - outer_r)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                for x in 0..out_w {
+                    let px = x as f64 + 0.5;
+                    let dx = if outer_r > 0.5 {
+                        if px < outer_r {
+                            outer_r - px
+                        } else if px > owf - outer_r {
+                            px - (owf - outer_r)
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    };
+                    let alpha = if outer_r > 0.5 && dx > 0.0 && dy > 0.0 {
+                        let dist = dx.hypot(dy) - outer_r;
+                        ((0.5 - dist).clamp(0.0, 1.0) * 255.0).round() as u8
+                    } else {
+                        255
+                    };
+                    if alpha > 0 {
+                        out.put_pixel(
+                            x,
+                            y,
+                            image::Rgba([border_rgb[0], border_rgb[1], border_rgb[2], alpha]),
+                        );
+                    }
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let src = img.get_pixel(x, y).0;
+                    if src[3] == 0 {
+                        continue;
+                    }
+                    let dst = out.get_pixel_mut(x + bw, y + bw);
+                    if src[3] == 255 {
+                        *dst = image::Rgba(src);
+                    } else {
+                        let a = src[3] as u32;
+                        let inv = 255 - a;
+                        for ch in 0..3 {
+                            dst.0[ch] = ((src[ch] as u32 * a + dst.0[ch] as u32 * inv) / 255) as u8;
+                        }
+                        dst.0[3] = (a + (dst.0[3] as u32 * inv) / 255).min(255) as u8;
+                    }
+                }
+            }
+            out
+        }
+        CaptureBorderMode::Shadow => {
+            if cfg.strength == 0 {
+                return img;
+            }
+            let blur_r = ((3.0 + (cfg.strength as f64 / 100.0) * 21.0) * scale)
+                .round()
+                .clamp(2.0, 48.0) as usize;
+            let offset_y = ((2.0 + (cfg.strength as f64 / 100.0) * 10.0) * scale)
+                .round()
+                .clamp(1.0, 24.0) as usize;
+            let pad = blur_r * 2 + offset_y;
+            let out_w = w as usize + pad * 2;
+            let out_h = h as usize + pad * 2;
+            let shadow_rgb = parse_rgb(&cfg.color, [0, 0, 0]);
+            let shadow_alpha = (0.18 + (cfg.strength as f64 / 100.0) * 0.44).clamp(0.1, 0.72);
+
+            let mut mask = vec![0.0_f32; out_w * out_h];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    let a = img.get_pixel(x as u32, y as u32).0[3] as f32 / 255.0;
+                    mask[(y + pad + offset_y) * out_w + (x + pad)] = a;
+                }
+            }
+            // 两遍可分离滑动窗口盒滤波模拟高斯柔和投影（O(W*H) 零额外依赖）
+            let box_r = (blur_r / 2).max(1);
+            let mut tmp = vec![0.0_f32; out_w * out_h];
+            for _ in 0..2 {
+                // 水平模糊
+                let win = (box_r * 2 + 1) as f32;
+                for y in 0..out_h {
+                    let row = y * out_w;
+                    let mut sum = 0.0_f32;
+                    for i in 0..=box_r.min(out_w - 1) {
+                        sum += mask[row + i];
+                    }
+                    for x in 0..out_w {
+                        tmp[row + x] = sum / win;
+                        let add_x = x + box_r + 1;
+                        if add_x < out_w {
+                            sum += mask[row + add_x];
+                        }
+                        if x >= box_r {
+                            sum -= mask[row + x - box_r];
+                        }
+                    }
+                }
+                // 垂直模糊
+                for x in 0..out_w {
+                    let mut sum = 0.0_f32;
+                    for i in 0..=box_r.min(out_h - 1) {
+                        sum += tmp[i * out_w + x];
+                    }
+                    for y in 0..out_h {
+                        mask[y * out_w + x] = sum / win;
+                        let add_y = y + box_r + 1;
+                        if add_y < out_h {
+                            sum += tmp[add_y * out_w + x];
+                        }
+                        if y >= box_r {
+                            sum -= tmp[(y - box_r) * out_w + x];
+                        }
+                    }
+                }
+            }
+
+            let mut out = RgbaImage::from_pixel(out_w as u32, out_h as u32, image::Rgba([0, 0, 0, 0]));
+            for y in 0..out_h {
+                for x in 0..out_w {
+                    let sa = (mask[y * out_w + x] as f64 * shadow_alpha * 255.0)
+                        .round()
+                        .clamp(0.0, 255.0) as u8;
+                    if sa > 0 {
+                        out.put_pixel(
+                            x as u32,
+                            y as u32,
+                            image::Rgba([shadow_rgb[0], shadow_rgb[1], shadow_rgb[2], sa]),
+                        );
+                    }
+                }
+            }
+            for y in 0..h {
+                for x in 0..w {
+                    let src = img.get_pixel(x, y).0;
+                    if src[3] == 0 {
+                        continue;
+                    }
+                    let dst = out.get_pixel_mut(x + pad as u32, y + pad as u32);
+                    if src[3] == 255 {
+                        *dst = image::Rgba(src);
+                    } else {
+                        let a = src[3] as f64 / 255.0;
+                        let da = dst.0[3] as f64 / 255.0;
+                        let out_a = a + da * (1.0 - a);
+                        if out_a > 1e-6 {
+                            for ch in 0..3 {
+                                let c = (src[ch] as f64 * a + dst.0[ch] as f64 * da * (1.0 - a))
+                                    / out_a;
+                                dst.0[ch] = c.round().clamp(0.0, 255.0) as u8;
+                            }
+                            dst.0[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2735,5 +3001,47 @@ mod tests {
         assert_eq!(node.corners.radii, orig_radii);
         assert!((node.width - 250.0).abs() < 1e-3);
         assert!((node.height - 30.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn beautify_applies_rounded_corners_border_and_shadow() {
+        use storage::capture_presets::{CaptureBeautifyConfig, CaptureBorderMode};
+        let src = RgbaImage::from_pixel(64, 48, image::Rgba([200, 100, 50, 255]));
+
+        // 1. 圆角裁剪：四角像素应变为透明，中心保持不透明
+        let rounded_cfg = CaptureBeautifyConfig {
+            rounded_enabled: true,
+            corner_radius: 12,
+            effect_mode: CaptureBorderMode::None,
+            ..Default::default()
+        };
+        let rounded = apply_capture_beautify_rgba(src.clone(), &rounded_cfg, 1.0);
+        assert_eq!(rounded.get_pixel(0, 0).0[3], 0);
+        assert_eq!(rounded.get_pixel(32, 24).0[3], 255);
+
+        // 2. 边框模式：尺寸外扩且边缘像素呈现边框色
+        let border_cfg = CaptureBeautifyConfig {
+            rounded_enabled: false,
+            effect_mode: CaptureBorderMode::Border,
+            strength: 50,
+            color: "#3B82F6".into(),
+            ..Default::default()
+        };
+        let bordered = apply_capture_beautify_rgba(src.clone(), &border_cfg, 1.0);
+        assert!(bordered.width() > 64 && bordered.height() > 48);
+        assert_eq!(bordered.get_pixel(0, 0).0, [0x3B, 0x82, 0xF6, 255]);
+
+        // 3. 阴影模式：画布外扩并包含半透明阴影晕染
+        let shadow_cfg = CaptureBeautifyConfig {
+            rounded_enabled: true,
+            corner_radius: 8,
+            effect_mode: CaptureBorderMode::Shadow,
+            strength: 50,
+            color: "#000000".into(),
+            ..Default::default()
+        };
+        let shadowed = apply_capture_beautify_rgba(src, &shadow_cfg, 1.0);
+        assert!(shadowed.width() > 64 && shadowed.height() > 48);
+        assert!(shadowed.pixels().any(|p| p.0[3] > 0 && p.0[3] < 255));
     }
 }

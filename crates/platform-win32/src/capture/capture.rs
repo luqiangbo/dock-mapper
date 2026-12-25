@@ -240,6 +240,8 @@ pub fn capture_active_screen(
 pub struct RawScreenCapture {
     pub frame: dxgi_capture::BgraFrame,
     pub screen: ActiveScreen,
+    pub monitors: Vec<ActiveScreen>,
+    pub cursor: Option<cursor_capture::CursorCapture>,
     pub scale_factor: f64,
     pub window_candidates: Vec<window_candidates::WindowCandidate>,
     pub generation: u64,
@@ -342,13 +344,136 @@ pub fn capture_active_screen_bgra(
     Ok(raw)
 }
 
-/// 极速首帧抓屏：仅执行 DXGI/GDI 像素回读，不阻塞扫描窗口候选与 UIA，供全屏覆盖层先上屏后再异步补齐窗口候选。
+/// 极速首帧抓屏：支持单屏与多屏虚拟桌面完整覆盖，同时捕获当前光标快照。
 pub fn capture_active_screen_bgra_fast(
     manager: &mut dxgi_capture::CaptureManager,
     generation: u64,
 ) -> Result<RawScreenCapture, String> {
     let t0 = std::time::Instant::now();
-    let screen = active_screen()?;
+    let active = active_screen()?;
+    let monitors = all_screens().unwrap_or_else(|_| vec![active]);
+
+    // 多屏时优先合并各显示器到虚拟桌面外接矩形（单屏直接走零拷贝单输出路径）。
+    let (screen, frame, backend, scale_factor) = if monitors.len() <= 1 {
+        let (frame, backend) = capture_single_screen_bgra(manager, &active)?;
+        let scale = frame.width as f64 / active.bounds.width.max(1.0);
+        (active, frame, backend, scale)
+    } else {
+        let min_x = monitors
+            .iter()
+            .map(|m| m.physical_origin_x)
+            .min()
+            .unwrap_or(active.physical_origin_x);
+        let min_y = monitors
+            .iter()
+            .map(|m| m.physical_origin_y)
+            .min()
+            .unwrap_or(active.physical_origin_y);
+        let max_x = monitors
+            .iter()
+            .map(|m| m.physical_origin_x.saturating_add(m.physical_width as i32))
+            .max()
+            .unwrap_or(active.physical_origin_x + active.physical_width as i32);
+        let max_y = monitors
+            .iter()
+            .map(|m| m.physical_origin_y.saturating_add(m.physical_height as i32))
+            .max()
+            .unwrap_or(active.physical_origin_y + active.physical_height as i32);
+        let total_w = (max_x - min_x).max(1) as u32;
+        let total_h = (max_y - min_y).max(1) as u32;
+        let scale = (active.physical_width as f64 / active.bounds.width.max(1.0)).max(0.5);
+        let virtual_screen = ActiveScreen {
+            id: screen_identity(Some("VIRTUAL_DESKTOP"), min_x, min_y),
+            bounds: Rect {
+                x: f64::from(min_x) / scale,
+                y: f64::from(min_y) / scale,
+                width: f64::from(total_w) / scale,
+                height: f64::from(total_h) / scale,
+            },
+            physical_origin_x: min_x,
+            physical_origin_y: min_y,
+            physical_width: total_w,
+            physical_height: total_h,
+        };
+        let mut canvas = vec![0u8; total_w as usize * total_h as usize * 4];
+        for px in canvas.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let mut all_dxgi = true;
+        let mut ok_any = false;
+        for m in &monitors {
+            match capture_single_screen_bgra(manager, m) {
+                Ok((mf, b)) => {
+                    if b != "dxgi" {
+                        all_dxgi = false;
+                    }
+                    ok_any = true;
+                    let dst_x0 = (m.physical_origin_x - min_x).max(0) as usize;
+                    let dst_y0 = (m.physical_origin_y - min_y).max(0) as usize;
+                    let copy_w = (mf.width as usize).min(total_w as usize - dst_x0);
+                    let copy_h = (mf.height as usize).min(total_h as usize - dst_y0);
+                    for row in 0..copy_h {
+                        let src_off = row * mf.width as usize * 4;
+                        let dst_off = ((dst_y0 + row) * total_w as usize + dst_x0) * 4;
+                        let len = copy_w * 4;
+                        canvas[dst_off..dst_off + len]
+                            .copy_from_slice(&mf.bytes[src_off..src_off + len]);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "多屏单显示器抓取失败，回退 GDI 虚拟桌面抓取");
+                    ok_any = false;
+                    break;
+                }
+            }
+        }
+        if ok_any {
+            (
+                virtual_screen,
+                dxgi_capture::BgraFrame {
+                    width: total_w,
+                    height: total_h,
+                    bytes: canvas,
+                },
+                if all_dxgi { "dxgi" } else { "dxgi+gdi" },
+                scale,
+            )
+        } else {
+            let gdi = capture_gdi_bgra(&virtual_screen)?;
+            (virtual_screen, gdi, "gdi", scale)
+        }
+    };
+
+    let cursor = cursor_capture::capture(screen.physical_origin_x, screen.physical_origin_y)
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "鼠标图像捕获失败");
+            None
+        });
+    tracing::debug!(
+        target: "dock_mapper::capture_perf",
+        backend,
+        width = frame.width,
+        height = frame.height,
+        monitors = monitors.len(),
+        elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
+        "capture_active_screen_bgra_fast 完成"
+    );
+    Ok(RawScreenCapture {
+        frame,
+        screen,
+        monitors,
+        cursor,
+        scale_factor,
+        window_candidates: Vec::new(),
+        generation,
+        backend,
+    })
+}
+
+fn capture_single_screen_bgra(
+    manager: &mut dxgi_capture::CaptureManager,
+    screen: &ActiveScreen,
+) -> Result<(dxgi_capture::BgraFrame, &'static str), String> {
     let rect = dxgi_capture::MonitorRect {
         x: screen.physical_origin_x,
         y: screen.physical_origin_y,
@@ -361,27 +486,119 @@ pub fn capture_active_screen_bgra_fast(
         }
         frame
     });
-    let (frame, backend) = capture_with_gdi_fallback(dxgi, |error| {
+    capture_with_gdi_fallback(dxgi, |error| {
         tracing::warn!(target: "dock_mapper::capture", %error, "falling back to native GDI BGRA capture");
-        capture_gdi_bgra(&screen)
-    })?;
-    let scale_factor = frame.width as f64 / screen.bounds.width.max(1.0);
-    tracing::debug!(
-        target: "dock_mapper::capture_perf",
-        backend,
-        width = frame.width,
-        height = frame.height,
-        elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
-        "capture_active_screen_bgra_fast 完成"
-    );
-    Ok(RawScreenCapture {
-        frame,
-        screen,
-        scale_factor,
-        window_candidates: Vec::new(),
-        generation,
-        backend,
+        capture_gdi_bgra(screen)
     })
+}
+
+/// 刷新指定屏幕区域的最新底图与光标（供截图态 `F5` 单次/持续刷新复用，保留原选区与标注）。
+pub fn refresh_screen_bgra(
+    manager: &mut dxgi_capture::CaptureManager,
+    screen: ActiveScreen,
+    monitors: &[ActiveScreen],
+) -> Result<(dxgi_capture::BgraFrame, Option<cursor_capture::CursorCapture>), String> {
+    let frame = if monitors.len() <= 1 {
+        capture_single_screen_bgra(manager, &screen)?.0
+    } else {
+        capture_gdi_bgra(&screen)?
+    };
+    let cursor = cursor_capture::capture(screen.physical_origin_x, screen.physical_origin_y)
+        .unwrap_or(None);
+    Ok((frame, cursor))
+}
+
+/// 将捕获到的系统光标 PNG 透明叠加到 BGRA 底图副本上（供 `` ` `` 快捷键即时开关鼠标指针）。
+pub fn blend_cursor_onto_bgra(
+    base_bgra: &[u8],
+    width: u32,
+    height: u32,
+    cursor: &cursor_capture::CursorCapture,
+) -> Result<Vec<u8>, String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or("BGRA 尺寸溢出")?;
+    if base_bgra.len() != expected {
+        return Err("BGRA 缓冲区长度不匹配".into());
+    }
+    let rgba_cursor = image::load_from_memory(&cursor.png)
+        .map_err(|e| format!("解码光标 PNG 失败：{e}"))?
+        .to_rgba8();
+    let mut out = base_bgra.to_vec();
+    let cw = rgba_cursor.width() as i32;
+    let ch = rgba_cursor.height() as i32;
+    let w = width as i32;
+    let h = height as i32;
+    for cy in 0..ch {
+        let dy = cursor.y + cy;
+        if dy < 0 || dy >= h {
+            continue;
+        }
+        for cx in 0..cw {
+            let dx = cursor.x + cx;
+            if dx < 0 || dx >= w {
+                continue;
+            }
+            let src = rgba_cursor.get_pixel(cx as u32, cy as u32).0;
+            let a = src[3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let idx = ((dy as usize) * (width as usize) + (dx as usize)) * 4;
+            if a == 255 {
+                out[idx] = src[2];
+                out[idx + 1] = src[1];
+                out[idx + 2] = src[0];
+                out[idx + 3] = 255;
+            } else {
+                let inv = 255 - a;
+                out[idx] = ((src[2] as u32 * a + out[idx] as u32 * inv) / 255) as u8;
+                out[idx + 1] = ((src[1] as u32 * a + out[idx + 1] as u32 * inv) / 255) as u8;
+                out[idx + 2] = ((src[0] as u32 * a + out[idx + 2] as u32 * inv) / 255) as u8;
+                out[idx + 3] = 255;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 将 PNG 图像写入临时文件并调用 Windows 原生系统打印预览（供 `Ctrl+P` 打印截图）。
+pub fn print_png_via_windows_shell(png_bytes: &[u8]) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    use windows::core::PCWSTR;
+
+    if png_bytes.is_empty() {
+        return Err("打印图像为空".into());
+    }
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!("dockmapper-print-{ts}.png"));
+    std::fs::write(&path, png_bytes).map_err(|e| format!("写入临时打印文件失败：{e}"))?;
+    let verb: Vec<u16> = "print\0".encode_utf16().collect();
+    let file: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc.0 as isize) <= 32 {
+        return Err(format!("唤起系统打印窗口失败（状态码 {}）", rc.0 as isize));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

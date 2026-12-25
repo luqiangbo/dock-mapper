@@ -57,13 +57,18 @@ pub fn fit_pin_geometry(
     let base_height = runtime.base_height.max(1);
     let work_width = (work_area.right - work_area.left).max(1) as f64;
     let work_height = (work_area.bottom - work_area.top).max(1) as f64;
-    let requested_scale = request.scale.clamp(0.25, 4.0);
+    // 最小可见尺寸保护（防止滚轮缩得太小导致看不见）+ 最大 3.0× 放大限制（要求 #9）
+    let min_scale = (48.0 / base_width as f64)
+        .max(48.0 / base_height as f64)
+        .clamp(0.15, 1.0);
     let maximum_scale = (work_width / base_width as f64)
         .min(work_height / base_height as f64)
-        .max(0.01);
-    let scale = requested_scale.min(maximum_scale);
-    let width = (base_width as f64 * scale).round().max(1.0) as u32;
-    let height = (base_height as f64 * scale).round().max(1.0) as u32;
+        .min(3.0)
+        .max(min_scale);
+    let requested_scale = request.scale.clamp(min_scale, maximum_scale);
+    let scale = requested_scale;
+    let width = (base_width as f64 * scale).round().max(48.0) as u32;
+    let height = (base_height as f64 * scale).round().max(48.0) as u32;
     let maximum_x = work_area.right.saturating_sub(width as i32);
     let maximum_y = work_area.bottom.saturating_sub(height as i32);
     let x = (request.x.round() as i32).clamp(work_area.left, maximum_x.max(work_area.left));

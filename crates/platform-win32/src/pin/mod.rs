@@ -1,9 +1,18 @@
+pub mod animated_pin;
+pub mod color_card;
+pub mod file_card;
 pub mod native_pin;
 mod pin_archive;
+pub mod pin_drag_out;
+pub mod pin_effects;
 pub mod pin_geometry;
 pub mod pin_lifecycle;
+pub mod pin_loupe;
 pub mod pin_runtime;
+pub mod pin_text_overlay;
+pub mod pin_viewport;
 pub mod text_card;
+pub mod window_pip;
 use crate::events::{AppEvent, EventBus, PinEvent};
 use pin_geometry::{PinGeometryRuntime, PinWindowGeometry};
 use pin_runtime::{PinOptions, PinRuntimeState};
@@ -28,6 +37,7 @@ pub struct Rect {
 pub struct PinGroup {
     pub id: String,
     pub name: String,
+    pub color: String,
     pub member_pin_ids: Vec<String>,
 }
 #[derive(Debug, Clone)]
@@ -83,6 +93,17 @@ impl PinContext {
         geometry: PinWindowGeometry,
         options: PinOptions,
     ) -> Result<(), String> {
+        self.create_with_kind(id, png, geometry, options, native_pin::PinKindData::Image)
+    }
+
+    pub fn create_with_kind(
+        &self,
+        id: String,
+        png: Arc<[u8]>,
+        geometry: PinWindowGeometry,
+        options: PinOptions,
+        kind: native_pin::PinKindData,
+    ) -> Result<(), String> {
         if id.is_empty()
             || !id
                 .bytes()
@@ -110,7 +131,7 @@ impl PinContext {
                 },
             );
         }
-        if let Err(error) = native_pin::create(
+        if let Err(error) = native_pin::create_with_kind(
             self.clone(),
             id.clone(),
             png,
@@ -119,6 +140,7 @@ impl PinContext {
             geometry.width,
             geometry.height,
             options,
+            kind,
         ) {
             self.pin_runtime
                 .lock()

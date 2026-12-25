@@ -13,13 +13,15 @@ use std::time::Instant;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayMenuAction {
     Screenshot,
+    CustomCapture,
     QuickPin,
+    PinGroups,
     QuickPaste,
     OpenStudio,
     Quit,
 }
 
-pub const TRAY_MENU_ITEM_COUNT: usize = 5;
+pub const TRAY_MENU_ITEM_COUNT: usize = 7;
 pub const TRAY_MENU_SEPARATOR_COUNT: usize = 2;
 pub const TRAY_MENU_BASE_WIDTH: f32 = 216.0;
 pub const TRAY_MENU_ROW_HEIGHT: f32 = 26.0;
@@ -146,11 +148,29 @@ impl TrayMenuPopup {
                 separator_after: false,
             },
             TrayMenuItemSpec {
+                id: "tray-custom-shot",
+                action: TrayMenuAction::CustomCapture,
+                icon: ActionIcon::CaptureSettings,
+                label: "自定义 / 延时截图",
+                shortcut: non_empty_shortcut(&cfg.custom_capture_shortcut),
+                danger: false,
+                separator_after: false,
+            },
+            TrayMenuItemSpec {
                 id: "tray-pin",
                 action: TrayMenuAction::QuickPin,
                 icon: ActionIcon::Pin,
                 label: "快速贴图",
                 shortcut: non_empty_shortcut(&cfg.quick_pin_shortcut),
+                danger: false,
+                separator_after: false,
+            },
+            TrayMenuItemSpec {
+                id: "tray-pin-groups",
+                action: TrayMenuAction::PinGroups,
+                icon: ActionIcon::Group,
+                label: "贴图分组",
+                shortcut: non_empty_shortcut(&cfg.pin_prefs.switch_group_shortcut),
                 danger: false,
                 separator_after: false,
             },
@@ -198,7 +218,9 @@ impl TrayMenuPopup {
         window.remove_window();
         match action {
             TrayMenuAction::Screenshot => self.services.router.trigger_screenshot(),
+            TrayMenuAction::CustomCapture => self.services.router.open_custom_capture(),
             TrayMenuAction::QuickPin => self.services.router.trigger_quick_pin(),
+            TrayMenuAction::PinGroups => self.services.router.open_pin_groups(),
             TrayMenuAction::QuickPaste => self.services.router.trigger_quick_paste_from_tray(),
             TrayMenuAction::OpenStudio => self.services.router.open_studio(),
             TrayMenuAction::Quit => self.services.router.request_quit(),
