@@ -178,11 +178,11 @@ pub struct OpenAiProfileView {
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Provider {
+    #[default]
     Bing,
     Niutrans,
     Volcengine,
     Aliyun,
-    #[default]
     Baidu,
     Deepl,
     Openai,
@@ -196,7 +196,7 @@ enum RawSavedProvider {
 
 impl Default for RawSavedProvider {
     fn default() -> Self {
-        Self::Known(Provider::Baidu)
+        Self::Known(Provider::Bing)
     }
 }
 
@@ -298,8 +298,8 @@ impl Default for TranslationConfig {
     fn default() -> Self {
         Self {
             format_version: CURRENT_FORMAT_VERSION,
-            raw_provider: RawSavedProvider::Known(Provider::Baidu),
-            provider: Provider::Baidu,
+            raw_provider: RawSavedProvider::Known(Provider::Bing),
+            provider: Provider::Bing,
             source: Language::Auto,
             target: Language::Zh,
             deepl_free: true,
@@ -386,6 +386,19 @@ impl TranslationConfig {
     fn set_provider(&mut self, provider: Provider) {
         self.provider = provider;
         self.raw_provider = RawSavedProvider::Known(provider);
+    }
+
+    /// 全局一键重置时使用：将默认翻译引擎与语言方向恢复为「必应免密（自动 → 中文）」，
+    /// 同时保留用户已配置的第三方 API 密钥、预设档案与自定义术语表，避免误删资产。
+    pub fn reset_preferences_preserving_credentials(&self) -> Self {
+        let mut next = self.clone();
+        next.format_version = CURRENT_FORMAT_VERSION;
+        next.set_provider(Provider::Bing);
+        next.source = Language::Auto;
+        next.target = Language::Zh;
+        next.deepl_free = true;
+        next.format_warning = None;
+        next
     }
 }
 

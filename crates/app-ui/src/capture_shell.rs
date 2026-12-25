@@ -33,10 +33,10 @@ use gpui_kit::component::{
     h_flex, notification::Notification, v_flex,
 };
 use gpui_kit::gpui::{
-    Anchor, AppContext as _, Context, CursorStyle, Div, Entity, FocusHandle, Focusable as _, Hsla,
-    InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    ScrollDelta, ScrollEvent, Styled, Subscription, Task, Window, div, prelude::FluentBuilder as _,
-    px, rgb, rgba, transparent_black,
+    Anchor, AppContext as _, Bounds, Context, CursorStyle, Div, Entity, FocusHandle, Focusable as _,
+    Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
+    ScrollDelta, ScrollEvent, Styled, Subscription, Task, Window, canvas, div, fill, point,
+    prelude::FluentBuilder as _, px, rgb, rgba, size, transparent_black,
 };
 use platform_win32::capture::capture::{
     ActiveScreen, blend_cursor_onto_bgra, print_png_via_windows_shell, refresh_screen_bgra,
@@ -6691,17 +6691,17 @@ impl Render for CaptureShell {
 
         root = self.render_capture_text(root, window, cx);
 
-        // 截图预选阶段（或选区确认后按住 Alt）：指针旁紧凑高对比取色放大镜
+        // 截图预选阶段（或选区确认后按住 Alt）：全出血高清镜头 + 深色玻璃信息底座（单 canvas GPU 批量绘制）
         if (!self.crop_confirmed && self.crop_interaction.is_none()) || self.loupe_alt_held {
             if let (Some(cur), Some((rgb_px, phys_x, phys_y))) =
                 (self.cursor_screen, self.current_loupe_pixel())
             {
                 if let Some(patch) = self.session.sample_capture_patch(phys_x, phys_y, 5) {
-                    let cell_px = 12.0_f32;
-                    let grid_px = cell_px * 11.0; // 132px
-                    let card_w = (grid_px + 48.0).max(180.0);
-                    let card_h = grid_px + 76.0;
-                    let offset = 18.0_f32;
+                    let cell_px = 14.0_f32;
+                    let grid_px = cell_px * 11.0; // 154px 全出血像素视窗
+                    let card_w = grid_px + 2.0; // 156px（左右各 1px 玻璃高光边）
+                    let card_h = grid_px + 68.0; // 222px
+                    let offset = 20.0_f32;
                     let left = if cur[0] + offset + card_w + HUD_MARGIN <= win_w {
                         cur[0] + offset
                     } else {
@@ -6726,101 +6726,249 @@ impl Render for CaptureShell {
                         self.scale_factor,
                         self.loupe_relative_coords,
                     );
-                    let coord_tag = if is_rel { "相对" } else { "屏幕" };
+                    let coord_text = if is_rel {
+                        format!("Δ {coord_x}, {coord_y}")
+                    } else {
+                        format!("{coord_x}, {coord_y}")
+                    };
                     let in_ann_tool = self.crop_confirmed
                         && !matches!(
                             self.active_tool,
                             CaptureTool::Crop | CaptureTool::Select | CaptureTool::Eraser
                         );
 
-                    let mut grid = v_flex()
-                        .w(px(grid_px))
-                        .h(px(grid_px))
-                        .rounded(px(4.0))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(rgba(0xFFFF_FF24));
-                    for row in 0..11usize {
-                        let mut row_el = h_flex().w(px(grid_px)).h(px(cell_px));
-                        for col in 0..11usize {
-                            let px_rgb = patch[row * 11 + col];
-                            let u32_rgb = ((px_rgb[0] as u32) << 16)
-                                | ((px_rgb[1] as u32) << 8)
-                                | (px_rgb[2] as u32);
-                            let is_center = row == 5 && col == 5;
-                            let mut cell = div().w(px(cell_px)).h(px(cell_px)).bg(rgb(u32_rgb));
-                            if is_center {
-                                cell = cell.border_1().border_color(rgb(0xFFFFFF)).child(
-                                    div().size_full().border_1().border_color(rgb(0xEF4444)),
-                                );
-                            } else if row == 5 || col == 5 {
-                                cell = cell.border_1().border_color(rgba(0xEF44_4455));
-                            } else {
-                                cell = cell.border_1().border_color(rgba(0xFFFF_FF12));
+                    // 单 canvas GPU 批量绘制 11×11 像素、细网格、十字引导线与中心双层高反差准星
+                    let lens_canvas = canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let ox = f32::from(bounds.origin.x);
+                            let oy = f32::from(bounds.origin.y);
+                            let bw = f32::from(bounds.size.width);
+                            let bh = f32::from(bounds.size.height);
+                            let cw = bw / 11.0;
+                            let ch = bh / 11.0;
+
+                            // 1. 11×11 放大像素块
+                            for row in 0..11usize {
+                                for col in 0..11usize {
+                                    let p = patch[row * 11 + col];
+                                    let c = ((p[0] as u32) << 16)
+                                        | ((p[1] as u32) << 8)
+                                        | (p[2] as u32);
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(ox + col as f32 * cw), px(oy + row as f32 * ch)),
+                                            size(px(cw + 0.5), px(ch + 0.5)),
+                                        ),
+                                        rgb(c),
+                                    ));
+                                }
                             }
-                            row_el = row_el.child(cell);
-                        }
-                        grid = grid.child(row_el);
-                    }
+
+                            // 2. 极细像素网格线
+                            let grid_line = rgba(0x0000_0026);
+                            for i in 1..11usize {
+                                let x = ox + i as f32 * cw;
+                                let y = oy + i as f32 * ch;
+                                window.paint_quad(fill(
+                                    Bounds::new(point(px(x), px(oy)), size(px(1.0), px(bh))),
+                                    grid_line,
+                                ));
+                                window.paint_quad(fill(
+                                    Bounds::new(point(px(ox), px(y)), size(px(bw), px(1.0))),
+                                    grid_line,
+                                ));
+                            }
+
+                            // 3. 四向轻柔十字引导线（止于中心像素外沿，不干扰中心取色）
+                            let cx0 = ox + 5.0 * cw;
+                            let cy0 = oy + 5.0 * ch;
+                            let cx1 = ox + 6.0 * cw;
+                            let cy1 = oy + 6.0 * ch;
+                            let mid_x = ox + 5.5 * cw;
+                            let mid_y = oy + 5.5 * ch;
+                            let guide = rgba(0xFFFF_FF48);
+                            // 上、下、左、右四段 1px 准星引导线
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(mid_x - 0.5), px(oy)), size(px(1.0), px(cy0 - oy))),
+                                guide,
+                            ));
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(mid_x - 0.5), px(cy1)), size(px(1.0), px(oy + bh - cy1))),
+                                guide,
+                            ));
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(ox), px(mid_y - 0.5)), size(px(cx0 - ox), px(1.0))),
+                                guide,
+                            ));
+                            window.paint_quad(fill(
+                                Bounds::new(point(px(cx1), px(mid_y - 0.5)), size(px(ox + bw - cx1), px(1.0))),
+                                guide,
+                            ));
+
+                            // 4. 中心像素单层自适应高反差框（浅色像素用深色框、深色像素用纯白框，干净不厚重）
+                            let center_luma = 0.299 * rgb_px[0] as f32
+                                + 0.587 * rgb_px[1] as f32
+                                + 0.114 * rgb_px[2] as f32;
+                            let target_col: Hsla = if center_luma > 165.0 {
+                                rgba(0x1118_27E6).into()
+                            } else {
+                                rgba(0xFFFF_FFF2).into()
+                            };
+                            let stroke_rect = |w: &mut Window, x: f32, y: f32, rw: f32, rh: f32, col: Hsla| {
+                                w.paint_quad(fill(
+                                    Bounds::new(point(px(x), px(y)), size(px(rw), px(1.5))),
+                                    col,
+                                ));
+                                w.paint_quad(fill(
+                                    Bounds::new(point(px(x), px(y + rh - 1.5)), size(px(rw), px(1.5))),
+                                    col,
+                                ));
+                                w.paint_quad(fill(
+                                    Bounds::new(point(px(x), px(y)), size(px(1.5), px(rh))),
+                                    col,
+                                ));
+                                w.paint_quad(fill(
+                                    Bounds::new(point(px(x + rw - 1.5), px(y)), size(px(1.5), px(rh))),
+                                    col,
+                                ));
+                            };
+                            stroke_rect(window, cx0, cy0, cw, ch, target_col);
+                        },
+                    )
+                    .size_full();
+
+                    let micro_kbd = |key: &'static str| {
+                        div()
+                            .px(px(4.0))
+                            .py(px(0.5))
+                            .rounded(px(3.5))
+                            .bg(rgba(0xFFFF_FF16))
+                            .border_1()
+                            .border_color(rgba(0xFFFF_FF24))
+                            .font_family("Consolas")
+                            .text_size(px(9.0))
+                            .text_color(rgba(0xE5E7_EBFF))
+                            .child(key)
+                    };
 
                     let loupe = v_flex()
                         .absolute()
                         .left(px(left))
                         .top(px(top))
                         .w(px(card_w))
-                        .p(px(9.0))
-                        .gap(px(5.0))
-                        .rounded_lg()
-                        .shadow_lg()
-                        .bg(rgb(0x181A1F))
+                        .rounded(px(11.0))
+                        .overflow_hidden()
+                        .shadow_2xl()
+                        .bg(rgba(0x1315_1AF2))
                         .border_1()
-                        .border_color(rgba(0xFFFF_FF24))
-                        .child(div().flex().justify_center().child(grid))
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .gap_1p5()
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .w(px(14.0))
-                                        .h(px(14.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(4.0))
-                                        .bg(rgb(color_hex_u32))
-                                        .border_1()
-                                        .border_color(rgba(0xFFFF_FF30)),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family("Consolas")
-                                        .text_size(px(11.0))
-                                        .font_semibold()
-                                        .text_color(rgb(0xF3F4F6))
-                                        .child(color_label),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .items_center()
-                                .justify_between()
-                                .text_size(px(10.0))
-                                .font_family("Consolas")
-                                .text_color(rgb(0x9CA3AF))
-                                .child(format!("{coord_tag} ({coord_x}, {coord_y})"))
-                                .child(fmt_name),
-                        )
+                        .border_color(rgba(0xFFFF_FF28))
+                        // 上半部：全出血 11×11 高清镜头 + 悬浮格式/坐标微标
                         .child(
                             div()
-                                .text_size(px(9.5))
-                                .text_color(rgb(0x9CA3AF))
-                                .child(if in_ann_tool {
-                                    "C 吸色应用 · Alt+C 坐标 · WASD 微调"
-                                } else {
-                                    "C 色值 · Shift 格式 · Alt+C 坐标 · P 坐标系"
-                                }),
+                                .relative()
+                                .w(px(grid_px))
+                                .h(px(grid_px))
+                                .overflow_hidden()
+                                .child(lens_canvas)
+                                // 右上角半透明格式徽标
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .top(px(6.0))
+                                        .right(px(6.0))
+                                        .px(px(5.5))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(rgba(0x0E10_15CC))
+                                        .border_1()
+                                        .border_color(rgba(0xFFFF_FF24))
+                                        .font_family("Consolas")
+                                        .text_size(px(9.0))
+                                        .font_medium()
+                                        .text_color(rgba(0xF3F4_F6EE))
+                                        .child(fmt_name),
+                                )
+                                // 左下角半透明坐标微标
+                                .child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(6.0))
+                                        .left(px(6.0))
+                                        .px(px(5.5))
+                                        .py(px(1.5))
+                                        .rounded_full()
+                                        .bg(rgba(0x0E10_15CC))
+                                        .border_1()
+                                        .border_color(rgba(0xFFFF_FF20))
+                                        .font_family("Consolas")
+                                        .text_size(px(9.0))
+                                        .text_color(rgba(0xD1D5_DBEE))
+                                        .child(coord_text),
+                                ),
+                        )
+                        // 极细玻璃分隔线
+                        .child(div().w_full().h(px(1.0)).bg(rgba(0xFFFF_FF18)))
+                        // 下半部：精致深色玻璃信息底座
+                        .child(
+                            v_flex()
+                                .px(px(9.0))
+                                .py(px(7.0))
+                                .gap(px(5.0))
+                                // 主行：圆角色块 + 粗体等宽色值
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .w(px(17.0))
+                                                .h(px(17.0))
+                                                .flex_shrink_0()
+                                                .rounded(px(5.0))
+                                                .bg(rgb(color_hex_u32))
+                                                .border_1()
+                                                .border_color(rgba(0xFFFF_FF44))
+                                                .shadow_sm(),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family("Consolas")
+                                                .text_size(px(12.0))
+                                                .font_semibold()
+                                                .text_color(rgb(0xF8FAFC))
+                                                .child(color_label),
+                                        ),
+                                )
+                                // 次行：微缩键帽提示
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_size(px(9.0))
+                                        .text_color(rgba(0x9CA3_AFEE))
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .child(micro_kbd("C"))
+                                                .child(if in_ann_tool { "吸色" } else { "复制" }),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .gap(px(3.0))
+                                                .child(micro_kbd(if in_ann_tool {
+                                                    "WASD"
+                                                } else {
+                                                    "Shift"
+                                                }))
+                                                .child(if in_ann_tool { "微调" } else { "格式" }),
+                                        ),
+                                ),
                         );
                     root = root.child(loupe);
                 }

@@ -22,13 +22,13 @@ use gpui_kit::gpui::{
 };
 use platform_win32::events::TelemetryPoint;
 use platform_win32::taskbar_widget::layout::{
-    TaskbarWidgetSpec, WidgetGroupSpec, WidgetItemKind, WidgetMemoryMode,
+    TaskbarWidgetSpec, WidgetBottomVisual, WidgetGroupSpec, WidgetItemKind, WidgetMemoryMode,
     estimate_preferred_width, format_item_value,
 };
 use std::time::Duration;
 use storage::config::{
-    FIXED_TASKBAR_FONT_FAMILY, MemoryDisplayMode, TaskbarWidgetConfig, TaskbarWidgetItemKind,
-    TaskbarWidgetPreset,
+    FIXED_TASKBAR_FONT_FAMILY, MemoryDisplayMode, TaskbarBottomVisual, TaskbarWidgetConfig,
+    TaskbarWidgetItemKind, TaskbarWidgetPreset,
 };
 
 #[derive(Clone, Debug)]
@@ -122,6 +122,11 @@ fn to_preview_spec(cfg: &TaskbarWidgetConfig) -> TaskbarWidgetSpec {
         MemoryDisplayMode::Percent => WidgetMemoryMode::Percent,
         MemoryDisplayMode::UsedGb => WidgetMemoryMode::UsedGb,
     };
+    let map_visual = |v: TaskbarBottomVisual| match v {
+        TaskbarBottomVisual::None => WidgetBottomVisual::None,
+        TaskbarBottomVisual::Bar => WidgetBottomVisual::Bar,
+        TaskbarBottomVisual::Sparkline => WidgetBottomVisual::Sparkline,
+    };
     TaskbarWidgetSpec {
         enabled: cfg.enabled,
         groups: cfg
@@ -133,7 +138,7 @@ fn to_preview_spec(cfg: &TaskbarWidgetConfig) -> TaskbarWidgetSpec {
             .collect(),
         memory_display_mode: map_m(cfg.memory_display_mode),
         vram_display_mode: map_m(cfg.vram_display_mode),
-        show_bottom_bar: cfg.show_bottom_bar,
+        bottom_visual: map_visual(cfg.bottom_visual),
         dim_zero_speed: cfg.dim_zero_speed,
         compact_units: cfg.compact_units,
         single_row_font_size: cfg.single_row_font_size,
@@ -508,6 +513,38 @@ impl Render for TaskbarWidgetPage {
                     let (_, action_icon) = item_meta(kind);
                     let (val_text, pct, dimmed) =
                         format_item_value(map_kind(kind), &telemetry, &preview_spec);
+                    let is_spark = self.config.bottom_visual == TaskbarBottomVisual::Sparkline;
+                    let cur_wave = pct.unwrap_or(28.0).clamp(10.0, 100.0) / 100.0;
+                    let wave = [0.24_f32, 0.38, 0.30, 0.56, 0.44, 0.74, 0.62, cur_wave];
+                    let right_node = if is_spark {
+                        let mut spark_wave = h_flex()
+                            .w(px(36.0))
+                            .h(px((font_size * 1.15).max(11.0)))
+                            .items_end()
+                            .gap(px(1.5))
+                            .border_b_1()
+                            .border_color(bar_track);
+                        for h_ratio in wave {
+                            spark_wave = spark_wave.child(
+                                div()
+                                    .flex_1()
+                                    .h(px((font_size * 1.05 * h_ratio).max(2.0)))
+                                    .rounded_t(px(1.0))
+                                    .bg(bar_text)
+                                    .opacity(0.85),
+                            );
+                        }
+                        spark_wave.into_any_element()
+                    } else {
+                        div()
+                            .font_family(FIXED_TASKBAR_FONT_FAMILY)
+                            .text_size(px(font_size))
+                            .line_height(px(font_size * 1.15))
+                            .font_weight(font_weight)
+                            .child(val_text)
+                            .into_any_element()
+                    };
+
                     let mut row_el = v_flex().gap(px(1.0)).child(
                         h_flex()
                             .items_center()
@@ -516,18 +553,11 @@ impl Render for TaskbarWidgetPage {
                             .text_color(bar_text)
                             .when(dimmed, |el| el.opacity(0.45))
                             .child(Icon::new(icon(action_icon)).size(px(icon_size)))
-                            .child(
-                                div()
-                                    .font_family(FIXED_TASKBAR_FONT_FAMILY)
-                                    .text_size(px(font_size))
-                                    .line_height(px(font_size * 1.15))
-                                    .font_weight(font_weight)
-                                    .child(val_text),
-                            ),
+                            .child(right_node),
                     );
-                    if self.config.show_bottom_bar {
+                    if self.config.bottom_visual == TaskbarBottomVisual::Bar {
                         if let Some(p) = pct {
-                            let fill_ratio = (p.clamp(0.0, 100.0) / 100.0).max(0.06);
+                            let fill_ratio = (p.clamp(0.0, 100.0) / 100.0).max(0.04);
                             row_el = row_el.child(
                                 div()
                                     .w_full()
@@ -536,7 +566,7 @@ impl Render for TaskbarWidgetPage {
                                     .bg(bar_track)
                                     .child(
                                         div()
-                                            .w(px(36.0 * fill_ratio))
+                                            .w(px(40.0 * fill_ratio))
                                             .h(px(2.0))
                                             .rounded_full()
                                             .bg(bar_text),
@@ -1079,13 +1109,23 @@ impl Render for TaskbarWidgetPage {
                     h_flex()
                         .items_center()
                         .justify_between()
-                        .child(div().text_xs().child("带底色底部进度条"))
+                        .gap_2()
+                        .child(div().text_xs().child("底部微可视化（全指标）"))
                         .child(
-                            Switch::new("widget-bottom-bar")
-                                .checked(self.config.show_bottom_bar)
-                                .on_click(cx.listener(|this, v: &bool, window, cx| {
-                                    let b = *v;
-                                    this.update_config(|c| c.show_bottom_bar = b, window, cx);
+                            TabBar::new("widget-bottom-visual-tabs")
+                                .pill()
+                                .xsmall()
+                                .selected_index(self.config.bottom_visual.index())
+                                .child(Tab::new().label("关闭"))
+                                .child(Tab::new().label("极细底条"))
+                                .child(Tab::new().label("迷你折线"))
+                                .on_click(cx.listener(|this, idx: &usize, window, cx| {
+                                    let next = TaskbarBottomVisual::from_index(*idx);
+                                    this.update_config(
+                                        |c| c.bottom_visual = next,
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         ),
                 )

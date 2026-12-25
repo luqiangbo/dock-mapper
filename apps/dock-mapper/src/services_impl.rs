@@ -86,6 +86,17 @@ pub fn to_platform_widget_spec(cfg: &storage::config::TaskbarWidgetConfig) -> Ta
         storage::config::MemoryDisplayMode::Percent => WidgetMemoryMode::Percent,
         storage::config::MemoryDisplayMode::UsedGb => WidgetMemoryMode::UsedGb,
     };
+    let map_visual = |v: storage::config::TaskbarBottomVisual| match v {
+        storage::config::TaskbarBottomVisual::None => {
+            platform_win32::taskbar_widget::layout::WidgetBottomVisual::None
+        }
+        storage::config::TaskbarBottomVisual::Bar => {
+            platform_win32::taskbar_widget::layout::WidgetBottomVisual::Bar
+        }
+        storage::config::TaskbarBottomVisual::Sparkline => {
+            platform_win32::taskbar_widget::layout::WidgetBottomVisual::Sparkline
+        }
+    };
     TaskbarWidgetSpec {
         enabled: normalized.enabled,
         groups: normalized
@@ -97,7 +108,7 @@ pub fn to_platform_widget_spec(cfg: &storage::config::TaskbarWidgetConfig) -> Ta
             .collect(),
         memory_display_mode: map_mem_mode(normalized.memory_display_mode),
         vram_display_mode: map_mem_mode(normalized.vram_display_mode),
-        show_bottom_bar: normalized.show_bottom_bar,
+        bottom_visual: map_visual(normalized.bottom_visual),
         dim_zero_speed: normalized.dim_zero_speed,
         compact_units: normalized.compact_units,
         single_row_font_size: normalized.single_row_font_size,
@@ -647,7 +658,7 @@ impl TranslationBridge for LocalTranslationBridge {
     fn reset_settings(&self) -> Result<TranslationSettingsSnapshot, String> {
         let draft = SettingsDraft {
             reset: true,
-            provider: Provider::Baidu,
+            provider: Provider::Bing,
             source: Language::Auto,
             target: Language::Zh,
             deepl_free: true,
@@ -1223,6 +1234,12 @@ impl SettingsBridge for LocalSettingsBridge {
     fn reset_defaults(&self) -> Result<(GeneralSettingsSnapshot, Vec<String>), String> {
         let _guard = self.translation.lock_mutation()?;
         let mut defaults = ocr_translate::config::AppConfig::default();
+        // 保留用户已填写的第三方翻译 API 密钥、预设档案与自定义术语表，仅将默认引擎切回「必应免密」。
+        if let Ok(cur) = self.translation.config.lock() {
+            defaults.translation_config = cur
+                .translation_config
+                .reset_preferences_preserving_credentials();
+        }
         defaults.screenshot_config.save_directory = Some(storage::config::default_save_dir());
         defaults.file_naming_pattern = storage::config::FileNamingPattern::default();
         defaults.clipboard.normalize();
@@ -1242,6 +1259,7 @@ impl SettingsBridge for LocalSettingsBridge {
             .store(defaults.minimize_to_tray, Ordering::Release);
         self.storage.monitor.set_days(defaults.monitor_retention_days);
         self.sync_taskbar_widget(&defaults.taskbar_widget);
+        self.live.bump_translation();
         if let Ok(mut guard) = self.storage_clip_cfg.lock() {
             *guard = defaults.clipboard.clone();
         }
@@ -1267,7 +1285,7 @@ impl SettingsBridge for LocalSettingsBridge {
             &self.live,
             LogLevel::Info,
             LogSource::Settings,
-            "已执行全局一键重置：热键、截图/录屏、剪贴板、翻译预设、本地键位规则与外观主题（GitHub Light / GitHub Dark）已全部恢复默认",
+            "已执行全局一键重置：热键、截图/录屏、剪贴板、任务栏挂件、默认翻译引擎（必应免密）与外观主题已恢复默认（已保留历史记录与翻译密钥/术语表）",
         );
 
         Ok((self.snapshot_from_config(&defaults), warnings))

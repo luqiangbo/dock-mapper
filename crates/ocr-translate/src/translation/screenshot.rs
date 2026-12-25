@@ -530,7 +530,8 @@ mod tests {
 
     #[tokio::test]
     async fn glossary_only_needs_no_remote_credentials() {
-        let config = TranslationConfig::default();
+        let mut config = TranslationConfig::default();
+        config.provider = crate::translation::settings::Provider::Baidu;
         let result = translate(
             &config,
             vec![block(4, "Run"), block(9, "View")],

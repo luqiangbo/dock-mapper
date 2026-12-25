@@ -1,10 +1,18 @@
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StudioConfig {
     pub recent_documents: Vec<PathBuf>,
     pub autosave: bool,
+}
+impl Default for StudioConfig {
+    fn default() -> Self {
+        Self {
+            recent_documents: Vec::new(),
+            autosave: true,
+        }
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -90,19 +98,15 @@ impl FileNamingPattern {
     }
 }
 
-/// 默认输出目录：优先 `D:\`，若本机无 D 盘则安全回退系统图片目录。
+/// 默认输出目录：Windows 标准「图片\DockMapper」，若无 USERPROFILE 则安全回退临时目录。
 pub fn default_save_dir() -> PathBuf {
-    let d_drive = Path::new(r"D:\");
-    if d_drive.exists() {
-        return d_drive.to_path_buf();
-    }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         let trimmed = profile.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed).join("Pictures");
+            return PathBuf::from(trimmed).join("Pictures").join("DockMapper");
         }
     }
-    std::env::temp_dir()
+    std::env::temp_dir().join("DockMapper")
 }
 
 fn civil_from_days(days_since_epoch: i64) -> (i32, u32, u32) {
@@ -655,14 +659,52 @@ fn default_taskbar_groups() -> Vec<TaskbarWidgetGroup> {
     ]
 }
 
-/// 任务栏挂件持久化配置（自由分组 + 全量固定宽度 + 微软雅黑字重 + 带底色底部进度条）。
+/// 任务栏挂件每项的微可视化样式（3 选 1：关闭 / 极细底条 / 迷你折线，默认关闭）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskbarBottomVisual {
+    #[default]
+    None,
+    Bar,
+    Sparkline,
+}
+
+impl TaskbarBottomVisual {
+    pub const ALL: &'static [Self] = &[Self::None, Self::Bar, Self::Sparkline];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "关闭",
+            Self::Bar => "极细底条",
+            Self::Sparkline => "迷你折线",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Bar => 1,
+            Self::Sparkline => 2,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::None,
+            2 => Self::Sparkline,
+            _ => Self::Bar,
+        }
+    }
+}
+
+/// 任务栏挂件持久化配置（自由分组 + 全量固定宽度 + 微软雅黑字重 + 3 选 1 底部微可视化）。
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TaskbarWidgetConfig {
     pub enabled: bool,
     pub groups: Vec<TaskbarWidgetGroup>,
     pub memory_display_mode: MemoryDisplayMode,
     pub vram_display_mode: MemoryDisplayMode,
-    pub show_bottom_bar: bool,
+    pub bottom_visual: TaskbarBottomVisual,
     pub dim_zero_speed: bool,
     pub compact_units: bool,
     pub single_row_font_size: f32,
@@ -679,8 +721,8 @@ impl Default for TaskbarWidgetConfig {
             groups: default_taskbar_groups(),
             memory_display_mode: MemoryDisplayMode::Percent,
             vram_display_mode: MemoryDisplayMode::Percent,
-            show_bottom_bar: false,
-            dim_zero_speed: false,
+            bottom_visual: TaskbarBottomVisual::None,
+            dim_zero_speed: true,
             compact_units: true,
             single_row_font_size: default_single_row_font_size(),
             double_row_font_size: default_double_row_font_size(),
@@ -712,6 +754,7 @@ struct RawTaskbarWidgetConfig {
     items: Option<Vec<RawLegacyItem>>,
     memory_display_mode: MemoryDisplayMode,
     vram_display_mode: MemoryDisplayMode,
+    bottom_visual: Option<TaskbarBottomVisual>,
     show_bottom_bar: Option<bool>,
     // 兼容旧配置字段（宽容反序列化，升级后自动迁移或忽略）
     visual_indicator: Option<String>,
@@ -740,6 +783,7 @@ impl Default for RawTaskbarWidgetConfig {
             items: None,
             memory_display_mode: MemoryDisplayMode::Percent,
             vram_display_mode: MemoryDisplayMode::Percent,
+            bottom_visual: None,
             show_bottom_bar: None,
             visual_indicator: None,
             _legacy_width_mode: None,
@@ -798,11 +842,15 @@ impl<'de> Deserialize<'de> for TaskbarWidgetConfig {
             default_taskbar_groups()
         };
 
-        let show_bottom_bar = match raw.show_bottom_bar {
+        let bottom_visual = match raw.bottom_visual {
             Some(v) => v,
-            None => match raw.visual_indicator.as_deref() {
-                Some(s) if s.eq_ignore_ascii_case("none") => false,
-                _ => true,
+            None => match raw.show_bottom_bar {
+                Some(true) => TaskbarBottomVisual::Bar,
+                Some(false) => TaskbarBottomVisual::None,
+                None => match raw.visual_indicator.as_deref() {
+                    Some(s) if s.eq_ignore_ascii_case("none") => TaskbarBottomVisual::None,
+                    _ => TaskbarBottomVisual::Bar,
+                },
             },
         };
 
@@ -811,7 +859,7 @@ impl<'de> Deserialize<'de> for TaskbarWidgetConfig {
             groups,
             memory_display_mode: raw.memory_display_mode,
             vram_display_mode: raw.vram_display_mode,
-            show_bottom_bar,
+            bottom_visual,
             dim_zero_speed: raw.dim_zero_speed,
             compact_units: raw.compact_units,
             single_row_font_size: raw.single_row_font_size,
@@ -1334,11 +1382,12 @@ mod tests {
         assert!(!cfg.autostart);
         assert!(cfg.key_mappings.is_empty());
         assert!(!cfg.key_mapping_enabled);
+        assert!(cfg.studio.autosave);
         assert!(cfg.taskbar_widget.enabled);
         assert_eq!(cfg.taskbar_widget.groups.len(), 2);
         assert_eq!(cfg.taskbar_widget.active_item_count(), 4);
-        assert!(!cfg.taskbar_widget.show_bottom_bar);
-        assert!(!cfg.taskbar_widget.dim_zero_speed);
+        assert_eq!(cfg.taskbar_widget.bottom_visual, TaskbarBottomVisual::None);
+        assert!(cfg.taskbar_widget.dim_zero_speed);
     }
 
     #[test]
@@ -1346,8 +1395,8 @@ mod tests {
         let mut cfg = TaskbarWidgetConfig::default();
         assert!(cfg.enabled);
         assert_eq!(cfg.groups.len(), 2);
-        assert!(!cfg.show_bottom_bar);
-        assert!(!cfg.dim_zero_speed);
+        assert_eq!(cfg.bottom_visual, TaskbarBottomVisual::None);
+        assert!(cfg.dim_zero_speed);
         assert_eq!(
             cfg.groups[0].items,
             vec![
@@ -1415,7 +1464,7 @@ mod tests {
             r#"{"width_mode": "compact", "show_hover_flyout": true, "show_hover_pill": true, "font_family": "Consolas", "visual_indicator": "sparkline", "font_weight": 310}"#,
         )
         .unwrap();
-        assert!(migrated_legacy.show_bottom_bar);
+        assert_eq!(migrated_legacy.bottom_visual, TaskbarBottomVisual::Bar);
         assert_eq!(migrated_legacy.font_weight, 300);
 
         // 原生拖拽分组纯函数校验
@@ -1502,12 +1551,8 @@ mod tests {
         let p2 = unique_output_path_for_name(&dir, "20261214_082900.png");
         assert_eq!(p2.file_name().unwrap(), "20261214_082900_2.png");
 
-        // 默认输出目录在存在 D:\ 时返回 D:\
+        // 默认输出目录指向 Windows 标准图片目录下的 DockMapper 子目录
         let def_dir = default_save_dir();
-        if Path::new(r"D:\").exists() {
-            assert_eq!(def_dir, PathBuf::from(r"D:\"));
-        } else {
-            assert!(!def_dir.as_os_str().is_empty());
-        }
+        assert_eq!(def_dir.file_name().unwrap(), "DockMapper");
     }
 }

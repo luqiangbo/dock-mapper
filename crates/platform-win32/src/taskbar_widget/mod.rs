@@ -1,8 +1,10 @@
 //! Native Win32 taskbar widget window (zero WebView2 / zero GPUI dependency).
 //!
-//! Renders a frameless, non-activating, per-pixel alpha layered tool window
-//! (`WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED`)
-//! positioned inside the Windows taskbar safe zone to the left of `TrayNotifyWnd`.
+//! Embeds a per-pixel alpha layered child window (`WS_CHILD | WS_EX_LAYERED | WS_EX_TRANSPARENT`)
+//! directly inside `Shell_TrayWnd` via `SetParent` so its Z-order is natively bound to the
+//! Windows taskbar (never disappears behind the taskbar on clicks, and never floats above
+//! fullscreen videos/images/games). Automatically re-attaches on Explorer restarts
+//! (`TaskbarCreated`) and falls back safely if `SetParent` is unavailable.
 
 pub mod layout;
 
@@ -10,7 +12,7 @@ use crate::events::{AppEvent, EventBus, TelemetryPoint};
 use crate::window_style::{hide_window_instant, uncloak_window};
 use layout::{
     RenderedGroupSlot, SafeSlotProbe, SafeSlotTarget, TaskbarAlignment, TaskbarWidgetSpec,
-    WidgetItemKind, calculate_safe_slot, compute_double_row_vertical_layout,
+    WidgetBottomVisual, WidgetItemKind, calculate_safe_slot, compute_double_row_vertical_layout,
     estimate_minimum_width, estimate_preferred_width, format_item_value, is_true_fullscreen_window,
     layout_group_slots,
 };
@@ -29,8 +31,8 @@ use windows::Win32::Graphics::Gdi::{
     DEFAULT_CHARSET, DIB_RGB_COLORS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
     DeleteDC, DeleteObject, DrawTextW, FF_SWISS, FW_BOLD, FW_EXTRABOLD, FW_LIGHT, FW_MEDIUM,
     FW_NORMAL, GetDC, GetMonitorInfoW, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-    MonitorFromWindow, OUT_TT_PRECIS, ReleaseDC, SelectObject, SetBkMode, SetTextColor,
-    TRANSPARENT, VARIABLE_PITCH,
+    MonitorFromWindow, OUT_TT_PRECIS, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT, VARIABLE_PITCH,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -46,14 +48,16 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumChildWindows,
     EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, FindWindowW,
-    GWL_STYLE, GetClassNameW, GetForegroundWindow, GetMessageW, GetWindowLongW,
-    GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE,
-    MSG, PostMessageW, PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowPos, ShowWindow,
-    TranslateMessage, ULW_ALPHA, UpdateLayeredWindow, WINEVENT_OUTOFCONTEXT,
-    WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDBLCLK,
-    WM_MOUSEACTIVATE, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    GW_HWNDPREV, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetMessageW,
+    GetParent, GetWindow, GetWindowLongW, GetWindowRect, HWND_TOP, HWND_TOPMOST, IDC_ARROW,
+    IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW,
+    PostThreadMessageW, RegisterClassW, RegisterWindowMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetParent, SetTimer,
+    SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA, UpdateLayeredWindow,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_LBUTTONDBLCLK, WM_MOUSEACTIVATE, WM_QUIT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER,
+    WNDCLASSW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, w};
 
@@ -62,7 +66,7 @@ const WM_WIDGET_TELEMETRY: u32 = WM_APP + 102;
 const WM_WIDGET_REASSERT: u32 = WM_APP + 103;
 
 const LAYOUT_TIMER_ID: usize = 1;
-const LAYOUT_POLL_MS: u32 = 2500;
+const LAYOUT_POLL_MS: u32 = 1200;
 const REASSERT_TIMER_ID: usize = 2;
 const REASSERT_DEBOUNCE_MS: u32 = 80;
 
@@ -139,12 +143,47 @@ impl SharedWidgetState {
     }
 }
 
+const SPARKLINE_SAMPLES: usize = 18;
+
+#[derive(Clone, Debug)]
+struct SparklineHistory {
+    series: [[f32; SPARKLINE_SAMPLES]; 8],
+}
+
+impl Default for SparklineHistory {
+    fn default() -> Self {
+        Self {
+            series: [[0.0; SPARKLINE_SAMPLES]; 8],
+        }
+    }
+}
+
+impl SparklineHistory {
+    fn push_telemetry(&mut self, point: &TelemetryPoint, spec: &TaskbarWidgetSpec) {
+        for &kind in WidgetItemKind::ALL {
+            let (_, pct_opt, _) = format_item_value(kind, point, spec);
+            let ratio = pct_opt.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+            let row = &mut self.series[kind.slot_index()];
+            row.copy_within(1..SPARKLINE_SAMPLES, 0);
+            row[SPARKLINE_SAMPLES - 1] = ratio;
+        }
+    }
+
+    fn samples(&self, kind: WidgetItemKind) -> &[f32; SPARKLINE_SAMPLES] {
+        &self.series[kind.slot_index()]
+    }
+}
+
 struct ThreadWindowState {
     shared: SharedWidgetState,
     current_slot: Option<SafeSlotTarget>,
+    current_draw_origin: [i32; 2],
+    attached_taskbar: isize,
+    embedded_in_taskbar: bool,
     current_scale: f64,
     icons_scale: f64,
     icons: TaskbarWidgetIconSet,
+    sparklines: SparklineHistory,
     rendered_groups: Vec<RenderedGroupSlot>,
     visible: bool,
     last_reason: String,
@@ -350,7 +389,7 @@ unsafe fn run_widget_thread(
         }
 
         let ex_style =
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
         let hwnd = CreateWindowExW(
             ex_style,
             class_name,
@@ -386,9 +425,13 @@ unsafe fn run_widget_thread(
         *slot.borrow_mut() = Some(ThreadWindowState {
             shared: shared.clone(),
             current_slot: None,
+            current_draw_origin: [0, 0],
+            attached_taskbar: 0,
+            embedded_in_taskbar: false,
             current_scale: 1.0,
             icons_scale: 0.0,
             icons: TaskbarWidgetIconSet::default(),
+            sparklines: SparklineHistory::default(),
             rendered_groups: Vec::new(),
             visible: false,
             last_reason: String::new(),
@@ -468,6 +511,12 @@ unsafe extern "system" fn widget_wnd_proc(
         m != 0 && msg == m
     });
     if is_taskbar_created {
+        WIDGET_STATE.with(|slot| {
+            if let Some(state) = slot.borrow_mut().as_mut() {
+                state.attached_taskbar = 0;
+                state.embedded_in_taskbar = false;
+            }
+        });
         refresh_layout_and_paint(hwnd, true);
         return LRESULT(0);
     }
@@ -512,14 +561,8 @@ unsafe extern "system" fn widget_wnd_proc(
 
 unsafe fn on_telemetry_update(hwnd: HWND) {
     WIDGET_STATE.with(|slot| {
-        let borrow = slot.borrow();
-        let Some(state) = borrow.as_ref() else {
-            return;
-        };
-        if !state.visible || !state.shared.should_accept_telemetry_redraw() {
-            return;
-        }
-        let Some(target) = state.current_slot else {
+        let mut borrow = slot.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
             return;
         };
         let spec = state
@@ -534,15 +577,25 @@ unsafe fn on_telemetry_update(hwnd: HWND) {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
+        state.sparklines.push_telemetry(&telemetry, &spec);
+        if !state.visible || !state.shared.should_accept_telemetry_redraw() {
+            return;
+        }
+        let Some(target) = state.current_slot else {
+            return;
+        };
         render_layered_widget(
             hwnd,
-            target,
+            state.current_draw_origin,
+            target.width_px,
+            target.height_px,
             state.current_scale,
             &spec,
             &state.rendered_groups,
             &telemetry,
             state.light_taskbar,
             &state.icons,
+            &state.sparklines,
         );
     });
 }
@@ -563,10 +616,115 @@ fn record_visibility_transition(state: &mut ThreadWindowState, visible: bool, re
 enum PostRefreshAction {
     None,
     Hide,
-    Show(SafeSlotTarget),
+    Show {
+        origin: [i32; 2],
+        width_px: i32,
+        height_px: i32,
+        embedded: bool,
+        taskbar_hwnd: HWND,
+    },
+    ReassertZOrder {
+        embedded: bool,
+        taskbar_hwnd: HWND,
+    },
+}
+
+/// 将挂件窗口原生挂载为 `Shell_TrayWnd` 的 `WS_CHILD` 子窗口（Z-Order 与任务栏严格绑定，
+/// 永不因点击任务栏而消失，也绝不会浮在全屏视频/全屏图片上方）。
+unsafe fn try_attach_to_taskbar(hwnd: HWND, taskbar_hwnd: HWND) -> bool {
+    if taskbar_hwnd.0.is_null() || !IsWindow(Some(taskbar_hwnd)).as_bool() {
+        return false;
+    }
+    if GetParent(hwnd).ok() == Some(taskbar_hwnd) {
+        return true;
+    }
+    let cur_style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+    let new_style = (cur_style & !WS_POPUP.0) | WS_CHILD.0;
+    SetWindowLongW(hwnd, GWL_STYLE, new_style as i32);
+
+    let cur_ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    let new_ex = (cur_ex & !WS_EX_TOPMOST.0)
+        | WS_EX_LAYERED.0
+        | WS_EX_TRANSPARENT.0
+        | WS_EX_NOACTIVATE.0
+        | WS_EX_TOOLWINDOW.0;
+    SetWindowLongW(hwnd, GWL_EXSTYLE, new_ex as i32);
+
+    if SetParent(hwnd, Some(taskbar_hwnd)).is_err() {
+        // 挂载失败时恢复独立浮窗样式以便走安全降级路径
+        let restore_style = (cur_style & !WS_CHILD.0) | WS_POPUP.0;
+        SetWindowLongW(hwnd, GWL_STYLE, restore_style as i32);
+        return false;
+    }
+    let ok = GetParent(hwnd).ok() == Some(taskbar_hwnd);
+    if ok {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOP),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+        );
+    }
+    ok
+}
+
+unsafe fn compute_draw_origin(
+    taskbar_hwnd: HWND,
+    screen_origin: [i32; 2],
+    embedded: bool,
+) -> [i32; 2] {
+    if !embedded {
+        return screen_origin;
+    }
+    let mut pt = POINT {
+        x: screen_origin[0],
+        y: screen_origin[1],
+    };
+    if ScreenToClient(taskbar_hwnd, &mut pt).as_bool() {
+        [pt.x, pt.y]
+    } else {
+        // ScreenToClient 极少数失败时用任务栏外框做相对换算
+        if let Some(tb) = window_rect(taskbar_hwnd) {
+            [screen_origin[0] - tb[0], screen_origin[1] - tb[1]]
+        } else {
+            screen_origin
+        }
+    }
 }
 
 unsafe fn refresh_layout_and_paint(hwnd: HWND, force_topmost: bool) {
+    // Phase 0：在无 RefCell 借用下检测并维护与 Shell_TrayWnd 的原生父子挂载关系，
+    // 防止 SetParent / SetWindowLongW 同步触发 WndProc 造成 RefCell 重入。
+    let taskbar_probe = find_visible_taskbar();
+    if let Some((tb_hwnd, _)) = taskbar_probe {
+        let need_attach = WIDGET_STATE.with(|slot| {
+            let borrow = slot.borrow();
+            let Some(state) = borrow.as_ref() else {
+                return false;
+            };
+            let enabled = state.shared.enabled.load(Ordering::Acquire)
+                && !state.shared.capture_suspended.load(Ordering::Acquire);
+            enabled
+                && (!state.embedded_in_taskbar
+                    || state.attached_taskbar != tb_hwnd.0 as isize
+                    || GetParent(hwnd).ok() != Some(tb_hwnd))
+        });
+        if need_attach {
+            let attached = try_attach_to_taskbar(hwnd, tb_hwnd);
+            WIDGET_STATE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.embedded_in_taskbar = attached;
+                    state.attached_taskbar = if attached { tb_hwnd.0 as isize } else { 0 };
+                    // 挂载关系变化后强制刷新位置与层级
+                    state.current_slot = None;
+                }
+            });
+        }
+    }
+
     let action = WIDGET_STATE.with(|slot| -> PostRefreshAction {
         let mut borrow = slot.borrow_mut();
         let Some(state) = borrow.as_mut() else {
@@ -629,22 +787,22 @@ unsafe fn refresh_layout_and_paint(hwnd: HWND, force_topmost: bool) {
                 PostRefreshAction::None
             };
         }
-        if is_fullscreen_active() {
-            return if hide_widget_state(state, "fullscreen") {
-                PostRefreshAction::Hide
-            } else {
-                PostRefreshAction::None
-            };
-        }
 
-        let Some((taskbar_hwnd, taskbar_rect)) = find_visible_taskbar() else {
+        let Some((taskbar_hwnd, taskbar_rect)) = taskbar_probe else {
             return if hide_widget_state(state, "taskbar_hidden") {
                 PostRefreshAction::Hide
             } else {
                 PostRefreshAction::None
             };
         };
-        if is_foreground_true_fullscreen(taskbar_hwnd) {
+
+        let embedded = state.embedded_in_taskbar
+            && state.attached_taskbar == taskbar_hwnd.0 as isize
+            && GetParent(hwnd).ok() == Some(taskbar_hwnd);
+
+        // 原生子窗已天然跟随任务栏被全屏应用遮挡，仅在 D3D 独占全屏时暂停渲染省电；
+        // 降级浮窗模式下保留完整全屏隐藏检测。
+        if is_fullscreen_active() || (!embedded && is_foreground_true_fullscreen(taskbar_hwnd)) {
             return if hide_widget_state(state, "fullscreen") {
                 PostRefreshAction::Hide
             } else {
@@ -680,12 +838,16 @@ unsafe fn refresh_layout_and_paint(hwnd: HWND, force_topmost: bool) {
             };
         };
 
+        let draw_origin =
+            compute_draw_origin(taskbar_hwnd, [target.screen_rect[0], target.screen_rect[1]], embedded);
         let geometry_changed = state.current_slot != Some(target)
+            || state.current_draw_origin != draw_origin
             || (state.current_scale - scale).abs() > 0.01
             || !state.visible
             || force_topmost;
 
         state.current_slot = Some(target);
+        state.current_draw_origin = draw_origin;
         state.current_scale = scale;
         if (state.icons_scale - scale).abs() > 0.01 {
             state.icons = (state.shared.icon_provider)(scale);
@@ -696,11 +858,12 @@ unsafe fn refresh_layout_and_paint(hwnd: HWND, force_topmost: bool) {
 
         let clipped_count = spec.groups.len().saturating_sub(state.rendered_groups.len());
         let layout_sig = format!(
-            "safe_width={}px requested_width={}px shown_groups={} clipped_groups={}",
+            "safe_width={}px requested_width={}px shown_groups={} clipped_groups={} mode={}",
             target.available_px,
             (preferred_w * scale).ceil() as i32,
             state.rendered_groups.len(),
-            clipped_count
+            clipped_count,
+            if embedded { "child" } else { "fallback" }
         );
         if state.last_layout_signature != layout_sig {
             state.last_layout_signature = layout_sig.clone();
@@ -715,21 +878,33 @@ unsafe fn refresh_layout_and_paint(hwnd: HWND, force_topmost: bool) {
 
         render_layered_widget(
             hwnd,
-            target,
+            draw_origin,
+            target.width_px,
+            target.height_px,
             scale,
             &spec,
             &state.rendered_groups,
             &telemetry,
             state.light_taskbar,
             &state.icons,
+            &state.sparklines,
         );
 
         if geometry_changed {
             state.visible = true;
             record_visibility_transition(state, true, "visible");
-            PostRefreshAction::Show(target)
+            PostRefreshAction::Show {
+                origin: draw_origin,
+                width_px: target.width_px,
+                height_px: target.height_px,
+                embedded,
+                taskbar_hwnd,
+            }
         } else {
-            PostRefreshAction::None
+            PostRefreshAction::ReassertZOrder {
+                embedded,
+                taskbar_hwnd,
+            }
         }
     });
 
@@ -740,18 +915,62 @@ unsafe fn refresh_layout_and_paint(hwnd: HWND, force_topmost: bool) {
         PostRefreshAction::Hide => {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
-        PostRefreshAction::Show(target) => {
+        PostRefreshAction::Show {
+            origin,
+            width_px,
+            height_px,
+            embedded,
+            taskbar_hwnd,
+        } => {
             let _ = uncloak_window(hwnd.0 as isize);
+            let insert_after = if embedded {
+                // 仅在 Shell_TrayWnd 内部置顶（盖过 Win11 XAML 背景），绝不高于其他全屏应用窗口
+                HWND_TOP
+            } else {
+                // 降级模式：仅紧贴 Shell_TrayWnd 上方一位，避免盲目抢占全屏视频/图片层级
+                GetWindow(taskbar_hwnd, GW_HWNDPREV).unwrap_or(HWND_TOPMOST)
+            };
             let _ = SetWindowPos(
                 hwnd,
-                Some(HWND_TOPMOST),
-                target.screen_rect[0],
-                target.screen_rect[1],
-                target.width_px,
-                target.height_px,
+                Some(insert_after),
+                origin[0],
+                origin[1],
+                width_px,
+                height_px,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        PostRefreshAction::ReassertZOrder {
+            embedded,
+            taskbar_hwnd,
+        } => {
+            if embedded {
+                // 若 Win11 任务栏内部 XAML 刷新将其他子窗排到了挂件上方，则无闪烁拉回子窗顶部
+                let prev_sibling = GetWindow(hwnd, GW_HWNDPREV).ok();
+                if prev_sibling.is_some_and(|h| !h.0.is_null()) {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        Some(HWND_TOP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
+            } else {
+                let insert_after = GetWindow(taskbar_hwnd, GW_HWNDPREV).unwrap_or(HWND_TOPMOST);
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(insert_after),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+            }
         }
     }
 }
@@ -1056,7 +1275,7 @@ fn blend_glyph_mask(
     }
 }
 
-/// 绘制带柔和底色轨道的圆角底部进度条（高度约 2.5~3px 按 DPI 缩放）。
+/// 绘制带柔和底色轨道的极细圆角底部进度条（高度约 1.8~2px 按 DPI 缩放，与行内图标保持清晰间距）。
 fn draw_bottom_progress_bar(
     dst: &mut [u8],
     dst_w: usize,
@@ -1068,7 +1287,7 @@ fn draw_bottom_progress_bar(
     percent: f32,
     pal: WidgetPalette,
 ) {
-    let bar_h = (2.75 * scale).round().max(2.0) as i32;
+    let bar_h = (1.8 * scale).round().max(2.0) as i32;
     let y0 = bottom - bar_h;
     let width = (right - left).max(0);
     if width < 4 {
@@ -1099,6 +1318,92 @@ fn draw_bottom_progress_bar(
             r,
             [pal.text[0], pal.text[1], pal.text[2], pal.bar_fill_alpha],
         );
+    }
+}
+
+/// 在右侧区域绘制高对比抗锯齿迷你实时折线图（仅展示 图标 + 迷你折线，无数字干扰，占据整行高度）。
+#[allow(clippy::too_many_arguments)]
+fn draw_overlay_sparkline(
+    dst: &mut [u8],
+    dst_w: usize,
+    dst_h: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    scale: f64,
+    opacity: f32,
+    samples: &[f32; SPARKLINE_SAMPLES],
+    pal: WidgetPalette,
+) {
+    let y0 = (top + (1.0 * scale).round() as i32).max(0);
+    let y1 = (bottom - (1.0 * scale).round() as i32).max(y0 + 3);
+    let width = (right - left).max(0);
+    let chart_h = y1 - y0;
+    if width < 8 || chart_h < 4 {
+        return;
+    }
+
+    // 1. 极淡底基线，静默零速时仍有精致锚点感
+    let base_a = ((pal.bar_track_alpha as f32) * 0.75).round() as u8;
+    for x in left..right {
+        blend_pixel(
+            dst,
+            dst_w,
+            dst_h,
+            x,
+            y1 - 1,
+            [pal.text[0], pal.text[1], pal.text[2], base_a],
+        );
+    }
+
+    let n = samples.len();
+    let span_x = (width - 1).max(1) as f32;
+    let span_y = (chart_h - 1).max(1) as f32;
+    let sample_y = |x_offset: f32| -> f32 {
+        let t = (x_offset / span_x).clamp(0.0, 1.0) * (n - 1) as f32;
+        let i0 = (t.floor() as usize).min(n - 1);
+        let i1 = (i0 + 1).min(n - 1);
+        let frac = t - i0 as f32;
+        let v = (samples[i0] * (1.0 - frac) + samples[i1] * frac).clamp(0.0, 1.0);
+        (y1 - 1) as f32 - v * span_y
+    };
+
+    // 2. 高对比抗锯齿折线 + 柔和渐变面积填充
+    let op = opacity.clamp(0.25, 1.0);
+    let stroke_half = (0.75 * scale as f32).clamp(0.7, 1.2);
+    let line_alpha: f32 = (pal.bar_fill_alpha as f32) * op;
+    let fill_top_alpha: f32 = (0x4A as f32) * op;
+    for dx in 0..width {
+        let x = left + dx;
+        let cy = sample_y(dx as f32);
+        for y in y0..y1 {
+            let fy = y as f32;
+            let dist = (fy - cy).abs();
+            if dist <= stroke_half + 0.75 {
+                let cov = (1.0 - ((dist - stroke_half).max(0.0) / 0.75)).clamp(0.0, 1.0);
+                let alpha = (line_alpha * cov).round() as u8;
+                blend_pixel(
+                    dst,
+                    dst_w,
+                    dst_h,
+                    x,
+                    y,
+                    [pal.text[0], pal.text[1], pal.text[2], alpha],
+                );
+            } else if fy > cy {
+                let depth = ((fy - cy) / span_y).clamp(0.0, 1.0);
+                let fill_a = (fill_top_alpha * (1.0 - depth * 0.65)).round() as u8;
+                blend_pixel(
+                    dst,
+                    dst_w,
+                    dst_h,
+                    x,
+                    y,
+                    [pal.text[0], pal.text[1], pal.text[2], fill_a],
+                );
+            }
+        }
     }
 }
 
@@ -1249,6 +1554,7 @@ unsafe fn draw_item_row(
     telemetry: &TelemetryPoint,
     pal: WidgetPalette,
     icons: &TaskbarWidgetIconSet,
+    sparklines: &SparklineHistory,
 ) {
     let (text, pct_opt, dimmed) = format_item_value(kind, telemetry, spec);
     let opacity = if dimmed { 0.45 } else { 1.0 };
@@ -1271,6 +1577,24 @@ unsafe fn draw_item_row(
         left
     };
 
+    // 迷你折线模式：右侧只展示高对比迷你折线（图标 + 折线，不画数字）
+    if spec.bottom_visual == WidgetBottomVisual::Sparkline {
+        draw_overlay_sparkline(
+            dst,
+            dst_w,
+            dst_h,
+            text_left,
+            top,
+            right,
+            bottom,
+            scale,
+            opacity,
+            sparklines.samples(kind),
+            pal,
+        );
+        return;
+    }
+
     draw_alpha_text(
         dst,
         dst_w,
@@ -1289,10 +1613,20 @@ unsafe fn draw_item_row(
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
     );
 
-    // 带底色进度条紧贴对应行文字正下方 1~2px，不破坏垂直居中。
-    if spec.show_bottom_bar {
+    // 极细底条模式：仅在 `WidgetBottomVisual::Bar` 时于行底绘制 1.8px 进度条
+    if spec.bottom_visual == WidgetBottomVisual::Bar {
         if let (Some(pct), Some(b_bot)) = (pct_opt, bar_bottom) {
-            draw_bottom_progress_bar(dst, dst_w, dst_h, left + 1, b_bot, right - 1, scale, pct, pal);
+            draw_bottom_progress_bar(
+                dst,
+                dst_w,
+                dst_h,
+                left + 1,
+                b_bot,
+                right - 1,
+                scale,
+                pct,
+                pal,
+            );
         }
     }
 }
@@ -1300,16 +1634,19 @@ unsafe fn draw_item_row(
 #[allow(clippy::too_many_arguments)]
 unsafe fn render_layered_widget(
     hwnd: HWND,
-    target: SafeSlotTarget,
+    draw_origin: [i32; 2],
+    width_px: i32,
+    height_px: i32,
     scale: f64,
     spec: &TaskbarWidgetSpec,
     groups: &[RenderedGroupSlot],
     telemetry: &TelemetryPoint,
     light_taskbar: bool,
     icons: &TaskbarWidgetIconSet,
+    sparklines: &SparklineHistory,
 ) {
-    let w = target.width_px.max(1) as usize;
-    let h = target.height_px.max(1) as usize;
+    let w = width_px.max(1) as usize;
+    let h = height_px.max(1) as usize;
 
     let screen_dc = GetDC(None);
     let mem_dc = CreateCompatibleDC(Some(screen_dc));
@@ -1358,8 +1695,12 @@ unsafe fn render_layered_widget(
             let single_font_px = (spec.single_row_font_size as f64 * scale).round() as i32;
             let center_y = (group.top + group.bottom) / 2;
             let text_bottom = center_y + (single_font_px / 2) + (1.0 * scale).round() as i32;
-            let bar_h = (2.25 * scale).round().max(2.0) as i32;
-            let bar_bottom = (text_bottom + (2.0 * scale).round() as i32 + bar_h).min(group.bottom);
+            let vis_h = match spec.bottom_visual {
+                WidgetBottomVisual::None => 0,
+                WidgetBottomVisual::Bar => (1.8 * scale).round().max(2.0) as i32,
+                WidgetBottomVisual::Sparkline => (6.0 * scale).round().max(5.0) as i32,
+            };
+            let bar_bottom = (text_bottom + (2.0 * scale).round() as i32 + vis_h).min(group.bottom);
             draw_item_row(
                 pixels,
                 w,
@@ -1376,6 +1717,7 @@ unsafe fn render_layered_widget(
                 telemetry,
                 pal,
                 icons,
+                sparklines,
             );
         } else if group.items.len() >= 2 {
             let lay = compute_double_row_vertical_layout(
@@ -1383,6 +1725,7 @@ unsafe fn render_layered_widget(
                 group.bottom,
                 scale,
                 spec.double_row_font_size,
+                spec.bottom_visual,
             );
             draw_item_row(
                 pixels,
@@ -1400,6 +1743,7 @@ unsafe fn render_layered_widget(
                 telemetry,
                 pal,
                 icons,
+                sparklines,
             );
             draw_item_row(
                 pixels,
@@ -1417,13 +1761,14 @@ unsafe fn render_layered_widget(
                 telemetry,
                 pal,
                 icons,
+                sparklines,
             );
         }
     }
 
     let dst_pt = POINT {
-        x: target.screen_rect[0],
-        y: target.screen_rect[1],
+        x: draw_origin[0],
+        y: draw_origin[1],
     };
     let size = SIZE {
         cx: w as i32,

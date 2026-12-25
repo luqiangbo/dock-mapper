@@ -21,6 +21,30 @@ pub enum WidgetItemKind {
 }
 
 impl WidgetItemKind {
+    pub const ALL: &'static [Self] = &[
+        Self::Upload,
+        Self::Download,
+        Self::Cpu,
+        Self::Memory,
+        Self::Gpu,
+        Self::Vram,
+        Self::DiskRead,
+        Self::DiskWrite,
+    ];
+
+    pub fn slot_index(self) -> usize {
+        match self {
+            Self::Upload => 0,
+            Self::Download => 1,
+            Self::Cpu => 2,
+            Self::Memory => 3,
+            Self::Gpu => 4,
+            Self::Vram => 5,
+            Self::DiskRead => 6,
+            Self::DiskWrite => 7,
+        }
+    }
+
     pub fn is_percent_metric(self) -> bool {
         matches!(self, Self::Cpu | Self::Memory | Self::Gpu | Self::Vram)
     }
@@ -31,6 +55,14 @@ impl WidgetItemKind {
             Self::Upload | Self::Download | Self::DiskRead | Self::DiskWrite
         )
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WidgetBottomVisual {
+    #[default]
+    None,
+    Bar,
+    Sparkline,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,7 +83,7 @@ pub struct TaskbarWidgetSpec {
     pub groups: Vec<WidgetGroupSpec>,
     pub memory_display_mode: WidgetMemoryMode,
     pub vram_display_mode: WidgetMemoryMode,
-    pub show_bottom_bar: bool,
+    pub bottom_visual: WidgetBottomVisual,
     pub dim_zero_speed: bool,
     pub compact_units: bool,
     pub single_row_font_size: f32,
@@ -78,7 +110,7 @@ impl Default for TaskbarWidgetSpec {
             ],
             memory_display_mode: WidgetMemoryMode::Percent,
             vram_display_mode: WidgetMemoryMode::Percent,
-            show_bottom_bar: true,
+            bottom_visual: WidgetBottomVisual::None,
             dim_zero_speed: true,
             compact_units: true,
             single_row_font_size: 13.0,
@@ -172,33 +204,62 @@ pub fn format_total_bytes(bytes: u64) -> String {
     }
 }
 
-/// Format an item's display text, optional percentage (0..=100) for bottom progress bar, and dim flag.
+/// 将网速 / 磁盘速率（bytes/sec）按对数刻度平滑映射为 `0.0..=100.0` 视觉百分比，
+/// 使小流量清晰可见、高速流量不至于过早顶满。
+pub fn log_rate_percent(bytes_per_sec: f64, max_bps: f64) -> f32 {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 || max_bps <= 1024.0 {
+        return 0.0;
+    }
+    let kb = bytes_per_sec / 1024.0;
+    let max_kb = max_bps / 1024.0;
+    ((1.0 + kb).ln() / (1.0 + max_kb).ln() * 100.0).clamp(0.0, 100.0) as f32
+}
+
+/// Format an item's display text, visual percentage (0..=100) for bottom bar/sparkline, and dim flag.
 /// When `Gpu` or `Vram` is `None`, always returns `"--"` so the slot is preserved and drawn.
 pub fn format_item_value(
     kind: WidgetItemKind,
     point: &TelemetryPoint,
     spec: &TaskbarWidgetSpec,
 ) -> (String, Option<f32>, bool) {
+    const NET_MAX_BPS: f64 = 10.0 * 1024.0 * 1024.0; // 10 MB/s 满刻度
+    const DISK_MAX_BPS: f64 = 500.0 * 1024.0 * 1024.0; // 500 MB/s 满刻度
     match kind {
         WidgetItemKind::Upload => {
             let bps = point.net_tx_bytes_per_sec as f64;
             let dim = spec.dim_zero_speed && is_zero_speed(bps);
-            (format_speed(bps, spec.compact_units), None, dim)
+            (
+                format_speed(bps, spec.compact_units),
+                Some(log_rate_percent(bps, NET_MAX_BPS)),
+                dim,
+            )
         }
         WidgetItemKind::Download => {
             let bps = point.net_rx_bytes_per_sec as f64;
             let dim = spec.dim_zero_speed && is_zero_speed(bps);
-            (format_speed(bps, spec.compact_units), None, dim)
+            (
+                format_speed(bps, spec.compact_units),
+                Some(log_rate_percent(bps, NET_MAX_BPS)),
+                dim,
+            )
         }
         WidgetItemKind::DiskRead => {
             let bps = point.disk_read_bytes_per_sec;
             let dim = spec.dim_zero_speed && is_zero_speed(bps);
-            (format_speed(bps, spec.compact_units), None, dim)
+            (
+                format_speed(bps, spec.compact_units),
+                Some(log_rate_percent(bps, DISK_MAX_BPS)),
+                dim,
+            )
         }
         WidgetItemKind::DiskWrite => {
             let bps = point.disk_write_bytes_per_sec;
             let dim = spec.dim_zero_speed && is_zero_speed(bps);
-            (format_speed(bps, spec.compact_units), None, dim)
+            (
+                format_speed(bps, spec.compact_units),
+                Some(log_rate_percent(bps, DISK_MAX_BPS)),
+                dim,
+            )
         }
         WidgetItemKind::Cpu => {
             let pct = point.cpu_percent.clamp(0.0, 100.0);
@@ -344,20 +405,35 @@ pub fn compute_double_row_vertical_layout(
     bottom: i32,
     scale: f64,
     double_font_logical: f32,
+    visual: WidgetBottomVisual,
 ) -> DoubleRowVerticalLayout {
     let total_h = (bottom - top).max(1);
-    let row_h = ((double_font_logical as f64 * 1.18) * scale).round().max(10.0) as i32;
-    let inter_gap = (1.5 * scale).round().max(1.0) as i32;
-    let block_h = (row_h * 2 + inter_gap).min(total_h);
+    let row_h = ((double_font_logical as f64 * 1.16) * scale)
+        .round()
+        .max(10.0) as i32;
+    // 只有「极细底条」需要在行下方额外预留槽位；「关闭」与「迷你折线（叠在右侧数字区背景）」保持紧凑双行间距。
+    let (bar_h, bar_gap) = match visual {
+        WidgetBottomVisual::Bar => (
+            (1.8 * scale).round().max(2.0) as i32,
+            (1.5 * scale).round().max(1.0) as i32,
+        ),
+        WidgetBottomVisual::None | WidgetBottomVisual::Sparkline => (0, 0),
+    };
+    let inter_gap = if visual == WidgetBottomVisual::Bar {
+        let desired = bar_gap + bar_h + bar_gap;
+        let max_gap = (total_h - row_h * 2 - bar_gap - bar_h).max(bar_h + 1);
+        desired.min(max_gap).max(bar_h + 1)
+    } else {
+        (1.5 * scale).round().max(1.0) as i32
+    };
+    let block_h = (row_h * 2 + inter_gap + bar_gap + bar_h).min(total_h);
     let start_y = top + ((total_h - block_h) / 2).max(0);
     let row1_top = start_y;
     let row1_bottom = row1_top + row_h;
     let row2_top = row1_bottom + inter_gap;
-    let row2_bottom = (row2_top + row_h).min(bottom);
-    let bar_h = (2.0 * scale).round().max(2.0) as i32;
-    let bar_offset = (1.0 * scale).round().max(1.0) as i32;
-    let row1_bar_bottom = (row1_bottom + bar_offset + bar_h).min(row2_top);
-    let row2_bar_bottom = (row2_bottom + bar_offset + bar_h).min(bottom);
+    let row2_bottom = (row2_top + row_h).min(bottom - bar_h);
+    let row1_bar_bottom = (row1_bottom + bar_gap + bar_h).min(row2_top - 1);
+    let row2_bar_bottom = (row2_bottom + bar_gap + bar_h).min(bottom);
     DoubleRowVerticalLayout {
         row1_top,
         row1_bottom,
@@ -583,17 +659,35 @@ mod tests {
 
     #[test]
     fn double_row_vertical_layout_is_tight_centered_and_bar_snugs_text() {
-        let lay = compute_double_row_vertical_layout(0, 40, 1.0, 10.5);
-        // 两行紧致居中，行距约 2px
+        let lay = compute_double_row_vertical_layout(0, 40, 1.0, 10.5, WidgetBottomVisual::Bar);
+        // 第 1 行与第 2 行之间为底部进度条预留独立垂直槽位，零重叠
         let gap = lay.row2_top - lay.row1_bottom;
-        assert!((1..=2).contains(&gap), "expected tight gap 1..=2px, got {gap}");
+        assert!((4..=8).contains(&gap), "expected bar-safe gap 4..=8px, got {gap}");
+        assert!(
+            lay.row1_bar_bottom >= lay.row1_bottom + 2 && lay.row1_bar_bottom < lay.row2_top,
+            "row1 bar must stay strictly between row1 and row2: {lay:?}"
+        );
         let top_margin = lay.row1_top;
-        let bottom_margin = 40 - lay.row2_bottom;
+        let bottom_margin = 40 - lay.row2_bar_bottom;
         assert!(
             (top_margin - bottom_margin).abs() <= 2,
-            "expected vertically centered double rows: top={top_margin}, bottom={bottom_margin}"
+            "expected vertically centered double rows + bars: top={top_margin}, bottom={bottom_margin}"
         );
         // 进度条紧贴第 2 行下方，不越界
-        assert!(lay.row2_bar_bottom <= 40 && lay.row2_bar_bottom >= lay.row2_bottom);
+        assert!(lay.row2_bar_bottom <= 40 && lay.row2_bar_bottom >= lay.row2_bottom + 2);
+
+        // 迷你折线模式叠在数字区背景，保持紧凑双行间距不额外占高
+        let spark =
+            compute_double_row_vertical_layout(0, 40, 1.0, 10.5, WidgetBottomVisual::Sparkline);
+        let spark_gap = spark.row2_top - spark.row1_bottom;
+        assert!((1..=2).contains(&spark_gap), "sparkline should keep compact gap, got {spark_gap}");
+        assert!(spark.row2_bottom <= 40);
+
+        // 对数网速映射单调递增且 0 -> 0
+        assert_eq!(log_rate_percent(0.0, 10_485_760.0), 0.0);
+        let p10k = log_rate_percent(10_240.0, 10_485_760.0);
+        let p1m = log_rate_percent(1_048_576.0, 10_485_760.0);
+        assert!(p10k > 15.0 && p10k < 35.0, "10KB/s -> {p10k}%");
+        assert!(p1m > p10k && p1m < 90.0, "1MB/s -> {p1m}%");
     }
 }

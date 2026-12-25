@@ -94,7 +94,15 @@ fn old_provider_choices_migrate_to_official_baidu_without_resetting_other_prefer
         crate::config::normalize_loaded_config(&mut config);
         assert_eq!(config.translation_config.provider, expected);
     }
-    assert_eq!(TranslationConfig::default().provider, Provider::Baidu);
+    assert_eq!(TranslationConfig::default().provider, Provider::Bing);
+    let mut with_key = TranslationConfig::default();
+    with_key.provider = Provider::Niutrans;
+    with_key.niutrans_key = Some("secret-key".into());
+    with_key.custom_glossary = "Canvas = 画布".into();
+    let safe_reset = with_key.reset_preferences_preserving_credentials();
+    assert_eq!(safe_reset.provider, Provider::Bing);
+    assert_eq!(safe_reset.niutrans_key.as_deref(), Some("secret-key"));
+    assert_eq!(safe_reset.custom_glossary, "Canvas = 画布");
     let invalid_draft =
         json!({"provider":"google","source":"auto","target":"zh","deeplFree":true,"baiduAppId":""});
     assert!(serde_json::from_value::<SettingsDraft>(invalid_draft).is_err());
@@ -178,7 +186,7 @@ fn incompatible_old_translation_format_surfaces_warning_and_supports_one_click_r
     let mut reset_draft = draft(&TranslationConfig::default());
     reset_draft.reset = true;
     let reset_view = save_settings(&state, reset_draft).unwrap();
-    assert_eq!(reset_view.provider, Provider::Baidu);
+    assert_eq!(reset_view.provider, Provider::Bing);
     assert!(reset_view.format_warning.is_none());
     let reopened = crate::config::load(&db).unwrap();
     assert!(reopened.translation_config.format_warning.is_none());
@@ -204,7 +212,7 @@ fn failed_write_keeps_current_credentials_and_allows_retry() {
     update.provider = Provider::Deepl;
     update.deepl_key = Some("new-key".into());
     assert!(save_settings(&state, update).is_err());
-    assert_eq!(snapshot(&state).unwrap().provider, Provider::Baidu);
+    assert_eq!(snapshot(&state).unwrap().provider, Provider::Bing);
     assert!(snapshot(&state).unwrap().deepl_key.is_none());
     db.lock()
         .unwrap()

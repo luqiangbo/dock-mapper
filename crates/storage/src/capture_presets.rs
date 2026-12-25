@@ -185,7 +185,7 @@ impl Default for CaptureAnnotationDefaults {
     fn default() -> Self {
         Self {
             color: "#EF4444".into(),
-            stroke_width: 2,
+            stroke_width: 3,
             text_font_size: 20,
             mosaic_blur: false,
             mosaic_block_size: 14,
