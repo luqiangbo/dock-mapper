@@ -1,4 +1,5 @@
 pub mod capture_presets;
+pub mod desktop_pet;
 pub mod clipboard;
 pub mod color_format;
 pub mod config;

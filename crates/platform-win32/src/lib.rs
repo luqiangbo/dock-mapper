@@ -1,5 +1,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 pub mod capture;
+pub mod desktop_pet;
 pub mod events;
 pub mod input;
 pub mod telemetry;

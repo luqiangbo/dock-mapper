@@ -582,6 +582,7 @@ pub struct AppServices {
     pub translation: Arc<dyn TranslationBridge>,
     pub key_mapper: Arc<dyn KeyMapperBridge>,
     pub settings: Arc<dyn SettingsBridge>,
+    pub desktop_pet: Arc<dyn DesktopPetBridge>,
     pub live: Arc<LiveStateHub>,
     pub router: Arc<dyn HostRouter>,
     pub save_dir: PathBuf,
@@ -589,6 +590,16 @@ pub struct AppServices {
     pub record_fps: u32,
     pub record_format: RecordOutputFormat,
     pub record_include_cursor: bool,
+}
+
+pub struct DesktopPetSnapshot {
+    pub config: storage::desktop_pet::DesktopPetConfig,
+    pub status: platform_win32::desktop_pet::Status,
+}
+pub trait DesktopPetBridge: Send + Sync {
+    fn snapshot(&self) -> Result<DesktopPetSnapshot, String>;
+    fn apply(&self, config: storage::desktop_pet::DesktopPetConfig) -> Result<(), String>;
+    fn suspend(&self, reason: &str) -> Result<platform_win32::desktop_pet::Suspension, String>;
 }
 
 impl AppServices {

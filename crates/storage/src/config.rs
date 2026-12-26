@@ -1177,6 +1177,7 @@ pub struct AppConfig<T: Default = serde_json::Value> {
     pub monitor_retention_days: u16,
     pub clipboard: crate::clipboard::config::ClipboardConfig,
     pub taskbar_widget: TaskbarWidgetConfig,
+    pub desktop_pet: crate::desktop_pet::DesktopPetConfig,
     pub file_naming_pattern: FileNamingPattern,
 }
 impl<T: Default> Default for AppConfig<T> {
@@ -1199,6 +1200,7 @@ impl<T: Default> Default for AppConfig<T> {
             monitor_retention_days: crate::monitor::DEFAULT_DAYS,
             clipboard: Default::default(),
             taskbar_widget: Default::default(),
+            desktop_pet: Default::default(),
             file_naming_pattern: FileNamingPattern::default(),
         }
     }
@@ -1230,6 +1232,7 @@ pub fn load<T: DeserializeOwned + Default>(db: &Database) -> Result<AppConfig<T>
         serde_json::from_value(fields.into()).map_err(|e| format!("解析应用设置失败：{e}"))?;
     cfg.monitor_retention_days = crate::monitor::retention_days(cfg.monitor_retention_days);
     cfg.taskbar_widget.normalize();
+    cfg.desktop_pet.normalize();
     crate::color_format::normalize_color_formats(&mut cfg.screenshot_config.color_formats);
     cfg.screenshot_config.watermark.normalize();
     cfg.screenshot_config.beautify.normalize();
@@ -1301,9 +1304,13 @@ mod tests {
         cfg.monitor_retention_days = 14;
         cfg.clipboard.shortcut = "Alt+V".into();
         cfg.key_mapping_enabled = true;
+        cfg.desktop_pet.enabled = true;
+        cfg.desktop_pet.size = 116;
+        cfg.desktop_pet.replace_pointer = true;
 
         save(&Database::open(&path).unwrap(), &cfg).unwrap();
         let loaded = load::<serde_json::Value>(&Database::open(&path).unwrap()).unwrap();
+        assert_eq!(loaded.desktop_pet, cfg.desktop_pet);
         assert_eq!(loaded.theme, "dark");
         assert_eq!(loaded.theme_name, "Slate Ocean");
         assert_eq!(loaded.light_theme_name, "Catppuccin Latte");

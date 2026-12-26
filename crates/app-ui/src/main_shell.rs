@@ -1,6 +1,7 @@
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
 use crate::pages::capture_settings::CaptureSettingsPage;
+use crate::pages::desktop_pet::DesktopPetPage;
 use crate::pages::clipboard::ClipboardPage;
 use crate::pages::dashboard::DashboardPage;
 use crate::pages::history::HistoryPage;
@@ -39,6 +40,7 @@ pub enum MainNav {
     Clipboard,
     KeyMapping,
     TaskbarWidget,
+    DesktopPet,
     Studio,
     Settings,
 }
@@ -51,6 +53,7 @@ impl MainNav {
         Self::History,
         Self::Clipboard,
         Self::Studio,
+        Self::DesktopPet,
         Self::Dashboard,
         Self::KeyMapping,
         Self::TaskbarWidget,
@@ -76,6 +79,7 @@ impl MainNav {
             Self::Clipboard => "剪贴板",
             Self::KeyMapping => "按键映射",
             Self::TaskbarWidget => "任务栏挂件",
+            Self::DesktopPet => "桌面宠物",
             Self::Studio => "画板",
             Self::Settings => "常规设置",
         }
@@ -93,7 +97,9 @@ impl MainNav {
     }
 
     pub fn capture_group_index(self) -> Option<usize> {
-        Self::CAPTURE_GROUP.iter().position(|(nav, _, _)| *nav == self)
+        Self::CAPTURE_GROUP
+            .iter()
+            .position(|(nav, _, _)| *nav == self)
     }
 }
 
@@ -111,6 +117,7 @@ pub struct MainShell {
     clipboard: Option<Entity<ClipboardPage>>,
     key_mapper: Option<Entity<KeyMapperPage>>,
     taskbar_widget: Option<Entity<TaskbarWidgetPage>>,
+    desktop_pet: Option<Entity<DesktopPetPage>>,
     translation: Option<Entity<TranslationSettingsPage>>,
     settings: Option<Entity<SettingsAndLogsPage>>,
     _settings_sub: Option<gpui_kit::gpui::Subscription>,
@@ -121,8 +128,8 @@ impl MainShell {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let studio = cx.new(|cx| StudioShell::new(services.clone(), window, cx));
         let dashboard = Some(cx.new(|cx| DashboardPage::new(services.clone(), window, cx)));
-        let _preview_sub =
-            cx.observe_global::<crate::components::antd::image_preview::ActiveImagePreview>(
+        let _preview_sub = cx
+            .observe_global::<crate::components::antd::image_preview::ActiveImagePreview>(
                 |_, cx| {
                     cx.notify();
                 },
@@ -140,6 +147,7 @@ impl MainShell {
             clipboard: None,
             key_mapper: None,
             taskbar_widget: None,
+            desktop_pet: None,
             translation: None,
             settings: None,
             _settings_sub: None,
@@ -170,13 +178,17 @@ impl MainShell {
         let refresh_history = nav == MainNav::History && self.history.is_some();
         let refresh_pin_groups = nav == MainNav::PinGroups && self.pin_groups.is_some();
         let refresh_clipboard = nav == MainNav::Clipboard && self.clipboard.is_some();
-        let refresh_taskbar_widget =
-            nav == MainNav::TaskbarWidget && self.taskbar_widget.is_some();
+        let refresh_taskbar_widget = nav == MainNav::TaskbarWidget && self.taskbar_widget.is_some();
         self.active_nav = nav;
         if nav.is_capture_group() {
             self.last_capture_nav = nav;
         }
         self.ensure_page(nav, window, cx);
+        if let Some(page) = &self.desktop_pet {
+            page.update(cx, |p, cx| {
+                p.set_active(nav == MainNav::DesktopPet, window, cx)
+            });
+        }
         if let Some(page) = &self.dashboard {
             page.update(cx, |p, _| p.set_active(nav == MainNav::Dashboard));
         }
@@ -240,8 +252,9 @@ impl MainShell {
             }
             MainNav::PinGroups => {
                 if self.pin_groups.is_none() {
-                    self.pin_groups =
-                        Some(cx.new(|cx| PinGroupSwitcherPopup::new_embedded(services, window, cx)));
+                    self.pin_groups = Some(
+                        cx.new(|cx| PinGroupSwitcherPopup::new_embedded(services, window, cx)),
+                    );
                 }
             }
             MainNav::Clipboard => {
@@ -258,6 +271,11 @@ impl MainShell {
                 if self.taskbar_widget.is_none() {
                     self.taskbar_widget =
                         Some(cx.new(|cx| TaskbarWidgetPage::new(services, window, cx)));
+                }
+            }
+            MainNav::DesktopPet => {
+                if self.desktop_pet.is_none() {
+                    self.desktop_pet = Some(cx.new(|cx| DesktopPetPage::new(services, window, cx)));
                 }
             }
             MainNav::Translation => {
@@ -353,42 +371,41 @@ impl Render for MainShell {
             .unwrap_or_else(|| Breakpoint::from_window(window).is_compact());
         let has_unsaved = self.has_pending_work(cx);
 
-        let title_bar = TitleBar::new()
-            .child(
-                h_flex()
-                    .items_center()
-                    .gap_2()
-                    .min_w_0()
-                    .child(
-                        h_flex()
-                            .id("titlebar-sidebar-toggle")
-                            .items_center()
-                            .occlude()
-                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                            })
-                            .child(
-                                SidebarToggleButton::new()
-                                    .collapsed(collapsed)
-                                    .accessibility_label("切换导航栏折叠状态")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.sidebar_collapsed_override = Some(!collapsed);
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_semibold()
-                            .truncate()
-                            .child(self.active_nav.window_title()),
-                    )
-                    .when(has_unsaved, |el| {
-                        el.child(div().text_xs().text_color(muted).child("· 未保存"))
-                    }),
-            );
+        let title_bar = TitleBar::new().child(
+            h_flex()
+                .items_center()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    h_flex()
+                        .id("titlebar-sidebar-toggle")
+                        .items_center()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .child(
+                            SidebarToggleButton::new()
+                                .collapsed(collapsed)
+                                .accessibility_label("切换导航栏折叠状态")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sidebar_collapsed_override = Some(!collapsed);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .font_semibold()
+                        .truncate()
+                        .child(self.active_nav.window_title()),
+                )
+                .when(has_unsaved, |el| {
+                    el.child(div().text_xs().text_color(muted).child("· 未保存"))
+                }),
+        );
 
         // 统一扁平一级导航：效率组（截图 / 剪贴板 / 画板） + 系统组（系统监控 / 按键映射 / 任务栏挂件）
         let shell_for_ctx = cx.entity().clone();
@@ -435,6 +452,15 @@ impl Render for MainShell {
                     })),
             );
 
+        let productivity_menu = productivity_menu.child(
+            SidebarMenuItem::new("桌面宠物")
+                .id("nav-desktop-pet")
+                .icon(icon(ActionIcon::DesktopPet))
+                .active(self.active_nav == MainNav::DesktopPet)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.select_nav(MainNav::DesktopPet, window, cx)
+                })),
+        );
         let system_menu = SidebarMenu::new()
             .child(
                 SidebarMenuItem::new("系统监控")
@@ -467,36 +493,37 @@ impl Render for MainShell {
         let settings_active = self.active_nav == MainNav::Settings;
         let active_bg = cx.theme().tokens.sidebar_accent;
         let active_fg = cx.theme().sidebar_accent_foreground;
-        let footer_settings_btn = if collapsed {
-            Button::new("nav-settings")
-                .with_size(Size::Small)
-                .w(px(32.0))
-                .h(px(32.0))
-                .p_0()
-                .rounded(cx.theme().radius)
-                .ghost()
-                .when(settings_active, |b| b.bg(active_bg).text_color(active_fg))
-                .icon(icon(ActionIcon::Settings))
-                .tooltip("常规设置与运行日志")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.select_nav(MainNav::Settings, window, cx)
-                }))
-        } else {
-            Button::new("nav-settings")
-                .with_size(Size::Small)
-                .w_full()
-                .h(px(32.0))
-                .px_2()
-                .justify_start()
-                .rounded(cx.theme().radius)
-                .ghost()
-                .when(settings_active, |b| b.bg(active_bg).text_color(active_fg))
-                .icon(icon(ActionIcon::Settings))
-                .label("常规设置")
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.select_nav(MainNav::Settings, window, cx)
-                }))
-        };
+        let footer_settings_btn =
+            if collapsed {
+                Button::new("nav-settings")
+                    .with_size(Size::Small)
+                    .w(px(32.0))
+                    .h(px(32.0))
+                    .p_0()
+                    .rounded(cx.theme().radius)
+                    .ghost()
+                    .when(settings_active, |b| b.bg(active_bg).text_color(active_fg))
+                    .icon(icon(ActionIcon::Settings))
+                    .tooltip("常规设置与运行日志")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_nav(MainNav::Settings, window, cx)
+                    }))
+            } else {
+                Button::new("nav-settings")
+                    .with_size(Size::Small)
+                    .w_full()
+                    .h(px(32.0))
+                    .px_2()
+                    .justify_start()
+                    .rounded(cx.theme().radius)
+                    .ghost()
+                    .when(settings_active, |b| b.bg(active_bg).text_color(active_fg))
+                    .icon(icon(ActionIcon::Settings))
+                    .label("常规设置")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.select_nav(MainNav::Settings, window, cx)
+                    }))
+            };
 
         let quick_capture_btn = if collapsed {
             Button::new("sidebar-quick-capture")
@@ -531,12 +558,7 @@ impl Render for MainShell {
             .flex_shrink_0()
             .collapsible(true)
             .collapsed(collapsed)
-            .header(
-                h_flex()
-                    .w_full()
-                    .justify_center()
-                    .child(quick_capture_btn),
-            )
+            .header(h_flex().w_full().justify_center().child(quick_capture_btn))
             .child(SidebarGroup::new("效率").child(productivity_menu))
             .child(SidebarGroup::new("系统").child(system_menu))
             .footer(
@@ -610,6 +632,13 @@ impl Render for MainShell {
                 .h_full()
                 .overflow_hidden()
                 .child(self.studio.clone()),
+            MainNav::DesktopPet => div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .overflow_hidden()
+                .children(self.desktop_pet.clone()),
             MainNav::Settings => div()
                 .flex_1()
                 .min_w_0()

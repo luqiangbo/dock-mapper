@@ -130,6 +130,7 @@ enum CapsulePhase {
 /// - R03：WASAPI 系统声音 + 麦克风独立开关（无设备时友好提示不阻断）；
 /// - R04：快速直出 vs 普通回放剪辑模式、意外中断自动恢复提示、复制导出文件（`CF_HDROP`）。
 pub struct RecordCapsuleView {
+    cat_pause: Option<platform_win32::desktop_pet::Suspension>,
     req: RecordLaunchRequest,
     hwnd: Option<isize>,
     services: AppServices,
@@ -152,6 +153,7 @@ impl RecordCapsuleView {
         req: RecordLaunchRequest,
         hwnd: Option<isize>,
         preview_border: Option<BorderOverlay>,
+        cat_pause: platform_win32::desktop_pet::Suspension,
         services: AppServices,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -171,6 +173,7 @@ impl RecordCapsuleView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         Self {
+            cat_pause: Some(cat_pause),
             req: aligned_req,
             hwnd,
             services,
@@ -305,36 +308,47 @@ impl RecordCapsuleView {
         };
         cx.notify();
 
-        self._ticker = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_secs(1))
-                .await;
-            let action = this
-                .update(cx, |view, cx| {
-                    if let CapsulePhase::Countdown { remaining_secs, .. } = &mut view.phase {
-                        if *remaining_secs <= 1 {
-                            return 2u8; // start now
+        self._ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let action = this
+                    .update(cx, |view, cx| {
+                        if let CapsulePhase::Countdown { remaining_secs, .. } = &mut view.phase {
+                            if *remaining_secs <= 1 {
+                                return 2u8; // start now
+                            }
+                            *remaining_secs -= 1;
+                            cx.notify();
+                            return 1u8; // keep ticking
                         }
-                        *remaining_secs -= 1;
-                        cx.notify();
-                        return 1u8; // keep ticking
-                    }
-                    0u8 // cancelled
-                })
-                .unwrap_or(0);
-            if action == 2 {
-                let _ = this.update(cx, |view, cx| {
-                    view._ticker = None;
-                    view.start_recording_now(cx);
-                });
-                break;
-            } else if action == 0 {
-                break;
+                        0u8 // cancelled
+                    })
+                    .unwrap_or(0);
+                if action == 2 {
+                    let _ = this.update(cx, |view, cx| {
+                        view._ticker = None;
+                        view.start_recording_now(cx);
+                    });
+                    break;
+                } else if action == 0 {
+                    break;
+                }
             }
         }));
     }
 
     fn start_recording_now(&mut self, cx: &mut Context<Self>) {
+        if self.cat_pause.is_none() {
+            match self.services.desktop_pet.suspend("区域录屏") {
+                Ok(token) => self.cat_pause = Some(token),
+                Err(err) => {
+                    self.services
+                        .router
+                        .notify_user(UserNoticeLevel::Error, format!("无法暂停猫猫光标：{err}"));
+                    return;
+                }
+            }
+        }
         self.phase = CapsulePhase::Starting;
         cx.notify();
 
@@ -446,6 +460,7 @@ impl RecordCapsuleView {
                         view.start_ticker(cx);
                     }
                     Err(err_msg) => {
+                        view.cat_pause = None;
                         services.record_log(
                             storage::runtime_logs::LogLevel::Error,
                             storage::runtime_logs::LogSource::Screenshot,
@@ -510,34 +525,36 @@ impl RecordCapsuleView {
     }
 
     fn start_ticker(&mut self, cx: &mut Context<Self>) {
-        self._ticker = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(200))
-                .await;
-            let keep_going = this
-                .update(cx, |view, cx| {
-                    if let CapsulePhase::Recording {
-                        active_elapsed,
-                        last_tick,
-                        paused,
-                        ..
-                    } = &mut view.phase
-                    {
-                        let now = Instant::now();
-                        if *paused {
-                            return false;
+        self._ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(200))
+                    .await;
+                let keep_going = this
+                    .update(cx, |view, cx| {
+                        if let CapsulePhase::Recording {
+                            active_elapsed,
+                            last_tick,
+                            paused,
+                            ..
+                        } = &mut view.phase
+                        {
+                            let now = Instant::now();
+                            if *paused {
+                                return false;
+                            }
+                            *active_elapsed += now.saturating_duration_since(*last_tick);
+                            *last_tick = now;
+                            cx.notify();
+                            true
+                        } else {
+                            false
                         }
-                        *active_elapsed += now.saturating_duration_since(*last_tick);
-                        *last_tick = now;
-                        cx.notify();
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if !keep_going {
-                break;
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
             }
         }));
     }
@@ -587,6 +604,7 @@ impl RecordCapsuleView {
                 .spawn(async move { handle.stop_and_finish() })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
+                view.cat_pause = None;
                 match result {
                     Ok(path) => {
                         if let Some(sess_dir) = normal_session_dir {
@@ -663,6 +681,7 @@ impl RecordCapsuleView {
     }
 
     pub fn cancel_preparation(&mut self) {
+        self.cat_pause = None;
         self._ticker = None;
         self.phase = CapsulePhase::Done {
             summary: "已取消录屏".into(),
@@ -906,7 +925,11 @@ impl Render for RecordCapsuleView {
                             .compact()
                             .h(px(24.0))
                             .rounded(px(6.0))
-                            .custom(if self.delay_secs > 0 { btn_active } else { btn_ghost })
+                            .custom(if self.delay_secs > 0 {
+                                btn_active
+                            } else {
+                                btn_ghost
+                            })
                             .icon(Icon::new(icon(ActionIcon::Timer)).size(px(13.0)))
                             .label(format!("{}s", self.delay_secs))
                             .tooltip(format!(
@@ -924,7 +947,11 @@ impl Render for RecordCapsuleView {
                             .h(px(24.0))
                             .p_0()
                             .rounded(px(6.0))
-                            .custom(if self.include_cursor { btn_active } else { btn_ghost })
+                            .custom(if self.include_cursor {
+                                btn_active
+                            } else {
+                                btn_ghost
+                            })
                             .icon(Icon::new(icon(ActionIcon::Cursor)).size(px(14.0)))
                             .tooltip(if self.include_cursor {
                                 "录制鼠标光标：开启"
@@ -1336,7 +1363,10 @@ mod tests {
         };
         let (x, y, w, h) = compute_record_capsule_rect(monitor, crop, 540.0, 48.0, area);
         assert!(x >= area.left && x + w <= area.right);
-        assert!(y + h <= 700, "expected above crop top 700, got y={y}, h={h}");
+        assert!(
+            y + h <= 700,
+            "expected above crop top 700, got y={y}, h={h}"
+        );
     }
 
     #[test]

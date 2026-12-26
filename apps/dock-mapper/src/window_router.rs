@@ -637,6 +637,13 @@ impl WindowRouter {
     }
 
     async fn open_capture_overlay(&mut self, intent: CaptureIntent, cx: &mut AsyncApp) {
+        let cat_pause = match self.services.desktop_pet.suspend("截图与取色") {
+            Ok(token) => token,
+            Err(err) => {
+                self.deliver_user_notice(UserNoticeLevel::Error, format!("无法暂停桌面宠物：{err}"), cx);
+                return;
+            }
+        };
         let t_trigger = std::time::Instant::now();
         if let Some(prev) = self.capture_window.take() {
             cx.update(|cx| {
@@ -818,6 +825,7 @@ impl WindowRouter {
                 cx.new(|cx| {
                     let close_tx = close_tx.clone();
                     cx.on_release(move |_: &mut CaptureShell, _| {
+                        drop(cat_pause);
                         let _ = close_tx.try_send(RouterCommand::CaptureWindowClosed);
                     })
                     .detach();
@@ -1401,6 +1409,13 @@ impl WindowRouter {
         if self.focus_active_recording(cx) {
             return;
         }
+        let cat_pause = match self.services.desktop_pet.suspend("区域录屏") {
+            Ok(token) => token,
+            Err(err) => {
+                self.deliver_user_notice(UserNoticeLevel::Error, format!("无法暂停桌面宠物：{err}"), cx);
+                return;
+            }
+        };
         if let Some((prev, _)) = self.capsule_window.take() {
             cx.update(|cx| {
                 if let Err(err) = prev.update(cx, |_, window, _| window.remove_window()) {
@@ -1464,7 +1479,7 @@ impl WindowRouter {
                     }
                 }
                 let entity = cx.new(|cx| {
-                    RecordCapsuleView::new(aligned_req, hwnd, preview_border, services, window, cx)
+                    RecordCapsuleView::new(aligned_req, hwnd, preview_border, cat_pause, services, window, cx)
                 });
                 let weak = entity.downgrade();
                 window.on_window_should_close(cx, move |window, cx| {
@@ -1560,6 +1575,13 @@ impl WindowRouter {
     }
 
     async fn open_long_capture_window(&mut self, req: LongCaptureLaunchRequest, cx: &mut AsyncApp) {
+        let cat_pause = match self.services.desktop_pet.suspend("长截图") {
+            Ok(token) => token,
+            Err(err) => {
+                self.deliver_user_notice(UserNoticeLevel::Error, format!("无法暂停桌面宠物：{err}"), cx);
+                return;
+            }
+        };
         if let Some(prev) = self.long_capture_window.take() {
             cx.update(|cx| {
                 if let Err(err) = prev.update(cx, |_, window, _| window.remove_window()) {
@@ -1606,7 +1628,10 @@ impl WindowRouter {
                         *guard = Some(h);
                     }
                 }
-                let entity = cx.new(|cx| LongCaptureView::new(req, hwnd, border, services, window, cx));
+                let entity = cx.new(|cx| {
+                    cx.on_release(move |_: &mut LongCaptureView, _| drop(cat_pause)).detach();
+                    LongCaptureView::new(req, hwnd, border, services, window, cx)
+                });
                 let weak = entity.downgrade();
                 window.on_window_should_close(cx, move |_window, cx| {
                     let _ = weak.update(cx, |view, _cx| {

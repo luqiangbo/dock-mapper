@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod services_impl;
+mod desktop_pet_bridge;
 mod widget_icons;
 mod window_router;
 
@@ -50,6 +51,9 @@ use window_router::{
 };
 
 fn main() {
+    if let Some(code) = platform_win32::desktop_pet::guard::helper_exit_code_from_args(std::env::args()) {
+        std::process::exit(code);
+    }
     if let Some(code) = platform_win32::input::admin::helper_exit_code_from_args(std::env::args()) {
         std::process::exit(code);
     }
@@ -269,7 +273,7 @@ fn main() {
     // 启动阶段后台检查系统注册表 Scancode Map 状态并缓存，打开按键映射页即可直接呈现。
     key_mapper_bridge.spawn_startup_registry_check();
     let settings_bridge = Arc::new(LocalSettingsBridge::new(
-        translation_service,
+        translation_service.clone(),
         local_storage.clone(),
         storage_clip_cfg,
         platform_clip_cfg,
@@ -295,6 +299,11 @@ fn main() {
         RecordOutputFormat::Mp4H264
     };
 
+    let desktop_pet = Arc::new(desktop_pet_bridge::LocalDesktopPetBridge::new(&local_storage, translation_service.clone()));
+    if let Err(err) = desktop_pet.restore_saved() {
+        tracing::warn!("恢复桌面宠物失败：{err}");
+        record_log(&local_storage, &live, LogLevel::Warn, LogSource::Application, &format!("恢复桌面宠物失败：{err}"));
+    }
     let services = AppServices {
         storage: local_storage.clone(),
         pins: pins.clone(),
@@ -302,6 +311,7 @@ fn main() {
         translation: translation_bridge,
         key_mapper: key_mapper_bridge,
         settings: settings_bridge,
+        desktop_pet,
         live: live.clone(),
         router: host_router,
         save_dir,

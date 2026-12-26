@@ -1236,6 +1236,8 @@ impl SettingsBridge for LocalSettingsBridge {
         let mut defaults = ocr_translate::config::AppConfig::default();
         // 保留用户已填写的第三方翻译 API 密钥、预设档案与自定义术语表，仅将默认引擎切回「必应免密」。
         if let Ok(cur) = self.translation.config.lock() {
+            // 猫猫光标有独立「恢复默认」入口，常规重置保留其运行配置。
+            defaults.desktop_pet = cur.desktop_pet.clone();
             defaults.translation_config = cur
                 .translation_config
                 .reset_preferences_preserving_credentials();

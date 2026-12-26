@@ -1,4 +1,5 @@
 pub mod capture_settings;
+pub mod desktop_pet;
 pub mod clipboard;
 pub mod dashboard;
 pub mod history;
