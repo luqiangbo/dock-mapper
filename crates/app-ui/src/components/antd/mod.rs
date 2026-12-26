@@ -8,6 +8,7 @@ pub mod descriptions;
 pub mod empty_state;
 pub mod image_preview;
 pub mod kbd;
+pub mod motion;
 pub mod number_stepper;
 pub mod popconfirm;
 pub mod setting_row;

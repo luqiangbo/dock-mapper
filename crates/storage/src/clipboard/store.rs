@@ -78,13 +78,16 @@ pub struct ClipboardItem {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(64);
+    for &b in &digest {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 fn make_preview(text: &str) -> String {
@@ -241,8 +244,7 @@ pub fn record_rgba_image(
             let full_handle = need_full.then(|| scope.spawn(|| encode_rgba_fast_png(rgba)));
             let thumb_handle = need_thumb.then(|| {
                 scope.spawn(|| {
-                    let dyn_img = image::DynamicImage::ImageRgba8(rgba.clone());
-                    let thumb = dyn_img.thumbnail(360, 220).to_rgba8();
+                    let thumb = crate::history::fast_downscale_rgba(rgba, 360, 220);
                     encode_rgba_webp(&thumb)
                 })
             });

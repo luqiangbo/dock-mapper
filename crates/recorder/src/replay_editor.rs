@@ -21,7 +21,7 @@ use crate::session::ComMfGuard;
 use crate::wasapi_audio::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, mix_dual_tracks_pcm, resample_stereo_pcm_for_speed,
 };
-use crate::webp_sink::{CursorRgbaOverlay, WebpSink, blend_cursor_rgba};
+use crate::webp_sink::{CursorRgbaOverlay, WebpSink, bgra_to_rgbx_pitched, blend_cursor_rgba};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct RecordedFrameEntry {
@@ -54,6 +54,7 @@ pub struct NormalBundleSink {
     mic_audio_file: Option<BufWriter<File>>,
     rgba_scratch: Vec<u8>,
     rgb_scratch: Vec<u8>,
+    jpeg_scratch: Vec<u8>,
     prev_rgba: Vec<u8>,
     manifest: RecordedSessionManifest,
     last_flush_count: usize,
@@ -107,6 +108,7 @@ impl NormalBundleSink {
             mic_audio_file,
             rgba_scratch: vec![0u8; (width as usize) * (height as usize) * 4],
             rgb_scratch: vec![0u8; (width as usize) * (height as usize) * 3],
+            jpeg_scratch: Vec::with_capacity(64 * 1024),
             prev_rgba: Vec::new(),
             manifest,
             last_flush_count: 0,
@@ -132,16 +134,7 @@ impl NormalBundleSink {
         if row_pitch < row_bytes || src.len() < row_pitch.saturating_mul(h) {
             return Err(RecordError::Capture("普通录制帧缓冲区尺寸不足".into()));
         }
-        for y in 0..h {
-            let src_row = &src[y * row_pitch..y * row_pitch + row_bytes];
-            let dst_row = &mut self.rgba_scratch[y * row_bytes..(y + 1) * row_bytes];
-            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
-            }
-        }
+        bgra_to_rgbx_pitched(src, row_pitch, &mut self.rgba_scratch, w, h);
         if let Some(overlay) = cursor {
             blend_cursor_rgba(&mut self.rgba_scratch, self.width, self.height, overlay);
         }
@@ -149,20 +142,27 @@ impl NormalBundleSink {
             self.manifest.duration_ms = self.manifest.duration_ms.max(timestamp_ms.max(0) as u32);
             return Ok(false);
         }
-        self.rgb_scratch.clear();
-        for px in self.rgba_scratch.chunks_exact(4) {
-            self.rgb_scratch.push(px[0]);
-            self.rgb_scratch.push(px[1]);
-            self.rgb_scratch.push(px[2]);
+        let rgb_len = w * h * 3;
+        if self.rgb_scratch.len() != rgb_len {
+            self.rgb_scratch.resize(rgb_len, 0);
         }
-        let mut jpeg_buf = Vec::with_capacity(64 * 1024);
-        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg_buf, 92);
+        for (px, dst) in self
+            .rgba_scratch
+            .chunks_exact(4)
+            .zip(self.rgb_scratch.chunks_exact_mut(3))
+        {
+            dst[0] = px[0];
+            dst[1] = px[1];
+            dst[2] = px[2];
+        }
+        self.jpeg_scratch.clear();
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut self.jpeg_scratch, 92);
         enc.write_image(&self.rgb_scratch, self.width, self.height, ExtendedColorType::Rgb8)
             .map_err(|e| RecordError::Capture(format!("缓存普通录制帧失败：{e}")))?;
 
         let offset = self.frames_written_bytes;
-        self.frames_file.write_all(&jpeg_buf)?;
-        let len = jpeg_buf.len() as u32;
+        self.frames_file.write_all(&self.jpeg_scratch)?;
+        let len = self.jpeg_scratch.len() as u32;
         self.frames_written_bytes += u64::from(len);
 
         let ts_ms = timestamp_ms.max(0) as u32;

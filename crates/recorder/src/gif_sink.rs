@@ -13,7 +13,7 @@ use image::codecs::gif::{GifEncoder, Repeat};
 use image::{Delay, Frame, RgbaImage};
 
 use crate::RecordError;
-use crate::webp_sink::{CursorRgbaOverlay, blend_cursor_rgba};
+use crate::webp_sink::{CursorRgbaOverlay, bgra_to_rgbx_pitched, blend_cursor_rgba};
 
 /// 将 10.0..=100.0 的画质档位映射为 NeuQuant `speed`（1 最精细、30 最快）。
 pub fn quality_to_gif_speed(quality: f32) -> i32 {
@@ -85,21 +85,33 @@ impl GifSink {
             )));
         }
 
-        for y in 0..h {
-            let src_row = &src[y * row_pitch..y * row_pitch + row_bytes];
-            let dst_row = &mut self.rgba_scratch[y * row_bytes..(y + 1) * row_bytes];
-            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
-            }
-        }
+        bgra_to_rgbx_pitched(src, row_pitch, &mut self.rgba_scratch, w, h);
         if let Some(overlay) = cursor {
             blend_cursor_rgba(&mut self.rgba_scratch, self.width, self.height, overlay);
         }
 
-        self.push_rgba_buffer(&self.rgba_scratch.clone(), timestamp_ms)
+        // 双缓冲零拷贝交换：避免每帧 clone/to_vec 整块像素缓冲区
+        if let Some((prev_rgba, prev_ts)) = &self.pending_frame {
+            if prev_rgba.as_slice() == self.rgba_scratch.as_slice() {
+                return Ok(false);
+            }
+            let delay_ms = (timestamp_ms - *prev_ts).clamp(20, 10_000) as u32;
+            let (mut flush_buf, _) = self.pending_frame.take().expect("checked Some");
+            std::mem::swap(&mut self.rgba_scratch, &mut flush_buf);
+            let encode_res = self.encode_rgba_frame(flush_buf, delay_ms);
+            // 无论编码成败都尽量复用缓冲池；此处仅保留当前新帧到 pending_frame
+            let mut next_buf = Vec::new();
+            std::mem::swap(&mut self.rgba_scratch, &mut next_buf);
+            self.pending_frame = Some((next_buf, timestamp_ms.max(0)));
+            encode_res?;
+            self.rgba_scratch.resize(w * h * 4, 0);
+        } else {
+            let mut next_buf = Vec::new();
+            std::mem::swap(&mut self.rgba_scratch, &mut next_buf);
+            self.pending_frame = Some((next_buf, timestamp_ms.max(0)));
+            self.rgba_scratch.resize(w * h * 4, 0);
+        }
+        Ok(true)
     }
 
     /// 直接写入 RGBA8 帧（供回放剪辑导出复用）。
@@ -113,8 +125,13 @@ impl GifSink {
                 return Ok(false);
             }
             let delay_ms = (timestamp_ms - *prev_ts).clamp(20, 10_000) as u32;
-            let flush_rgba = prev_rgba.clone();
-            self.encode_rgba_frame(flush_rgba, delay_ms)?;
+            let (mut flush_buf, _) = self.pending_frame.take().expect("checked Some");
+            let encode_res = self.encode_rgba_frame(std::mem::take(&mut flush_buf), delay_ms);
+            flush_buf.resize(expected, 0);
+            flush_buf.copy_from_slice(rgba);
+            self.pending_frame = Some((flush_buf, timestamp_ms.max(0)));
+            encode_res?;
+            return Ok(true);
         }
         self.pending_frame = Some((rgba.to_vec(), timestamp_ms.max(0)));
         Ok(true)

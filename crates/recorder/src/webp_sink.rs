@@ -13,6 +13,132 @@ pub struct CursorRgbaOverlay {
     pub rgba: Vec<u8>,
 }
 
+/// 高速行对齐 BGRA -> RGBA（alpha 强制 255）批量转换。
+/// 在 x86_64 上自动运行时分发 AVX2 (`VPSHUFB`, 32B/inst) 或 SSSE3 (`PSHUFB`, 16B/inst)。
+#[inline]
+pub(crate) fn bgra_to_rgbx_pitched(
+    src: &[u8],
+    row_pitch: usize,
+    dst: &mut [u8],
+    width: usize,
+    height: usize,
+) {
+    let row_bytes = width * 4;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: runtime check guarantees AVX2; row slices checked by caller.
+            unsafe {
+                bgra_to_rgbx_pitched_avx2(src, row_pitch, dst, row_bytes, height);
+            }
+            return;
+        }
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: runtime check guarantees SSSE3; row slices checked by caller.
+            unsafe {
+                bgra_to_rgbx_pitched_ssse3(src, row_pitch, dst, row_bytes, height);
+            }
+            return;
+        }
+    }
+    bgra_to_rgbx_pitched_scalar(src, row_pitch, dst, row_bytes, height);
+}
+
+#[inline]
+pub(crate) fn bgra_to_rgbx_pitched_scalar(
+    src: &[u8],
+    row_pitch: usize,
+    dst: &mut [u8],
+    row_bytes: usize,
+    height: usize,
+) {
+    for y in 0..height {
+        let src_row = &src[y * row_pitch..y * row_pitch + row_bytes];
+        let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = 255;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn bgra_to_rgbx_pitched_avx2(
+    src: &[u8],
+    row_pitch: usize,
+    dst: &mut [u8],
+    row_bytes: usize,
+    height: usize,
+) {
+    use std::arch::x86_64::*;
+    let shuffle = _mm256_setr_epi8(
+        2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8,
+        11, 14, 13, 12, 15,
+    );
+    let alpha_mask = _mm256_set1_epi32(0xFF00_0000u32 as i32);
+    for y in 0..height {
+        let src_row = &src[y * row_pitch..y * row_pitch + row_bytes];
+        let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+        let mut i = 0usize;
+        while i + 32 <= row_bytes {
+            let v = unsafe { _mm256_loadu_si256(src_row.as_ptr().add(i) as *const __m256i) };
+            let out = _mm256_or_si256(_mm256_shuffle_epi8(v, shuffle), alpha_mask);
+            unsafe { _mm256_storeu_si256(dst_row.as_mut_ptr().add(i) as *mut __m256i, out) };
+            i += 32;
+        }
+        while i + 16 <= row_bytes {
+            let v = unsafe { _mm_loadu_si128(src_row.as_ptr().add(i) as *const __m128i) };
+            let sh = _mm256_castsi256_si128(shuffle);
+            let am = _mm256_castsi256_si128(alpha_mask);
+            let out = _mm_or_si128(_mm_shuffle_epi8(v, sh), am);
+            unsafe { _mm_storeu_si128(dst_row.as_mut_ptr().add(i) as *mut __m128i, out) };
+            i += 16;
+        }
+        while i < row_bytes {
+            dst_row[i] = src_row[i + 2];
+            dst_row[i + 1] = src_row[i + 1];
+            dst_row[i + 2] = src_row[i];
+            dst_row[i + 3] = 255;
+            i += 4;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn bgra_to_rgbx_pitched_ssse3(
+    src: &[u8],
+    row_pitch: usize,
+    dst: &mut [u8],
+    row_bytes: usize,
+    height: usize,
+) {
+    use std::arch::x86_64::*;
+    let shuffle = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+    let alpha_mask = _mm_set1_epi32(0xFF00_0000u32 as i32);
+    for y in 0..height {
+        let src_row = &src[y * row_pitch..y * row_pitch + row_bytes];
+        let dst_row = &mut dst[y * row_bytes..(y + 1) * row_bytes];
+        let mut i = 0usize;
+        while i + 16 <= row_bytes {
+            let v = unsafe { _mm_loadu_si128(src_row.as_ptr().add(i) as *const __m128i) };
+            let out = _mm_or_si128(_mm_shuffle_epi8(v, shuffle), alpha_mask);
+            unsafe { _mm_storeu_si128(dst_row.as_mut_ptr().add(i) as *mut __m128i, out) };
+            i += 16;
+        }
+        while i < row_bytes {
+            dst_row[i] = src_row[i + 2];
+            dst_row[i + 1] = src_row[i + 1];
+            dst_row[i + 2] = src_row[i];
+            dst_row[i + 3] = 255;
+            i += 4;
+        }
+    }
+}
+
 pub struct WebpSink {
     encoder: Encoder,
     width: u32,
@@ -82,16 +208,7 @@ impl WebpSink {
             )));
         }
 
-        for y in 0..h {
-            let src_row = &src[y * row_pitch..y * row_pitch + row_bytes];
-            let dst_row = &mut self.rgba_scratch[y * row_bytes..(y + 1) * row_bytes];
-            for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-                d[0] = s[2];
-                d[1] = s[1];
-                d[2] = s[0];
-                d[3] = 255;
-            }
-        }
+        bgra_to_rgbx_pitched(src, row_pitch, &mut self.rgba_scratch, w, h);
 
         if let Some(overlay) = cursor {
             blend_cursor_rgba(&mut self.rgba_scratch, self.width, self.height, overlay);
@@ -261,5 +378,54 @@ mod tests {
         assert_eq!(decoded[0].data()[3], 255);
         assert!(decoded[1].timestamp() > decoded[0].timestamp());
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn bgra_to_rgbx_pitched_matches_scalar_across_widths_and_pitches() {
+        for &w in &[1usize, 3, 4, 7, 8, 9, 15, 16, 31, 32, 33, 127, 256, 319] {
+            let h = 5usize;
+            let row_pitch = w * 4 + 28; // intentionally unaligned / padded
+            let mut src = vec![0u8; row_pitch * h];
+            for (idx, b) in src.iter_mut().enumerate() {
+                *b = ((idx * 37 + 13) & 0xFF) as u8;
+            }
+            let mut got = vec![0u8; w * h * 4];
+            let mut expected = vec![0u8; w * h * 4];
+            bgra_to_rgbx_pitched(&src, row_pitch, &mut got, w, h);
+            bgra_to_rgbx_pitched_scalar(&src, row_pitch, &mut expected, w * 4, h);
+            assert_eq!(got, expected, "mismatch for width={w}");
+        }
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn bench_delusional_recorder_bgra_to_rgbx() {
+        let w = 1920usize;
+        let h = 1080usize;
+        let row_pitch = w * 4 + 64;
+        let src = vec![0xA5u8; row_pitch * h];
+        let mut dst = vec![0u8; w * h * 4];
+        // warmup
+        bgra_to_rgbx_pitched_scalar(&src, row_pitch, &mut dst, w * 4, h);
+        bgra_to_rgbx_pitched(&src, row_pitch, &mut dst, w, h);
+
+        let iters = 20u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            bgra_to_rgbx_pitched_scalar(&src, row_pitch, &mut dst, w * 4, h);
+            std::hint::black_box(dst[0]);
+        }
+        let scalar_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            bgra_to_rgbx_pitched(&src, row_pitch, &mut dst, w, h);
+            std::hint::black_box(dst[0]);
+        }
+        let simd_ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        println!(
+            "[BENCH] 1080p pitched BGRA->RGBX: scalar={scalar_ms:.3} ms, avx2={simd_ms:.3} ms, speedup={:.2}x",
+            scalar_ms / simd_ms.max(0.000_001)
+        );
     }
 }

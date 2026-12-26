@@ -678,7 +678,10 @@ impl Render for MainShell {
             .h_full()
             .overflow_hidden()
             .children(capture_hub_bar)
-            .child(page_view);
+            .child(crate::components::antd::motion::fade_slide_in(
+                page_view,
+                ("main-page-enter", self.active_nav as usize),
+            ));
 
         let active_lightbox = crate::components::antd::image_preview::active_image_preview(cx);
 
@@ -699,7 +702,10 @@ impl Render for MainShell {
                     .child(sidebar)
                     .child(content)
                     .when_some(active_lightbox, |el, modal| {
-                        el.child(div().absolute().inset_0().size_full().child(modal))
+                        el.child(crate::components::antd::motion::fade_in_fast(
+                            div().absolute().inset_0().size_full().child(modal),
+                            "uimg-lightbox-enter",
+                        ))
                     }),
             )
     }

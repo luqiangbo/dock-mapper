@@ -123,12 +123,226 @@ impl LineSig {
 
     #[inline]
     fn dist_l1(&self, other: &Self) -> u32 {
-        let mut acc = 0u32;
-        for i in 0..SIG_SAMPLES {
-            acc += (self.luma[i] as i32 - other.luma[i] as i32).unsigned_abs();
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: SIG_SAMPLES == 64 (2 × 32 bytes), runtime check guarantees AVX2.
+                return unsafe { dist_l1_64_avx2(&self.luma, &other.luma) };
+            }
+            // SAFETY: x86_64 baseline guarantees SSE2; SIG_SAMPLES == 64 (4 × 16 bytes).
+            return unsafe { dist_l1_64_sse2(&self.luma, &other.luma) };
         }
-        acc
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let mut acc = 0u32;
+            for i in 0..SIG_SAMPLES {
+                acc += (self.luma[i] as i32 - other.luma[i] as i32).unsigned_abs();
+            }
+            acc
+        }
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn dist_l1_64_avx2(a: &[u8; SIG_SAMPLES], b: &[u8; SIG_SAMPLES]) -> u32 {
+    use std::arch::x86_64::*;
+    let a0 = unsafe { _mm256_loadu_si256(a.as_ptr() as *const __m256i) };
+    let b0 = unsafe { _mm256_loadu_si256(b.as_ptr() as *const __m256i) };
+    let a1 = unsafe { _mm256_loadu_si256(a.as_ptr().add(32) as *const __m256i) };
+    let b1 = unsafe { _mm256_loadu_si256(b.as_ptr().add(32) as *const __m256i) };
+    let sum = _mm256_add_epi64(_mm256_sad_epu8(a0, b0), _mm256_sad_epu8(a1, b1));
+    let hi = _mm256_extracti128_si256(sum, 1);
+    let lo = _mm256_castsi256_si128(sum);
+    let s128 = _mm_add_epi64(lo, hi);
+    let total = _mm_cvtsi128_si64(s128) + _mm_extract_epi64(s128, 1);
+    total as u32
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn dist_l1_64_sse2(a: &[u8; SIG_SAMPLES], b: &[u8; SIG_SAMPLES]) -> u32 {
+    use std::arch::x86_64::*;
+    let mut sum = _mm_setzero_si128();
+    for offset in [0usize, 16, 32, 48] {
+        let va = unsafe { _mm_loadu_si128(a.as_ptr().add(offset) as *const __m128i) };
+        let vb = unsafe { _mm_loadu_si128(b.as_ptr().add(offset) as *const __m128i) };
+        sum = _mm_add_epi64(sum, _mm_sad_epu8(va, vb));
+    }
+    let hi = _mm_unpackhi_epi64(sum, sum);
+    _mm_cvtsi128_si64(_mm_add_epi64(sum, hi)) as u32
+}
+
+/// 粗到精 + 早退 L1 + 原地 Top-K 维护的长截图偏移搜索（零内层排序）。
+fn find_top_stitch_candidates(
+    canvas_sigs: &[LineSig],
+    frame_sigs: &[LineSig],
+    effective_canvas_end: usize,
+    head_probe: usize,
+    tail_probe: usize,
+    probe_len: usize,
+) -> Vec<(u64, usize)> {
+    const TOP_K: usize = 12;
+    const COARSE_STRIDE: usize = 4;
+    const COARSE_POOL: usize = 24;
+
+    let mut top: Vec<(u64, usize)> = Vec::with_capacity(TOP_K);
+    let mut worst_idx = 0usize;
+    let mut worst_val = u64::MAX;
+
+    let insert_top = |l1: u64, pos: usize, top: &mut Vec<(u64, usize)>, worst_idx: &mut usize, worst_val: &mut u64| {
+        if let Some(existing) = top.iter_mut().find(|c| c.1 == pos) {
+            if l1 < existing.0 {
+                existing.0 = l1;
+                if *worst_idx < top.len() {
+                    let mut wi = 0usize;
+                    let mut wv = top[0].0;
+                    for (i, c) in top.iter().enumerate().skip(1) {
+                        if c.0 > wv {
+                            wv = c.0;
+                            wi = i;
+                        }
+                    }
+                    *worst_idx = wi;
+                    *worst_val = wv;
+                }
+            }
+            return;
+        }
+        if top.len() < TOP_K {
+            top.push((l1, pos));
+            if top.len() == TOP_K {
+                let mut wi = 0usize;
+                let mut wv = top[0].0;
+                for (i, c) in top.iter().enumerate().skip(1) {
+                    if c.0 > wv {
+                        wv = c.0;
+                        wi = i;
+                    }
+                }
+                *worst_idx = wi;
+                *worst_val = wv;
+            }
+        } else if l1 < *worst_val {
+            top[*worst_idx] = (l1, pos);
+            let mut wi = 0usize;
+            let mut wv = top[0].0;
+            for (i, c) in top.iter().enumerate().skip(1) {
+                if c.0 > wv {
+                    wv = c.0;
+                    wi = i;
+                }
+            }
+            *worst_idx = wi;
+            *worst_val = wv;
+        }
+    };
+
+    let probes: &[usize] = if head_probe == tail_probe {
+        std::slice::from_ref(&head_probe)
+    } else {
+        &[head_probe, tail_probe]
+    };
+
+    // 短画布直接精确全搜（带早退 L1）；长画布（>= 512px）走 stride=4 粗搜 + ±3 局部精搜。
+    for &probe_in_frame in probes {
+        let max_pos = effective_canvas_end as isize - probe_in_frame as isize - probe_len as isize;
+        if max_pos < 0 {
+            continue;
+        }
+        let max_pos = max_pos as usize;
+        if max_pos < 512 {
+            for pos in 0..=max_pos {
+                let canvas_probe = pos + probe_in_frame;
+                let limit = if top.len() == TOP_K { worst_val } else { u64::MAX };
+                let mut l1 = 0u64;
+                for k in 0..probe_len {
+                    l1 += frame_sigs[probe_in_frame + k].dist_l1(&canvas_sigs[canvas_probe + k]) as u64;
+                    if l1 >= limit {
+                        break;
+                    }
+                }
+                if l1 < limit {
+                    insert_top(l1, pos, &mut top, &mut worst_idx, &mut worst_val);
+                }
+            }
+        } else {
+            // 阶段 1：stride=4 采样 1/4 的探测行（每隔 4 行）筛选最优粗候选
+            let mut coarse: Vec<(u64, usize)> = Vec::with_capacity(COARSE_POOL);
+            let mut c_worst_idx = 0usize;
+            let mut c_worst_val = u64::MAX;
+            let k_step = 4usize;
+            let mut pos = 0usize;
+            while pos <= max_pos {
+                let canvas_probe = pos + probe_in_frame;
+                let limit = if coarse.len() == COARSE_POOL {
+                    c_worst_val
+                } else {
+                    u64::MAX
+                };
+                let mut l1 = 0u64;
+                let mut k = 0usize;
+                while k < probe_len {
+                    l1 += frame_sigs[probe_in_frame + k].dist_l1(&canvas_sigs[canvas_probe + k]) as u64;
+                    if l1 >= limit {
+                        break;
+                    }
+                    k += k_step;
+                }
+                if l1 < limit {
+                    if coarse.len() < COARSE_POOL {
+                        coarse.push((l1, pos));
+                        if coarse.len() == COARSE_POOL {
+                            let mut wi = 0usize;
+                            let mut wv = coarse[0].0;
+                            for (i, c) in coarse.iter().enumerate().skip(1) {
+                                if c.0 > wv {
+                                    wv = c.0;
+                                    wi = i;
+                                }
+                            }
+                            c_worst_idx = wi;
+                            c_worst_val = wv;
+                        }
+                    } else {
+                        coarse[c_worst_idx] = (l1, pos);
+                        let mut wi = 0usize;
+                        let mut wv = coarse[0].0;
+                        for (i, c) in coarse.iter().enumerate().skip(1) {
+                            if c.0 > wv {
+                                wv = c.0;
+                                wi = i;
+                            }
+                        }
+                        c_worst_idx = wi;
+                        c_worst_val = wv;
+                    }
+                }
+                pos += COARSE_STRIDE;
+            }
+            // 阶段 2：在粗候选 ±3 邻域做全探测行早退 L1 精搜
+            for &(_, cpos) in &coarse {
+                let start = cpos.saturating_sub(COARSE_STRIDE - 1);
+                let end = (cpos + COARSE_STRIDE - 1).min(max_pos);
+                for pos in start..=end {
+                    let canvas_probe = pos + probe_in_frame;
+                    let limit = if top.len() == TOP_K { worst_val } else { u64::MAX };
+                    let mut l1 = 0u64;
+                    for k in 0..probe_len {
+                        l1 += frame_sigs[probe_in_frame + k].dist_l1(&canvas_sigs[canvas_probe + k]) as u64;
+                        if l1 >= limit {
+                            break;
+                        }
+                    }
+                    if l1 < limit {
+                        insert_top(l1, pos, &mut top, &mut worst_idx, &mut worst_val);
+                    }
+                }
+            }
+        }
+    }
+    top.sort_unstable_by_key(|c| c.0);
+    top
 }
 
 /// 局部选区矩形（相对于目标显示器左上角的物理像素坐标）。
@@ -300,14 +514,14 @@ impl IncrementalStitcher {
             return self.progress();
         }
 
-        // 首帧或选区尺寸改变时初始化
+        // 首帧或选区尺寸改变时初始化（避免重复 clone）
         if self.sigs.is_empty() || self.cross_len != cross || self.frame_axis_len != axis {
             self.cross_len = cross;
             self.frame_axis_len = axis;
-            self.lines = frame_lines.clone();
-            self.sigs = frame_sigs.clone();
-            self.last_frame_lines = frame_lines;
-            self.last_frame_sigs = frame_sigs;
+            self.last_frame_lines.clone_from(&frame_lines);
+            self.last_frame_sigs.clone_from(&frame_sigs);
+            self.lines = frame_lines;
+            self.sigs = frame_sigs;
             self.viewport_start = 0;
             self.sticky_tail_len = 0;
             self.frame_count = 1;
@@ -424,41 +638,17 @@ impl IncrementalStitcher {
         let best_probe_var = head_var.max(tail_var);
 
         // 4. 在画布中用行签名 L1 粗搜所有可能偏移（覆盖前进续拼 + 回滚恢复）
-        // 若帧 2 首次发现固定底栏，帧 1 尾部同样包含该固定底栏，对齐与拼接均需扣除
+        // 优化：stride=4 粗搜 + 候选邻域 ±3 精搜 + 早退 L1 累加 + 原地 Top-K 维护（零内层排序）
         let effective_sticky_tail = (self.sticky_tail_len as usize).max(sticky_tail);
         let effective_canvas_end = total_len.saturating_sub(effective_sticky_tail);
-        let mut top_candidates: Vec<(u64, usize)> = Vec::with_capacity(13);
-        let probes = if head_probe == tail_probe {
-            vec![head_probe]
-        } else {
-            vec![head_probe, tail_probe]
-        };
-        for probe_in_frame in probes {
-            let max_pos = effective_canvas_end as isize - probe_in_frame as isize - probe_len as isize;
-            if max_pos < 0 {
-                continue;
-            }
-            for pos in 0..=(max_pos as usize) {
-                let canvas_probe = pos + probe_in_frame;
-                let mut l1: u64 = 0;
-                for k in 0..probe_len {
-                    l1 += frame_sigs[probe_in_frame + k].dist_l1(&self.sigs[canvas_probe + k])
-                        as u64;
-                }
-                if let Some(existing) = top_candidates.iter_mut().find(|c| c.1 == pos) {
-                    if l1 < existing.0 {
-                        existing.0 = l1;
-                    }
-                    top_candidates.sort_unstable_by_key(|c| c.0);
-                } else if top_candidates.len() < 12 {
-                    top_candidates.push((l1, pos));
-                    top_candidates.sort_unstable_by_key(|c| c.0);
-                } else if l1 < top_candidates[11].0 {
-                    top_candidates[11] = (l1, pos);
-                    top_candidates.sort_unstable_by_key(|c| c.0);
-                }
-            }
-        }
+        let top_candidates = find_top_stitch_candidates(
+            &self.sigs,
+            &frame_sigs,
+            effective_canvas_end,
+            head_probe,
+            tail_probe,
+            probe_len,
+        );
 
         // 5. 对 Top 候选执行像素级局部 NCC + MAD 精确核验（覆盖完整重叠活动区）
         let mut best_match: Option<(usize, f64, f64)> = None; // (pos, ncc, mad)
@@ -1261,5 +1451,96 @@ mod tests {
         let p3 = stitcher.feed_frame(&make_frame_with_sticky(120));
         assert_eq!(p3.status, MatchStatus::Advanced(60));
         assert_eq!(p3.total_height, 300);
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn bench_delusional_long_stitch_dist_l1() {
+        let mut a = LineSig {
+            luma: [0u8; SIG_SAMPLES],
+            variance: 0,
+        };
+        let mut b = LineSig {
+            luma: [0u8; SIG_SAMPLES],
+            variance: 0,
+        };
+        for i in 0..SIG_SAMPLES {
+            a.luma[i] = (i * 7 + 11) as u8;
+            b.luma[i] = (i * 13 + 3) as u8;
+        }
+        let iters = 500_000usize;
+        let t0 = std::time::Instant::now();
+        let mut s_acc = 0u64;
+        for _ in 0..iters {
+            let mut acc = 0u32;
+            let la = std::hint::black_box(&a.luma);
+            let lb = std::hint::black_box(&b.luma);
+            for i in 0..SIG_SAMPLES {
+                acc += (la[i] as i32 - lb[i] as i32).unsigned_abs();
+            }
+            s_acc += acc as u64;
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let mut f_acc = 0u64;
+        for _ in 0..iters {
+            f_acc += std::hint::black_box(&a).dist_l1(std::hint::black_box(&b)) as u64;
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(s_acc, f_acc);
+        println!(
+            "[BENCH] 500k LineSig::dist_l1 (64B): scalar={old_ms:.3} ms, avx2_vpsadbw={new_ms:.3} ms, speedup={:.2}x",
+            old_ms / new_ms.max(1e-6)
+        );
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn bench_delusional_long_stitch_coarse_search() {
+        let canvas_len = 20_000usize;
+        let probe_len = 48usize;
+        let mut canvas = Vec::with_capacity(canvas_len);
+        for row in 0..canvas_len {
+            let mut luma = [0u8; SIG_SAMPLES];
+            let mut h = (row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for slot in &mut luma {
+                h ^= h >> 30;
+                h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                h ^= h >> 27;
+                *slot = (h & 0xFF) as u8;
+            }
+            canvas.push(LineSig { luma, variance: 500 });
+        }
+        let target_pos = 14_320usize;
+        let frame_sigs: Vec<LineSig> = canvas[target_pos..target_pos + 600].to_vec();
+        let head_probe = 12usize;
+        let tail_probe = 520usize;
+
+        let t0 = std::time::Instant::now();
+        let mut naive_best = (u64::MAX, 0usize);
+        for &probe_in_frame in &[head_probe, tail_probe] {
+            let max_pos = canvas_len - probe_in_frame - probe_len;
+            for pos in 0..=max_pos {
+                let mut l1 = 0u64;
+                for k in 0..probe_len {
+                    l1 += frame_sigs[probe_in_frame + k].dist_l1(&canvas[pos + probe_in_frame + k]) as u64;
+                }
+                if l1 < naive_best.0 {
+                    naive_best = (l1, pos);
+                }
+            }
+        }
+        let naive_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = std::time::Instant::now();
+        let fast = find_top_stitch_candidates(&canvas, &frame_sigs, canvas_len, head_probe, tail_probe, probe_len);
+        let fast_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(naive_best.1, target_pos);
+        assert_eq!(fast[0].1, target_pos);
+        println!(
+            "[BENCH] 20k-px stitch offset search: full_scan={naive_ms:.3} ms, coarse_to_fine={fast_ms:.3} ms, speedup={:.2}x",
+            naive_ms / fast_ms.max(1e-6)
+        );
     }
 }

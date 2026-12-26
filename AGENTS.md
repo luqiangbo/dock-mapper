@@ -70,6 +70,8 @@
    - 录屏外框必须用 4 条 2px 外扩置顶 Win32 细窗 + `WDA_EXCLUDEFROMCAPTURE`，禁止用全屏透明覆盖窗。
 6. **4 类窗口上限**
    - ① 主工作台窗（`MainShell`）、② 全屏/覆盖采集窗（`CaptureShell` / `LongCaptureWindow`）、③ 轻量工具浮窗（`QuickPastePopup` / `TrayMenuPopup` / `RecordCapsule` / `RecordReplayWindow` / `CustomCapturePopup` / `PinGroupSwitcherPopup`）、④ 原生贴图窗（`native_pin` 及其外部工具栏 `DockMapperPinToolbar`）。
+7. **全 GPU 一体化（强制性规则）**
+   - 渲染、滤镜、合成、叠加层与动效**一律强制走 GPU 管线**（`D3D11` / `Direct2D` / `DirectWrite` / `DirectComposition` / GPUI 原生动画），**禁止因图省事回退到 CPU 绘制、`CreateDIBSection` / GDI 或全帧 CPU 回读**（仅低频导出/保存及老驱动异常兜底除外）。
 
 ---
 

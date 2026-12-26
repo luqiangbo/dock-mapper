@@ -1157,13 +1157,13 @@ impl Render for ImagePreviewModal {
                     this.dragging = None;
                 }),
             )
-            // 可选透明棋盘格底纹
+            // 可选透明棋盘格底纹（单底色 quad + 24px 仅绘制偶格，GPU quad 数量减少 ~4.5x）
             .when(is_checker, |el| {
                 el.child(
                     canvas(
                         |_, _, _| {},
                         |bounds, _, window, _| {
-                            let cell = 16.0_f32;
+                            let cell = 24.0_f32;
                             let ox = f32::from(bounds.origin.x);
                             let oy = f32::from(bounds.origin.y);
                             let bw = f32::from(bounds.size.width);
@@ -1172,19 +1172,30 @@ impl Render for ImagePreviewModal {
                             let rows = (bh / cell).ceil() as usize;
                             let c1 = rgb(0x282C_34);
                             let c2 = rgb(0x1E22_2A);
+                            if bw > 0.0 && bh > 0.0 {
+                                window.paint_quad(fill(
+                                    Bounds::new(point(px(ox), px(oy)), size(px(bw), px(bh))),
+                                    c2,
+                                ));
+                            }
                             for r in 0..rows {
-                                for c in 0..cols {
-                                    let color = if (r + c) % 2 == 0 { c1 } else { c2 };
+                                let y = oy + r as f32 * cell;
+                                let h = cell.min(oy + bh - y);
+                                if h <= 0.0 {
+                                    continue;
+                                }
+                                let c_start = r & 1;
+                                let mut c = c_start;
+                                while c < cols {
                                     let x = ox + c as f32 * cell;
-                                    let y = oy + r as f32 * cell;
                                     let w = cell.min(ox + bw - x);
-                                    let h = cell.min(oy + bh - y);
-                                    if w > 0.0 && h > 0.0 {
+                                    if w > 0.0 {
                                         window.paint_quad(fill(
                                             Bounds::new(point(px(x), px(y)), size(px(w), px(h))),
-                                            color,
+                                            c1,
                                         ));
                                     }
+                                    c += 2;
                                 }
                             }
                         },

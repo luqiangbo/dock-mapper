@@ -242,16 +242,54 @@ fn pad_edges_for_onnx(image: &image::DynamicImage, pad: u32) -> image::DynamicIm
     if pad == 0 || image.width() == 0 || image.height() == 0 {
         return image.clone();
     }
-    let src = image.to_rgb8();
+    let src: std::borrow::Cow<'_, image::RgbImage> = match image.as_rgb8() {
+        Some(rgb) => std::borrow::Cow::Borrowed(rgb),
+        None => std::borrow::Cow::Owned(image.to_rgb8()),
+    };
     let (w, h) = src.dimensions();
-    let mut dst = image::RgbImage::new(w + pad * 2, h + pad * 2);
-    for dy in 0..dst.height() {
-        let sy = dy.saturating_sub(pad).min(h - 1);
-        for dx in 0..dst.width() {
-            let sx = dx.saturating_sub(pad).min(w - 1);
-            dst.put_pixel(dx, dy, *src.get_pixel(sx, sy));
+    let p = pad as usize;
+    let sw = w as usize;
+    let sh = h as usize;
+    let dw = sw + p * 2;
+    let dh = sh + p * 2;
+    let src_raw = src.as_raw();
+    let src_stride = sw * 3;
+    let dst_stride = dw * 3;
+    let mut dst_raw = vec![0u8; dh * dst_stride];
+
+    for y in 0..sh {
+        let src_row = &src_raw[y * src_stride..(y + 1) * src_stride];
+        let dst_row = &mut dst_raw[(y + p) * dst_stride..(y + p + 1) * dst_stride];
+        // 中间原图整行拷贝（零逐像素边界检查）
+        dst_row[p * 3..(p + sw) * 3].copy_from_slice(src_row);
+        // 左右边缘像素复制填充
+        let left = [src_row[0], src_row[1], src_row[2]];
+        let right = [
+            src_row[src_stride - 3],
+            src_row[src_stride - 2],
+            src_row[src_stride - 1],
+        ];
+        for slot in dst_row[..p * 3].chunks_exact_mut(3) {
+            slot.copy_from_slice(&left);
+        }
+        for slot in dst_row[(p + sw) * 3..].chunks_exact_mut(3) {
+            slot.copy_from_slice(&right);
         }
     }
+    // 顶部与底部边缘行整行复制填充
+    let (top_part, rest) = dst_raw.split_at_mut(p * dst_stride);
+    let first_row = &rest[..dst_stride];
+    for row in top_part.chunks_exact_mut(dst_stride) {
+        row.copy_from_slice(first_row);
+    }
+    let (mid_part, bot_part) = rest.split_at_mut(sh * dst_stride);
+    let last_row = &mid_part[(sh - 1) * dst_stride..sh * dst_stride];
+    for row in bot_part.chunks_exact_mut(dst_stride) {
+        row.copy_from_slice(last_row);
+    }
+
+    let dst = image::RgbImage::from_raw(dw as u32, dh as u32, dst_raw)
+        .expect("padded RGB buffer matches dimensions");
     image::DynamicImage::ImageRgb8(dst)
 }
 
@@ -743,6 +781,27 @@ fn finish_qr_scan(candidates: Vec<QrCandidate>, size: [u32; 2]) -> Result<QrDeco
     })
 }
 
+fn upscale_luma_2x_nearest(src: &image::GrayImage) -> image::GrayImage {
+    let (w, h) = src.dimensions();
+    let sw = w as usize;
+    let sh = h as usize;
+    let dw = sw * 2;
+    let mut out = vec![0u8; dw * sh * 2];
+    let raw = src.as_raw();
+    for y in 0..sh {
+        let src_row = &raw[y * sw..(y + 1) * sw];
+        let dst_row0 = &mut out[(y * 2) * dw..(y * 2 + 1) * dw];
+        for (x, &px) in src_row.iter().enumerate() {
+            dst_row0[x * 2] = px;
+            dst_row0[x * 2 + 1] = px;
+        }
+        // 复制整行替代重复写第二行
+        let (first, second) = out[(y * 2) * dw..(y * 2 + 2) * dw].split_at_mut(dw);
+        second.copy_from_slice(first);
+    }
+    image::GrayImage::from_raw(w * 2, h * 2, out).expect("2x luma buffer matches dimensions")
+}
+
 pub fn decode_qr_image(image: image::DynamicImage) -> Result<QrDecodeResult, String> {
     let image = image.to_luma8();
     let size = [image.width(), image.height()];
@@ -751,23 +810,24 @@ pub fn decode_qr_image(image: image::DynamicImage) -> Result<QrDecodeResult, Str
     }
     let mut candidates = Vec::new();
     scan_qr_pass(&image, size, &mut candidates);
-    let mut inverted = image.clone();
-    image::imageops::invert(&mut inverted);
-    scan_qr_pass(&inverted, size, &mut candidates);
+    // 快路径：原图已成功解出全部候选二维码时，跳过整图克隆与反色扫描
+    let needs_retry = candidates.is_empty() || candidates.iter().any(|c| c.decoded.is_err());
+    if needs_retry {
+        let mut inverted = image.clone();
+        image::imageops::invert(&mut inverted);
+        scan_qr_pass(&inverted, size, &mut candidates);
+    }
     // 为小图与低像素候选做有上限的重试，不改变返回坐标的原图单位。
     if size[0].max(size[1]) <= 1200
         && (candidates.is_empty() || candidates.iter().any(|c| c.decoded.is_err()))
     {
-        let enlarged = image::imageops::resize(
-            &image,
-            size[0] * 2,
-            size[1] * 2,
-            image::imageops::FilterType::Nearest,
-        );
+        let enlarged = upscale_luma_2x_nearest(&image);
         scan_qr_pass(&enlarged, size, &mut candidates);
-        let mut inverted = enlarged;
-        image::imageops::invert(&mut inverted);
-        scan_qr_pass(&inverted, size, &mut candidates);
+        if candidates.is_empty() || candidates.iter().any(|c| c.decoded.is_err()) {
+            let mut inverted = enlarged;
+            image::imageops::invert(&mut inverted);
+            scan_qr_pass(&inverted, size, &mut candidates);
+        }
     }
     finish_qr_scan(candidates, size)
 }
@@ -1114,6 +1174,73 @@ mod tests {
         assert_eq!(
             normalized_light.get_pixel(0, 0),
             &image::Rgb([248, 248, 248])
+        );
+    }
+
+    #[test]
+    fn pad_edges_and_upscale_2x_match_reference() {
+        let mut rgb = image::RgbImage::new(13, 9);
+        for y in 0..9 {
+            for x in 0..13 {
+                rgb.put_pixel(x, y, image::Rgb([(x * 19) as u8, (y * 23) as u8, (x + y) as u8]));
+            }
+        }
+        let dyn_img = image::DynamicImage::ImageRgb8(rgb.clone());
+        let got = pad_edges_for_onnx(&dyn_img, 4).to_rgb8();
+        assert_eq!(got.dimensions(), (21, 17));
+        for dy in 0..17u32 {
+            let sy = dy.saturating_sub(4).min(8);
+            for dx in 0..21u32 {
+                let sx = dx.saturating_sub(4).min(12);
+                assert_eq!(got.get_pixel(dx, dy), rgb.get_pixel(sx, sy), "at ({dx},{dy})");
+            }
+        }
+
+        let mut luma = image::GrayImage::new(17, 11);
+        for y in 0..11 {
+            for x in 0..17 {
+                luma.put_pixel(x, y, image::Luma([((x * 13 + y * 7) & 0xFF) as u8]));
+            }
+        }
+        let fast_up = upscale_luma_2x_nearest(&luma);
+        let ref_up = image::imageops::resize(&luma, 34, 22, image::imageops::FilterType::Nearest);
+        assert_eq!(fast_up.as_raw(), ref_up.as_raw());
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn bench_delusional_ocr_pad_and_qr() {
+        let img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            1280,
+            720,
+            image::Rgb([120, 130, 140]),
+        ));
+        let src = img.to_rgb8();
+        let (w, h) = src.dimensions();
+        let pad = 16u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..5 {
+            let mut dst = image::RgbImage::new(w + pad * 2, h + pad * 2);
+            for dy in 0..dst.height() {
+                let sy = dy.saturating_sub(pad).min(h - 1);
+                for dx in 0..dst.width() {
+                    let sx = dx.saturating_sub(pad).min(w - 1);
+                    dst.put_pixel(dx, dy, *src.get_pixel(sx, sy));
+                }
+            }
+            std::hint::black_box(dst.get_pixel(0, 0));
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0 / 5.0;
+
+        let t1 = std::time::Instant::now();
+        for _ in 0..5 {
+            let padded = pad_edges_for_onnx(&img, pad);
+            std::hint::black_box(padded.width());
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0 / 5.0;
+        println!(
+            "[BENCH] OCR pad_edges 720p: pixel_loop={old_ms:.3} ms, row_copy={new_ms:.3} ms, speedup={:.2}x",
+            old_ms / new_ms.max(1e-6)
         );
     }
 }

@@ -349,6 +349,11 @@ pub fn capped_display_dimensions(width: u32, height: u32) -> (u32, u32) {
     )
 }
 
+#[cfg(all(target_os = "windows", test))]
+pub(crate) fn rgba_to_bgra_fast(src: &[u8], dst: &mut [u8]) {
+    win::rgba_to_bgra_fast(src, dst);
+}
+
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
@@ -785,19 +790,88 @@ mod win {
         let raw = rgba.as_raw();
         let pixel_count = (disp_w as usize) * (disp_h as usize);
         let dst = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, pixel_count * 4) };
-        for i in 0..pixel_count {
-            let o = i * 4;
-            dst[o] = raw[o + 2];
-            dst[o + 1] = raw[o + 1];
-            dst[o + 2] = raw[o];
-            dst[o + 3] = raw[o + 3];
-        }
+        rgba_to_bgra_fast(raw, dst);
         Ok(DecodedBitmap {
             hbitmap,
             width: disp_w,
             height: disp_h,
             bytes: pixel_count * 4,
         })
+    }
+
+    #[inline]
+    pub(super) fn rgba_to_bgra_fast(src: &[u8], dst: &mut [u8]) {
+        debug_assert_eq!(src.len(), dst.len());
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: runtime check guarantees AVX2; src and dst lengths match.
+                unsafe {
+                    rgba_to_bgra_avx2(src, dst);
+                }
+                return;
+            }
+            if std::arch::is_x86_feature_detected!("ssse3") {
+                // SAFETY: runtime check guarantees SSSE3; src and dst lengths match.
+                unsafe {
+                    rgba_to_bgra_ssse3(src, dst);
+                }
+                return;
+            }
+        }
+        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
+            d[3] = s[3];
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn rgba_to_bgra_avx2(src: &[u8], dst: &mut [u8]) {
+        use std::arch::x86_64::*;
+        let shuffle = _mm256_setr_epi8(
+            2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15, 2, 1, 0, 3, 6, 5, 4, 7, 10, 9,
+            8, 11, 14, 13, 12, 15,
+        );
+        let len = src.len();
+        let mut i = 0usize;
+        while i + 32 <= len {
+            let v = unsafe { _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i) };
+            let out = _mm256_shuffle_epi8(v, shuffle);
+            unsafe { _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, out) };
+            i += 32;
+        }
+        while i < len {
+            dst[i] = src[i + 2];
+            dst[i + 1] = src[i + 1];
+            dst[i + 2] = src[i];
+            dst[i + 3] = src[i + 3];
+            i += 4;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "ssse3")]
+    unsafe fn rgba_to_bgra_ssse3(src: &[u8], dst: &mut [u8]) {
+        use std::arch::x86_64::*;
+        let shuffle = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+        let len = src.len();
+        let mut i = 0usize;
+        while i + 16 <= len {
+            let v = unsafe { _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i) };
+            let out = _mm_shuffle_epi8(v, shuffle);
+            unsafe { _mm_storeu_si128(dst.as_mut_ptr().add(i) as *mut __m128i, out) };
+            i += 16;
+        }
+        while i < len {
+            dst[i] = src[i + 2];
+            dst[i + 1] = src[i + 1];
+            dst[i + 2] = src[i];
+            dst[i + 3] = src[i + 3];
+            i += 4;
+        }
     }
 
     fn rebuild_pin_bitmap(entry: &mut PinEntry) -> Result<(), String> {
@@ -2556,54 +2630,54 @@ mod win {
             }
 
             // 核心高频操作（精简置顶）
-            append(menu, MF_STRING, CMD_COPY as usize, "📋 复制\tCtrl+C");
-            append(menu, MF_STRING, CMD_SAVE as usize, "💾 另存为…\tCtrl+S");
-            append(menu, MF_STRING, CMD_ANNOTATE as usize, "✏️ 原地标注\tSpace");
-            append(menu, MF_STRING, CMD_OCR as usize, "🔤 识别文字 (OCR)\tCtrl+O");
+            append(menu, MF_STRING, CMD_COPY as usize, "复制\tCtrl+C");
+            append(menu, MF_STRING, CMD_SAVE as usize, "另存为…\tCtrl+S");
+            append(menu, MF_STRING, CMD_ANNOTATE as usize, "原地标注\tSpace");
+            append(menu, MF_STRING, CMD_OCR as usize, "识别文字 (OCR)\tCtrl+O");
             append(
                 menu,
                 MF_STRING | if show_translated { MF_CHECKED } else { MF_UNCHECKED },
                 CMD_TRANSLATE as usize,
                 if has_translation {
-                    if show_translated { "🌐 恢复原文" } else { "🌐 显示译文" }
+                    if show_translated { "恢复原文" } else { "显示译文" }
                 } else {
-                    "🌐 翻译文字"
+                    "翻译文字"
                 },
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
             // 分类 1：更多输出
             if let Ok(output_menu) = CreatePopupMenu() {
-                append(output_menu, MF_STRING, CMD_COPY_ORIGINAL as usize, "📄 复制原始图像");
-                append(output_menu, MF_STRING, CMD_SAVE_ORIGINAL as usize, "🗂 原始图像另存为…");
+                append(output_menu, MF_STRING, CMD_COPY_ORIGINAL as usize, "复制原始图像");
+                append(output_menu, MF_STRING, CMD_SAVE_ORIGINAL as usize, "原始图像另存为…");
                 let _ = AppendMenuW(output_menu, MF_SEPARATOR, 0, PCWSTR::null());
-                append(output_menu, MF_STRING, CMD_OPEN_STUDIO as usize, "🎨 在工作台编辑");
-                append(output_menu, MF_STRING, CMD_QR as usize, "📱 识别二维码\tShift+D");
-                append(output_menu, MF_STRING, CMD_PRINT as usize, "🖨 打印\tCtrl+P");
-                let w = wide_null("📤 更多输出");
+                append(output_menu, MF_STRING, CMD_OPEN_STUDIO as usize, "在工作台编辑");
+                append(output_menu, MF_STRING, CMD_QR as usize, "识别二维码\tShift+D");
+                append(output_menu, MF_STRING, CMD_PRINT as usize, "打印\tCtrl+P");
+                let w = wide_null("更多输出");
                 let _ = AppendMenuW(menu, MF_POPUP, output_menu.0 as usize, PCWSTR(w.as_ptr()));
             }
 
             // 分类 2：视图与图像变换
             if let Ok(transform_menu) = CreatePopupMenu() {
                 let thumb_label = if is_thumbnail {
-                    "🔽 展开贴图\t双击"
+                    "展开贴图\t双击"
                 } else {
-                    "🔼 折叠为迷你图标\t双击"
+                    "折叠为迷你图标\t双击"
                 };
                 append(transform_menu, MF_STRING, CMD_TOGGLE_THUMBNAIL as usize, thumb_label);
                 let vp_fl = if viewport_mode { MF_CHECKED } else { MF_UNCHECKED };
-                append(transform_menu, MF_STRING | vp_fl, CMD_TOGGLE_VIEWPORT_MODE as usize, "🔍 区域视口模式\tR");
+                append(transform_menu, MF_STRING | vp_fl, CMD_TOGGLE_VIEWPORT_MODE as usize, "区域视口模式\tR");
                 if viewport_mode || has_viewport_crop {
-                    append(transform_menu, MF_STRING, CMD_CROP_VIEWPORT as usize, "✂️ 裁剪当前视口区域");
+                    append(transform_menu, MF_STRING, CMD_CROP_VIEWPORT as usize, "裁剪当前视口区域");
                     let zm_fl = if vp_zoom_content_only { MF_CHECKED } else { MF_UNCHECKED };
                     append(transform_menu, MF_STRING | zm_fl, CMD_TOGGLE_VP_WHEEL_MODE as usize, "滚轮仅缩放视口内容");
                 }
                 let _ = AppendMenuW(transform_menu, MF_SEPARATOR, 0, PCWSTR::null());
-                append(transform_menu, MF_STRING, CMD_ROTATE_CCW as usize, "↺ 逆时针旋转 90°\t1");
-                append(transform_menu, MF_STRING, CMD_ROTATE_CW as usize, "↻ 顺时针旋转 90°\t2");
-                append(transform_menu, MF_STRING, CMD_FLIP_H as usize, "⇄ 水平翻转\t3");
-                append(transform_menu, MF_STRING, CMD_FLIP_V as usize, "⇅ 垂直翻转\t4");
+                append(transform_menu, MF_STRING, CMD_ROTATE_CCW as usize, "逆时针旋转 90°\t1");
+                append(transform_menu, MF_STRING, CMD_ROTATE_CW as usize, "顺时针旋转 90°\t2");
+                append(transform_menu, MF_STRING, CMD_FLIP_H as usize, "水平翻转\t3");
+                append(transform_menu, MF_STRING, CMD_FLIP_V as usize, "垂直翻转\t4");
                 let _ = AppendMenuW(transform_menu, MF_SEPARATOR, 0, PCWSTR::null());
                 append(
                     transform_menu,
@@ -2641,8 +2715,8 @@ mod win {
                     }
                 }
                 let _ = AppendMenuW(transform_menu, MF_SEPARATOR, 0, PCWSTR::null());
-                append(transform_menu, MF_STRING, CMD_RESET_SCALE as usize, "🔄 重置视图与滤镜 (100%)\t0");
-                let w = wide_null("🖼 视图与变换");
+                append(transform_menu, MF_STRING, CMD_RESET_SCALE as usize, "重置视图与滤镜 (100%)\t0");
+                let w = wide_null("视图与变换");
                 let _ = AppendMenuW(menu, MF_POPUP, transform_menu.0 as usize, PCWSTR(w.as_ptr()));
             }
 
@@ -2664,32 +2738,32 @@ mod win {
                         };
                         append(opacity_menu, MF_STRING | check, cmd as usize, label);
                     }
-                    let w = wide_null(&format!("💧 透明度 ({pct}%)"));
+                    let w = wide_null(&format!("透明度 ({pct}%)"));
                     let _ = AppendMenuW(win_menu, MF_POPUP, opacity_menu.0 as usize, PCWSTR(w.as_ptr()));
                 }
                 let _ = AppendMenuW(win_menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let lock_fl = if options.locked { MF_CHECKED } else { MF_UNCHECKED };
-                append(win_menu, MF_STRING | lock_fl, CMD_TOGGLE_LOCK as usize, "🔒 锁定贴图\tL");
+                append(win_menu, MF_STRING | lock_fl, CMD_TOGGLE_LOCK as usize, "锁定贴图\tL");
                 let top_fl = if options.always_on_top { MF_CHECKED } else { MF_UNCHECKED };
-                append(win_menu, MF_STRING | top_fl, CMD_TOGGLE_TOPMOST as usize, "📌 窗口置顶\tT");
+                append(win_menu, MF_STRING | top_fl, CMD_TOGGLE_TOPMOST as usize, "窗口置顶\tT");
                 let pass_flag = if options.passthrough { MF_CHECKED } else { MF_UNCHECKED };
-                append(win_menu, MF_STRING | pass_flag, CMD_TOGGLE_PASSTHROUGH as usize, "👻 鼠标穿透\tShift+T");
+                append(win_menu, MF_STRING | pass_flag, CMD_TOGGLE_PASSTHROUGH as usize, "鼠标穿透\tShift+T");
                 let txt_sel_fl = if text_select_enabled { MF_CHECKED } else { MF_UNCHECKED };
-                append(win_menu, MF_STRING | txt_sel_fl, CMD_TOGGLE_TEXT_SEL as usize, "🅰 允许划选文字\tE");
+                append(win_menu, MF_STRING | txt_sel_fl, CMD_TOGGLE_TEXT_SEL as usize, "允许划选文字\tE");
                 if has_annotations {
                     let fl = if hide_annotations { MF_CHECKED } else { MF_UNCHECKED };
-                    append(win_menu, MF_STRING | fl, CMD_TOGGLE_HIDE_ANN as usize, "👁 隐藏标注\tH");
+                    append(win_menu, MF_STRING | fl, CMD_TOGGLE_HIDE_ANN as usize, "隐藏标注\tH");
                 }
                 if has_text_marks {
-                    append(win_menu, MF_STRING, CMD_CLEAR_TEXT_MARKS as usize, "🧹 清除文字高亮标记");
+                    append(win_menu, MF_STRING, CMD_CLEAR_TEXT_MARKS as usize, "清除文字高亮标记");
                 }
-                let w = wide_null("⚙️ 窗口控制");
+                let w = wide_null("窗口控制");
                 let _ = AppendMenuW(menu, MF_POPUP, win_menu.0 as usize, PCWSTR(w.as_ptr()));
             }
 
             // 分类 4：贴图分组
             if let Ok(group_menu) = CreatePopupMenu() {
-                append(group_menu, MF_STRING, CMD_MOVE_NEW_GROUP as usize, "➕ 移入新建分组…\tG");
+                append(group_menu, MF_STRING, CMD_MOVE_NEW_GROUP as usize, "移入新建分组…\tG");
                 if current_group_id.is_some() {
                     append(group_menu, MF_STRING, CMD_GROUP_CLEAR as usize, "移回默认分组");
                 }
@@ -2709,13 +2783,13 @@ mod win {
                         );
                     }
                 }
-                let w = wide_null("🗂 贴图分组");
+                let w = wide_null("贴图分组");
                 let _ = AppendMenuW(menu, MF_POPUP, group_menu.0 as usize, PCWSTR(w.as_ptr()));
             }
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            append(menu, MF_STRING, CMD_CLOSE as usize, "📦 关闭并归档\tEsc");
-            append(menu, MF_STRING, CMD_DESTROY as usize, "🗑 彻底销毁\tDel");
+            append(menu, MF_STRING, CMD_CLOSE as usize, "关闭并归档\tEsc");
+            append(menu, MF_STRING, CMD_DESTROY as usize, "彻底销毁\tDel");
             append(menu, MF_STRING, CMD_CLOSE_ALL as usize, "关闭全部贴图");
 
             let _previous_state = SetFocus(Some(hwnd));
@@ -6236,5 +6310,54 @@ mod tests {
             Some(ToolbarBtn::Passthrough)
         );
         assert_eq!(hit_test_toolbar(340, 220, 10, 10), None);
+    }
+
+    #[test]
+    fn rgba_to_bgra_fast_matches_scalar_all_tails() {
+        for &pixels in &[0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 255, 257] {
+            let src: Vec<u8> = (0..pixels * 4).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect();
+            let mut got = vec![0u8; src.len()];
+            win::rgba_to_bgra_fast(&src, &mut got);
+            let mut expected = vec![0u8; src.len()];
+            for i in 0..pixels {
+                let o = i * 4;
+                expected[o] = src[o + 2];
+                expected[o + 1] = src[o + 1];
+                expected[o + 2] = src[o];
+                expected[o + 3] = src[o + 3];
+            }
+            assert_eq!(got, expected, "mismatch for pixels={pixels}");
+        }
+    }
+
+    #[test]
+    #[ignore = "release microbenchmark"]
+    fn bench_delusional_pin_rgba_to_bgra_4k() {
+        let len = 3840 * 2160 * 4;
+        let src = vec![0x5Au8; len];
+        let mut dst = vec![0u8; len];
+        win::rgba_to_bgra_fast(&src, &mut dst);
+        let iters = 10u32;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
+            std::hint::black_box(dst[0]);
+        }
+        let scalar_ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        let t1 = std::time::Instant::now();
+        for _ in 0..iters {
+            win::rgba_to_bgra_fast(&src, &mut dst);
+            std::hint::black_box(dst[0]);
+        }
+        let simd_ms = t1.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        println!(
+            "[BENCH] pin 4K rgba_to_bgra: scalar={scalar_ms:.3} ms, avx2={simd_ms:.3} ms, speedup={:.2}x",
+            scalar_ms / simd_ms.max(1e-6)
+        );
     }
 }

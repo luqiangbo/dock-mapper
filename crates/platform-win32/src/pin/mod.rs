@@ -1,5 +1,7 @@
 pub mod animated_pin;
 pub mod color_card;
+pub mod d3d_effects;
+pub mod dcomp_presenter;
 pub mod file_card;
 pub mod native_pin;
 mod pin_archive;

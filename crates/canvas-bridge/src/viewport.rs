@@ -2,13 +2,13 @@ use crate::protocol::{RectF, RenderBackground, ViewportState};
 use figcraft_render::View;
 
 /// 滚轮缩放/平移停止后触发全分辨率清晰重绘的防抖延时（毫秒）。
-pub const SETTLE_FULL_RENDER_MS: u64 = 80;
+pub const SETTLE_FULL_RENDER_MS: u64 = 55;
 /// 连续缩放期间允许提交中间 LOD 帧的最小间隔（毫秒），防止每格滚轮都阻塞光栅化。
-pub const ZOOM_INTERACTIVE_THROTTLE_MS: u64 = 64;
+pub const ZOOM_INTERACTIVE_THROTTLE_MS: u64 = 32;
 /// 连续缩放期间触发中间 LOD 重绘的倍率漂移阈值（低于此值全程纯 GPU 重投影零 CPU 开销）。
-pub const ZOOM_REPROJECT_DRIFT_RATIO: f32 = 1.35;
-/// 连续平移期间允许提交局部条带重绘的最小间隔（毫秒）。
-pub const PAN_INTERACTIVE_THROTTLE_MS: u64 = 32;
+pub const ZOOM_REPROJECT_DRIFT_RATIO: f32 = 1.25;
+/// 连续平移期间允许提交局部条带重绘的最小间隔（毫秒，拉升至 60Hz 响应）。
+pub const PAN_INTERACTIVE_THROTTLE_MS: u64 = 16;
 
 pub fn compute_reprojection_rect(rendered: &View, current: ViewportState) -> RectF {
     let zoom = current.zoom as f64;
