@@ -27,8 +27,10 @@ cbuffer Frame : register(b0) {
     float4 cameraBasis; // elevation sin/cos, depth scale, weather (0=sun,1=rain,2=snow,3=night)
     float4 drawPass; // shadow/mode, offset x/clock, offset z/opacity, opacity
 };
-struct V {float3 p:POSITION;float3 n:NORMAL;float4 c:COLOR;uint4 j:BLENDINDICES;float4 w:BLENDWEIGHT;float2 eye:TEXCOORD0;};
-struct P {float4 p:SV_POSITION;float3 n:NORMAL;float4 c:COLOR;float h:TEXCOORD0;};
+Texture2D baseTex : register(t0);
+SamplerState linSamp : register(s0);
+struct V {float3 p:POSITION;float3 n:NORMAL;float4 c:COLOR;uint4 j:BLENDINDICES;float4 w:BLENDWEIGHT;float2 eye:TEXCOORD0;float2 uv:TEXCOORD1;};
+struct P {float4 p:SV_POSITION;float3 n:NORMAL;float4 c:COLOR;float h:TEXCOORD0;float2 uv:TEXCOORD1;};
 struct B {float4 p:SV_POSITION;float2 uv:TEXCOORD0;};
 struct W {float4 p:SV_POSITION;float2 uv:TEXCOORD0;float alpha:TEXCOORD1;float kind:TEXCOORD2;};
 float3 turn(float3 p) {float c=cos(view.x),s=sin(view.x);return float3(c*p.x+s*p.z,p.y,-s*p.x+c*p.z);}
@@ -50,7 +52,7 @@ P vs(V v) {
     }
     float x=q.x*view.w;float y=(q.y*cameraBasis.y-q.z*cameraBasis.x)*view.w;
     P o;o.p=float4((x+features.y-view.y/2)*2/view.y, (y+view.z/2-features.z)*2/view.z, 0.5-(q.z*cameraBasis.y+q.y*cameraBasis.x)*cameraBasis.z,1);
-    o.n=n;o.c=v.c;o.h=max(0,p.y);return o;
+    o.n=n;o.c=v.c;o.h=max(0,p.y);o.uv=v.uv;return o;
 }
 float4 ps(P p):SV_TARGET {
     int wt = (int)round(cameraBasis.w);
@@ -74,8 +76,10 @@ float4 ps(P p):SV_TARGET {
                   : (wt == 2) ? float3(0.14,0.18,0.24)
                   : float3(0.12,0.18,0.30);
     float baseAmb = (wt == 3) ? 0.38 : (wt == 1 ? 0.48 : 0.50);
-    float3 litColor=p.c.rgb*tint*(baseAmb+0.62*key+0.12*fill)+rimCol*rim*0.55;
-    float outA = (drawPass.w > 0.001) ? drawPass.w : 1.0;
+    float4 texSample = baseTex.Sample(linSamp, p.uv);
+    float3 albedo = p.c.rgb * pow(saturate(texSample.rgb), 2.2);
+    float3 litColor=albedo*tint*(baseAmb+0.62*key+0.12*fill)+rimCol*rim*0.55;
+    float outA = (drawPass.w > 0.001) ? drawPass.w : texSample.a;
     return float4(pow(saturate(litColor),1/2.2)*outA,outA);
 }
 B blob_vs(uint id : SV_VertexID) {
@@ -319,6 +323,9 @@ pub struct MeshGpu {
     blend: ID3D11BlendState,
     depth: ID3D11DepthStencilState,
     shadow_depth: ID3D11DepthStencilState,
+    base_srv: ID3D11ShaderResourceView,
+    white_srv: ID3D11ShaderResourceView,
+    sampler: ID3D11SamplerState,
     pub animator: Animator,
     count: u32,
     /// Snow paw-print ring buffer: (world_x, world_z, birth_clock, yaw).
@@ -439,6 +446,7 @@ fn uv_sphere(radius: f32) -> (Vec<Vertex>, Vec<u32>) {
                 joints: [0, 0, 0, 0],
                 weights: [1.0, 0.0, 0.0, 0.0],
                 eye: [0.0, 0.0],
+                uv: [u, v],
             });
         }
     }
@@ -496,15 +504,17 @@ impl MeshGpu {
                 .CreatePixelShader(&fp_pcode, None, Some(&mut footprint_ps))
                 .map_err(err)?;
             let fields = [
-                (s!("POSITION"), DXGI_FORMAT_R32G32B32_FLOAT, 0),
-                (s!("NORMAL"), DXGI_FORMAT_R32G32B32_FLOAT, 12),
-                (s!("COLOR"), DXGI_FORMAT_R32G32B32A32_FLOAT, 24),
-                (s!("BLENDINDICES"), DXGI_FORMAT_R32G32B32A32_UINT, 40),
-                (s!("BLENDWEIGHT"), DXGI_FORMAT_R32G32B32A32_FLOAT, 56),
-                (s!("TEXCOORD"), DXGI_FORMAT_R32G32_FLOAT, 72),
+                (s!("POSITION"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 0),
+                (s!("NORMAL"), 0, DXGI_FORMAT_R32G32B32_FLOAT, 12),
+                (s!("COLOR"), 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 24),
+                (s!("BLENDINDICES"), 0, DXGI_FORMAT_R32G32B32A32_UINT, 40),
+                (s!("BLENDWEIGHT"), 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 56),
+                (s!("TEXCOORD"), 0, DXGI_FORMAT_R32G32_FLOAT, 72),
+                (s!("TEXCOORD"), 1, DXGI_FORMAT_R32G32_FLOAT, 80),
             ];
-            let desc = fields.map(|(name, format, offset)| D3D11_INPUT_ELEMENT_DESC {
+            let desc = fields.map(|(name, idx, format, offset)| D3D11_INPUT_ELEMENT_DESC {
                 SemanticName: name,
+                SemanticIndex: idx,
                 Format: format,
                 AlignedByteOffset: offset,
                 InputSlotClass: D3D11_INPUT_PER_VERTEX_DATA,
@@ -576,6 +586,58 @@ impl MeshGpu {
                     Some(&mut shadow_depth),
                 )
                 .map_err(err)?;
+            let upload_tex = |img: &image::RgbaImage| -> Result<ID3D11ShaderResourceView> {
+                let tdesc = D3D11_TEXTURE2D_DESC {
+                    Width: img.width().max(1),
+                    Height: img.height().max(1),
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_IMMUTABLE,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    ..Default::default()
+                };
+                let init = D3D11_SUBRESOURCE_DATA {
+                    pSysMem: img.as_raw().as_ptr().cast(),
+                    SysMemPitch: img.width().max(1) * 4,
+                    SysMemSlicePitch: 0,
+                };
+                let mut tex = None;
+                device
+                    .CreateTexture2D(&tdesc, Some(&init), Some(&mut tex))
+                    .map_err(err)?;
+                let tex = tex.ok_or("桌宠贴图纹理为空")?;
+                let mut srv = None;
+                device
+                    .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                    .map_err(err)?;
+                srv.ok_or("桌宠贴图视图为空".into())
+            };
+            let white_img = image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 255, 255, 255]));
+            let white_srv = upload_tex(&white_img)?;
+            let base_srv = match &model.texture {
+                Some(img) => upload_tex(img)?,
+                None => white_srv.clone(),
+            };
+            let mut sampler = None;
+            device
+                .CreateSamplerState(
+                    &D3D11_SAMPLER_DESC {
+                        Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                        AddressU: D3D11_TEXTURE_ADDRESS_WRAP,
+                        AddressV: D3D11_TEXTURE_ADDRESS_WRAP,
+                        AddressW: D3D11_TEXTURE_ADDRESS_WRAP,
+                        ComparisonFunc: D3D11_COMPARISON_NEVER,
+                        MaxLOD: f32::MAX,
+                        ..Default::default()
+                    },
+                    Some(&mut sampler),
+                )
+                .map_err(err)?;
             let vertices = buffer(device, &model.vertices, D3D11_BIND_VERTEX_BUFFER)?;
             let indices = buffer(device, &model.indices, D3D11_BIND_INDEX_BUFFER)?;
             let (bv, bi) = uv_sphere(BALL_RADIUS);
@@ -614,6 +676,9 @@ impl MeshGpu {
                 blend: blend.ok_or("小狗混合状态为空")?,
                 depth: depth.ok_or("小狗深度状态为空")?,
                 shadow_depth: shadow_depth.ok_or("小狗阴影模板状态为空")?,
+                base_srv,
+                white_srv,
+                sampler: sampler.ok_or("桌宠贴图采样器为空")?,
                 count: model.indices.len() as u32,
                 animator: Animator::new(model),
                 footprints: Vec::with_capacity(16),
@@ -907,6 +972,8 @@ impl MeshGpu {
                 }
             }
             ctx.OMSetDepthStencilState(&self.depth, 0);
+            ctx.PSSetShaderResources(0, Some(&[Some(self.base_srv.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             frame.pass = [0.0; 4];
             ctx.UpdateSubresource(
                 &self.constants,
@@ -929,6 +996,7 @@ impl MeshGpu {
                     let ball_mat =
                         Mat4::from_scale_rotation_translation(Vec3::ONE, ball.rot, local_pos);
                     frame.bones[0] = ball_mat.to_cols_array();
+                    ctx.PSSetShaderResources(0, Some(&[Some(self.white_srv.clone())]));
                     ctx.IASetVertexBuffers(
                         0,
                         1,

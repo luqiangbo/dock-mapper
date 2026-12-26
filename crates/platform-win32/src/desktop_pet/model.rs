@@ -21,6 +21,7 @@ pub struct Vertex {
     pub joints: [u32; 4],
     pub weights: [f32; 4],
     pub eye: [f32; 2],
+    pub uv: [f32; 2],
 }
 #[derive(Clone, Copy)]
 struct Transform {
@@ -52,11 +53,52 @@ struct Clip {
 pub struct Model {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
+    pub texture: Option<image::RgbaImage>,
     nodes: Vec<Node>,
     joints: Vec<usize>,
     inverse: Vec<Mat4>,
     clips: Vec<Clip>,
     rest_feet: [Vec3; 4],
+}
+fn decode_gltf_image(img: &gltf::image::Data) -> image::RgbaImage {
+    let mut out = image::RgbaImage::new(img.width.max(1), img.height.max(1));
+    let raw = out.as_mut();
+    match img.format {
+        gltf::image::Format::R8G8B8A8 => {
+            let len = raw.len().min(img.pixels.len());
+            raw[..len].copy_from_slice(&img.pixels[..len]);
+        }
+        gltf::image::Format::R8G8B8 => {
+            for (dst, src) in raw.chunks_exact_mut(4).zip(img.pixels.chunks_exact(3)) {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
+            }
+        }
+        gltf::image::Format::R8G8 => {
+            for (dst, src) in raw.chunks_exact_mut(4).zip(img.pixels.chunks_exact(2)) {
+                dst[0] = src[0];
+                dst[1] = src[0];
+                dst[2] = src[0];
+                dst[3] = src[1];
+            }
+        }
+        gltf::image::Format::R8 => {
+            for (dst, &v) in raw.chunks_exact_mut(4).zip(img.pixels.iter()) {
+                dst[0] = v;
+                dst[1] = v;
+                dst[2] = v;
+                dst[3] = 255;
+            }
+        }
+        _ => {
+            for dst in raw.chunks_exact_mut(4) {
+                dst.copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+    }
+    out
 }
 type Result<T> = std::result::Result<T, String>;
 impl Model {
@@ -65,15 +107,15 @@ impl Model {
         MODEL
             .get_or_init(|| {
                 Self::load(include_bytes!(
-                    "../../../../resources/desktop-pet/shiba/ShibaInu.gltf"
+                    "../../../../resources/desktop-pet/fox/Fox.glb"
                 ))
                 .map(Arc::new)
             })
             .clone()
     }
     fn load(bytes: &[u8]) -> Result<Self> {
-        let (doc, buffers, _images) =
-            gltf::import_slice(bytes).map_err(|e| format!("读取小狗 glTF 模型失败：{e}"))?;
+        let (doc, buffers, images) =
+            gltf::import_slice(bytes).map_err(|e| format!("读取桌宠 glTF 模型失败：{e}"))?;
         if buffers.is_empty() {
             return Err("模型缓冲缺失".into());
         }
@@ -120,7 +162,7 @@ impl Model {
             return Err("小狗骨骼数量或索引无效".into());
         }
         let reader = skin.reader(|b| Some(&buffers[b.index()][..]));
-        let inverse: Vec<Mat4> = reader
+        let mut inverse: Vec<Mat4> = reader
             .read_inverse_bind_matrices()
             .ok_or("模型缺少逆绑定矩阵")?
             .map(|m| Mat4::from_cols_array_2d(&m))
@@ -128,19 +170,59 @@ impl Model {
         if inverse.len() != joints.len() {
             return Err("绑定矩阵与骨骼数量不一致".into());
         }
-        let mesh = doc.meshes().next().ok_or("模型缺少网格")?;
+        let mesh = doc
+            .nodes()
+            .find(|n| n.skin().is_some())
+            .and_then(|n| n.mesh())
+            .or_else(|| doc.meshes().next())
+            .ok_or("模型缺少网格")?;
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
+        let mut texture: Option<image::RgbaImage> = None;
         for prim in mesh.primitives() {
             let preader = prim.reader(|b| Some(&buffers[b.index()][..]));
             let positions: Vec<[f32; 3]> = preader
                 .read_positions()
                 .ok_or("模型缺少顶点坐标")?
                 .collect();
-            let normals: Vec<[f32; 3]> = preader
-                .read_normals()
-                .ok_or("模型缺少法线")?
-                .collect();
+            let raw_indices: Vec<u32> = preader
+                .read_indices()
+                .map(|it| it.into_u32().collect())
+                .unwrap_or_else(|| (0..positions.len() as u32).collect());
+            let normals: Vec<[f32; 3]> = match preader.read_normals() {
+                Some(it) => it.collect(),
+                None => {
+                    let mut acc = vec![Vec3::ZERO; positions.len()];
+                    for tri in raw_indices.chunks_exact(3) {
+                        let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+                        if i0 < positions.len() && i1 < positions.len() && i2 < positions.len() {
+                            let p0 = Vec3::from_array(positions[i0]);
+                            let p1 = Vec3::from_array(positions[i1]);
+                            let p2 = Vec3::from_array(positions[i2]);
+                            let fnrm = (p1 - p0).cross(p2 - p0);
+                            acc[i0] += fnrm;
+                            acc[i1] += fnrm;
+                            acc[i2] += fnrm;
+                        }
+                    }
+                    acc.into_iter()
+                        .map(|n| {
+                            let u = n.normalize_or_zero();
+                            if u.length_squared() > 0.5 {
+                                u.to_array()
+                            } else {
+                                [0.0, 1.0, 0.0]
+                            }
+                        })
+                        .collect()
+                }
+            };
+            let vcolors: Option<Vec<[f32; 4]>> = preader
+                .read_colors(0)
+                .map(|c| c.into_rgba_f32().collect());
+            let tex_coords: Option<Vec<[f32; 2]>> = preader
+                .read_tex_coords(0)
+                .map(|t| t.into_f32().collect());
             let joint_attr: Vec<[u16; 4]> = preader
                 .read_joints(0)
                 .ok_or("模型缺少骨骼索引")?
@@ -158,7 +240,16 @@ impl Model {
                 return Err("模型顶点属性长度不符".into());
             }
             let mat = prim.material();
-            let color = mat.pbr_metallic_roughness().base_color_factor();
+            let pbr = mat.pbr_metallic_roughness();
+            let factor = pbr.base_color_factor();
+            if texture.is_none() {
+                if let Some(info) = pbr.base_color_texture() {
+                    let img_idx = info.texture().source().index();
+                    if let Some(img_data) = images.get(img_idx) {
+                        texture = Some(decode_gltf_image(img_data));
+                    }
+                }
+            }
             let eye = mat.name().is_some_and(|n| n.starts_with("Eyes_"));
             let eye_center = if eye {
                 positions.iter().map(|p| p[1]).sum::<f32>() / positions.len().max(1) as f32
@@ -179,6 +270,18 @@ impl Model {
                 for x in &mut w {
                     *x /= sum;
                 }
+                let color = if let Some(vc) = &vcolors {
+                    let c = vc[i];
+                    [
+                        c[0] * factor[0],
+                        c[1] * factor[1],
+                        c[2] * factor[2],
+                        c[3] * factor[3],
+                    ]
+                } else {
+                    factor
+                };
+                let uv = tex_coords.as_ref().and_then(|t| t.get(i).copied()).unwrap_or([0.0, 0.0]);
                 vertices.push(Vertex {
                     position: positions[i],
                     normal: normals[i],
@@ -186,10 +289,10 @@ impl Model {
                     joints: j,
                     weights: w,
                     eye: [if eye { 1.0 } else { 0.0 }, eye_center],
+                    uv,
                 });
             }
-            let idx_iter = preader.read_indices().ok_or("模型缺少三角形索引")?.into_u32();
-            for idx in idx_iter {
+            for idx in raw_indices {
                 if idx as usize >= positions.len() {
                     return Err("三角形索引越界".into());
                 }
@@ -247,9 +350,48 @@ impl Model {
                 channels,
             });
         }
+        // Auto-normalize any model height (cm-scale like Khronos Fox 78.9cm or m-scale 0.85m)
+        // to ~2.65 model units so camera, shadows, puddles & 3D ball stay consistent.
+        let max_y = vertices
+            .iter()
+            .map(|v| v.position[1])
+            .fold(0.0_f32, f32::max);
+        let unit_scale = if max_y > 0.1 && (max_y < 1.5 || max_y > 6.0) {
+            2.65 / max_y
+        } else {
+            1.0
+        };
+        if (unit_scale - 1.0).abs() > 1e-3 {
+            for v in &mut vertices {
+                v.position[0] *= unit_scale;
+                v.position[1] *= unit_scale;
+                v.position[2] *= unit_scale;
+                v.eye[1] *= unit_scale;
+            }
+            for n in &mut nodes {
+                n.rest.t *= unit_scale;
+            }
+            for m in &mut inverse {
+                m.w_axis.x *= unit_scale;
+                m.w_axis.y *= unit_scale;
+                m.w_axis.z *= unit_scale;
+            }
+            for c in &mut clips {
+                for ch in &mut c.channels {
+                    if ch.path == "translation" {
+                        for val in &mut ch.values {
+                            for comp in val.iter_mut().take(3) {
+                                *comp *= unit_scale;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut model = Self {
             vertices,
             indices,
+            texture,
             nodes,
             joints,
             inverse,
@@ -257,10 +399,19 @@ impl Model {
             rest_feet: [Vec3::ZERO; 4],
         };
         let rest = model.nodes.iter().map(|n| n.rest).collect::<Vec<_>>();
-        for (i, name) in ["IKFrontLeg.L", "IKFrontLeg.R", "IKBackLeg.L", "IKBackLeg.R"]
-            .iter()
-            .enumerate()
-        {
+        let foot_names = if model.nodes.iter().any(|n| n.name == "b_LeftHand_011") {
+            [
+                "b_LeftHand_011",
+                "b_RightHand_08",
+                "b_LeftFoot02_018",
+                "b_RightFoot02_022",
+            ]
+        } else if model.nodes.iter().any(|n| n.name == "FrontLeftPaw") {
+            ["FrontLeftPaw", "FrontRightPaw", "HindLeftPaw", "HindRightPaw"]
+        } else {
+            ["IKFrontLeg.L", "IKFrontLeg.R", "IKBackLeg.L", "IKBackLeg.R"]
+        };
+        for (i, name) in foot_names.iter().enumerate() {
             if let Some(node) = model.nodes.iter().position(|n| n.name == *name) {
                 model.rest_feet[i] = model.global(node, &rest).transform_point3(Vec3::ZERO);
             }
@@ -436,7 +587,153 @@ impl Model {
         let (s, r, t) = (parent.inverse() * desired).to_scale_rotation_translation();
         p[foot] = Transform { t, r, s };
     }
+    fn has_clip(&self, name: &str) -> bool {
+        self.clips.iter().any(|c| c.name == name)
+    }
     fn target(&self, p: &Pose) -> Vec<Transform> {
+        // Khronos official Fox.glb path (`Survey`, `Walk`, `Run` + Blender-authored rich fox clips):
+        // pure native animations with natural quadruped proportions + mouse gaze + spring tail!
+        if self.has_clip("Survey") && self.has_clip("Walk") && self.has_clip("Run") {
+            let (clip_name, time, looping) = match p.kind {
+                Action::Walk | Action::Brake => ("Walk", p.phase * 0.72, true),
+                Action::Run => ("Run", p.phase * 1.15, true),
+                Action::Spin => ("Run", p.action_time * 1.35, true),
+                Action::Sit if self.has_clip("Sit") => ("Sit", p.clock, true),
+                Action::LieDown if self.has_clip("LieDown") => ("LieDown", p.clock, true),
+                Action::Sleep if self.has_clip("Sleep") => ("Sleep", p.clock * 0.65, true),
+                Action::Stretch if self.has_clip("Stretch") => ("Stretch", p.action_time, false),
+                Action::PawLeft if self.has_clip("PawLeft") => ("PawLeft", p.action_time, false),
+                Action::PawRight if self.has_clip("PawRight") => ("PawRight", p.action_time, false),
+                Action::Roll if self.has_clip("Roll") => ("Roll", p.action_time, false),
+                Action::Shake | Action::Scratch if self.has_clip("Shake") => {
+                    ("Shake", p.action_time, false)
+                }
+                Action::Play if self.has_clip("Pounce") => ("Pounce", p.clock, true),
+                Action::Play => ("Run", p.clock * 1.1, true),
+                Action::Sleep => ("Survey", p.clock * 0.25, true),
+                _ => ("Survey", p.clock * 0.85, true),
+            };
+            let mut pose = if looping {
+                self.sample(clip_name, time)
+            } else {
+                self.sample_clamped(clip_name, time)
+            };
+            if !matches!(p.kind, Action::Sleep | Action::Roll) {
+                let yaw = p.look.clamp(-0.90, 0.90);
+                let pitch = p.look_pitch.clamp(-0.28, 0.28);
+                self.rotate_world(
+                    &mut pose,
+                    "b_Neck_04",
+                    Quat::from_rotation_y(yaw * 0.40) * Quat::from_rotation_x(pitch * 0.35),
+                );
+                self.rotate_world(
+                    &mut pose,
+                    "b_Head_05",
+                    Quat::from_rotation_y(yaw * 0.60) * Quat::from_rotation_x(pitch * 0.45),
+                );
+            }
+            if p.kind == Action::Spin {
+                let spin_yaw = p.action_time * 4.2 * p.spin_dir;
+                self.rotate_world(&mut pose, "b_Root_00", Quat::from_rotation_y(spin_yaw));
+            }
+            return pose;
+        }
+        // Native artist-authored clip path for clean hierarchical rigs (e.g. Carve CC0 Red Shiba):
+        // plays 100% real artist animations directly with zero procedural leg bending!
+        if self.has_clip("SitIdle") && self.has_clip("TailWag") {
+            let (clip_name, time, looping) = match p.kind {
+                Action::Walk | Action::Brake => ("Walk", p.phase * 1.04, true),
+                Action::Run => ("Run", p.phase * 0.54, true),
+                Action::Spin => ("Trot", p.action_time * 1.35, true),
+                Action::Sit => {
+                    if p.action_time < 0.78 && self.has_clip("SitDown") {
+                        ("SitDown", p.action_time, false)
+                    } else {
+                        ("SitIdle", p.clock, true)
+                    }
+                }
+                Action::LieDown | Action::Sleep => ("SitIdle", p.clock * 0.55, true),
+                Action::Wake => ("StandUp", p.action_time, false),
+                Action::Tilt => ("LookAround", p.action_time, true),
+                Action::Sniff => ("Sniff", p.action_time, true),
+                Action::Play => ("Trot", p.clock * 1.15, true),
+                Action::PawLeft
+                | Action::PawRight
+                | Action::Stretch
+                | Action::Shake
+                | Action::Scratch
+                | Action::Roll => ("TailWag", p.clock * 1.2, true),
+                Action::Idle => ("Idle", p.clock, true),
+            };
+            let mut pose = if looping {
+                self.sample(clip_name, time)
+            } else {
+                self.sample_clamped(clip_name, time)
+            };
+            // Gentle mouse gaze on Neck & Head when awake
+            if !matches!(p.kind, Action::Sleep) {
+                let yaw = p.look.clamp(-0.90, 0.90);
+                let pitch = p.look_pitch.clamp(-0.28, 0.28);
+                self.rotate_world(
+                    &mut pose,
+                    "Neck",
+                    Quat::from_rotation_y(yaw * 0.40) * Quat::from_rotation_x(pitch * 0.35),
+                );
+                self.rotate_world(
+                    &mut pose,
+                    "Head",
+                    Quat::from_rotation_y(yaw * 0.60) * Quat::from_rotation_x(pitch * 0.45),
+                );
+            }
+            if p.kind == Action::Spin {
+                let spin_yaw = p.action_time * 4.2 * p.spin_dir;
+                self.rotate_world(&mut pose, "Root", Quat::from_rotation_y(spin_yaw));
+            }
+            return pose;
+        }
+        // Fallback for legacy rigs
+        let native_clip = match p.kind {
+            Action::Sit => Some(("Sit", p.clock, true)),
+            Action::LieDown => Some(("LieDown", p.clock, true)),
+            Action::Sleep => Some(("Sleep", p.clock * 0.7, true)),
+            Action::Roll => Some(("Roll", p.action_time, false)),
+            Action::Stretch => Some(("Stretch", p.action_time, false)),
+            Action::PawLeft => Some(("PawLeft", p.action_time, false)),
+            Action::PawRight => Some(("PawRight", p.action_time, false)),
+            Action::Shake => Some(("Shake", p.action_time, false)),
+            Action::Play => Some(("Play", p.clock, true)),
+            _ => None,
+        };
+        if let Some((clip_name, time, looping)) = native_clip {
+            if self.has_clip(clip_name) {
+                let mut pose = if looping {
+                    self.sample(clip_name, time)
+                } else {
+                    self.sample_clamped(clip_name, time)
+                };
+                // Gently track the mouse cursor with neck/head when awake and not rolling.
+                if !matches!(p.kind, Action::Sleep | Action::Roll) {
+                    let yaw = p.look.clamp(-0.95, 0.95);
+                    let pitch = p.look_pitch.clamp(-0.30, 0.30);
+                    self.rotate_world(
+                        &mut pose,
+                        "Neck1",
+                        Quat::from_rotation_y(yaw * 0.25) * Quat::from_rotation_x(pitch * 0.25),
+                    );
+                    self.rotate_world(
+                        &mut pose,
+                        "Neck2",
+                        Quat::from_rotation_y(yaw * 0.30) * Quat::from_rotation_x(pitch * 0.30),
+                    );
+                    self.rotate_world(
+                        &mut pose,
+                        "Head",
+                        Quat::from_rotation_y(yaw * 0.45) * Quat::from_rotation_x(pitch * 0.45),
+                    );
+                }
+                return pose;
+            }
+        }
         let (clip, time) = match p.kind {
             Action::Walk | Action::Brake => ("Walk", p.phase * 1.066667),
             Action::Run => ("Gallop", p.phase * 0.566667),
@@ -829,6 +1126,14 @@ impl Animator {
         let n = current.len();
         let mut springs = Vec::new();
         for (name, stiff, drag, grav, max_a) in [
+            ("b_Tail01_012", 190.0, 11.0, 0.10, 0.48),
+            ("b_Tail02_013", 160.0, 10.0, 0.12, 0.56),
+            ("b_Tail03_014", 130.0, 9.0, 0.14, 0.62),
+            ("TailBase", 190.0, 11.0, 0.12, 0.55),
+            ("TailMid", 160.0, 10.0, 0.15, 0.65),
+            ("TailTip", 130.0, 9.0, 0.18, 0.72),
+            ("EarLeft", 280.0, 14.0, 0.10, 0.36),
+            ("EarRight", 280.0, 14.0, 0.10, 0.36),
             ("Tail1", 190.0, 11.0, 0.15, 0.65),
             ("Tail2", 160.0, 10.0, 0.18, 0.72),
             ("Tail3", 130.0, 9.0, 0.20, 0.80),
@@ -857,7 +1162,15 @@ impl Animator {
     }
     /// World-space mouth socket position in model units (for zero-clip 3D ball carrying).
     pub fn mouth_position(&self) -> Vec3 {
-        if let Some(head) = self.model.nodes.iter().position(|n| n.name == "Head") {
+        if let Some(nose) = self.model.nodes.iter().position(|n| n.name == "NoseSocket") {
+            let m = self.model.global(nose, &self.current);
+            m.transform_point3(Vec3::ZERO)
+        } else if let Some(head) = self
+            .model
+            .nodes
+            .iter()
+            .position(|n| n.name == "b_Head_05" || n.name == "Head")
+        {
             let m = self.model.global(head, &self.current);
             m.transform_point3(Vec3::new(0.0, 0.05, 0.55))
         } else {
@@ -867,10 +1180,19 @@ impl Animator {
     /// Current model-space positions of the 4 paws and whether each paw is touching ground.
     pub fn foot_contacts(&self) -> [(Vec3, bool); 4] {
         let mut out = [(Vec3::ZERO, false); 4];
-        for (i, name) in ["IKFrontLeg.L", "IKFrontLeg.R", "IKBackLeg.L", "IKBackLeg.R"]
-            .iter()
-            .enumerate()
-        {
+        let foot_names = if self.model.nodes.iter().any(|n| n.name == "b_LeftHand_011") {
+            [
+                "b_LeftHand_011",
+                "b_RightHand_08",
+                "b_LeftFoot02_018",
+                "b_RightFoot02_022",
+            ]
+        } else if self.model.nodes.iter().any(|n| n.name == "FrontLeftPaw") {
+            ["FrontLeftPaw", "FrontRightPaw", "HindLeftPaw", "HindRightPaw"]
+        } else {
+            ["IKFrontLeg.L", "IKFrontLeg.R", "IKBackLeg.L", "IKBackLeg.R"]
+        };
+        for (i, name) in foot_names.iter().enumerate() {
             if let Some(node) = self.model.nodes.iter().position(|n| n.name == *name) {
                 let pos = self
                     .model
@@ -939,7 +1261,8 @@ impl Animator {
         let total_yaw = p.heading + l.yaw;
         let yaw_rate = ((total_yaw - self.last_yaw) / dt).clamp(-14.0, 14.0);
         self.last_yaw = total_yaw;
-        if l.use_stepping {
+        let has_legacy_ik = self.model.nodes.iter().any(|n| n.name == "IKFrontLeg.L");
+        if has_legacy_ik && l.use_stepping {
             // Compute each foot's live ideal world position from the ACTUAL current
             // rotated/C-bent shoulders & hips in `self.current`, projected to the floor.
             let heading_rot = Quat::from_rotation_y(p.heading);
@@ -990,7 +1313,8 @@ impl Animator {
         } else {
             self.stepping.reset();
         }
-        let can_plant = !l.use_stepping
+        let can_plant = has_legacy_ik
+            && !l.use_stepping
             && p.plant_feet
             && matches!(p.kind, Action::Walk | Action::Run | Action::Brake);
         let rotation = Quat::from_rotation_y(p.heading);

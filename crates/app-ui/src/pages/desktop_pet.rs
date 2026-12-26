@@ -243,7 +243,7 @@ impl Render for DesktopPetPage {
         };
         let header = page_header(
             "桌面宠物",
-            Some("3D 柴犬桌面陪伴 · 走跑、天气氛围、3D 玩球与鼠标互动".into()),
+            Some("3D 小狐狸桌面陪伴 · 走跑、坐趴蜷睡、天气氛围、3D 玩球与鼠标互动".into()),
             Some(StatusBadge::new(badge, label).into_any_element()),
             None,
             None,
