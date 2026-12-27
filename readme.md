@@ -1,24 +1,66 @@
 # DockMapper
 
-Windows 个人桌面工具的纯 Rust 重构工作区。当前完成 M0、M1：底层模块已去 Tauri 化；普通启动暂时不显示窗口，工作台和完整界面装配留 M2–M4。
+Windows 个人桌面效率工具的纯 Rust 实现，基于 `gpui` / `gpui-kit` 原生界面壳层与 `figcraft` 无头矢量引擎（彻底去 Tauri / WebView / FFmpeg，常驻私有内存 `< 100 MB`）。
 
-| 模块 | 内容 |
-| --- | --- |
-| platform-win32 | DXGI/GDI 抓屏、元素探测、原生贴图、热键、剪贴板监听、Quick Paste 原生操作、按键映射、遥测、托盘 |
-| storage | 共享 SQLite、截图历史与缩略图、剪贴板历史、贴图归档与分组、配置、日志 |
-| ocr-translate | 内置 PP-OCRv6_small 本地 OCR/坐标块、二维码、多源与 AI 分块翻译、术语表 |
-| core-session / canvas-bridge / recorder / app-ui | 后续里程碑的依赖骨架，尚未实现相应功能 |
+## 核心功能
 
-保留并提交 Cargo.lock；ort 与 ort-sys 固定为 2.0.0-rc.12。使用 Windows MSVC / Rust 1.100.1。
+- **极速截图与标注**：DXGI 抓屏、UI 元素探测吸附、矢量标注（含聚光灯/水印/马赛克/美化）、取色放大镜、自定义/延时截图，支持截屏时可选隐藏主窗口与桌面宠物。
+- **纯 Rust 增量长截图与无 FFmpeg 区域录屏**：纵横向滚动拼接长截图；支持 Windows Media Foundation GPU 硬件编码 MP4（H.264）、动态 WebP、GIF、WASAPI 双轨音频与回放剪辑。
+- **轻量 Figma 工作台（Studio）**：多标签 `.figcraft` 存取、无限画布、图层树与属性检查器、SVG 可编辑导入、PNG/WebP/SVG/PDF 导出。
+- **多形态原生贴图**：图片 / 划词 / 文本 / 文件 / 颜色 / 动图 / 窗口画中画，支持分组归档与窗外悬浮工具栏。
+- **本地 OCR 与翻译**：内置 PP-OCRv6 离线文字识别与划词、二维码解码，支持多源国内外翻译 API、AI 大模型块级翻译、自定义术语表与一键原位翻译图层。
+- **剪贴板与 Quick Paste**：剪贴板历史监听、瀑布流预览、二维码分享与快捷键快速粘贴。
+- **3D 桌面宠物**：D3D11 + DirectComposition 渲染的拟真小狐狸，支持 23 组骨骼动画、鼠标互动（抚摸、逗玩、抛球、光标避让/跟随）与天气氛围。
+- **系统工具**：硬件/网络实时监控与 7/14/30 天历史图表、任务栏监控挂件、纯 Windows 注册表 Scancode Map 按键映射、系统托盘。
+
+## Workspace 结构
+
+| Crate | 职责 |
+| :--- | :--- |
+| `apps/dock-mapper` | 主程序入口、服务装配与窗口路由 |
+| `crates/app-ui` | 基于 `gpui-kit` 与 `components/antd/` 的主工作台、截图/录屏/长截图界面与各业务页 |
+| `crates/canvas-bridge` | 唯一胶水层：连接 `gpui` 与 `figcraft-render`（后台增量渲染线程、覆盖层与像素转换） |
+| `crates/core-session` | 封装 `figcraft-engine` 文档会话、命令派发、Undo/Redo 与多格式导出 |
+| `crates/recorder` | 无 FFmpeg 区域录屏（Media Foundation H.264、动态 WebP、GIF、WASAPI 音频） |
+| `crates/ocr-translate` | PP-OCRv6 离线 OCR、二维码解码、多源/AI 翻译与术语表 |
+| `crates/platform-win32` | Win32 原生能力：DXGI 抓屏、长截图拼接、原生贴图、3D 桌面宠物、任务栏挂件、剪贴板、热键、Scancode Map、系统遥测、托盘 |
+| `crates/storage` | 共享 SQLite 存储（配置、截图历史与缩略图、剪贴板、贴图归档/分组、监控历史、运行日志） |
+| `vendor/paddleocr_rs_onnx` | 轻量定制的本地 ONNX OCR 推理封装 |
+
+## 运行与开发命令
+
+环境要求：Windows 10/11（MSVC 工具链）+ Rust；所有命令需携带 `--locked` 以保留根目录 `Cargo.lock`（`ort` / `ort-sys` 锁定为 `2.0.0-rc.12`）。
 
 ```powershell
-New-Item -ItemType Directory -Force target/debug/build/examples,target/debug/build/deps | Out-Null
+# 开发模式直接运行主程序
+cargo run -p dock-mapper --locked
+
+# Release 模式运行 / 构建（推荐日常使用，性能与内存表现更佳）
+cargo run -p dock-mapper --release --locked
+cargo build -p dock-mapper --release --locked
+
+# 全工作区编译检查
 cargo check --workspace --locked
+
+# 运行全工作区单元测试
 cargo test --workspace --locked
-# 显式运行真实模型推理；日常测试保持 ignored
+
+# 显式运行真实 PP-OCRv6 模型推理测试（默认 ignored）
 cargo test -p ocr-translate --test model_inference --locked -- --ignored --nocapture
+
+# 依赖边界核验
+cargo tree -p app-ui --depth 1 --locked
+cargo tree -p platform-win32 --depth 1 --locked
 ```
 
-开发期从 resources/ocr 读取模型；部署时资源位置为 exe_dir/resources/ocr，数据根目录为 exe_dir/data。独立部署运行时依赖打包尚未验证。仓库不再包含 Tauri、React、WebView 前端或旧自动发布脚本。
+## 资源与数据目录
 
-架构约束见 [AGENTS.md](AGENTS.md)，执行手册见 [REFACTOR_PLAN.md](docs/REFACTOR_PLAN.md)，实际 API 与 DLL 核对见 [API_NOTES.md](docs/API_NOTES.md)，M1 实测结果见 [M1_REPORT.md](docs/M1_REPORT.md)。
+- **OCR 模型**：开发期自动读取仓库内 `resources/ocr/`；独立部署时放置于 `<exe_dir>/resources/ocr/`。
+- **用户数据**：统一存放在 `<exe_dir>/data/`（SQLite 数据库、截图/剪贴板媒体与配置）。
+- **默认全局快捷键**：采用 `Ctrl+1..5` 体系（可在设置页自定义）。
+
+## 文档
+
+- 架构约束、UI 规范与内存原则：[AGENTS.md](AGENTS.md)
+- 重构方案与里程碑记录：[docs/REFACTOR_PLAN.md](docs/REFACTOR_PLAN.md)
+- 上游 API 与运行时核对笔记：[docs/API_NOTES.md](docs/API_NOTES.md)
