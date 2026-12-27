@@ -12,7 +12,7 @@ use crate::{
 };
 use gpui_kit::{
     component::{
-        ActiveTheme as _, Disableable as _, Sizable as _, Size, WindowExt as _,
+        ActiveTheme as _, Sizable as _, Size, WindowExt as _,
         button::{Button, ButtonVariants as _},
         h_flex,
         notification::Notification,
@@ -56,7 +56,8 @@ pub struct DesktopPetPage {
     services: AppServices,
     config: DesktopPetConfig,
     status: Status,
-    busy: bool,
+    apply_gen: u64,
+    pending_applies: u32,
     error: Option<String>,
     active: bool,
     engine: Engine,
@@ -91,12 +92,18 @@ impl DesktopPetPage {
                             return;
                         }
                         if let Ok(snapshot) = p.services.desktop_pet.snapshot() {
+                            let mut changed = p.status.running != snapshot.status.running
+                                || p.status.paused != snapshot.status.paused
+                                || p.status.error != snapshot.status.error;
                             p.status = snapshot.status;
-                            if !p.busy {
+                            if p.pending_applies == 0 && p.config != snapshot.config {
                                 p.config = snapshot.config;
+                                changed = true;
+                            }
+                            if changed {
+                                cx.notify();
                             }
                         }
-                        cx.notify();
                     })
                     .is_err()
                 {
@@ -108,7 +115,8 @@ impl DesktopPetPage {
             services,
             config,
             status,
-            busy: false,
+            apply_gen: 0,
+            pending_applies: 0,
             error,
             active: true,
             engine: Engine::new(220.0, 170.0, 0.0),
@@ -190,12 +198,14 @@ impl DesktopPetPage {
         }
         self.engine.input(event, self.preview_clock);
     }
-    fn apply(&mut self, next: DesktopPetConfig, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        self.busy = true;
+    fn apply(&mut self, mut next: DesktopPetConfig, window: &mut Window, cx: &mut Context<Self>) {
+        next.normalize();
+        // 乐观即时更新本地状态：点击瞬间零延迟响应，绝不插入临时提示行或闪烁置灰导致页面抖动
+        self.config = next.clone();
         self.error = None;
+        self.apply_gen = self.apply_gen.wrapping_add(1);
+        let seq = self.apply_gen;
+        self.pending_applies = self.pending_applies.saturating_add(1);
         let bridge = self.services.desktop_pet.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
@@ -203,14 +213,20 @@ impl DesktopPetPage {
                 .spawn(async move { bridge.apply(next).and_then(|()| bridge.snapshot()) })
                 .await;
             if let Err(e) = this.update_in(cx, |p, window, cx| {
-                p.busy = false;
+                p.pending_applies = p.pending_applies.saturating_sub(1);
+                if seq != p.apply_gen {
+                    return;
+                }
                 match result {
                     Ok(snapshot) => {
                         p.config = snapshot.config;
                         p.status = snapshot.status;
-                        window.push_notification(Notification::success("陪伴设置已保存"), cx);
                     }
                     Err(e) => {
+                        if let Ok(snapshot) = p.services.desktop_pet.snapshot() {
+                            p.config = snapshot.config;
+                            p.status = snapshot.status;
+                        }
                         p.error = Some(e.clone());
                         window.push_notification(Notification::error(e), cx);
                     }
@@ -230,7 +246,6 @@ impl Render for DesktopPetPage {
         if self.active && !self.preview_paused {
             window.request_animation_frame();
         }
-        let busy = self.busy;
         let (badge, label) = if self.status.error.is_some() {
             (BadgeStatus::Danger, "运行异常".to_string())
         } else if !self.status.paused.is_empty() {
@@ -501,7 +516,6 @@ impl Render for DesktopPetPage {
                 .when_some(error, |d, e| {
                     d.child(div().text_color(cx.theme().danger).child(e))
                 })
-                .when(busy, |d| d.child("正在应用更改…"))
                 .child(
                     SettingSection::new()
                         .title("桌面陪伴")
@@ -511,7 +525,6 @@ impl Render for DesktopPetPage {
                                     Switch::new("companion-enabled")
                                         .with_size(Size::Small)
                                         .checked(self.config.enabled)
-                                        .disabled(busy)
                                         .label("启用桌面宠物")
                                         .on_click(cx.listener(|p, value: &bool, window, cx| {
                                             let mut next = p.config.clone();
@@ -523,7 +536,6 @@ impl Render for DesktopPetPage {
                                     Switch::new("companion-hide-on-capture")
                                         .with_size(Size::Small)
                                         .checked(self.config.hide_on_capture)
-                                        .disabled(busy)
                                         .label("截屏时隐藏桌面宠物")
                                         .on_click(cx.listener(|p, value: &bool, window, cx| {
                                             let mut next = p.config.clone();
@@ -535,7 +547,6 @@ impl Render for DesktopPetPage {
                                     Switch::new("companion-pointer")
                                         .with_size(Size::Small)
                                         .checked(self.config.replace_pointer)
-                                        .disabled(busy)
                                         .label("红点替代系统光标")
                                         .on_click(cx.listener(|p, value: &bool, window, cx| {
                                             let mut next = p.config.clone();
@@ -549,14 +560,35 @@ impl Render for DesktopPetPage {
                                 .item(
                                     "桌宠大小",
                                     NumberStepper::new("companion-size", self.config.size as i32)
-                                        .range(35, 180)
+                                        .range(
+                                            DesktopPetConfig::MIN_SIZE as i32,
+                                            DesktopPetConfig::MAX_SIZE as i32,
+                                        )
                                         .step(5)
-                                        .disabled(busy)
                                         .on_change(cx.listener(|p, value: &i32, window, cx| {
                                             let mut next = p.config.clone();
                                             next.size = *value as u16;
+                                            next.normalize();
                                             p.apply(next, window, cx);
                                         })),
+                                )
+                                .item(
+                                    "停驻区 (%)",
+                                    NumberStepper::new(
+                                        "companion-pet-zone",
+                                        self.config.pet_zone_percent as i32,
+                                    )
+                                    .range(
+                                        DesktopPetConfig::MIN_PET_ZONE_PERCENT as i32,
+                                        DesktopPetConfig::MAX_PET_ZONE_PERCENT as i32,
+                                    )
+                                    .step(10)
+                                    .on_change(cx.listener(|p, value: &i32, window, cx| {
+                                        let mut next = p.config.clone();
+                                        next.pet_zone_percent = *value as u16;
+                                        next.normalize();
+                                        p.apply(next, window, cx);
+                                    })),
                                 )
                                 .item(
                                     "天气氛围",
@@ -585,7 +617,6 @@ impl Render for DesktopPetPage {
                                         } else {
                                             "暂停陪伴"
                                         })
-                                        .disabled(busy)
                                         .on_click(cx.listener(|p, _, _, cx| {
                                             if p.manual_pause.take().is_none() {
                                                 match p.services.desktop_pet.suspend("用户暂停")
@@ -601,7 +632,6 @@ impl Render for DesktopPetPage {
                                     Button::new("companion-reset")
                                         .ghost()
                                         .label("恢复默认")
-                                        .disabled(busy)
                                         .on_click(cx.listener(|p, _, window, cx| {
                                             p.apply(DesktopPetConfig::default(), window, cx)
                                         })),

@@ -259,7 +259,8 @@ impl Worker {
         let mut my = 96;
         unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut mx, &mut my) }
             .map_err(|e| e.to_string())?;
-        let scale = self.spec.size as f64 / 100.0 * mx as f64 / 96.0;
+        let clamped_size = self.spec.size.clamp(50, 150);
+        let scale = clamped_size as f64 / 100.0 * mx as f64 / 96.0;
         let mut info = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
@@ -284,6 +285,8 @@ impl Worker {
             mx as f64 / 96.0,
         );
         self.engine.set_weather(self.spec.weather);
+        self.engine
+            .set_pet_zone_ratio(f64::from(self.spec.pet_zone_percent) / 100.0);
         let pose = self.engine.step_with_dpi(now, dt, scale, mx as f64 / 96.0);
         self.engine.x = self.engine.x.clamp(bounds.left as f64, bounds.right as f64);
         self.engine.y = self.engine.y.clamp(bounds.top as f64, bounds.bottom as f64);
@@ -365,6 +368,7 @@ pub(super) fn run(
                 replace_pointer: false,
                 weather: 0,
                 hide_on_capture: false,
+                pet_zone_percent: 150,
             },
             engine: Engine::new(0.0, 0.0, 0.0),
             visuals: None,
@@ -447,6 +451,9 @@ fn message_loop(rx: &mpsc::Receiver<Command>, worker: &mut Worker, status: &Arc<
                         }
                         if buttons.usButtonFlags as u32 & RI_MOUSE_LEFT_BUTTON_UP != 0 {
                             worker.engine.input(Input::Button(false), time);
+                        }
+                        if buttons.usButtonFlags as u32 & RI_MOUSE_RIGHT_BUTTON_DOWN != 0 {
+                            worker.engine.input(Input::RightClick, time);
                         }
                         if buttons.usButtonFlags as u32 & RI_MOUSE_WHEEL != 0 {
                             worker.engine.input(

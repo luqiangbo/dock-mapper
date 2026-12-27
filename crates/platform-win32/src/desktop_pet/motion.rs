@@ -14,7 +14,7 @@ fn hold(t: f32, a: f32, b: f32, c: f32, d: f32) -> f32 {
 }
 pub fn duration(a: Action) -> f32 {
     match a {
-        Action::Wake => 1.25,
+        Action::Wake => 1.50,
         Action::Stretch => 2.1,
         Action::Tilt => 1.35,
         Action::Brake => 0.85,
@@ -31,6 +31,24 @@ pub fn duration(a: Action) -> f32 {
         Action::PetEnjoy => 1.80,
         Action::Pounce => 2.25,
         Action::HappyHop => 1.50,
+        Action::LieDown => 2.00,
+        Action::StandToSit => 0.85,
+        Action::SitToLie => 1.00,
+        Action::StandToLie => 1.00,
+        Action::LieToStand => 0.85,
+        Action::Stalk => 1.50,
+        Action::Crouch => 1.00,
+        Action::PlayBow => 1.20,
+        Action::CurlSettle => 1.35,
+        Action::LookBack => 1.00,
+        Action::SleepChinPaw => 2.00,
+        Action::SleepSide => 2.00,
+        Action::StretchMorning => 1.50,
+        Action::DigPaw => 1.35,
+        Action::SniffHigh => 1.20,
+        Action::Sneeze => 1.05,
+        Action::TailPlay => 1.35,
+        Action::HopTurn => 0.95,
         _ => 0.0,
     }
 }
@@ -72,45 +90,65 @@ impl PreviewPreset {
     pub fn sample(self, elapsed: f32, clock: f32, heading: f32) -> Pose {
         match self {
             Self::Locomotion => {
-                let t = elapsed.rem_euclid(3.6);
+                // 散步 -> 奔跑 -> 急刹停 -> 俏皮小跳转身(HopTurn) -> 优雅回头(LookBack)
+                let t = elapsed.rem_euclid(5.7);
                 if t < 1.5 {
                     demonstration(Action::Walk, t, clock, heading)
                 } else if t < 3.0 {
                     demonstration(Action::Run, t - 1.5, clock, heading)
+                } else if t < 3.8 {
+                    demonstration(Action::Brake, t - 3.0, clock, heading)
+                } else if t < 4.75 {
+                    demonstration(Action::HopTurn, t - 3.8, clock, heading)
                 } else {
-                    demonstration(Action::Brake, 0.6 + (t - 3.0), clock, heading)
+                    demonstration(Action::LookBack, t - 4.75, clock, heading)
                 }
             }
             Self::Pounce => {
-                let t = elapsed.rem_euclid(3.6);
-                if t < 2.35 {
-                    demonstration(Action::Pounce, t, clock, heading)
+                // 「空气捕手」微剧情：抬鼻闻空气(SniffHigh) -> 压低潜行(Stalk) -> 蓄力摇臀(Crouch) -> 潜行扑击(Pounce)
+                let t = elapsed.rem_euclid(5.95);
+                if t < 1.2 {
+                    demonstration(Action::SniffHigh, t, clock, heading)
+                } else if t < 2.7 {
+                    demonstration(Action::Stalk, t - 1.2, clock, heading)
+                } else if t < 3.7 {
+                    demonstration(Action::Crouch, t - 2.7, clock, heading)
                 } else {
-                    demonstration(Action::Startle, t - 2.35, clock, heading)
+                    demonstration(Action::Pounce, t - 3.7, clock, heading)
                 }
             }
             Self::Petting => {
-                let t = elapsed.rem_euclid(4.8);
-                if t < 1.9 {
+                // 撸毛享受 -> 邀玩鞠躬(PlayBow) -> 开心小蹦(HappyHop) -> 好奇歪头(Tilt)
+                let t = elapsed.rem_euclid(5.8);
+                if t < 1.8 {
                     let mut p = demonstration(Action::PetEnjoy, t, clock, heading);
                     p.eye_open = 0.22;
                     p.ear_perk = -0.85;
                     p.tail_wag = 1.75;
                     p
-                } else if t < 3.4 {
-                    demonstration(Action::HappyHop, t - 1.9, clock, heading)
+                } else if t < 3.0 {
+                    let mut p = demonstration(Action::PlayBow, t - 1.8, clock, heading);
+                    p.tail_wag = 1.65;
+                    p
+                } else if t < 4.5 {
+                    demonstration(Action::HappyHop, t - 3.0, clock, heading)
                 } else {
-                    demonstration(Action::Tilt, t - 3.4, clock, heading)
+                    demonstration(Action::Tilt, t - 4.5, clock, heading)
                 }
             }
             Self::GroomYawn => {
-                let t = elapsed.rem_euclid(4.1);
-                if t < 2.2 {
-                    let mut p = demonstration(Action::Groom, t, clock, heading);
+                // 起身落座 -> 舔爪理毛 -> 玩自己大尾巴(TailPlay) -> 打哈欠
+                let t = elapsed.rem_euclid(6.35);
+                if t < 0.85 {
+                    demonstration(Action::StandToSit, t, clock, heading)
+                } else if t < 3.05 {
+                    let mut p = demonstration(Action::Groom, t - 0.85, clock, heading);
                     p.eye_open = 0.38;
                     p
+                } else if t < 4.4 {
+                    demonstration(Action::TailPlay, t - 3.05, clock, heading)
                 } else {
-                    let yt = t - 2.2;
+                    let yt = t - 4.4;
                     let mut p = demonstration(Action::Yawn, yt, clock, heading);
                     p.eye_open = 1.0 - 0.78 * hold(yt, 0.25, 0.65, 1.15, 1.65);
                     p.jaw_open = hold(yt, 0.20, 0.62, 1.15, 1.70);
@@ -118,24 +156,39 @@ impl PreviewPreset {
                 }
             }
             Self::Rest => {
-                let t = elapsed.rem_euclid(5.6);
-                if t < 1.3 {
-                    demonstration(Action::Sit, t, clock, heading)
-                } else if t < 3.0 {
-                    demonstration(Action::LieAlert, t - 1.3, clock, heading)
-                } else {
-                    let mut p = demonstration(Action::Sleep, t - 3.0, clock, heading);
+                // 「精致午睡」完整无跳帧闭环：
+                // 踩窝(CurlSettle) -> 伏地(StandToLie) -> 垫爪假寐(SleepChinPaw) -> 蜷缩(LieDown) -> 蜷尾熟睡(Sleep) -> 苏醒(Wake) -> 晨起大伸懒腰(StretchMorning)
+                let t = elapsed.rem_euclid(11.65);
+                if t < 1.35 {
+                    demonstration(Action::CurlSettle, t, clock, heading)
+                } else if t < 2.35 {
+                    demonstration(Action::StandToLie, t - 1.35, clock, heading)
+                } else if t < 4.05 {
+                    demonstration(Action::SleepChinPaw, t - 2.35, clock, heading)
+                } else if t < 6.05 {
+                    demonstration(Action::LieDown, t - 4.05, clock, heading)
+                } else if t < 8.65 {
+                    let mut p = demonstration(Action::Sleep, t - 6.05, clock, heading);
                     p.eye_open = 0.08;
                     p.ear_perk = -0.58;
                     p
+                } else if t < 10.15 {
+                    demonstration(Action::Wake, t - 8.65, clock, heading)
+                } else {
+                    demonstration(Action::StretchMorning, t - 10.15, clock, heading)
                 }
             }
             Self::ShakeRoll => {
-                let t = elapsed.rem_euclid(3.9);
+                // 「桌面寻宝」+ 舒压：刨地(DigPaw) -> 打喷嚏(Sneeze) -> 抖毛(Shake) -> 翻滚(Roll)
+                let t = elapsed.rem_euclid(6.3);
                 if t < 1.35 {
-                    demonstration(Action::Shake, t, clock, heading)
+                    demonstration(Action::DigPaw, t, clock, heading)
+                } else if t < 2.4 {
+                    demonstration(Action::Sneeze, t - 1.35, clock, heading)
+                } else if t < 3.65 {
+                    demonstration(Action::Shake, t - 2.4, clock, heading)
                 } else {
-                    demonstration(Action::Roll, t - 1.35, clock, heading)
+                    demonstration(Action::Roll, t - 3.65, clock, heading)
                 }
             }
             Self::Spin => {

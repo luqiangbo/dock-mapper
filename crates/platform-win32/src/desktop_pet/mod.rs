@@ -28,6 +28,7 @@ pub struct Spec {
     pub replace_pointer: bool,
     pub weather: u8,
     pub hide_on_capture: bool,
+    pub pet_zone_percent: u16,
 }
 #[derive(Debug, Clone, Default)]
 pub struct Status {

@@ -2,7 +2,7 @@
 use super::{
     ball::BALL_RADIUS,
     camera,
-    engine::Pose,
+    engine::{Action, Pose},
     model::{self, Animator, Model, Vertex},
 };
 use glam::{Mat4, Quat, Vec3};
@@ -24,7 +24,7 @@ cbuffer Frame : register(b0) {
     column_major float4x4 bones[64];
     float4 view; // heading, width, height, model scale
     float4 features; // eye opening, ground anchor x/y, contact shadow scale
-    float4 cameraBasis; // elevation sin/cos, depth scale, weather (0=sun,1=rain,2=snow,3=night)
+    float4 cameraBasis; // elevation sin/cos, depth scale, weather (0=none,1=sun,2=rain,3=snow,4=night,5=sakura)
     float4 drawPass; // shadow/mode, offset x/clock, offset z/opacity, opacity
 };
 Texture2D baseTex : register(t0);
@@ -43,8 +43,8 @@ P vs(V v) {
     if(drawPass.x>0.5) {
         int wt = (int)round(cameraBasis.w);
         // Sunny casts longer crisp shadow; rainy diffuses shorter; key light comes from (-0.45, 0.85, +0.5).
-        float sx = (wt == 0) ? 0.42 : (wt == 1 ? 0.22 : (wt == 2 ? 0.30 : 0.38));
-        float sz = (wt == 0) ? -0.36 : (wt == 1 ? -0.18 : (wt == 2 ? -0.26 : -0.32));
+        float sx = (wt == 0 || wt == 1 || wt == 5) ? 0.42 : (wt == 2 ? 0.22 : (wt == 3 ? 0.30 : 0.38));
+        float sz = (wt == 0 || wt == 1 || wt == 5) ? -0.36 : (wt == 2 ? -0.18 : (wt == 3 ? -0.26 : -0.32));
         float h=max(0,q.y);
         q.x+=h*sx+drawPass.y*(0.24+h*0.32);
         q.z+=h*sz+drawPass.z*(0.24+h*0.32);
@@ -58,8 +58,8 @@ float4 ps(P p):SV_TARGET {
     int wt = (int)round(cameraBasis.w);
     if(drawPass.x>0.5) {
         float a=drawPass.w*exp(-p.h*0.075);
-        float3 scol = (wt == 3) ? float3(0.05,0.06,0.13)
-                    : (wt == 2) ? float3(0.14,0.18,0.26)
+        float3 scol = (wt == 4) ? float3(0.05,0.06,0.13)
+                    : (wt == 3) ? float3(0.14,0.18,0.26)
                     : float3(0.10,0.085,0.075);
         return float4(scol*a,a);
     }
@@ -67,18 +67,31 @@ float4 ps(P p):SV_TARGET {
     float key=max(0,dot(n,normalize(float3(-0.45,0.85,0.5))));
     float fill=max(0,dot(n,normalize(float3(0.7,0.3,-0.4))));
     float rim=pow(1.0-saturate(abs(n.z)),2.4);
-    float3 tint = (wt == 0) ? float3(1.06,1.00,0.92)
-                : (wt == 1) ? float3(0.84,0.90,0.98)
-                : (wt == 2) ? float3(0.95,0.99,1.06)
+    float3 tint = (wt == 0) ? float3(1.02,1.00,0.98)
+                : (wt == 1) ? float3(1.06,1.00,0.92)
+                : (wt == 2) ? float3(0.84,0.90,0.98)
+                : (wt == 3) ? float3(0.95,0.99,1.06)
+                : (wt == 5) ? float3(1.06,0.96,0.99)
                 : float3(0.68,0.78,0.98);
-    float3 rimCol = (wt == 0) ? float3(0.16,0.11,0.05)
-                  : (wt == 1) ? float3(0.08,0.11,0.16)
-                  : (wt == 2) ? float3(0.14,0.18,0.24)
+    float3 rimCol = (wt == 0) ? float3(0.12,0.10,0.08)
+                  : (wt == 1) ? float3(0.16,0.11,0.05)
+                  : (wt == 2) ? float3(0.08,0.11,0.16)
+                  : (wt == 3) ? float3(0.14,0.18,0.24)
+                  : (wt == 5) ? float3(0.22,0.12,0.16)
                   : float3(0.12,0.18,0.30);
-    float baseAmb = (wt == 3) ? 0.38 : (wt == 1 ? 0.48 : 0.50);
+    float baseAmb = (wt == 4) ? 0.38 : (wt == 2 ? 0.48 : 0.50);
     float4 texSample = baseTex.Sample(linSamp, p.uv);
     float3 albedo = p.c.rgb * pow(saturate(texSample.rgb), 2.2);
     float3 litColor=albedo*tint*(baseAmb+0.62*key+0.12*fill)+rimCol*rim*0.55;
+    // Night (wt == 4): warm glowing lantern point-light illuminating the fox from the left!
+    if (wt == 4) {
+        float lanternDot = max(0, dot(n, normalize(float3(-0.85, 0.35, -0.20))));
+        litColor += albedo * float3(1.0, 0.66, 0.24) * (0.16 + 0.46 * lanternDot);
+    }
+    // Emissive lantern core boost (drawPass.z > 0.5 marks self-lit prop)
+    if (drawPass.z > 0.5) {
+        litColor += albedo * float3(0.45, 0.32, 0.10);
+    }
     float outA = (drawPass.w > 0.001) ? drawPass.w : texSample.a;
     return float4(pow(saturate(litColor),1/2.2)*outA,outA);
 }
@@ -86,9 +99,9 @@ B blob_vs(uint id : SV_VertexID) {
     float2 corner = float2((id & 1) ? 1.0 : -1.0, (id & 2) ? 1.0 : -1.0);
     int wt = (int)round(cameraBasis.w);
     float s = max(features.w, 0.5);
-    // Rain puddles and snow ground patches extend wider around the dog's feet.
-    float rx = (wt == 1) ? 2.15 : (wt == 2 ? 2.45 : 1.28);
-    float rz = (wt == 1) ? 2.55 : (wt == 2 ? 2.85 : 1.92);
+    // Rain puddles (wt==2) and snow ground patches (wt==3) extend wider around the dog's feet.
+    float rx = (wt == 2) ? 2.15 : (wt == 3 ? 2.45 : 1.28);
+    float rz = (wt == 2) ? 2.55 : (wt == 3 ? 2.85 : 1.92);
     float3 local = float3(corner.x * rx * s + drawPass.y, 0.002, corner.y * rz * s + drawPass.z);
     float3 q = turn(local);
     float x = q.x * view.w;
@@ -104,7 +117,7 @@ float4 blob_ps(B b) : SV_TARGET {
     if (r2 >= 1.0) discard;
     float ang = atan2(b.uv.y, b.uv.x);
     float r = sqrt(r2);
-    if (wt == 1) {
+    if (wt == 2) {
         // Organic wet puddle with sky sheen + 3 staggered raindrop ripple rings + soft dog AO.
         float wobble = 0.84 + 0.09 * sin(ang * 3.0 + 0.7) + 0.06 * cos(ang * 5.0 - 0.4);
         float puddle = smoothstep(wobble, wobble - 0.24, r);
@@ -126,7 +139,7 @@ float4 blob_ps(B b) : SV_TARGET {
         a = saturate(a + ring);
         return float4(col, a);
     }
-    if (wt == 2) {
+    if (wt == 3) {
         // Soft powdery snow ground patch beneath the dog + cool contact shadow.
         float wobble = 0.88 + 0.07 * sin(ang * 3.0 - 0.5) + 0.05 * cos(ang * 4.0 + 1.1);
         float snow = smoothstep(wobble, wobble - 0.30, r) * 0.58;
@@ -138,7 +151,7 @@ float4 blob_ps(B b) : SV_TARGET {
     }
     float falloff = exp(-r2 * 3.0) * (1.0 - r2);
     float a = drawPass.w * falloff;
-    float3 scol = (wt == 3) ? float3(0.04, 0.05, 0.11) : float3(0.09, 0.075, 0.065);
+    float3 scol = (wt == 4) ? float3(0.04, 0.05, 0.11) : float3(0.09, 0.075, 0.065);
     return float4(scol * a, a);
 }
 W footprint_vs(uint id : SV_VertexID) {
@@ -195,13 +208,13 @@ W weather_vs(uint id : SV_VertexID) {
     float2 offset = float2(0.0, 0.0);
     float2 size = float2(0.0, 0.0);
     float alpha = 0.0;
-    if (wt == 0 && pid < 6) {
+    if (wt == 1 && pid < 6) {
         // Soft sunlit dust/pollen motes.
         float ph = time * (0.45 + h0 * 0.35) + h1 * 6.283;
         offset = float2((h0 - 0.5) * spanX * 1.5 + sin(ph) * 6.0, -24.0 + (h1 - 0.5) * spanY * 0.9 + cos(ph * 0.8) * 5.0);
         size = float2(1.8, 1.8) * (view.w / 23.0);
         alpha = (0.18 + 0.20 * sin(ph * 1.7)) * (0.6 + 0.4 * h2);
-    } else if (wt == 1 && pid < 28) {
+    } else if (wt == 2 && pid < 28) {
         // Slanted rain streaks falling quickly around the dog.
         float fall = frac(h1 + time * (1.55 + h2 * 0.55));
         float rx = (h0 - 0.5) * spanX * 1.7 - (fall - 0.5) * 14.0;
@@ -210,7 +223,7 @@ W weather_vs(uint id : SV_VertexID) {
         size = float2(0.95, 7.5 + h2 * 4.0) * (view.w / 23.0);
         q = float2(q.x - q.y * 0.22, q.y);
         alpha = sin(fall * 3.14159) * (0.34 + 0.22 * h2);
-    } else if (wt == 2 && pid < 28) {
+    } else if (wt == 3 && pid < 28) {
         // Drifting snowflakes with gentle horizontal sway.
         float fall = frac(h1 + time * (0.22 + h2 * 0.14));
         float sway = sin(time * (1.4 + h0 * 1.2) + h2 * 6.283) * (6.0 + h2 * 5.0);
@@ -218,13 +231,26 @@ W weather_vs(uint id : SV_VertexID) {
         float r = (1.6 + h2 * 1.8) * (view.w / 23.0);
         size = float2(r, r);
         alpha = sin(fall * 3.14159) * (0.55 + 0.35 * h0);
-    } else if (wt == 3 && pid < 10) {
-        // Twinkling warm firefly/moon motes.
+    } else if (wt == 4 && pid < 14) {
+        // Twinkling warm fireflies drifting around the fox & lantern.
         float ph = time * (0.7 + h0 * 0.5) + h1 * 6.283;
         offset = float2((h0 - 0.5) * spanX * 1.6 + sin(ph) * 8.0, -34.0 + (h1 - 0.5) * spanY * 0.85 + cos(ph * 1.2) * 5.0);
         float r = (1.9 + h2 * 1.3) * (view.w / 23.0);
         size = float2(r, r);
-        alpha = saturate(0.25 + 0.50 * sin(ph * 2.1 + h2 * 4.0));
+        alpha = saturate(0.25 + 0.55 * sin(ph * 2.1 + h2 * 4.0));
+    } else if (wt == 5 && pid < 24) {
+        // Fluttering pink sakura petals drifting gracefully on the spring breeze!
+        float fall = frac(h1 + time * (0.20 + h2 * 0.12));
+        float sway = sin(time * (1.8 + h0 * 1.1) + h2 * 6.283) * (10.0 + h2 * 6.0);
+        float rx = (h0 - 0.5) * spanX * 1.8 + sway + (fall - 0.5) * 18.0;
+        float ry = -spanY * 1.05 + fall * spanY * 1.35;
+        offset = float2(rx, ry);
+        float spin = time * (2.2 + h0 * 1.8) + h2 * 6.283;
+        float cs = cos(spin), sn = sin(spin);
+        q = float2(cs * q.x - sn * q.y, sn * q.x + cs * q.y);
+        float r = (2.3 + h2 * 1.5) * (view.w / 23.0);
+        size = float2(r * 1.25, r * 0.72);
+        alpha = sin(fall * 3.14159) * (0.68 + 0.28 * h0);
     }
     float2 pxPos = features.yz + offset + q * size;
     W o;
@@ -239,17 +265,21 @@ float4 weather_ps(W w) : SV_TARGET {
     int wt = (int)round(w.kind);
     float mask = 0.0;
     float3 col = float3(1.0, 1.0, 1.0);
-    if (wt == 1) {
+    if (wt == 2) {
         mask = saturate(1.0 - abs(w.uv.x) * 1.35) * saturate(1.0 - abs(w.uv.y) * 0.7);
         col = float3(0.76, 0.88, 1.0);
-    } else if (wt == 2) {
+    } else if (wt == 3) {
         float r2 = dot(w.uv, w.uv);
         mask = exp(-r2 * 3.0) * saturate(1.0 - r2);
         col = float3(0.96, 0.99, 1.0);
-    } else if (wt == 3) {
+    } else if (wt == 4) {
         float r2 = dot(w.uv, w.uv);
         mask = exp(-r2 * 3.2) * saturate(1.0 - r2);
         col = float3(1.0, 0.92, 0.64);
+    } else if (wt == 5) {
+        float r2 = dot(w.uv, w.uv);
+        mask = smoothstep(1.0, 0.25, r2);
+        col = lerp(float3(1.0, 0.72, 0.82), float3(1.0, 0.90, 0.94), saturate(w.uv.x * 0.5 + 0.5));
     } else {
         float r2 = dot(w.uv, w.uv);
         mask = exp(-r2 * 3.0) * saturate(1.0 - r2);
@@ -302,6 +332,93 @@ struct Frame {
     camera: [f32; 4],
     pass: [f32; 4],
 }
+struct PropMesh {
+    vb: ID3D11Buffer,
+    ib: ID3D11Buffer,
+    count: u32,
+}
+
+#[derive(Default)]
+struct WeatherProps {
+    daisy: Option<PropMesh>,
+    butterfly: Option<PropMesh>,
+    mushroom: Option<PropMesh>,
+    snowman: Option<PropMesh>,
+    lantern: Option<PropMesh>,
+    sakura: Option<PropMesh>,
+}
+
+const WEATHER_PROPS_GLB: &[u8] =
+    include_bytes!("../../../../resources/desktop-pet/fox/WeatherProps.glb");
+
+fn load_weather_props(device: &ID3D11Device) -> WeatherProps {
+    let mut out = WeatherProps::default();
+    let Ok(gltf) = gltf::Gltf::from_slice(WEATHER_PROPS_GLB) else {
+        return out;
+    };
+    let Some(blob) = gltf.blob.as_deref() else {
+        return out;
+    };
+    for mesh in gltf.meshes() {
+        let name = mesh.name().unwrap_or("");
+        let mut verts = Vec::<Vertex>::new();
+        let mut inds = Vec::<u32>::new();
+        for prim in mesh.primitives() {
+            let reader = prim.reader(|_| Some(blob));
+            let Some(positions) = reader.read_positions() else {
+                continue;
+            };
+            let normals: Vec<[f32; 3]> = reader
+                .read_normals()
+                .map(|it| it.collect())
+                .unwrap_or_default();
+            let base_col = prim.material().pbr_metallic_roughness().base_color_factor();
+            let base_idx = verts.len() as u32;
+            for (i, pos) in positions.enumerate() {
+                let n = normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
+                verts.push(Vertex {
+                    position: pos,
+                    normal: n,
+                    color: base_col,
+                    joints: [0, 0, 0, 0],
+                    weights: [1.0, 0.0, 0.0, 0.0],
+                    eye: [0.0, 0.0],
+                    uv: [0.5, 0.5],
+                });
+            }
+            if let Some(read_idx) = reader.read_indices() {
+                for idx in read_idx.into_u32() {
+                    inds.push(base_idx + idx);
+                }
+            }
+        }
+        if verts.is_empty() || inds.is_empty() {
+            continue;
+        }
+        let (Ok(vb), Ok(ib)) = (
+            buffer(device, &verts, D3D11_BIND_VERTEX_BUFFER),
+            buffer(device, &inds, D3D11_BIND_INDEX_BUFFER),
+        ) else {
+            continue;
+        };
+        let pm = PropMesh {
+            vb,
+            ib,
+            count: inds.len() as u32,
+        };
+        match name {
+            "Prop_Daisy" => out.daisy = Some(pm),
+            "Prop_Butterfly" => out.butterfly = Some(pm),
+            "Prop_Mushroom" => out.mushroom = Some(pm),
+            "Prop_Snowman" => out.snowman = Some(pm),
+            "Prop_Lantern" => out.lantern = Some(pm),
+            "Prop_Sakura" => out.sakura = Some(pm),
+            _ => {}
+        }
+    }
+    out
+}
+
 pub struct MeshGpu {
     context: ID3D11DeviceContext,
     vertices: ID3D11Buffer,
@@ -309,6 +426,7 @@ pub struct MeshGpu {
     ball_vertices: ID3D11Buffer,
     ball_indices: ID3D11Buffer,
     ball_count: u32,
+    weather_props: WeatherProps,
     constants: ID3D11Buffer,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
@@ -331,6 +449,15 @@ pub struct MeshGpu {
     /// Snow paw-print ring buffer: (world_x, world_z, birth_clock, yaw).
     footprints: Vec<[f32; 4]>,
     last_print_pos: [[f32; 2]; 4],
+    /// World-anchored stationary weather prop state so props stay nailed to the desktop
+    /// when the fox runs away (never dragged along!), then gently sprout at the new rest spot.
+    prop_anchor: Option<[f32; 2]>,
+    prop_weather: u8,
+    prop_scale: f32,
+    prop_still_time: f32,
+    prop_last_clock: f32,
+    /// World-space 3D spring-lagged butterfly position (flaps behind the fox when running!).
+    bfly_world: Option<Vec3>,
 }
 pub struct Target {
     color: ID3D11Texture2D,
@@ -644,6 +771,7 @@ impl MeshGpu {
             let ball_vertices = buffer(device, &bv, D3D11_BIND_VERTEX_BUFFER)?;
             let ball_indices = buffer(device, &bi, D3D11_BIND_INDEX_BUFFER)?;
             let ball_count = bi.len() as u32;
+            let weather_props = load_weather_props(device);
             let constants = buffer(
                 device,
                 &[Frame {
@@ -662,6 +790,7 @@ impl MeshGpu {
                 ball_vertices,
                 ball_indices,
                 ball_count,
+                weather_props,
                 constants,
                 vs: vs.ok_or("小狗顶点着色器为空")?,
                 ps: ps.ok_or("小狗像素着色器为空")?,
@@ -683,6 +812,12 @@ impl MeshGpu {
                 animator: Animator::new(model),
                 footprints: Vec::with_capacity(16),
                 last_print_pos: [[f32::NEG_INFINITY; 2]; 4],
+                prop_anchor: None,
+                prop_weather: 0,
+                prop_scale: 0.0,
+                prop_still_time: 0.0,
+                prop_last_clock: 0.0,
+                bfly_world: None,
             })
         }
     }
@@ -771,7 +906,7 @@ impl MeshGpu {
             let blob_scale = (1.0 + layer.lie * 0.14 + layer.sit * 0.06 + layer.tuck * 0.05)
                 .clamp(0.85, 1.25);
             let mut basis = camera::GPU_BASIS;
-            basis[3] = p.weather.min(3) as f32;
+            basis[3] = p.weather.min(5) as f32;
             let mut frame = Frame {
                 bones,
                 view: [p.heading, scene_size[0], scene_size[1], 23.0],
@@ -800,15 +935,15 @@ impl MeshGpu {
             ctx.VSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
             let blob_opacity = match p.weather {
-                0 => 0.28 + layer.lie * 0.08 + layer.sit * 0.04,
-                1 => 0.22 + layer.lie * 0.06 + layer.sit * 0.03,
-                2 => 0.20 + layer.lie * 0.06 + layer.sit * 0.03,
+                0 | 1 | 5 => 0.28 + layer.lie * 0.08 + layer.sit * 0.04,
+                2 => 0.22 + layer.lie * 0.06 + layer.sit * 0.03,
+                3 => 0.20 + layer.lie * 0.06 + layer.sit * 0.03,
                 _ => 0.32 + layer.lie * 0.08 + layer.sit * 0.05,
             }
             .clamp(0.18, 0.42);
             let orbit_offset = layer.chase_orbit;
             frame.pass = [
-                if p.weather == 1 {
+                if p.weather == 2 {
                     p.clock
                 } else {
                     1.0
@@ -826,8 +961,8 @@ impl MeshGpu {
                 0,
             );
             ctx.Draw(4, 0);
-            // In Snowy weather (weather == 2), stamp & draw fading paw-prints in the snow!
-            if p.weather == 2 {
+            // In Snowy weather (weather == 3), stamp & draw fading paw-prints in the snow!
+            if p.weather == 3 {
                 let root_x = p.ground_position[0] / 23.0;
                 let root_z = p.ground_position[1] / 23.0;
                 let (sh, ch) = p.heading.sin_cos();
@@ -1016,6 +1151,246 @@ impl MeshGpu {
                         0,
                     );
                     ctx.DrawIndexed(self.ball_count, 0, 0);
+                }
+            }
+            // Render Blender-authored 3D Weather Props with world-space anchoring (never dragged!)
+            {
+                let dt_prop = (p.clock - self.prop_last_clock).clamp(0.0, 0.1);
+                self.prop_last_clock = p.clock;
+                let root_x = p.ground_position[0] / 23.0;
+                let root_z = p.ground_position[1] / 23.0;
+                if self.prop_weather != p.weather {
+                    self.prop_weather = p.weather;
+                    self.prop_anchor = None;
+                    self.prop_scale = 0.0;
+                    self.prop_still_time = 0.25;
+                    self.bfly_world = None;
+                }
+                let default_offset: Option<[f32; 2]> = match p.weather {
+                    1 => Some([1.18, -0.38]),
+                    2 => Some([-1.12, -0.32]),
+                    3 => Some([1.14, -0.24]),
+                    4 => Some([-1.08, -0.24]),
+                    5 => Some([1.12, -0.34]),
+                    _ => None,
+                };
+                if let Some([ox, oz]) = default_offset {
+                    let is_still = p.motion < 0.14;
+                    if is_still {
+                        self.prop_still_time = (self.prop_still_time + dt_prop).min(2.0);
+                    } else {
+                        self.prop_still_time = 0.0;
+                    }
+                    // Plant a fresh world-anchored prop when the fox settles at a spot
+                    if self.prop_anchor.is_none() && self.prop_still_time >= 0.22 {
+                        self.prop_anchor = Some([root_x + ox, root_z + oz]);
+                    }
+                    let mut target_scale = 0.0_f32;
+                    if let Some([ax, az]) = self.prop_anchor {
+                        let dist = (ax - root_x).hypot(az - root_z);
+                        // Keep prop nailed to desktop; smoothly shrink away once the fox runs past it!
+                        if dist < 2.25 {
+                            target_scale = ((2.25 - dist) / 0.65).clamp(0.0, 1.0);
+                        } else {
+                            target_scale = 0.0;
+                        }
+                    }
+                    let rate = if target_scale > self.prop_scale { 7.5 } else { 9.5 };
+                    self.prop_scale += (target_scale - self.prop_scale) * (1.0 - (-rate * dt_prop).exp());
+                    if self.prop_scale < 0.02 && target_scale <= 0.01 {
+                        self.prop_scale = 0.0;
+                        self.prop_anchor = None;
+                    }
+                } else {
+                    self.prop_anchor = None;
+                    self.prop_scale = 0.0;
+                }
+
+                let inv_heading = Quat::from_rotation_y(-p.heading);
+                let draw_prop = |prop: &PropMesh,
+                                 rel_world_pos: Vec3,
+                                 rot: Quat,
+                                 scale: Vec3,
+                                 emissive: f32,
+                                 frame: &mut Frame| {
+                    let local_pos = inv_heading * rel_world_pos;
+                    let mat = Mat4::from_scale_rotation_translation(
+                        scale,
+                        inv_heading * rot,
+                        local_pos,
+                    );
+                    frame.bones[0] = mat.to_cols_array();
+                    ctx.PSSetShaderResources(0, Some(&[Some(self.white_srv.clone())]));
+                    ctx.IASetVertexBuffers(
+                        0,
+                        1,
+                        Some(&Some(prop.vb.clone())),
+                        Some(&(size_of::<Vertex>() as u32)),
+                        Some(&0),
+                    );
+                    ctx.IASetIndexBuffer(&prop.ib, DXGI_FORMAT_R32_UINT, 0);
+                    ctx.OMSetDepthStencilState(&self.depth, 0);
+                    frame.pass = [0.0, 0.0, emissive, 1.0];
+                    ctx.UpdateSubresource(
+                        &self.constants,
+                        0,
+                        None,
+                        (frame as *const Frame).cast::<c_void>(),
+                        0,
+                        0,
+                    );
+                    ctx.DrawIndexed(prop.count, 0, 0);
+                };
+
+                let ps = self.prop_scale;
+                let rel_anchor = self
+                    .prop_anchor
+                    .map(|[ax, az]| Vec3::new(ax - root_x, 0.0, az - root_z));
+                match p.weather {
+                    0 => {
+                        // 无天气氛围：清爽纯净桌面，不渲染场景道具
+                    }
+                    1 => {
+                        // ☀️ 晴天：世界坐标扎根雏菊 + 3D 弹簧滞后追随振翅蝴蝶
+                        if let (Some(daisy), Some(pos)) = (&self.weather_props.daisy, rel_anchor) {
+                            if ps > 0.02 {
+                                let sway = (p.clock * 1.8).sin() * 0.06;
+                                draw_prop(
+                                    daisy,
+                                    pos,
+                                    Quat::from_rotation_z(sway),
+                                    Vec3::splat(1.15 * ps),
+                                    0.0,
+                                    &mut frame,
+                                );
+                            }
+                        }
+                        if let Some(bfly) = &self.weather_props.butterfly {
+                            let spook = if matches!(p.kind, Action::Pounce | Action::HappyHop) {
+                                (-p.action_time * 1.8).exp() * 0.85
+                            } else {
+                                0.0
+                            };
+                            let ang = p.clock * (1.15 + spook * 1.4);
+                            let radius = 1.12 + (p.clock * 0.7).sin() * 0.18 + spook * 0.35;
+                            let target_w = Vec3::new(
+                                root_x + ang.cos() * radius,
+                                1.28 + (p.clock * 2.4).sin() * 0.24 + spook,
+                                root_z + ang.sin() * radius * 0.75 - 0.15,
+                            );
+                            let cur = match self.bfly_world {
+                                Some(prev) => {
+                                    let alpha = 1.0 - (-4.2 * dt_prop).exp();
+                                    let mut next = prev.lerp(target_w, alpha);
+                                    // Keep butterfly smoothly inside the transparent viewport
+                                    let dx = next.x - root_x;
+                                    let dz = next.z - root_z;
+                                    let d = dx.hypot(dz);
+                                    if d > 2.35 {
+                                        let s = 2.35 / d;
+                                        next.x = root_x + dx * s;
+                                        next.z = root_z + dz * s;
+                                    }
+                                    next
+                                }
+                                None => target_w,
+                            };
+                            self.bfly_world = Some(cur);
+                            let vel_x = target_w.x - cur.x;
+                            let vel_z = target_w.z - cur.z;
+                            let fly_yaw = if vel_x.hypot(vel_z) > 0.08 {
+                                vel_x.atan2(vel_z)
+                            } else {
+                                -ang + std::f32::consts::FRAC_PI_2
+                            };
+                            let flap = 0.45 + 0.65 * (p.clock * 26.0).sin().abs();
+                            let rot = Quat::from_rotation_y(fly_yaw) * Quat::from_rotation_x(0.18);
+                            draw_prop(
+                                bfly,
+                                Vec3::new(cur.x - root_x, cur.y, cur.z - root_z),
+                                rot,
+                                Vec3::new(1.15, flap * 1.15, 1.15),
+                                0.0,
+                                &mut frame,
+                            );
+                        }
+                    }
+                    2 => {
+                        // 🌧️ 小雨：世界坐标扎根红白蘑菇伞（跑开留在原地淡出，停驻再长出）
+                        if let (Some(mush), Some(pos)) = (&self.weather_props.mushroom, rel_anchor) {
+                            if ps > 0.02 {
+                                let jiggle = if p.kind == Action::Shake {
+                                    (p.action_time * 24.0).sin() * 0.10
+                                } else {
+                                    (p.clock * 1.4).sin() * 0.03
+                                };
+                                draw_prop(
+                                    mush,
+                                    pos,
+                                    Quat::from_rotation_z(jiggle),
+                                    Vec3::splat(1.32 * ps),
+                                    0.0,
+                                    &mut frame,
+                                );
+                            }
+                        }
+                    }
+                    3 => {
+                        // ❄️ 飘雪：世界坐标扎根迷你小雪人（打喷嚏/刨雪/小蹦时开心晃动！）
+                        if let (Some(snow), Some(pos)) = (&self.weather_props.snowman, rel_anchor) {
+                            if ps > 0.02 {
+                                let wobble = if matches!(
+                                    p.kind,
+                                    Action::Sneeze | Action::DigPaw | Action::HappyHop
+                                ) {
+                                    (p.action_time * 18.0).sin() * 0.18 * (-p.action_time * 1.2).exp()
+                                } else {
+                                    (p.clock * 1.2).sin() * 0.02
+                                };
+                                draw_prop(
+                                    snow,
+                                    pos,
+                                    Quat::from_rotation_y(-0.35) * Quat::from_rotation_z(wobble),
+                                    Vec3::splat(1.18 * ps),
+                                    0.0,
+                                    &mut frame,
+                                );
+                            }
+                        }
+                    }
+                    4 => {
+                        // 🌙 夜晚：世界坐标扎根暖光森林小灯笼
+                        if let (Some(lantern), Some(pos)) = (&self.weather_props.lantern, rel_anchor) {
+                            if ps > 0.02 {
+                                let sway = (p.clock * 1.1).sin() * 0.03;
+                                draw_prop(
+                                    lantern,
+                                    pos,
+                                    Quat::from_rotation_z(sway),
+                                    Vec3::splat(1.16 * ps),
+                                    ps,
+                                    &mut frame,
+                                );
+                            }
+                        }
+                    }
+                    5 => {
+                        // 🌸 樱花：世界坐标扎根苔石与盛放粉樱花枝
+                        if let (Some(sakura), Some(pos)) = (&self.weather_props.sakura, rel_anchor) {
+                            if ps > 0.02 {
+                                let sway = (p.clock * 1.6).sin() * 0.05;
+                                draw_prop(
+                                    sakura,
+                                    pos,
+                                    Quat::from_rotation_z(sway),
+                                    Vec3::splat(1.22 * ps),
+                                    0.0,
+                                    &mut frame,
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             // Zero-buffer GPU weather atmosphere particles rendered over the scene.

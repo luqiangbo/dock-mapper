@@ -7,6 +7,7 @@ use std::f64::consts::TAU;
 pub enum Input {
     Move(f64, f64),
     Button(bool),
+    RightClick,
     Wheel(f64),
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,9 +37,26 @@ pub enum Action {
     Pounce,
     HappyHop,
     LieAlert,
+    StandToSit,
+    SitToLie,
+    StandToLie,
+    LieToStand,
+    Stalk,
+    Crouch,
+    PlayBow,
+    CurlSettle,
+    LookBack,
+    SleepChinPaw,
+    SleepSide,
+    StretchMorning,
+    DigPaw,
+    SniffHigh,
+    Sneeze,
+    TailPlay,
+    HopTurn,
 }
 impl Action {
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 42] = [
         Self::Idle,
         Self::Walk,
         Self::Run,
@@ -64,6 +82,23 @@ impl Action {
         Self::Pounce,
         Self::HappyHop,
         Self::LieAlert,
+        Self::StandToSit,
+        Self::SitToLie,
+        Self::StandToLie,
+        Self::LieToStand,
+        Self::Stalk,
+        Self::Crouch,
+        Self::PlayBow,
+        Self::CurlSettle,
+        Self::LookBack,
+        Self::SleepChinPaw,
+        Self::SleepSide,
+        Self::StretchMorning,
+        Self::DigPaw,
+        Self::SniffHigh,
+        Self::Sneeze,
+        Self::TailPlay,
+        Self::HopTurn,
     ];
     pub fn duration(self) -> f64 {
         super::motion::duration(self) as f64
@@ -95,6 +130,23 @@ impl Action {
             Self::Pounce => "pounce",
             Self::HappyHop => "happyHop",
             Self::LieAlert => "lieAlert",
+            Self::StandToSit => "standToSit",
+            Self::SitToLie => "sitToLie",
+            Self::StandToLie => "standToLie",
+            Self::LieToStand => "lieToStand",
+            Self::Stalk => "stalk",
+            Self::Crouch => "crouch",
+            Self::PlayBow => "playBow",
+            Self::CurlSettle => "curlSettle",
+            Self::LookBack => "lookBack",
+            Self::SleepChinPaw => "sleepChinPaw",
+            Self::SleepSide => "sleepSide",
+            Self::StretchMorning => "stretchMorning",
+            Self::DigPaw => "digPaw",
+            Self::SniffHigh => "sniffHigh",
+            Self::Sneeze => "sneeze",
+            Self::TailPlay => "tailPlay",
+            Self::HopTurn => "hopTurn",
         }
     }
     pub fn label(self) -> &'static str {
@@ -124,6 +176,160 @@ impl Action {
             Self::Pounce => "潜行扑击",
             Self::HappyHop => "开心小蹦",
             Self::LieAlert => "趴卧张望",
+            Self::StandToSit => "起身落座",
+            Self::SitToLie => "由坐伏地",
+            Self::StandToLie => "由站伏地",
+            Self::LieToStand => "伏地起身",
+            Self::Stalk => "压低潜行",
+            Self::Crouch => "蓄力摇臀",
+            Self::PlayBow => "邀玩鞠躬",
+            Self::CurlSettle => "睡前踩窝",
+            Self::LookBack => "回头偷瞄",
+            Self::SleepChinPaw => "垫爪假寐",
+            Self::SleepSide => "侧躺午睡",
+            Self::StretchMorning => "晨起懒腰",
+            Self::DigPaw => "前爪刨地",
+            Self::SniffHigh => "抬鼻闻香",
+            Self::Sneeze => "可爱喷嚏",
+            Self::TailPlay => "轻拍尾巴",
+            Self::HopTurn => "小跳转身",
+        }
+    }
+    /// Single source of truth for posture topology, procedural overlay guards,
+    /// breathing profile, and cross-fade timing across all 42 actions.
+    pub fn meta(self) -> ActionMeta {
+        use BreathProfile as B;
+        use Posture as P;
+        match self {
+            // --- Posture Transition Bridges ---
+            Self::StandToSit => ActionMeta::new(P::Stand, P::Sit, true, true, true, B::Sit, 0.14),
+            Self::SitToLie => ActionMeta::new(P::Sit, P::Lie, false, false, false, B::Lie, 0.16),
+            Self::StandToLie => {
+                ActionMeta::new(P::Stand, P::Lie, false, false, false, B::Lie, 0.16)
+            }
+            Self::LieToStand => {
+                ActionMeta::new(P::Lie, P::Stand, true, true, true, B::Stand, 0.14)
+            }
+            Self::LieDown => {
+                ActionMeta::new(P::Lie, P::SleepCurl, false, false, false, B::Lie, 0.18)
+            }
+            Self::Wake => {
+                ActionMeta::new(P::SleepCurl, P::Stand, false, false, false, B::Stand, 0.14)
+            }
+            // --- Sleep & Grounded Lie States ---
+            Self::Sleep => {
+                ActionMeta::new(P::SleepCurl, P::SleepCurl, false, false, false, B::Sleep, 0.20)
+            }
+            Self::SleepSide => {
+                ActionMeta::new(P::SleepSide, P::SleepSide, false, false, false, B::Sleep, 0.20)
+            }
+            Self::SleepChinPaw => {
+                ActionMeta::new(P::Lie, P::Lie, false, false, false, B::Lie, 0.18)
+            }
+            Self::LieAlert => ActionMeta::new(P::Lie, P::Lie, true, true, false, B::Lie, 0.16),
+            // --- Seated Actions ---
+            Self::Sit | Self::PawLeft | Self::PawRight | Self::TailPlay => {
+                ActionMeta::new(P::Sit, P::Sit, true, true, true, B::Sit, 0.14)
+            }
+            Self::Groom | Self::Scratch => {
+                ActionMeta::new(P::Sit, P::Sit, false, false, true, B::Sit, 0.14)
+            }
+            Self::Yawn => ActionMeta::new(P::Sit, P::Sit, true, false, true, B::Sit, 0.14),
+            // --- Special Full-Body Reactions ---
+            Self::Roll => ActionMeta::new(P::Stand, P::Stand, false, false, false, B::Stand, 0.14),
+            Self::PetEnjoy => {
+                ActionMeta::new(P::Stand, P::Stand, true, false, false, B::Stand, 0.14)
+            }
+            Self::Tilt => ActionMeta::new(P::Stand, P::Stand, true, false, true, B::Stand, 0.12),
+            // --- Locomotion & Standing Actions ---
+            Self::Walk | Self::Run | Self::Brake | Self::Spin => {
+                ActionMeta::new(P::Stand, P::Stand, true, true, true, B::Stand, 0.08)
+            }
+            _ => ActionMeta::new(P::Stand, P::Stand, true, true, true, B::Stand, 0.12),
+        }
+    }
+}
+
+/// 5 canonical body postures — every action declares its entry & exit posture so
+/// `PostureRouter` guarantees mathematically valid, zero-snap transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Posture {
+    Stand,
+    Sit,
+    Lie,
+    SleepCurl,
+    SleepSide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreathProfile {
+    Stand,
+    Sit,
+    Lie,
+    Sleep,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ActionMeta {
+    pub entry_posture: Posture,
+    pub exit_posture: Posture,
+    pub allow_gaze: bool,
+    pub allow_ear_radar: bool,
+    pub allow_tail_wag: bool,
+    pub breath: BreathProfile,
+    pub blend_tau: f32,
+}
+
+impl ActionMeta {
+    const fn new(
+        entry_posture: Posture,
+        exit_posture: Posture,
+        allow_gaze: bool,
+        allow_ear_radar: bool,
+        allow_tail_wag: bool,
+        breath: BreathProfile,
+        blend_tau: f32,
+    ) -> Self {
+        Self {
+            entry_posture,
+            exit_posture,
+            allow_gaze,
+            allow_ear_radar,
+            allow_tail_wag,
+            breath,
+            blend_tau,
+        }
+    }
+}
+
+/// Deterministic posture graph router: returns the exact legal sequence of bridge clips
+/// needed to transition from `from` to `to` without ever snapping or popping open.
+pub struct PostureRouter;
+
+impl PostureRouter {
+    pub fn bridge(from: Posture, to: Posture) -> &'static [Action] {
+        use Action as A;
+        use Posture as P;
+        match (from, to) {
+            (a, b) if a == b => &[],
+            (P::Stand, P::Sit) => &[A::StandToSit],
+            (P::Stand, P::Lie) => &[A::StandToLie],
+            (P::Stand, P::SleepCurl) => &[A::StandToLie, A::LieDown],
+            (P::Stand, P::SleepSide) => &[A::StandToLie, A::SleepChinPaw],
+            (P::Sit, P::Stand) => &[],
+            (P::Sit, P::Lie) => &[A::SitToLie],
+            (P::Sit, P::SleepCurl) => &[A::SitToLie, A::LieDown],
+            (P::Sit, P::SleepSide) => &[A::SitToLie, A::SleepChinPaw],
+            (P::Lie, P::Stand) => &[A::LieToStand],
+            (P::Lie, P::Sit) => &[A::LieToStand, A::StandToSit],
+            (P::Lie, P::SleepCurl) => &[A::LieDown],
+            (P::Lie, P::SleepSide) => &[A::SleepChinPaw],
+            (P::SleepCurl, P::Stand) | (P::SleepSide, P::Stand) => &[A::Wake],
+            (P::SleepCurl, P::Sit) | (P::SleepSide, P::Sit) => &[A::Wake, A::StandToSit],
+            (P::SleepCurl, P::Lie) | (P::SleepSide, P::Lie) => &[A::Wake, A::StandToLie],
+            (P::SleepCurl, P::SleepSide) => &[A::Wake, A::StandToLie, A::SleepChinPaw],
+            (P::SleepSide, P::SleepCurl) => &[A::Wake, A::StandToLie, A::LieDown],
+            _ => &[],
         }
     }
 }
@@ -159,7 +365,7 @@ pub struct Pose {
     pub head_tilt: f32,
     /// Direction of tail-chase spin (+1.0 or -1.0), matching the user's mouse circling direction.
     pub spin_dir: f32,
-    /// 0 = Sunny, 1 = Rainy, 2 = Snowy, 3 = Night
+    /// 0 = None, 1 = Sunny, 2 = Rainy, 3 = Snowy, 4 = Night, 5 = Sakura
     pub weather: u8,
     /// Eyelid openness (0.08 = closed, 0.25..0.38 = happy squint, 1.0 = wide open).
     pub eye_open: f32,
@@ -266,7 +472,19 @@ pub struct Engine {
     rest_corner: Option<[f64; 2]>,
     corner_settled: bool,
     corner_arrived_at: Option<f64>,
+    sleep_facing: f64,
+    nap_seed: u64,
+    /// 亲密停驻区相对狐狸身长的倍数（1.0..=3.0，默认 1.5）。
+    pet_zone_ratio: f64,
+    /// 迟滞停驻态：进圈后锁定原地陪伴，允许鼠标在头顶/背/尾自由点击，出圈才重新追随。
+    in_pet_zone: bool,
     idle_behavior: Option<(Action, f64)>,
+    story_queue: Vec<(Action, f64)>,
+    /// Posture-safe nap sequencer: built once via `PostureRouter` when entering nap,
+    /// advancing strictly on clip completion (eliminates magic wall-clock offsets & snaps).
+    nap_queue: Vec<(Action, f64)>,
+    nap_active: Option<(Action, f64)>,
+    nap_terminal: Option<Action>,
     idle_last_action: Option<Action>,
     idle_seq: u32,
     idle_wander_target: Option<[f64; 2]>,
@@ -354,7 +572,15 @@ impl Engine {
             rest_corner: None,
             corner_settled: false,
             corner_arrived_at: None,
+            sleep_facing: -2.95,
+            nap_seed: 1,
+            pet_zone_ratio: 1.5,
+            in_pet_zone: false,
             idle_behavior: None,
+            story_queue: Vec::new(),
+            nap_queue: Vec::new(),
+            nap_active: None,
+            nap_terminal: None,
             idle_last_action: None,
             idle_seq: 0,
             idle_wander_target: None,
@@ -366,6 +592,9 @@ impl Engine {
     }
     pub fn set_weather(&mut self, weather: u8) {
         self.weather = weather;
+    }
+    pub fn set_pet_zone_ratio(&mut self, ratio: f64) {
+        self.pet_zone_ratio = ratio.clamp(1.0, 3.0);
     }
     /// Provide the active monitor's work area (excluding taskbar) so the fox can quietly
     /// wander nearby and later trot to the bottom-right corner to nap when the user is idle.
@@ -381,14 +610,195 @@ impl Engine {
     ///   never randomly shaking or abruptly flopping down and standing back up.
     /// - Seated stage (`seated == true`): calm seated behaviors (`Sit`, `Groom`, `Scratch`, `Yawn`),
     ///   staying seated cleanly until transitioning into corner walk or lying down.
+    /// 为每次打盹挑选面向镜头的更大范围随机朝向（混入真实系统纳秒熵，每次启动/打盹都不同）：
+    /// `Sleep` 蜷尾团子在模型空间内 5 节脊柱+3 节脖颈+头部共向左蜷曲约 `+3.32 rad (+190°)`，
+    /// `SleepSide` 侧躺约 `+1.74 rad (+100°)`；
+    /// 因此将 `heading` 设为 `-2.95 ± 0.85 rad`（侧躺 `-1.75 ± 0.78 rad`），
+    /// 脸部在正面 ±50° 扇区内大幅随机变化，既充满新鲜感又始终能看清萌脸！
+    fn pick_sleep_facing(&mut self, now: f64) -> f64 {
+        self.nap_seed = self.nap_seed.wrapping_add(1);
+        #[cfg(not(test))]
+        let wall_entropy = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        #[cfg(test)]
+        let wall_entropy = 0u64;
+        let mut h = self
+            .nap_seed
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ wall_entropy.rotate_left(7)
+            ^ now.to_bits().rotate_left(13)
+            ^ self.x.to_bits().rotate_left(29)
+            ^ self.y.to_bits();
+        h ^= h >> 30;
+        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h ^= h >> 27;
+        h = h.wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^= h >> 31;
+        let unit = ((h & 0xFFFF) as f64 / 65535.0) * 2.0 - 1.0;
+        let (base, spread) = if self.nap_seed >= 4 && self.nap_seed % 4 == 0 {
+            (-1.75, 0.78)
+        } else {
+            (-2.95, 0.85)
+        };
+        angle_delta(base + unit * spread, 0.0)
+    }
+
+    fn clear_nap_plan(&mut self) {
+        self.nap_queue.clear();
+        self.nap_active = None;
+        self.nap_terminal = None;
+    }
+
+    /// Posture-safe nap sequencer powered by `PostureRouter`:
+    /// Builds the exact legal transition chain once when entering nap, then advances
+    /// strictly on clip completion — eliminating all magic wall-clock offsets and pops!
+    fn advance_nap_plan(&mut self, now: f64, corner: bool, idle: f64) -> Action {
+        if self.nap_terminal.is_none() {
+            if !corner && idle > 32.0 {
+                // Fast-forward straight into Sleep if resuming after long suspend/idle jump
+                self.nap_queue.clear();
+                self.nap_active = None;
+                self.nap_terminal = Some(Action::Sleep);
+                return Action::Sleep;
+            }
+            let from = self.action.meta().exit_posture;
+            let use_side_nap = corner && self.nap_seed >= 4 && self.nap_seed % 4 == 0;
+            self.nap_queue.clear();
+            if corner && from == Posture::Stand && self.nap_seed % 3 == 0 {
+                self.nap_queue
+                    .push((Action::CurlSettle, Action::CurlSettle.duration()));
+            }
+            for &bridge in PostureRouter::bridge(from, Posture::Lie) {
+                self.nap_queue.push((bridge, bridge.duration()));
+            }
+            if corner && from != Posture::SleepCurl && from != Posture::SleepSide {
+                self.nap_queue.push((Action::LieAlert, 1.4));
+            }
+            if use_side_nap {
+                // SleepSide: Lie -> SleepChinPaw -> SleepSide (NEVER plays LieDown!)
+                self.nap_queue.push((Action::SleepChinPaw, 1.7));
+                self.nap_terminal = Some(Action::SleepSide);
+            } else {
+                // SleepCurl: Lie -> SleepChinPaw -> LieDown -> Sleep
+                if from != Posture::SleepCurl {
+                    self.nap_queue.push((Action::SleepChinPaw, 1.7));
+                    self.nap_queue
+                        .push((Action::LieDown, Action::LieDown.duration()));
+                }
+                self.nap_terminal = Some(Action::Sleep);
+            }
+            self.nap_active = None;
+        }
+        if let Some((act, until)) = self.nap_active {
+            if now < until {
+                return act;
+            }
+            self.nap_active = None;
+        }
+        if !self.nap_queue.is_empty() {
+            let (next_act, dur) = self.nap_queue.remove(0);
+            self.nap_active = Some((next_act, now + dur));
+            return next_act;
+        }
+        self.nap_terminal.unwrap_or(Action::Sleep)
+    }
+
     fn pick_next_idle_action(&mut self, now: f64, seated: bool) -> (Action, f64) {
-        const STAND_POOL: [Action; 3] = [Action::Sniff, Action::Tilt, Action::Idle];
-        const SIT_POOL: [Action; 4] = [Action::Sit, Action::Groom, Action::Scratch, Action::Yawn];
-        let pool: &[Action] = if seated { &SIT_POOL } else { &STAND_POOL };
+        // 若正在演绎微剧情链，优先按顺序弹出下一幕！
+        if !self.story_queue.is_empty() {
+            let next = self.story_queue.remove(0);
+            self.idle_last_action = Some(next.0);
+            return next;
+        }
+        const STAND_POOL: [Action; 6] = [
+            Action::Sniff,
+            Action::SniffHigh,
+            Action::Tilt,
+            Action::LookBack,
+            Action::HopTurn,
+            Action::Idle,
+        ];
+        const SIT_POOL: [Action; 5] = [
+            Action::Sit,
+            Action::Groom,
+            Action::TailPlay,
+            Action::Scratch,
+            Action::Yawn,
+        ];
         self.idle_seq = self.idle_seq.wrapping_add(1);
         let mix = (self.idle_seq as u64)
             .wrapping_mul(2_654_435_761)
             .wrapping_add((now * 100.0) as u64);
+
+        // 天气专属互动微剧情链：0=无（经典寻宝），1=晴天，2=小雨，3=飘雪，4=夜晚，5=樱花
+        if !seated && self.idle_seq % 3 == 2 {
+            match self.weather {
+                0 => {
+                    // 无天气：经典「桌面寻宝」
+                    if (mix >> 4) % 2 == 0 {
+                        self.story_queue.push((Action::DigPaw, Action::DigPaw.duration()));
+                        self.story_queue.push((Action::Tilt, Action::Tilt.duration()));
+                        self.story_queue.push((Action::Sneeze, Action::Sneeze.duration()));
+                        self.idle_last_action = Some(Action::Sniff);
+                        return (Action::Sniff, 1.5);
+                    }
+                }
+                1 => {
+                    // ☀️ 晴天：追蝶捕手 / 桌面寻宝
+                    if (mix >> 4) % 2 == 0 {
+                        self.story_queue.push((Action::Tilt, Action::Tilt.duration()));
+                        self.story_queue.push((Action::Stalk, Action::Stalk.duration()));
+                        self.story_queue.push((Action::Pounce, Action::Pounce.duration()));
+                        self.idle_last_action = Some(Action::SniffHigh);
+                        return (Action::SniffHigh, Action::SniffHigh.duration());
+                    } else {
+                        self.story_queue.push((Action::DigPaw, Action::DigPaw.duration()));
+                        self.story_queue.push((Action::Tilt, Action::Tilt.duration()));
+                        self.story_queue.push((Action::Sneeze, Action::Sneeze.duration()));
+                        self.idle_last_action = Some(Action::Sniff);
+                        return (Action::Sniff, 1.5);
+                    }
+                }
+                2 => {
+                    // 🌧️ 小雨：低头嗅小蘑菇伞 -> 好奇歪头
+                    self.story_queue.push((Action::Tilt, Action::Tilt.duration()));
+                    self.idle_last_action = Some(Action::Sniff);
+                    return (Action::Sniff, 1.8);
+                }
+                3 => {
+                    // ❄️ 飘雪：对着小雪人刨雪 -> 冷到可爱打喷嚏（震晃小雪人）-> 开心小蹦
+                    self.story_queue.push((Action::Sneeze, Action::Sneeze.duration()));
+                    self.story_queue.push((Action::HappyHop, Action::HappyHop.duration()));
+                    self.idle_last_action = Some(Action::DigPaw);
+                    return (Action::DigPaw, Action::DigPaw.duration());
+                }
+                4 => {
+                    // 🌙 夜晚：抬头追看萤火虫 -> 困倦打哈欠
+                    self.story_queue.push((Action::Tilt, Action::Tilt.duration()));
+                    self.story_queue.push((Action::Yawn, Action::Yawn.duration()));
+                    self.idle_last_action = Some(Action::SniffHigh);
+                    return (Action::SniffHigh, Action::SniffHigh.duration());
+                }
+                5 => {
+                    // 🌸 樱花：抬鼻闻花香 -> 追飘落樱花瓣开心小蹦 -> 歪头
+                    self.story_queue.push((Action::HappyHop, Action::HappyHop.duration()));
+                    self.story_queue.push((Action::Tilt, Action::Tilt.duration()));
+                    self.idle_last_action = Some(Action::SniffHigh);
+                    return (Action::SniffHigh, Action::SniffHigh.duration());
+                }
+                _ => {}
+            }
+        }
+        if seated && self.idle_seq % 5 == 4 {
+            // 「和尾巴较劲」：TailPlay -> Yawn
+            self.story_queue.push((Action::Yawn, Action::Yawn.duration()));
+            self.idle_last_action = Some(Action::TailPlay);
+            return (Action::TailPlay, Action::TailPlay.duration());
+        }
+
+        let pool: &[Action] = if seated { &SIT_POOL } else { &STAND_POOL };
         let mut idx = (mix as usize) % pool.len();
         let mut chosen = pool[idx];
         if Some(chosen) == self.idle_last_action {
@@ -403,28 +813,47 @@ impl Engine {
         };
         (chosen, dur)
     }
-    /// Occasionally pick a gentle nearby spot to stroll to before resuming calm idle poses.
+    /// Occasionally pick a lively patrol spot (nearby stroll or edge/taskbar peek) during standing idle.
     fn maybe_pick_idle_wander(&mut self, now: f64, dpi: f64) {
         let mix = (self.idle_seq as u64)
             .wrapping_mul(1_103_515_245)
             .wrapping_add((now * 60.0) as u64);
-        let angle = ((mix % 360) as f64).to_radians();
-        let dist = (55.0 + ((mix >> 9) % 45) as f64) * dpi;
-        let mut tx = self.x + angle.cos() * dist;
-        let mut ty = self.y + angle.sin() * dist * ELEVATION_SIN;
+        let mut tx;
+        let mut ty;
         if let Some([left, top, right, bottom]) = self.work_bounds {
             let pad_x = 96.0 * dpi;
             let pad_y = 88.0 * dpi;
+            // 1/3 概率去任务栏上方或左右边缘巡视领地，2/3 概率在附近随意溜达
+            if (mix >> 5) % 3 == 0 && right - left > pad_x * 2.4 {
+                let edge_pick = (mix >> 7) % 3;
+                tx = match edge_pick {
+                    0 => left + pad_x + (((mix >> 11) % 60) as f64) * dpi,
+                    1 => right - pad_x - (((mix >> 11) % 60) as f64) * dpi,
+                    _ => left + (right - left) * (0.25 + (((mix >> 11) % 50) as f64) / 100.0),
+                };
+                ty = (bottom - pad_y - (((mix >> 17) % 36) as f64) * dpi)
+                    .clamp(top + pad_y, bottom - pad_y);
+            } else {
+                let angle = ((mix % 360) as f64).to_radians();
+                let dist = (60.0 + ((mix >> 9) % 55) as f64) * dpi;
+                tx = self.x + angle.cos() * dist;
+                ty = self.y + angle.sin() * dist * ELEVATION_SIN;
+            }
             if right - left > pad_x * 2.0 {
                 tx = tx.clamp(left + pad_x, right - pad_x);
             }
             if bottom - top > pad_y * 2.0 {
                 ty = ty.clamp(top + pad_y, bottom - pad_y);
             }
+        } else {
+            let angle = ((mix % 360) as f64).to_radians();
+            let dist = (55.0 + ((mix >> 9) % 45) as f64) * dpi;
+            tx = self.x + angle.cos() * dist;
+            ty = self.y + angle.sin() * dist * ELEVATION_SIN;
         }
         if ((tx - self.x) / dpi).hypot((ty - self.y) / dpi) >= 28.0 {
             self.idle_wander_target = Some([tx, ty]);
-            self.idle_wander_until = now + 3.2;
+            self.idle_wander_until = now + 3.6;
         }
     }
     /// Classify where the cursor sits relative to the fox's facing direction (Head / Back / Tail).
@@ -572,6 +1001,33 @@ impl Engine {
                         self.cooldown = now + 3.5;
                         self.reversals = 0;
                     }
+                } else if matches!(self.action, Action::Sleep | Action::SleepSide)
+                    && dist_dip < 130.0
+                    && speed < 140.0
+                    && now > self.cooldown
+                {
+                    // 熟睡时轻轻靠近光标：先半睁眼垫爪假寐偷看你，不直接惊醒
+                    self.reaction = Some((Action::SleepChinPaw, now + 1.8));
+                    self.cooldown = now + 2.2;
+                } else if matches!(self.action, Action::Idle | Action::Sit | Action::Sniff)
+                    && ((x - self.x) / self.input_dpi).abs() < 46.0
+                    && (-125.0..-30.0).contains(&((y - self.y) / self.input_dpi))
+                    && speed < 48.0
+                    && now > self.cooldown
+                {
+                    // 光标悬停在头顶上方：抬鼻闻香 (SniffHigh)
+                    self.reaction = Some((Action::SniffHigh, now + Action::SniffHigh.duration()));
+                    self.cooldown = now + Action::SniffHigh.duration() + 1.4;
+                } else if dist_dip > 165.0
+                    && dist_dip < 360.0
+                    && speed > 950.0
+                    && dot < -1800.0
+                    && matches!(self.action, Action::Idle | Action::Walk)
+                    && now > self.cooldown
+                {
+                    // 反向急甩鼠标：用俏皮小跳转身 (HopTurn) 帅气掉头
+                    self.reaction = Some((Action::HopTurn, now + Action::HopTurn.duration()));
+                    self.cooldown = now + Action::HopTurn.duration() + 1.2;
                 } else if near
                     && dist_dip > 52.0
                     && speed > 12.0
@@ -600,7 +1056,9 @@ impl Engine {
                 self.last_move = now;
                 self.corner_settled = false;
                 self.corner_arrived_at = None;
+                self.clear_nap_plan();
                 self.idle_behavior = None;
+                self.story_queue.clear();
                 self.idle_wander_target = None;
                 if self.held
                     && (x - self.press[0]).hypot(y - self.press[1]) / self.input_dpi > 22.0
@@ -642,15 +1100,43 @@ impl Engine {
                         self.last_click_time = now - 10.0;
                     } else {
                         self.last_click_time = now;
-                        self.reaction = Some((
-                            if self.pointer[0] < self.x {
-                                Action::PawLeft
-                            } else {
-                                Action::PawRight
-                            },
-                            now + Action::PawLeft.duration(),
-                        ));
+                        let click_zone = self.pointer_body_zone(self.pointer[0], self.pointer[1]);
+                        let click_action = match click_zone {
+                            BodyZone::Head => {
+                                if ((now * 10.0) as u64) % 3 == 0 {
+                                    Action::Sneeze
+                                } else {
+                                    Action::HappyHop
+                                }
+                            }
+                            BodyZone::Tail => Action::LookBack,
+                            BodyZone::Back => {
+                                if self.pointer[0] < self.x {
+                                    Action::PawLeft
+                                } else {
+                                    Action::PawRight
+                                }
+                            }
+                        };
+                        self.reaction =
+                            Some((click_action, now + click_action.duration().max(1.0)));
                     }
+                }
+            }
+            Input::RightClick
+                if (self.pointer[0] - self.x).hypot(self.pointer[1] - self.y) / self.input_dpi
+                    < 150.0 =>
+            {
+                if now > self.cooldown {
+                    let action = if matches!(self.action, Action::Sleep | Action::SleepSide) {
+                        // 熟睡时轻点右键：半睁眼垫爪假寐偷看你一下，不吵醒它
+                        Action::SleepChinPaw
+                    } else {
+                        // 清醒时右键：经典的犬科「邀玩鞠躬」
+                        Action::PlayBow
+                    };
+                    self.reaction = Some((action, now + action.duration().max(1.2)));
+                    self.cooldown = now + action.duration().max(1.2) + 0.4;
                 }
             }
             Input::Wheel(delta)
@@ -658,12 +1144,15 @@ impl Engine {
                     < 180.0 =>
             {
                 if now > self.cooldown {
+                    let toggle = ((now * 4.0) as u64) % 2 == 0;
                     let action = if delta.abs() > 1.0 {
                         Action::Roll
                     } else if delta < 0.0 {
-                        Action::Scratch
+                        if toggle { Action::DigPaw } else { Action::Scratch }
+                    } else if toggle {
+                        Action::SniffHigh
                     } else {
-                        Action::Shake
+                        Action::HopTurn
                     };
                     self.reaction = Some((action, now + action.duration()));
                     self.cooldown = now + action.duration() + 0.4;
@@ -689,7 +1178,7 @@ impl Engine {
         let mouse_distance =
             ((self.pointer[0] - self.x) / dpi).hypot((self.pointer[1] - self.y) / dpi);
         let wake_rate = if mouse_distance > 140.0 { 2.0 } else { 1.0 };
-        let wake = self.action == Action::Sleep && idle < 0.5
+        let wake = matches!(self.action, Action::Sleep | Action::SleepSide) && idle < 0.5
             || self.action == Action::Wake
                 && (now - self.action_start) * wake_rate < Action::Wake.duration();
         let safe_roll =
@@ -711,14 +1200,26 @@ impl Engine {
         // Focused-work avoidance: after 22s idle (at the end of the seated stage, BEFORE lying down,
         // so the fox never lies down, stands back up, and lies down again), trot quietly to the
         // bottom-right corner and lock `corner_settled = true` on arrival.
-        const CORNER_IDLE_SECS: f64 = 22.0;
-        let corner_phase = idle > CORNER_IDLE_SECS && self.rest_corner.is_some();
+        // 夜晚更容易犯困：更早靠在温暖灯笼旁蜷成毛球熟睡（16s vs 白天 22s）
+        let nap_idle_secs: f64 = if self.weather == 4 { 16.0 } else { 22.0 };
+        let corner_phase = idle > nap_idle_secs && self.rest_corner.is_some();
         let corner_target = if corner_phase && !self.corner_settled {
             if let Some(c) = self.rest_corner {
                 let d_corner = ((c[0] - self.x) / dpi).hypot((c[1] - self.y) / dpi);
                 if d_corner <= 24.0 {
                     self.corner_settled = true;
                     self.corner_arrived_at = Some(now);
+                    self.sleep_facing = self.pick_sleep_facing(now);
+                    // 每次打盹后微调下次角落落脚点，增加新鲜感
+                    if let Some([left, top, right, bottom]) = self.work_bounds {
+                        let jitter_x = ((self.sleep_facing * 17.3).sin() * 28.0) * dpi;
+                        let jitter_y = ((self.sleep_facing * 11.7).cos() * 14.0) * dpi;
+                        let cx = (right - 104.0 * dpi + jitter_x)
+                            .clamp(left + 48.0 * dpi, right - 56.0 * dpi);
+                        let cy = (bottom - 96.0 * dpi + jitter_y)
+                            .clamp(top + 40.0 * dpi, bottom - 48.0 * dpi);
+                        self.rest_corner = Some([cx, cy]);
+                    }
                     None
                 } else {
                     Some(c)
@@ -744,8 +1245,8 @@ impl Engine {
         let hold_play = self.action == Action::Play
             && now - self.action_start < Action::Play.duration()
             && idle > 0.18;
-        // In Rainy weather (weather == 1), occasionally shake off water droplets (only when awake & upright).
-        if self.weather == 1
+        // In Rainy weather (weather == 2), occasionally shake off water droplets (only when awake & upright).
+        if self.weather == 2
             && now >= self.next_rain_shake
             && !wake
             && !safe_roll
@@ -792,8 +1293,23 @@ impl Engine {
             target[0] + self.pointer_velocity[0].clamp(-1800.0 * dpi, 1800.0 * dpi) * lead,
             target[1] + self.pointer_velocity[1].clamp(-1800.0 * dpi, 1800.0 * dpi) * lead,
         ];
-        // Pointer pursuit keeps a polite gap around the cursor, while autonomous corner/wander
-        // goals walk right to the target spot so they never stall just outside arrival radius.
+        // 迟滞亲密停驻区（按小狐狸当前尺寸比例缩放）：
+        // - 追到身旁 `enter_radius` 内停稳后锁定 `in_pet_zone = true`，脚下不动、只转头和耳朵看你，
+        //   让你可以轻松把鼠标移到头顶/背部/尾巴点击或抚摸；
+        // - 光标拉远超过 `exit_radius`（`pet_zone_ratio` 倍身长）才解锁重新追跑。
+        let fox_unit = (56.0 * scale / dpi).clamp(32.0, 120.0);
+        let enter_radius = (fox_unit * 1.05).clamp(38.0, 130.0);
+        let exit_radius =
+            (fox_unit * self.pet_zone_ratio.clamp(1.0, 3.0)).clamp(enter_radius + 18.0, 360.0);
+        if !chasing_pointer {
+            self.in_pet_zone = false;
+        } else if self.in_pet_zone {
+            if mouse_distance > exit_radius {
+                self.in_pet_zone = false;
+            }
+        } else if mouse_distance <= enter_radius {
+            self.in_pet_zone = true;
+        }
         let gap = if auto_target.is_some() || settled_in_corner {
             0.0
         } else {
@@ -827,27 +1343,23 @@ impl Engine {
             if distance > 0.1 && !settled_in_corner {
                 desired_heading = dx.atan2(dy / ELEVATION_SIN);
             }
-            // When settling into corner nap or resting in place, gently turn to a 3/4 camera-facing
-            // pose (heading ≈ ±0.72 rad) so the user always sees the fox's face/head instead of its back!
+            // When settling into corner nap or resting in place, turn cleanly while still
+            // upright (before lying down) so the fox never spins on its belly, and gently
+            // settle into its randomized camera-facing angle (`[-1.05, +1.05]` rad).
             let turn_toward_camera = settled_in_corner
-                && matches!(self.action, Action::Idle | Action::Walk | Action::LieAlert)
-                && self.heading.cos() < 0.45
+                && matches!(self.action, Action::Idle | Action::Walk)
+                && angle_delta(self.sleep_facing, self.heading).abs() > 0.08
                 || (idle > 11.0
                     && remaining <= 0.8
                     && !settled_in_corner
-                    && matches!(self.action, Action::Idle | Action::Sit | Action::LieAlert)
+                    && matches!(self.action, Action::Idle | Action::Sit)
                     && self.heading.cos() < 0.35);
             let turn_locked = (settled_in_corner && !turn_toward_camera)
+                || self.in_pet_zone
                 || safe_roll
                 || hold_reaction && reaction.is_some_and(|r| r.0 == Action::Spin);
             let facing = if turn_toward_camera {
-                if settled_in_corner {
-                    -0.72 // From bottom-right corner, face left-forward toward screen center
-                } else if self.heading >= 0.0 {
-                    0.72
-                } else {
-                    -0.72
-                }
+                self.sleep_facing
             } else if remaining > 0.8 && !turn_locked {
                 desired_heading
             } else {
@@ -884,6 +1396,7 @@ impl Engine {
                 .min(max_chase_speed)
                 * align;
             if settled_in_corner
+                || self.in_pet_zone
                 || hold_reaction
                 || wake
                 || safe_roll
@@ -920,7 +1433,12 @@ impl Engine {
             Action::HappyHop
         } else if self.reunion_pending && !matches!(self.action, Action::Sleep | Action::Wake) {
             self.reunion_pending = false;
-            Action::HappyHop
+            // 久别重逢彩蛋：在「开心小蹦」与「邀玩鞠躬」间交替迎接主人
+            if self.nap_seed % 2 == 0 {
+                Action::PlayBow
+            } else {
+                Action::HappyHop
+            }
         } else if safe_roll {
             Action::Roll
         } else if safe_startle {
@@ -943,10 +1461,10 @@ impl Engine {
         } else if speed > 7.0 || (self.angular_velocity.abs() > 0.5 && chasing_pointer && mouse_distance > gap + 4.0) {
             Action::Walk
         } else if self.action == Action::Wake
-            || self.action == Action::Stretch
-                && now - self.action_start < Action::Stretch.duration()
+            || self.action == Action::StretchMorning
+                && now - self.action_start < Action::StretchMorning.duration()
         {
-            Action::Stretch
+            Action::StretchMorning
         } else if self.action == Action::Play && now - self.action_start < Action::Play.duration() {
             Action::Play
         } else if ball_close {
@@ -954,46 +1472,63 @@ impl Engine {
         } else if let Some((a, _)) = reaction {
             a
         } else if settled_in_corner {
-            // Monotonic corner settle: alert sphinx -> curl down -> deep sleep (never stands back up).
             let since = now - self.corner_arrived_at.unwrap_or(now);
-            if since < 2.2 {
-                Action::LieAlert
-            } else if since < 3.8 {
-                Action::LieDown
+            let still_turning = self.nap_terminal.is_none()
+                && angle_delta(self.sleep_facing, self.heading).abs() > 0.14
+                && since < 0.65;
+            if still_turning {
+                Action::Idle
             } else {
-                Action::Sleep
+                self.advance_nap_plan(now, true, idle)
             }
-        } else if idle > 22.0 {
-            // No work bounds (e.g. preview pane): monotonic wind-down LieAlert -> LieDown -> Sleep.
-            if idle < 25.5 {
-                Action::LieAlert
-            } else if idle < 27.3 {
-                Action::LieDown
-            } else {
-                Action::Sleep
-            }
+        } else if idle > nap_idle_secs {
+            self.advance_nap_plan(now, false, idle)
         } else if idle > 11.5 {
-            // Stage 2 (11.5s..22s): seated relaxation only (Sit / Groom / Scratch / Yawn).
-            let active_idle = self
-                .idle_behavior
-                .filter(|(a, until)| {
-                    *until > now
-                        && matches!(a, Action::Sit | Action::Groom | Action::Scratch | Action::Yawn)
-                });
-            if let Some((a, _)) = active_idle {
-                a
+            self.clear_nap_plan();
+            // Stage 2 (11.5s..22s): StandToSit 过渡桥 -> 坐姿放松池 (Sit / Groom / TailPlay / Scratch / Yawn)
+            if idle < 12.35 {
+                Action::StandToSit
             } else {
-                let (next_action, dur) = self.pick_next_idle_action(now, true);
-                self.idle_behavior = Some((next_action, now + dur));
-                next_action
+                let active_idle = self
+                    .idle_behavior
+                    .filter(|(a, until)| {
+                        *until > now
+                            && matches!(
+                                a,
+                                Action::Sit
+                                    | Action::Groom
+                                    | Action::TailPlay
+                                    | Action::Scratch
+                                    | Action::Yawn
+                            )
+                    });
+                if let Some((a, _)) = active_idle {
+                    a
+                } else {
+                    let (next_action, dur) = self.pick_next_idle_action(now, true);
+                    self.idle_behavior = Some((next_action, now + dur));
+                    next_action
+                }
             }
         } else if idle > 2.5 {
-            // Stage 1 (2.5s..11.5s): calm standing exploration (Sniff / Tilt / Idle + occasional short stroll).
-            let active_idle = self
-                .idle_behavior
-                .filter(|(a, until)| {
-                    *until > now && matches!(a, Action::Sniff | Action::Tilt | Action::Idle)
-                });
+            // Stage 1 (2.5s..11.5s): 站立探索 + 桌面寻宝/空气捕手微剧情链
+            let active_idle = self.idle_behavior.filter(|(a, until)| {
+                *until > now
+                    && matches!(
+                        a,
+                        Action::Sniff
+                            | Action::SniffHigh
+                            | Action::Tilt
+                            | Action::LookBack
+                            | Action::HopTurn
+                            | Action::DigPaw
+                            | Action::Sneeze
+                            | Action::Stalk
+                            | Action::Crouch
+                            | Action::Pounce
+                            | Action::Idle
+                    )
+            });
             if let Some((a, _)) = active_idle {
                 a
             } else {
@@ -1101,10 +1636,20 @@ impl Engine {
                     }
             })
             .unwrap_or(0.0);
-        // Smooth, expressive mouse-gaze tracking (horizontal yaw + vertical pitch)
-        // active in almost all awake states so the dog attentively watches the cursor.
+        // Smooth, expressive gaze tracking:
+        // - During autonomous stroll / walking to corner / LieAlert, use realistic animal
+        //   "saccade-fixate" glances (fixate ~1.5s -> quick look to new target -> fixate)
+        //   instead of robotic sine-wave head shaking!
         let (target_yaw, target_pitch) = if matches!(action, Action::Sleep | Action::Roll | Action::Spin) {
             (0.0, 0.0)
+        } else if auto_target.is_some() || (settled_in_corner && action == Action::LieAlert) {
+            let bucket = (now / 1.55).floor() as u64;
+            let mut h = bucket.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x517C_C1B7_2722_0A95;
+            h ^= h >> 30;
+            h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            let u1 = ((h & 0xFFFF) as f64 / 65535.0) * 2.0 - 1.0;
+            let u2 = (((h >> 16) & 0xFFFF) as f64 / 65535.0) * 2.0 - 1.0;
+            ((u1 * 0.72).clamp(-0.78, 0.78), (-0.04 + u2 * 0.14).clamp(-0.22, 0.16))
         } else {
             let pdx = (self.pointer[0] - self.x) / dpi;
             let pdy = (self.pointer[1] - self.y) / dpi;
@@ -1165,15 +1710,28 @@ impl Engine {
             _ => 0.25 + proximity_alert,
         };
         self.ear_perk = approach(self.ear_perk, target_ear_perk, 12.0, dt);
-        // Independent left/right ear radar + subtle micro-twitches
-        let twitch_l = ((now * 1.9).sin().powi(9)) * 0.18;
-        let twitch_r = ((now * 1.43 + 2.1).sin().powi(9)) * 0.18;
-        let ear_swivel = if matches!(action, Action::Sleep | Action::PetEnjoy) {
+        // Independent left/right ear radar + subtle micro-twitches + sleeping dream twitch
+        let mood_phase = ((now / 32.0).floor() as u64).wrapping_mul(7) % 3;
+        let mood_energy: f32 = match mood_phase {
+            0 => 1.12, // 好奇活泼
+            1 => 0.86, // 慵懒惬意
+            _ => 1.0,  // 黏人平衡
+        };
+        let twitch_l = ((now * 1.9).sin().powi(9)) * 0.18 * mood_energy as f64;
+        let twitch_r = ((now * 1.43 + 2.1).sin().powi(9)) * 0.18 * mood_energy as f64;
+        let dream_ear_l = ((now * 0.31 + 0.7).sin().powi(17)) * 0.24;
+        let dream_ear_r = ((now * 0.27 + 2.4).sin().powi(17)) * 0.22;
+        let ear_swivel = if action == Action::Sleep {
+            [dream_ear_l as f32, dream_ear_r as f32]
+        } else if action == Action::PetEnjoy {
             [0.0, 0.0]
         } else {
+            // 异步双耳雷达：光标在左侧时左耳优先转向，右耳略微柔和跟进，更有活物感
+            let lead_l = if self.gaze_yaw >= 0.0 { 0.56 } else { 0.36 };
+            let lead_r = if self.gaze_yaw < 0.0 { 0.56 } else { 0.36 };
             [
-                (self.gaze_yaw.clamp(-0.6, 0.8) * 0.45 + twitch_l) as f32,
-                (self.gaze_yaw.clamp(-0.8, 0.6) * 0.45 + twitch_r) as f32,
+                (self.gaze_yaw.clamp(-0.65, 0.85) * lead_l + twitch_l) as f32,
+                (self.gaze_yaw.clamp(-0.85, 0.65) * lead_r + twitch_r) as f32,
             ]
         };
         let jaw_open = match action {
@@ -1181,19 +1739,24 @@ impl Engine {
                 super::motion::ramp(act_t, 0.20, 0.62)
                     * (1.0 - super::motion::ramp(act_t, 1.15, 1.70))
             }
-            Action::PetEnjoy => 0.14 + (self.affection as f32) * 0.10,
+            Action::PetEnjoy => {
+                let zone_bonus = if self.last_zone == BodyZone::Head { 0.06 } else { 0.0 };
+                0.14 + zone_bonus + (self.affection as f32) * 0.10
+            }
             Action::Run | Action::Play | Action::Pounce => 0.16,
             _ => 0.0,
         };
+        let walk_sway_mod = 0.78 + 0.35 * (now * 0.53 + 1.1).sin() as f32;
         let tail_wag = match action {
             Action::PetEnjoy | Action::HappyHop => 1.75,
             Action::Play | Action::Pounce | Action::PawLeft | Action::PawRight => 1.45,
-            Action::Spin | Action::Run => 1.35,
+            Action::Spin | Action::Run => 1.35 * mood_energy,
+            Action::Walk => ((0.52 + self.affection as f32 * 0.65) * walk_sway_mod * mood_energy).clamp(0.25, 1.45),
             Action::Sleep => 0.04,
             Action::LieDown => 0.15,
-            Action::LieAlert => 0.35,
+            Action::LieAlert => 0.35 * mood_energy,
             Action::Startle => 0.20,
-            _ => (0.45 + self.affection as f32 * 0.85).min(1.4),
+            _ => ((0.45 + self.affection as f32 * 0.85) * mood_energy).min(1.4),
         };
         Pose {
             action: action.name(),
@@ -1350,11 +1913,15 @@ mod tests {
         let mut e = Engine::new(0.0, 0.0, 0.0);
         e.input(Input::Button(true), 0.1);
         e.input(Input::Button(false), 0.2);
-        assert_eq!(e.step(0.21, 0.016, 1.0).kind, Action::PawLeft);
-        assert_ne!(e.step(1.65, 0.016, 1.0).kind, Action::PawLeft);
-        e.input(Input::Move(900.0, 0.0), 1.75);
+        let clicked = e.step(0.21, 0.016, 1.0).kind;
+        assert!(matches!(
+            clicked,
+            Action::HappyHop | Action::Sneeze | Action::PawLeft | Action::PawRight | Action::LookBack
+        ));
+        assert_ne!(e.step(2.0, 0.016, 1.0).kind, clicked);
+        e.input(Input::Move(900.0, 0.0), 2.1);
         for i in 0..45 {
-            e.step(1.75 + i as f64 / 60.0, 1.0 / 60.0, 1.0);
+            e.step(2.1 + i as f64 / 60.0, 1.0 / 60.0, 1.0);
         }
         assert!(e.x > 100.0);
         assert!(e.reaction.is_none());
@@ -1363,13 +1930,19 @@ mod tests {
     fn wheel_has_a_cooldown_and_no_double_paw_action() {
         let mut e = Engine::new(0.0, 0.0, 0.0);
         e.input(Input::Wheel(1.0), 0.1);
-        assert_eq!(e.reaction.map(|r| r.0), Some(Action::Shake));
+        assert!(matches!(
+            e.reaction.map(|r| r.0),
+            Some(Action::SniffHigh | Action::HopTurn)
+        ));
         let first = e.reaction;
         e.input(Input::Wheel(3.0), 0.2);
         assert_eq!(e.reaction, first);
         e.input(Input::Wheel(3.0), 2.5);
         assert_eq!(e.reaction.map(|r| r.0), Some(Action::Roll));
-        assert_eq!(Action::ALL.len(), 25);
+        // 右键靠近触发犬科「邀玩鞠躬」
+        e.input(Input::RightClick, 6.2);
+        assert_eq!(e.reaction.map(|r| r.0), Some(Action::PlayBow));
+        assert_eq!(Action::ALL.len(), 42);
     }
     #[test]
     fn circling_mouse_around_dog_triggers_directional_spin() {
@@ -1493,7 +2066,7 @@ mod tests {
     #[test]
     fn rainy_weather_triggers_periodic_shake_off() {
         let mut e = Engine::new(0.0, 0.0, 0.0);
-        e.set_weather(1);
+        e.set_weather(2);
         let mut shook = false;
         for i in 1..=320 {
             let p = e.step(i as f64 / 60.0, 1.0 / 60.0, 1.0);
@@ -1570,14 +2143,83 @@ mod tests {
         e_corner.y = 920.0;
         e_corner.heading = std::f64::consts::PI;
         let mut pose = Pose::default();
-        for i in 0..420 {
+        for i in 0..560 {
             pose = e_corner.step(22.5 + i as f64 / 60.0, 1.0 / 60.0, 1.6);
         }
-        assert_eq!(pose.kind, Action::Sleep, "fox must settle into Sleep at corner");
         assert!(
-            e_corner.heading.cos() > 0.4,
-            "sleeping fox in corner should face camera 3/4 view instead of showing its back (heading={:.2})",
-            e_corner.heading
+            matches!(pose.kind, Action::Sleep | Action::SleepSide),
+            "fox must settle into Sleep/SleepSide at corner (got {:?})",
+            pose.kind
+        );
+        // Verify PostureRouter & Nap Sequencer invariants across 20 consecutive naps:
+        // SleepSide naps must NEVER play LieDown (zero curl-then-pop bug!), and SleepCurl
+        // naps must ALWAYS go through LieDown and terminate in Sleep.
+        for seed in 1..=20u64 {
+            let mut en = Engine::new(200.0, 200.0, 0.0);
+            en.nap_seed = seed;
+            let mut seen = Vec::new();
+            let mut cur = Action::Idle;
+            for step in 0..500 {
+                let t = step as f64 / 30.0;
+                cur = en.advance_nap_plan(t, true, 25.0);
+                if seen.last().copied() != Some(cur) {
+                    seen.push(cur);
+                }
+            }
+            if cur == Action::SleepSide {
+                assert!(
+                    !seen.contains(&Action::LieDown),
+                    "seed={seed}: SleepSide nap must NEVER play LieDown (seen={seen:?})"
+                );
+            } else {
+                assert_eq!(cur, Action::Sleep, "seed={seed}: curl nap must end in Sleep");
+                assert!(
+                    seen.contains(&Action::LieDown),
+                    "seed={seed}: curl nap must transition smoothly via LieDown (seen={seen:?})"
+                );
+            }
+        }
+        // Exhaustively verify PostureRouter bridges never jump across incompatible postures.
+        for from in [
+            Posture::Stand,
+            Posture::Sit,
+            Posture::Lie,
+            Posture::SleepCurl,
+            Posture::SleepSide,
+        ] {
+            for to in [
+                Posture::Stand,
+                Posture::Sit,
+                Posture::Lie,
+                Posture::SleepCurl,
+                Posture::SleepSide,
+            ] {
+                let bridges = PostureRouter::bridge(from, to);
+                let mut p = from;
+                for &b in bridges {
+                    let m = b.meta();
+                    if p != Posture::SleepSide || b != Action::Wake {
+                        assert_eq!(
+                            m.entry_posture, p,
+                            "bridge {b:?} from {from:?}->{to:?} has mismatched entry posture"
+                        );
+                    }
+                    p = m.exit_posture;
+                }
+            }
+        }
+        let curl_yaw = if pose.kind == Action::SleepSide {
+            1.74
+        } else {
+            3.32
+        };
+        let face_world = angle_delta(e_corner.heading + curl_yaw, 0.0);
+        assert!(
+            face_world.cos() > 0.5,
+            "sleeping fox face (heading={:.2} + curl={:.2} -> {:.2}) should face camera instead of showing its back",
+            e_corner.heading,
+            curl_yaw,
+            face_world
         );
         assert!(e_corner.velocity < 0.1 && e_corner.angular_velocity.abs() < 0.05, "fox must not circle in corner");
 

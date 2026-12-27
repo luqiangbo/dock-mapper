@@ -619,6 +619,39 @@ impl Model {
                 Action::Pounce if self.has_clip("Pounce") => ("Pounce", p.action_time, false),
                 Action::HappyHop if self.has_clip("HappyHop") => ("HappyHop", p.action_time, false),
                 Action::LieAlert if self.has_clip("LieAlert") => ("LieAlert", p.clock, true),
+                Action::StandToSit if self.has_clip("StandToSit") => {
+                    ("StandToSit", p.action_time, false)
+                }
+                Action::SitToLie if self.has_clip("SitToLie") => ("SitToLie", p.action_time, false),
+                Action::StandToLie if self.has_clip("StandToLie") => {
+                    ("StandToLie", p.action_time, false)
+                }
+                Action::LieToStand if self.has_clip("LieToStand") => {
+                    ("LieToStand", p.action_time, false)
+                }
+                Action::Stalk if self.has_clip("Stalk") => ("Stalk", p.clock, true),
+                Action::Crouch if self.has_clip("Crouch") => ("Crouch", p.action_time, false),
+                Action::PlayBow if self.has_clip("PlayBow") => ("PlayBow", p.action_time, false),
+                Action::CurlSettle if self.has_clip("CurlSettle") => {
+                    ("CurlSettle", p.action_time, false)
+                }
+                Action::LookBack if self.has_clip("LookBack") => ("LookBack", p.action_time, false),
+                Action::SleepChinPaw if self.has_clip("SleepChinPaw") => {
+                    ("SleepChinPaw", p.clock * 0.7, true)
+                }
+                Action::SleepSide if self.has_clip("SleepSide") => {
+                    ("SleepSide", p.clock * 0.65, true)
+                }
+                Action::StretchMorning if self.has_clip("StretchMorning") => {
+                    ("StretchMorning", p.action_time, false)
+                }
+                Action::DigPaw if self.has_clip("DigPaw") => ("DigPaw", p.action_time, false),
+                Action::SniffHigh if self.has_clip("SniffHigh") => {
+                    ("SniffHigh", p.action_time, false)
+                }
+                Action::Sneeze if self.has_clip("Sneeze") => ("Sneeze", p.action_time, false),
+                Action::TailPlay if self.has_clip("TailPlay") => ("TailPlay", p.action_time, false),
+                Action::HopTurn if self.has_clip("HopTurn") => ("HopTurn", p.action_time, false),
                 Action::Play if self.has_clip("Pounce") => ("Pounce", p.clock, true),
                 Action::Play => ("Run", p.clock * 1.1, true),
                 Action::Sleep => ("Survey", p.clock * 0.25, true),
@@ -629,32 +662,33 @@ impl Model {
             } else {
                 self.sample_clamped(clip_name, time)
             };
-            // Attentive head gaze + curious head tilt when awake and not in a full-head clip
-            if !matches!(
-                p.kind,
-                Action::Sleep | Action::Roll | Action::Groom | Action::Scratch
-            ) {
+            let meta = p.kind.meta();
+            // Attentive head gaze + curious head tilt (governed by ActionMeta single source of truth)
+            if meta.allow_gaze {
                 let yaw = p.look.clamp(-0.90, 0.90);
                 let pitch = p.look_pitch.clamp(-0.28, 0.28);
                 let tilt = p.head_tilt.clamp(-0.40, 0.40);
-                self.rotate_world(
-                    &mut pose,
-                    "b_Neck_04",
-                    Quat::from_rotation_y(yaw * 0.40) * Quat::from_rotation_x(pitch * 0.35),
-                );
+                for (neck_name, wy, wp) in [
+                    ("b_Neck_04", 0.16, 0.14),
+                    ("b_Neck02", 0.14, 0.12),
+                    ("b_Neck03", 0.12, 0.10),
+                ] {
+                    self.rotate_world(
+                        &mut pose,
+                        neck_name,
+                        Quat::from_rotation_y(yaw * wy) * Quat::from_rotation_x(pitch * wp),
+                    );
+                }
                 self.rotate_world(
                     &mut pose,
                     "b_Head_05",
-                    Quat::from_rotation_y(yaw * 0.60)
-                        * Quat::from_rotation_x(pitch * 0.45)
+                    Quat::from_rotation_y(yaw * 0.58)
+                        * Quat::from_rotation_x(pitch * 0.44)
                         * Quat::from_rotation_z(tilt),
                 );
             }
             // Independent ear radar & emotional ear posture on b_EarL / b_EarR
-            if !matches!(
-                p.kind,
-                Action::Sleep | Action::PetEnjoy | Action::Tilt | Action::Yawn | Action::Scratch
-            ) {
+            if meta.allow_ear_radar {
                 let perk = p.ear_perk.clamp(-1.0, 1.0);
                 let splay = (-perk).max(0.0) * 0.45;
                 if let Some(i) = self.nodes.iter().position(|n| n.name == "b_EarL") {
@@ -691,16 +725,94 @@ impl Model {
                     pose[i].r = (pose[i].r * Quat::from_rotation_z(-open * 0.55)).normalize();
                 }
             }
-            // Lively organic tail wag layered before SpringBone physics
-            if !matches!(p.kind, Action::Sleep | Action::PetEnjoy | Action::Roll)
-                && p.tail_wag > 0.05
+            // 分姿态呼吸节律 + 偶发轻叹气（由 ActionMeta 统一驱动）
             {
-                let freq = 2.8 + p.tail_wag * 2.4;
-                let amp = (0.14 * p.tail_wag).min(0.38);
-                let w1 = (p.clock * freq).sin() * amp;
-                let w2 = (p.clock * freq - 0.55).sin() * amp * 1.15;
-                self.rotate_world(&mut pose, "b_Tail01_012", Quat::from_rotation_y(w1));
-                self.rotate_world(&mut pose, "b_Tail02_013", Quat::from_rotation_y(w2));
+                let (b_freq, b_amp) = match meta.breath {
+                    super::engine::BreathProfile::Sleep => (1.15, 0.032),
+                    super::engine::BreathProfile::Lie => (1.65, 0.022),
+                    super::engine::BreathProfile::Sit => (2.1, 0.016),
+                    super::engine::BreathProfile::Stand => (2.6, 0.012),
+                };
+                let sigh = (p.clock * 0.21).sin().powi(13).max(0.0) * 0.025;
+                let breath = (p.clock * b_freq).sin() * b_amp + sigh;
+                for (sp_name, w) in [
+                    ("b_Spine01_02", 0.32),
+                    ("b_Spine01b", 0.36),
+                    ("b_Spine02_03", 0.36),
+                    ("b_Spine02b", 0.30),
+                    ("b_Spine02c", 0.24),
+                ] {
+                    self.rotate_world(&mut pose, sp_name, Quat::from_rotation_x(breath * w));
+                }
+                if let Some(i) = self.nodes.iter().position(|n| n.name == "b_ChestFluff") {
+                    let s = 1.0 + breath * 1.4;
+                    pose[i].s *= glam::Vec3::splat(s);
+                }
+                // 可爱鼻尖微抽动（嗅探、打喷嚏、熟睡做梦时触发）
+                if let Some(i) = self.nodes.iter().position(|n| n.name == "b_NoseTip") {
+                    let twitch = match p.kind {
+                        Action::Sniff | Action::SniffHigh => (p.clock * 16.0).sin() * 0.09,
+                        Action::Sneeze => (p.clock * 22.0).sin() * 0.14,
+                        Action::Sleep | Action::SleepSide => {
+                            (p.clock * 0.33 + 1.2).sin().powi(17) * 0.08
+                        }
+                        _ => 0.0,
+                    };
+                    if twitch.abs() > 0.002 {
+                        pose[i].r = (pose[i].r * Quat::from_rotation_x(twitch)).normalize();
+                    }
+                }
+            }
+            // 1. 有机非周期 7 节尾巴 S 形波浪摆动（黄金比多频叠加 + 渐进相位延迟 + 转弯平衡舵）
+            if matches!(p.kind, Action::Sleep | Action::SleepSide) {
+                // 熟睡做梦彩蛋：每隔 ~11 秒尾巴中后段轻轻抽动一下
+                let dream_tail = (p.clock * 0.29).sin().powi(15) * 0.12;
+                if dream_tail.abs() > 0.002 {
+                    self.rotate_world(&mut pose, "b_Tail02b", Quat::from_rotation_y(dream_tail * 0.6));
+                    self.rotate_world(&mut pose, "b_Tail03_014", Quat::from_rotation_y(dream_tail));
+                    self.rotate_world(&mut pose, "b_Tail03b", Quat::from_rotation_y(dream_tail * 0.8));
+                }
+            } else if meta.allow_tail_wag && p.tail_wag > 0.05 {
+                let freq = 2.6 + p.tail_wag * 2.2;
+                let t = p.clock * freq;
+                let env = 0.62
+                    + 0.38 * (p.clock * 0.61 + 0.8).sin()
+                    + (p.clock * 0.37).sin().powi(7).max(0.0) * 0.35;
+                let amp = (0.12 * p.tail_wag * env).min(0.36);
+                let rudder = (-p.turn_rate * 0.14).clamp(-0.34, 0.34);
+                let mood_lift = match p.kind {
+                    Action::PlayBow | Action::HappyHop => 0.16,
+                    Action::Stalk | Action::Crouch => -0.14,
+                    _ => 0.0,
+                };
+                for (seg_idx, (tname, lag, gain, rud_g)) in [
+                    ("b_Tail01_012", 0.00_f32, 0.62_f32, 0.45_f32),
+                    ("b_Tail01b", 0.24, 0.68, 0.42),
+                    ("b_Tail02_013", 0.48, 0.72, 0.38),
+                    ("b_Tail02b", 0.72, 0.74, 0.32),
+                    ("b_Tail03_014", 0.96, 0.70, 0.26),
+                    ("b_Tail03b", 1.18, 0.62, 0.20),
+                    ("b_Tail04", 1.38, 0.50, 0.14),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let wave = 0.58 * (t - lag).sin()
+                        + 0.27 * ((t - lag * 0.85) * 1.618 + 1.3).sin()
+                        + 0.15 * ((t - lag * 1.15) * 0.43 + 2.7).sin();
+                    let wy = wave * amp * gain + rudder * rud_g;
+                    if seg_idx == 0 {
+                        let lift = (wy.abs() * 0.20 + rudder.abs() * 0.24 + mood_lift)
+                            .clamp(-0.20, 0.32);
+                        self.rotate_world(
+                            &mut pose,
+                            tname,
+                            (Quat::from_rotation_y(wy) * Quat::from_rotation_x(lift)).normalize(),
+                        );
+                    } else {
+                        self.rotate_world(&mut pose, tname, Quat::from_rotation_y(wy));
+                    }
+                }
             }
             if p.kind == Action::Spin {
                 let spin_yaw = p.action_time * 4.2 * p.spin_dir;
@@ -740,7 +852,24 @@ impl Model {
                 | Action::Pounce
                 | Action::HappyHop
                 | Action::LieAlert => ("TailWag", p.clock * 1.2, true),
-                Action::Idle => ("Idle", p.clock, true),
+                Action::Idle
+                | Action::StandToSit
+                | Action::SitToLie
+                | Action::StandToLie
+                | Action::LieToStand
+                | Action::Stalk
+                | Action::Crouch
+                | Action::PlayBow
+                | Action::CurlSettle
+                | Action::LookBack
+                | Action::SleepChinPaw
+                | Action::SleepSide
+                | Action::StretchMorning
+                | Action::DigPaw
+                | Action::SniffHigh
+                | Action::Sneeze
+                | Action::TailPlay
+                | Action::HopTurn => ("Idle", p.clock, true),
             };
             let mut pose = if looping {
                 self.sample(clip_name, time)
@@ -1203,11 +1332,19 @@ impl Animator {
         let n = current.len();
         let mut springs = Vec::new();
         for (name, stiff, drag, grav, max_a) in [
-            ("b_Tail01_012", 190.0, 11.0, 0.10, 0.48),
-            ("b_Tail02_013", 160.0, 10.0, 0.12, 0.56),
-            ("b_Tail03_014", 130.0, 9.0, 0.14, 0.62),
-            ("b_EarL", 300.0, 15.0, 0.05, 0.26),
-            ("b_EarR", 300.0, 15.0, 0.05, 0.26),
+            ("b_Tail01_012", 210.0, 12.0, 0.06, 0.32),
+            ("b_Tail01b", 190.0, 11.5, 0.07, 0.36),
+            ("b_Tail02_013", 170.0, 11.0, 0.08, 0.40),
+            ("b_Tail02b", 155.0, 10.5, 0.09, 0.44),
+            ("b_Tail03_014", 140.0, 10.0, 0.10, 0.48),
+            ("b_Tail03b", 125.0, 9.5, 0.11, 0.52),
+            ("b_Tail04", 110.0, 9.0, 0.12, 0.56),
+            ("b_EarL", 320.0, 16.0, 0.04, 0.22),
+            ("b_EarL_Mid", 270.0, 14.0, 0.06, 0.26),
+            ("b_EarL_Tip", 220.0, 12.0, 0.08, 0.30),
+            ("b_EarR", 320.0, 16.0, 0.04, 0.22),
+            ("b_EarR_Mid", 270.0, 14.0, 0.06, 0.26),
+            ("b_EarR_Tip", 220.0, 12.0, 0.08, 0.30),
             ("TailBase", 190.0, 11.0, 0.12, 0.55),
             ("TailMid", 160.0, 10.0, 0.15, 0.65),
             ("TailTip", 130.0, 9.0, 0.18, 0.72),
@@ -1718,7 +1855,7 @@ mod tests {
     #[test]
     fn bundled_fox_has_expression_bones_and_all_21_clips_with_finite_skinning() {
         let m = Model::bundled().expect("bundled fox rig");
-        assert_eq!(m.joints.len(), 29, "Fox.glb must have 29 joints including ears/jaw/eyes");
+        assert_eq!(m.joints.len(), 48, "Fox.glb must have 48 fine joints (5 spine, 3 neck, 7 tail, 6 ear, face/fluff)");
         for clip in [
             "Survey", "Walk", "Run", "Sit", "LieDown", "Sleep", "Wake", "Stretch", "PawLeft",
             "PawRight", "Tilt", "Roll", "Brake", "Pounce", "Sniff", "Scratch", "Shake", "Groom",
@@ -1726,7 +1863,32 @@ mod tests {
         ] {
             assert!(m.has_clip(clip), "Fox.glb missing clip: {clip}");
         }
-        for bone in ["b_EarL", "b_EarR", "b_Jaw", "b_EyeL", "b_EyeR"] {
+        for bone in [
+            "b_Spine01b",
+            "b_Spine02b",
+            "b_Spine02c",
+            "b_Neck02",
+            "b_Neck03",
+            "b_Tail01b",
+            "b_Tail02b",
+            "b_Tail03b",
+            "b_Tail04",
+            "b_EarL",
+            "b_EarL_Mid",
+            "b_EarL_Tip",
+            "b_EarR",
+            "b_EarR_Mid",
+            "b_EarR_Tip",
+            "b_Jaw",
+            "b_EyeL",
+            "b_EyeR",
+            "b_NoseTip",
+            "b_CheekL",
+            "b_CheekR",
+            "b_BrowL",
+            "b_BrowR",
+            "b_ChestFluff",
+        ] {
             assert!(
                 m.nodes.iter().any(|n| n.name == bone),
                 "Fox.glb missing expression bone: {bone}"
