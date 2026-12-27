@@ -55,6 +55,9 @@ struct OutputCapture {
     staging: Option<ID3D11Texture2D>,
     width: u32,
     height: u32,
+    /// 是否已收到至少一帧真实桌面呈现（`LastPresentTime > 0`）；
+    /// 新建 `IDXGIOutputDuplication` 后的前 ~0.1s 常返回 `LastPresentTime == 0` 的全黑未初始化纹理，必须拒收。
+    has_presented_desktop: bool,
 }
 
 #[derive(Default)]
@@ -106,6 +109,13 @@ impl CaptureManager {
         }
         let guard = AcquiredFrame(Some(capture.duplication.clone()));
         let result = (|| {
+            if info.LastPresentTime > 0 {
+                capture.has_presented_desktop = true;
+            } else if !capture.has_presented_desktop {
+                return Err(
+                    "DXGI_ERROR_WAIT_TIMEOUT: initial desktop frame not presented yet".into(),
+                );
+            }
             let texture: ID3D11Texture2D = resource
                 .as_ref()
                 .ok_or("DXGI 桌面纹理为空")?
@@ -213,6 +223,7 @@ impl CaptureManager {
                             staging: None,
                             width: wanted.width,
                             height: wanted.height,
+                            has_presented_desktop: false,
                         },
                     );
                     return Ok(());

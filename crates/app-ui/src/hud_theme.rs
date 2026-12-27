@@ -71,14 +71,14 @@ pub fn button_variant(cx: &App) -> ButtonCustomVariant {
 }
 
 /// Active/selected HUD toggle button variant (e.g. MP4 / WebP format switcher, active tool).
-/// Pair with `.selected(true)` when a solid opaque accent fill is desired.
+/// High-contrast solid vivid blue fill + pure white foreground + bright border.
 pub fn active_button_variant(cx: &App) -> ButtonCustomVariant {
     ButtonCustomVariant::new(cx)
-        .color(accent())
-        .foreground(text())
-        .hover(accent_hover())
-        .hover_foreground(text())
-        .active(accent())
+        .color(rgb(0x2563EB).into())
+        .foreground(rgb(0xFFFFFF).into())
+        .hover(rgb(0x1D4ED8).into())
+        .hover_foreground(rgb(0xFFFFFF).into())
+        .active(rgb(0x1E40AF).into())
 }
 
 /// Subtle ghost HUD button variant (e.g. Cancel / secondary icon action).
@@ -92,12 +92,11 @@ pub fn ghost_button_variant(cx: &App) -> ButtonCustomVariant {
 }
 
 /// High-contrast danger HUD button variant (e.g. Start / Stop recording).
-/// Pair with `.selected(true)` for a solid opaque danger fill.
 pub fn danger_button_variant(cx: &App) -> ButtonCustomVariant {
     ButtonCustomVariant::new(cx)
         .color(danger_solid())
-        .foreground(text())
+        .foreground(rgb(0xFFFFFF).into())
         .hover(danger_hover())
-        .hover_foreground(text())
+        .hover_foreground(rgb(0xFFFFFF).into())
         .active(danger_solid())
 }

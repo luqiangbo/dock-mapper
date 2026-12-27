@@ -299,6 +299,7 @@ pub struct GeneralSettingsSnapshot {
     pub record_fps: u32,
     pub record_quality: f32,
     pub record_include_cursor: bool,
+    pub record_exclude_toolbar: bool,
     pub minimize_to_tray: bool,
     pub autostart: bool,
     pub theme_mode: String,
@@ -570,6 +571,7 @@ pub trait HostRouter: Send + Sync {
         ui_font: String,
     );
     fn notify_user(&self, _level: UserNoticeLevel, _message: String) {}
+    fn show_save_toast(&self, _title: String, _path: PathBuf) {}
     fn request_quit(&self);
     fn confirm_quit(&self);
 }
@@ -730,13 +732,13 @@ impl SmartQuickPinTracker {
     }
 }
 
-/// 按录屏区域面积与帧率自适应默认 MP4 H.264 码率（单位 bps，2 Mbps – 18 Mbps）。
+/// 按录屏区域面积与帧率自适应高画质 MP4 H.264 码率（单位 bps，6 Mbps – 40 Mbps）。
 pub fn adaptive_mp4_bitrate_bps(width: u32, height: u32, fps: u32) -> u32 {
     let pixels_per_sec = u64::from(width.max(2))
         .saturating_mul(u64::from(height.max(2)))
         .saturating_mul(u64::from(fps.max(1)));
-    // 约 0.14 bits/pixel，兼顾清晰桌面文字与合理文件体积。
-    (pixels_per_sec / 7).clamp(2_000_000, 18_000_000) as u32
+    // 约 0.28 bits/pixel，确保桌面小字、代码与高速滚动画面清晰锐利不糊边。
+    (pixels_per_sec.saturating_mul(2) / 7).clamp(6_000_000, 40_000_000) as u32
 }
 
 pub fn timestamped_filename(_prefix: &str, ext: &str) -> String {
@@ -787,9 +789,9 @@ mod tests {
         let small = adaptive_mp4_bitrate_bps(320, 240, 30);
         let fhd = adaptive_mp4_bitrate_bps(1920, 1080, 30);
         let uhd = adaptive_mp4_bitrate_bps(3840, 2160, 60);
-        assert_eq!(small, 2_000_000);
+        assert_eq!(small, 6_000_000);
         assert!(fhd > small && fhd < uhd);
-        assert_eq!(uhd, 18_000_000);
+        assert_eq!(uhd, 40_000_000);
     }
 
     #[test]

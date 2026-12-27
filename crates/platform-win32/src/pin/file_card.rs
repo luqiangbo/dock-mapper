@@ -327,14 +327,99 @@ pub fn open_file_default(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 在 Windows 资源管理器中打开并高亮选中指定文件（P13）。
+/// 规范化供 `explorer.exe /select,"..."` 使用的 Windows 路径：
+/// 优先 `canonicalize`，剥离 `\\?\` 扩展前缀并将正斜杠统一为反斜杠。
+fn normalize_explorer_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy();
+    let stripped = raw
+        .strip_prefix(r"\\?\UNC\")
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| raw.strip_prefix(r"\\?\").map(str::to_string))
+        .unwrap_or_else(|| raw.into_owned());
+    stripped.replace('/', r"\")
+}
+
+/// 在 Windows 资源管理器中准确打开所在文件夹并高亮选中指定文件（P13）。
+///
+/// 使用 `CommandExt::raw_arg` 避免 Rust 对 `/select,"..."` 中的双引号做反斜杠转义，
+/// 防止 `explorer.exe` 解析失败回落到「此电脑/文档」。
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
-    let arg = format!("/select,\"{}\"", path.display());
-    std::process::Command::new("explorer.exe")
-        .arg(arg)
-        .spawn()
+    use std::os::windows::process::CommandExt;
+
+    let mut cmd = std::process::Command::new("explorer.exe");
+    if path.exists() {
+        let normalized = normalize_explorer_path(path);
+        cmd.raw_arg(format!("/select,\"{normalized}\""));
+    } else if let Some(parent) = path.parent().filter(|p| p.exists()) {
+        let normalized = normalize_explorer_path(parent);
+        cmd.raw_arg(format!("\"{normalized}\""));
+    } else {
+        return Err(format!("文件或目录不存在：{}", path.display()));
+    }
+    cmd.spawn()
         .map_err(|e| format!("打开资源管理器失败：{e}"))?;
     Ok(())
+}
+
+/// 打开原生 Windows 文件夹选择对话框，并直接定位到 `initial_dir`（解决 GPUI `PathPromptOptions` 无初始目录字段的问题）。
+pub fn pick_folder_with_initial(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+        CoTaskMemFree, CoUninitialize,
+    };
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+        IShellItem, SHCreateItemFromParsingName, SIGDN_FILESYSPATH,
+    };
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let should_uninit = hr.is_ok();
+        let picked = (|| -> Option<PathBuf> {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+            let opts = dialog.GetOptions().ok()?;
+            dialog
+                .SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)
+                .ok()?;
+            let title_w: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+
+            if let Some(dir) = initial_dir {
+                // 若目标目录尚不存在则优先尝试创建，或回退到最近的已存在父目录
+                let resolved = if dir.exists() {
+                    Some(dir.to_path_buf())
+                } else if std::fs::create_dir_all(dir).is_ok() {
+                    Some(dir.to_path_buf())
+                } else {
+                    dir.ancestors().find(|p| p.exists()).map(Path::to_path_buf)
+                };
+                if let Some(existing) = resolved {
+                    let norm = normalize_explorer_path(&existing);
+                    let dir_w: Vec<u16> =
+                        OsStr::new(&norm).encode_wide().chain(Some(0)).collect();
+                    if let Ok(item) =
+                        SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(dir_w.as_ptr()), None)
+                    {
+                        let _ = dialog.SetFolder(&item);
+                    }
+                }
+            }
+
+            dialog.Show(None).ok()?;
+            let result = dialog.GetResult().ok()?;
+            let raw_name = result.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+            let path_str = raw_name.to_string().ok();
+            CoTaskMemFree(Some(raw_name.0 as *const std::ffi::c_void));
+            path_str.map(PathBuf::from)
+        })();
+
+        if should_uninit {
+            CoUninitialize();
+        }
+        picked
+    }
 }
 
 #[cfg(test)]

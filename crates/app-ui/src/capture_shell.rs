@@ -4787,6 +4787,7 @@ impl CaptureShell {
                                 )));
                             }
                             services.live.bump_history();
+                            services.router.show_save_toast("截图已保存".into(), target);
                         }
                         _ => {
                             let img = session.export_crop_rgba_with_effects(

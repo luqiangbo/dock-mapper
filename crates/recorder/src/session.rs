@@ -57,6 +57,46 @@ impl Drop for ComMfGuard {
     }
 }
 
+/// RAII 1ms 高精度定时器与录屏线程优先级守卫：
+/// 避免 Windows 默认 15.6ms 系统时钟粒度导致 `thread::sleep` 过睡丢帧卡顿，退出录制自动归还。
+struct HighResPacingGuard {
+    timer_active: bool,
+}
+
+impl HighResPacingGuard {
+    fn enter() -> Self {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(uperiod: u32) -> u32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> *mut std::ffi::c_void;
+            fn SetThreadPriority(hthread: *mut std::ffi::c_void, npriority: i32) -> i32;
+        }
+        const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+        let timer_active = unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            timeBeginPeriod(1) == 0
+        };
+        Self { timer_active }
+    }
+}
+
+impl Drop for HighResPacingGuard {
+    fn drop(&mut self) {
+        if self.timer_active {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeEndPeriod(uperiod: u32) -> u32;
+            }
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 /// 累计活跃录制时长（扣除暂停期间时间，避免暂停恢复后产生长静止帧）。
 pub struct ActiveClock {
     last_tick: Instant,
@@ -340,9 +380,11 @@ fn run_recording_inner(
     // 启动就绪，通知调用方返回 RecorderHandle。
     let _ = ready_tx.send(Ok(()));
 
+    let _pacing_guard = HighResPacingGuard::enter();
     let frame_interval = Duration::from_nanos(1_000_000_000 / u64::from(config.fps.max(1)));
     let frame_duration_hns = (10_000_000_i64) / i64::from(config.fps.max(1));
-    let timeout_ms = (frame_interval.as_millis() as u32).clamp(1, 33);
+    // 短超时非阻塞轮询 DXGI（1–4ms），避免静止/过渡帧拖垮整体 30/60fps 帧节拍。
+    let timeout_ms = ((frame_interval.as_millis() as u32) / 4).clamp(1, 4);
 
     let mut clock = ActiveClock::new();
     let mut next_frame_due = Instant::now();
@@ -358,22 +400,32 @@ fn run_recording_inner(
         }
 
         let is_paused = paused.load(Ordering::Acquire);
-        let active_elapsed = clock.advance(is_paused);
-
         if is_paused {
-            thread::sleep(Duration::from_millis(15));
+            let _ = clock.advance(true);
+            thread::sleep(Duration::from_millis(12));
             next_frame_due = Instant::now();
             continue;
         }
 
         let now = Instant::now();
         if now < next_frame_due {
-            let wait = (next_frame_due - now).min(Duration::from_millis(10));
-            thread::sleep(wait);
+            let rem = next_frame_due - now;
+            if rem > Duration::from_millis(2) {
+                // 在 1ms 定时器精度下留出 1.5ms 余量，避免睡过头造成帧抖动。
+                let sleep_for = (rem - Duration::from_micros(1_500)).min(Duration::from_millis(8));
+                thread::sleep(sleep_for);
+            } else {
+                thread::yield_now();
+            }
             continue;
         }
-        next_frame_due = now + frame_interval;
+        // 固定节拍步进，消除累积漂移；仅落后超过 2 帧时重新对齐。
+        next_frame_due += frame_interval;
+        if next_frame_due + frame_interval < now {
+            next_frame_due = now + frame_interval;
+        }
 
+        let active_elapsed = clock.advance(false);
         let active_ms = (active_elapsed.as_millis()).min(i32::MAX as u128) as i32;
         let active_hns = (active_elapsed.as_nanos() / 100).min(i64::MAX as u128) as i64;
 

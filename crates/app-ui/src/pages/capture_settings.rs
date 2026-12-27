@@ -29,7 +29,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement,
-    PathPromptOptions, Render, SharedString, Styled, Subscription, Window, div,
+    Render, SharedString, Styled, Subscription, Window, div,
     prelude::FluentBuilder as _, px,
 };
 use std::path::PathBuf;
@@ -102,11 +102,11 @@ fn format_options() -> Vec<FormatOption> {
 }
 
 fn fps_options() -> Vec<FpsOption> {
-    [5u32, 16, 24, 30, 60]
+    [60u32, 90, 120]
         .into_iter()
         .map(|fps| FpsOption {
             fps,
-            label: format!("{fps} FPS").into(),
+            label: format!("{fps} Hz").into(),
         })
         .collect()
 }
@@ -402,7 +402,7 @@ impl CaptureSettingsPage {
             window,
             |this, _, ev: &SelectEvent<Vec<FpsOption>>, window, cx| {
                 if let SelectEvent::Confirm(Some(fps)) = ev {
-                    this.draft.record_fps = (*fps).clamp(15, 60);
+                    this.draft.record_fps = (*fps).clamp(60, 120);
                     this.schedule_autosave(window, cx);
                 }
             },
@@ -552,6 +552,7 @@ impl CaptureSettingsPage {
         next.record_fps = self.draft.record_fps;
         next.record_quality = self.draft.record_quality.clamp(40.0, 100.0).round();
         next.record_include_cursor = self.draft.record_include_cursor;
+        next.record_exclude_toolbar = self.draft.record_exclude_toolbar;
         next.auto_translate_after_ocr = self.draft.auto_translate_after_ocr;
         next.color_formats = self.draft.color_formats.clone();
         normalize_color_formats(&mut next.color_formats);
@@ -604,10 +605,10 @@ impl CaptureSettingsPage {
         self.format_select.update(cx, |s, cx| {
             s.set_selected_value(&snap.record_format, window, cx)
         });
-        let nearest_fps = [15u32, 24, 30, 60]
+        let nearest_fps = [60u32, 90, 120]
             .into_iter()
             .min_by_key(|f| f.abs_diff(snap.record_fps))
-            .unwrap_or(30);
+            .unwrap_or(60);
         self.fps_select
             .update(cx, |s, cx| s.set_selected_value(&nearest_fps, window, cx));
         self.dbl_click_select.update(cx, |s, cx| {
@@ -700,9 +701,10 @@ impl CaptureSettingsPage {
         next.save_directory = storage::config::default_save_dir();
         next.file_naming_pattern = FileNamingPattern::default();
         next.record_format = RecordOutputFormat::Mp4H264;
-        next.record_fps = 30;
+        next.record_fps = 60;
         next.record_quality = 80.0;
         next.record_include_cursor = true;
+        next.record_exclude_toolbar = true;
         next.auto_translate_after_ocr = false;
         next.capture_behavior = CaptureBehaviorConfig::default();
         next.pin_prefs = storage::config::PinPreferences::default();
@@ -719,25 +721,55 @@ impl CaptureSettingsPage {
         }
     }
 
-    fn pick_save_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择保存目录".into()),
+    fn open_save_directory(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir_text = self.save_dir_input.read(cx).value().trim().to_string();
+        let dir = if dir_text.is_empty() {
+            self.draft.save_directory.clone()
+        } else {
+            PathBuf::from(dir_text)
+        };
+        if let Err(err) = std::fs::create_dir_all(&dir) {
+            window.push_notification(
+                Notification::error(format!("无法创建目录：{}（{err}）", dir.display())),
+                cx,
+            );
+            return;
+        }
+        let target = dir.clone();
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(&target)
+                .spawn();
         });
+    }
+
+    fn pick_save_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dir_text = self.save_dir_input.read(cx).value().trim().to_string();
+        let initial_dir = if dir_text.is_empty() {
+            self.draft.save_directory.clone()
+        } else {
+            PathBuf::from(dir_text)
+        };
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await {
-                if let Some(dir) = paths.into_iter().next() {
-                    if let Err(err) = this.update_in(cx, |view, window, cx| {
-                        view.draft.save_directory = dir.clone();
-                        view.save_dir_input.update(cx, |i, cx| {
-                            i.set_value(dir.to_string_lossy().to_string(), window, cx);
-                        });
-                        cx.notify();
-                    }) {
-                        tracing::debug!("目录选择回写时视图已释放：{err}");
-                    }
+            let picked = cx
+                .background_executor()
+                .spawn(async move {
+                    platform_win32::pin::file_card::pick_folder_with_initial(
+                        "选择保存目录",
+                        Some(&initial_dir),
+                    )
+                })
+                .await;
+            if let Some(dir) = picked {
+                if let Err(err) = this.update_in(cx, |view, window, cx| {
+                    view.draft.save_directory = dir.clone();
+                    view.save_dir_input.update(cx, |i, cx| {
+                        i.set_value(dir.to_string_lossy().to_string(), window, cx);
+                    });
+                    view.schedule_autosave(window, cx);
+                    cx.notify();
+                }) {
+                    tracing::debug!("目录选择回写时视图已释放：{err}");
                 }
             }
         })
@@ -900,6 +932,15 @@ impl Render for CaptureSettingsPage {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.pick_save_directory(window, cx)
                             })),
+                    )
+                    .child(
+                        Button::new("cap-open-dir")
+                            .with_size(Size::Small)
+                            .icon(icon(ActionIcon::FolderOpen))
+                            .tooltip("在资源管理器中打开目录")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_save_directory(window, cx)
+                            })),
                     ),
             )
             .child(
@@ -925,10 +966,26 @@ impl Render for CaptureSettingsPage {
                             .child(Select::new(&self.format_select).with_size(Size::Small)),
                     )
                     .item(
-                        "帧率",
-                        div()
-                            .w(px(120.0))
-                            .child(Select::new(&self.fps_select).with_size(Size::Small)),
+                        "默认帧率",
+                        Segmented::new("cap-rec-fps-seg")
+                            .options(["60 Hz", "90 Hz", "120 Hz"])
+                            .selected(match self.draft.record_fps {
+                                76..=104 => 1,
+                                105.. => 2,
+                                _ => 0,
+                            })
+                            .on_change(cx.listener(|this, idx, window, cx| {
+                                let fps = match *idx {
+                                    1 => 90,
+                                    2 => 120,
+                                    _ => 60,
+                                };
+                                this.draft.record_fps = fps;
+                                this.fps_select.update(cx, |s, cx| {
+                                    s.set_selected_value(&fps, window, cx);
+                                });
+                                this.schedule_autosave(window, cx);
+                            })),
                     )
                     .item(
                         "WebP 质量",
@@ -950,16 +1007,27 @@ impl Render for CaptureSettingsPage {
                     ),
             )
             .child(
-                SettingFlexCard::new().child(
-                    Switch::new("cap-rec-cursor")
-                        .with_size(Size::Small)
-                        .checked(self.draft.record_include_cursor)
-                        .label("录制鼠标指针")
-                        .on_change(cx.listener(|this, value, window, cx| {
-                            this.draft.record_include_cursor = *value;
-                            this.schedule_autosave(window, cx);
-                        })),
-                ),
+                SettingFlexCard::new()
+                    .child(
+                        Switch::new("cap-rec-cursor")
+                            .with_size(Size::Small)
+                            .checked(self.draft.record_include_cursor)
+                            .label("录制鼠标指针")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.draft.record_include_cursor = *value;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("cap-rec-exclude-tb")
+                            .with_size(Size::Small)
+                            .checked(self.draft.record_exclude_toolbar)
+                            .label("录屏工具栏防捕获")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.draft.record_exclude_toolbar = *value;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    ),
             );
 
         let sample_rgba = [4u8, 133, 247, 255];

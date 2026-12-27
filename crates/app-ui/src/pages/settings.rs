@@ -676,23 +676,33 @@ impl SettingsAndLogsPage {
 
     fn export_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dir = self.draft.save_directory.clone();
-        let receiver = cx.prompt_for_new_path(&dir, Some("dockmapper-runtime-logs.txt"));
         let logs = self.services.storage.logs.clone();
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(path))) = receiver.await {
-                let res = logs
-                    .all_text()
-                    .and_then(|text| storage::paths::write_atomic(&path, text.as_bytes()));
-                if let Err(err) = this.update_in(cx, |_, window, cx| match res {
-                    Ok(()) => window.push_notification(
-                        Notification::success(format!("日志已导出到 {}", path.display())),
-                        cx,
-                    ),
-                    Err(err) => window
-                        .push_notification(Notification::error(format!("导出日志失败：{err}")), cx),
-                }) {
-                    tracing::debug!("日志导出回写时视图已释放：{err}");
-                }
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if !dir.exists() {
+                        std::fs::create_dir_all(&dir)
+                            .map_err(|e| format!("创建保存目录失败：{e}"))?;
+                    }
+                    let path = storage::config::unique_output_path_for_name(
+                        &dir,
+                        "dockmapper-runtime-logs.txt",
+                    );
+                    let text = logs.all_text()?;
+                    storage::paths::write_atomic(&path, text.as_bytes())?;
+                    Ok::<std::path::PathBuf, String>(path)
+                })
+                .await;
+            if let Err(err) = this.update_in(cx, |_, window, cx| match res {
+                Ok(path) => window.push_notification(
+                    Notification::success(format!("日志已导出到 {}", path.display())),
+                    cx,
+                ),
+                Err(err) => window
+                    .push_notification(Notification::error(format!("导出日志失败：{err}")), cx),
+            }) {
+                tracing::debug!("日志导出回写时视图已释放：{err}");
             }
         })
         .detach();

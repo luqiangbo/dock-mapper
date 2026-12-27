@@ -1000,12 +1000,26 @@ impl HistoryPage {
                                 let selected =
                                     self.selected_id.as_deref() == Some(entry.id.as_str());
                                 let thumb_path = self.thumb_paths.get(&entry.id).cloned();
+                                let saved_path = entry.saved_path.clone();
+                                let has_saved_path = !saved_path.is_empty();
+                                let is_video = saved_path
+                                    .to_ascii_lowercase()
+                                    .ends_with(".mp4");
                                 let id_open = entry.id.clone();
+                                let saved_open = saved_path.clone();
+                                let saved_reveal = saved_path.clone();
                                 let id_copy = entry.id.clone();
                                 let id_fav = entry.id.clone();
                                 let id_ctx = entry.id.clone();
                                 let is_fav = entry.favorite;
-                                let has_ocr = !entry.ocr_text.trim().is_empty();
+                                let has_ocr = !entry.ocr_text.trim().is_empty() && !has_saved_path;
+                                let ext_badge: Option<&'static str> = if is_video {
+                                    Some("录屏")
+                                } else if has_saved_path {
+                                    Some("长截图")
+                                } else {
+                                    None
+                                };
                                 let page_for_ctx = page_entity.clone();
 
                                 v_flex()
@@ -1021,7 +1035,14 @@ impl HistoryPage {
                                     .hover(move |el| el.bg(hover_bg))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.focus_handle.focus(window, cx);
-                                        this.open_preview(id_open.clone(), window, cx);
+                                        if !saved_open.is_empty() {
+                                            let p = PathBuf::from(&saved_open);
+                                            std::thread::spawn(move || {
+                                                let _ = platform_win32::pin::file_card::open_file_default(&p);
+                                            });
+                                        } else {
+                                            this.open_preview(id_open.clone(), window, cx);
+                                        }
                                     }))
                                     .child(
                                         div()
@@ -1035,6 +1056,37 @@ impl HistoryPage {
                                                     img(p)
                                                         .size_full()
                                                         .object_fit(ObjectFit::Cover),
+                                                )
+                                            })
+                                            .when(is_video, |el| {
+                                                el.child(
+                                                    div()
+                                                        .size_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .child(
+                                                            Icon::new(icon(ActionIcon::Record))
+                                                                .size(px(28.0))
+                                                                .text_color(muted),
+                                                        ),
+                                                )
+                                            })
+                                            .when_some(ext_badge, |el, badge| {
+                                                el.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top_1p5()
+                                                        .left_1p5()
+                                                        .child(
+                                                            Tag::color(if is_video {
+                                                                ColorName::Blue
+                                                            } else {
+                                                                ColorName::Cyan
+                                                            })
+                                                            .small()
+                                                            .child(badge),
+                                                        ),
                                                 )
                                             })
                                             .when(has_ocr, |el| {
@@ -1093,16 +1145,31 @@ impl HistoryPage {
                                                         Button::new(("hist-card-copy", idx))
                                                             .with_size(Size::XSmall)
                                                             .ghost()
-                                                            .icon(icon(ActionIcon::Copy))
-                                                            .tooltip("复制")
+                                                            .icon(icon(if has_saved_path {
+                                                                ActionIcon::FolderOpen
+                                                            } else {
+                                                                ActionIcon::Copy
+                                                            }))
+                                                            .tooltip(if has_saved_path {
+                                                                "打开文件位置"
+                                                            } else {
+                                                                "复制"
+                                                            })
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
                                                                     cx.stop_propagation();
-                                                                    this.copy_entry(
-                                                                        id_copy.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
+                                                                    if !saved_reveal.is_empty() {
+                                                                        let p = PathBuf::from(&saved_reveal);
+                                                                        std::thread::spawn(move || {
+                                                                            let _ = platform_win32::pin::file_card::reveal_in_explorer(&p);
+                                                                        });
+                                                                    } else {
+                                                                        this.copy_entry(
+                                                                            id_copy.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    }
                                                                 },
                                                             )),
                                                     )
@@ -1411,6 +1478,7 @@ mod tests {
             total_bytes: 120_000,
             ocr_text: ocr_text.into(),
             has_draft: false,
+            saved_path: String::new(),
         }
     }
 

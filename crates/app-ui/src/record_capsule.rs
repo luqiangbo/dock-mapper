@@ -6,10 +6,12 @@ use crate::services::{
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{Icon, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{
+    Icon, Selectable as _, Sizable as _, Size, StyledExt as _, h_flex, v_flex,
+};
 use gpui_kit::gpui::{
     Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement,
-    Render, Styled, Task, Window, WindowControlArea, div, px,
+    Render, SharedString, Styled, Task, Window, WindowControlArea, div, px,
 };
 use platform_win32::window_style::{WorkArea, clamp_popup_rect, set_window_exclude_from_capture};
 use recorder::border_window::BorderOverlay;
@@ -21,11 +23,10 @@ use recorder::{
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub const RECORD_CAPSULE_LOGICAL_WIDTH: f32 = 580.0;
-pub const RECORD_CAPSULE_LOGICAL_HEIGHT: f32 = 74.0;
+pub const RECORD_CAPSULE_LOGICAL_WIDTH: f32 = 460.0;
+pub const RECORD_CAPSULE_LOGICAL_HEIGHT: f32 = 66.0;
 
-pub const RECORD_FPS_PRESETS: &[u32] = &[5, 16, 24, 30, 60];
-pub const RECORD_DELAY_PRESETS_SECS: &[u32] = &[0, 1, 2, 3, 5, 10];
+pub const RECORD_FPS_PRESETS: &[u32] = &[60, 90, 120];
 
 /// 计算录屏胶囊在目标显示器工作区内的物理像素位置与尺寸：
 /// 优先置于选区下方居中，其次上方居中，再次左右外侧，避开选区内部并经 `clamp_popup_rect` 钳制。
@@ -89,23 +90,18 @@ pub fn compute_record_capsule_rect(
 pub enum RecordingWorkflowMode {
     /// 快速录制：直出 MP4 / WebP / GIF 文件。
     Quick,
-    /// 普通录制：结束自动进入回放剪辑窗（裁剪/裁边/倍速/独立音轨）。
+    /// 剪辑模式：结束自动进入简易视频剪辑器。
     Normal,
 }
 
 enum CapsulePhase {
-    /// 已锁定录屏区域，显示 4 条预览红框，可配置格式/FPS/延迟/光标/双轨音频/捕获排除/录制模式。
+    /// 已锁定录屏区域，显示 4 条预览红框。
     Armed {
         _preview_border: Option<BorderOverlay>,
     },
-    /// 延迟倒计时（1/2/3/5/10s，R01）。
-    Countdown {
-        remaining_secs: u32,
-        _preview_border: Option<BorderOverlay>,
-    },
-    /// 正在后台创建输出目录并启动硬件/WebP/GIF/普通缓存录屏会话。
+    /// 正在后台创建输出目录并启动录屏会话。
     Starting,
-    /// 正在录制中（`RecorderHandle` 内部维护 4 条外框与编码线程）。
+    /// 正在录制中。
     Recording {
         handle: RecorderHandle,
         active_elapsed: Duration,
@@ -113,7 +109,7 @@ enum CapsulePhase {
         paused: bool,
         normal_session_dir: Option<PathBuf>,
     },
-    /// 正在后台落盘（调用 `stop_and_finish`）。
+    /// 正在后台落盘。
     Finalizing,
     /// 已保存或报错。
     Done {
@@ -124,25 +120,22 @@ enum CapsulePhase {
     },
 }
 
-/// 极简区域录屏控制胶囊浮窗（R01 / R02 / R03 / R04 全量增强）：
-/// - R01：帧率（5/16/24/30/60 FPS）、延迟倒计时（0/1/2/3/5/10s）、光标显隐、重新录制、工具栏捕获排除；
-/// - R02：MP4 / WebP / 无 FFmpeg 纯 Rust GIF 三格式切换；
-/// - R03：WASAPI 系统声音 + 麦克风独立开关（无设备时友好提示不阻断）；
-/// - R04：快速直出 vs 普通回放剪辑模式、意外中断自动恢复提示、复制导出文件（`CF_HDROP`）。
+/// 精简区域录屏控制胶囊浮窗：
+/// - 顶部内置无遮挡悬停提示栏（悬停任意按钮时在按钮顶部清晰显示说明，绝不遮挡按钮）；
+/// - 帧率（60/90/120Hz）、录制光标、工具栏防捕获等默认参数收口至「截图设置 → 区域录屏」；
+/// - 高对比实心高亮态，仅保留高频控制（格式、剪辑模式、双轨音频、录制、关闭）。
 pub struct RecordCapsuleView {
     cat_pause: Option<platform_win32::desktop_pet::Suspension>,
     req: RecordLaunchRequest,
-    hwnd: Option<isize>,
     services: AppServices,
     format: RecordOutputFormat,
     mode: RecordingWorkflowMode,
     fps: u32,
-    delay_secs: u32,
     include_cursor: bool,
-    exclude_from_capture: bool,
     audio_cfg: AudioCaptureConfig,
     audio_avail: AudioDeviceAvailability,
     recoverable_session: Option<PathBuf>,
+    hover_hint: Option<SharedString>,
     phase: CapsulePhase,
     focus_handle: FocusHandle,
     _ticker: Option<Task<()>>,
@@ -166,6 +159,12 @@ impl RecordCapsuleView {
             crop: aligned,
             ..req
         };
+        let exclude_toolbar = services.settings.load_settings().record_exclude_toolbar;
+        if let Some(h) = hwnd {
+            if let Err(err) = set_window_exclude_from_capture(h, exclude_toolbar) {
+                tracing::debug!("应用录屏工具栏防捕获设置失败：{err}");
+            }
+        }
         let audio_avail = probe_audio_devices();
         let cache_root = services.storage.root.join("recordings_cache");
         let recoverable_session = find_recoverable_sessions(&cache_root).into_iter().last();
@@ -175,17 +174,15 @@ impl RecordCapsuleView {
         Self {
             cat_pause: Some(cat_pause),
             req: aligned_req,
-            hwnd,
             services,
             format,
             mode: RecordingWorkflowMode::Quick,
             fps,
-            delay_secs: 0,
             include_cursor,
-            exclude_from_capture: true,
             audio_cfg: AudioCaptureConfig::default(),
             audio_avail,
             recoverable_session,
+            hover_hint: None,
             phase: CapsulePhase::Armed {
                 _preview_border: preview_border,
             },
@@ -210,7 +207,6 @@ impl RecordCapsuleView {
         matches!(
             self.phase,
             CapsulePhase::Armed { .. }
-                | CapsulePhase::Countdown { .. }
                 | CapsulePhase::Starting
                 | CapsulePhase::Recording { .. }
                 | CapsulePhase::Finalizing
@@ -228,24 +224,11 @@ impl RecordCapsuleView {
         adaptive_mp4_bitrate_bps(self.req.crop.width, self.req.crop.height, self.fps)
     }
 
-    fn cycle_fps(&mut self, cx: &mut Context<Self>) {
-        let idx = RECORD_FPS_PRESETS
-            .iter()
-            .position(|&f| f == self.fps)
-            .map(|i| (i + 1) % RECORD_FPS_PRESETS.len())
-            .unwrap_or(3);
-        self.fps = RECORD_FPS_PRESETS[idx];
-        cx.notify();
-    }
-
-    fn cycle_delay(&mut self, cx: &mut Context<Self>) {
-        let idx = RECORD_DELAY_PRESETS_SECS
-            .iter()
-            .position(|&d| d == self.delay_secs)
-            .map(|i| (i + 1) % RECORD_DELAY_PRESETS_SECS.len())
-            .unwrap_or(0);
-        self.delay_secs = RECORD_DELAY_PRESETS_SECS[idx];
-        cx.notify();
+    fn set_hint(&mut self, hint: Option<SharedString>, cx: &mut Context<Self>) {
+        if self.hover_hint != hint {
+            self.hover_hint = hint;
+            cx.notify();
+        }
     }
 
     fn toggle_system_audio(&mut self, cx: &mut Context<Self>) {
@@ -272,71 +255,6 @@ impl RecordCapsuleView {
         cx.notify();
     }
 
-    fn toggle_exclude_from_capture(&mut self, cx: &mut Context<Self>) {
-        let next = !self.exclude_from_capture;
-        if let Some(hwnd) = self.hwnd {
-            if let Err(err) = set_window_exclude_from_capture(hwnd, next) {
-                self.services
-                    .router
-                    .notify_user(UserNoticeLevel::Warning, err);
-                return;
-            }
-        }
-        self.exclude_from_capture = next;
-        cx.notify();
-    }
-
-    fn begin_start_flow(&mut self, cx: &mut Context<Self>) {
-        if self.delay_secs == 0 {
-            self.start_recording_now(cx);
-            return;
-        }
-        let old = std::mem::replace(
-            &mut self.phase,
-            CapsulePhase::Countdown {
-                remaining_secs: self.delay_secs,
-                _preview_border: None,
-            },
-        );
-        let border = match old {
-            CapsulePhase::Armed { _preview_border } => _preview_border,
-            _ => None,
-        };
-        self.phase = CapsulePhase::Countdown {
-            remaining_secs: self.delay_secs,
-            _preview_border: border,
-        };
-        cx.notify();
-
-        self._ticker = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-                let action = this
-                    .update(cx, |view, cx| {
-                        if let CapsulePhase::Countdown { remaining_secs, .. } = &mut view.phase {
-                            if *remaining_secs <= 1 {
-                                return 2u8; // start now
-                            }
-                            *remaining_secs -= 1;
-                            cx.notify();
-                            return 1u8; // keep ticking
-                        }
-                        0u8 // cancelled
-                    })
-                    .unwrap_or(0);
-                if action == 2 {
-                    let _ = this.update(cx, |view, cx| {
-                        view._ticker = None;
-                        view.start_recording_now(cx);
-                    });
-                    break;
-                } else if action == 0 {
-                    break;
-                }
-            }
-        }));
-    }
-
     fn start_recording_now(&mut self, cx: &mut Context<Self>) {
         let hide_pet = self
             .services
@@ -355,6 +273,7 @@ impl RecordCapsuleView {
                 }
             }
         }
+        self.hover_hint = None;
         self.phase = CapsulePhase::Starting;
         cx.notify();
 
@@ -380,7 +299,7 @@ impl RecordCapsuleView {
             (
                 sess_dir.clone(),
                 RecordFormat::NormalBundle,
-                "普通录制(剪辑)",
+                "剪辑模式",
                 Some(sess_dir),
             )
         } else {
@@ -407,7 +326,7 @@ impl RecordCapsuleView {
         };
 
         let crop = self.req.crop;
-        let fps = self.fps.clamp(5, 60);
+        let fps = nearest_preset_fps(self.fps);
         let include_cursor = self.include_cursor;
         let audio_cfg = self.audio_cfg;
         let monitor = self.req.monitor;
@@ -417,7 +336,7 @@ impl RecordCapsuleView {
             storage::runtime_logs::LogLevel::Info,
             storage::runtime_logs::LogSource::Screenshot,
             format!(
-                "启动区域录屏：格式={fmt_label}，帧率={fps}fps，音频=(sys={}, mic={})，选区=({}, {}, {}×{})",
+                "启动区域录屏：格式={fmt_label}，帧率={fps}Hz，音频=(sys={}, mic={})，选区=({}, {}, {}×{})",
                 audio_cfg.capture_system,
                 audio_cfg.capture_mic,
                 crop.x,
@@ -446,7 +365,7 @@ impl RecordCapsuleView {
                     };
                     start_recording_on_monitor(config, monitor).map_err(|err| {
                         format!(
-                            "启动录屏失败（{fmt_label}, {}×{} @ {fps}fps）：{err}",
+                            "启动录屏失败（{fmt_label}, {}×{} @ {fps}Hz）：{err}",
                             crop.width, crop.height
                         )
                     })
@@ -491,7 +410,6 @@ impl RecordCapsuleView {
         .detach();
     }
 
-    /// 重新录制（R01）：丢弃当前会话并回到准备态（若正在录制则先后台停止并清理临时文件）。
     fn restart_recording(&mut self, cx: &mut Context<Self>) {
         self._ticker = None;
         let old = std::mem::replace(
@@ -524,6 +442,7 @@ impl RecordCapsuleView {
 
     fn retry_arm(&mut self, cx: &mut Context<Self>) {
         let preview_border = Self::create_preview_border(&self.req);
+        self.hover_hint = None;
         self.phase = CapsulePhase::Armed {
             _preview_border: preview_border,
         };
@@ -604,6 +523,8 @@ impl RecordCapsuleView {
         };
         cx.notify();
         let services = self.services.clone();
+        let rec_w = self.req.crop.width;
+        let rec_h = self.req.crop.height;
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -614,7 +535,6 @@ impl RecordCapsuleView {
                 match result {
                     Ok(path) => {
                         if let Some(sess_dir) = normal_session_dir {
-                            // 普通录制模式：自动打开回放剪辑窗并关闭控制胶囊（R04）
                             services.router.open_record_replay(sess_dir);
                             window.remove_window();
                             return;
@@ -625,17 +545,22 @@ impl RecordCapsuleView {
                             .unwrap_or("录屏文件")
                             .to_string();
                         let full = path.display().to_string();
+                        if let Err(err) = services.storage.history.create_external_file(
+                            &path, rec_w, rec_h, None, "录屏",
+                        ) {
+                            tracing::warn!("录屏写入历史记录失败：{err}");
+                        } else {
+                            services.live.bump_history();
+                        }
                         services.record_log(
                             storage::runtime_logs::LogLevel::Info,
                             storage::runtime_logs::LogSource::Screenshot,
                             format!("区域录屏已保存：{full}"),
                         );
-                        services
-                            .router
-                            .notify_user(UserNoticeLevel::Info, format!("录屏已保存：{full}"));
+                        services.router.show_save_toast("录屏已保存".into(), path.clone());
                         view.phase = CapsulePhase::Done {
                             summary: format!("已保存：{name}"),
-                            detail: format!("已保存到：{full}"),
+                            detail: format!("保存路径：{full}"),
                             saved_path: Some(path),
                             is_error: false,
                         };
@@ -673,19 +598,6 @@ impl RecordCapsuleView {
         });
     }
 
-    fn copy_saved_file(&self, path: PathBuf) {
-        match platform_win32::capture::clipboard::write_files(&[path]) {
-            Ok(()) => self
-                .services
-                .router
-                .notify_user(UserNoticeLevel::Info, "已复制录屏文件到剪贴板".into()),
-            Err(err) => self
-                .services
-                .router
-                .notify_user(UserNoticeLevel::Error, format!("复制文件失败：{err}")),
-        }
-    }
-
     pub fn cancel_preparation(&mut self) {
         self.cat_pause = None;
         self._ticker = None;
@@ -699,12 +611,7 @@ impl RecordCapsuleView {
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match (&self.phase, ev.keystroke.key.as_str()) {
-            (
-                CapsulePhase::Armed { .. }
-                | CapsulePhase::Countdown { .. }
-                | CapsulePhase::Done { .. },
-                "escape",
-            ) => {
+            (CapsulePhase::Armed { .. } | CapsulePhase::Done { .. }, "escape") => {
                 cx.stop_propagation();
                 self.cancel_preparation();
                 window.remove_window();
@@ -728,7 +635,7 @@ pub fn nearest_preset_fps(fps: u32) -> u32 {
         .iter()
         .copied()
         .min_by_key(|&p| p.abs_diff(fps))
-        .unwrap_or(30)
+        .unwrap_or(60)
 }
 
 impl Render for RecordCapsuleView {
@@ -740,6 +647,25 @@ impl Render for RecordCapsuleView {
         let btn_ghost = hud_theme::ghost_button_variant(cx);
         let btn_danger = hud_theme::danger_button_variant(cx);
 
+        let default_top_text: SharedString = match &self.phase {
+            CapsulePhase::Armed { .. } => format!("{region_text} · {}Hz", self.fps).into(),
+            CapsulePhase::Starting => "正在启动录屏…".into(),
+            CapsulePhase::Recording {
+                normal_session_dir, ..
+            } => {
+                let lbl = if normal_session_dir.is_some() {
+                    "剪辑模式"
+                } else {
+                    self.format.label()
+                };
+                format!("{lbl} · {}Hz · {region_text}", self.fps).into()
+            }
+            CapsulePhase::Finalizing => "正在封装视频…".into(),
+            CapsulePhase::Done { detail, .. } => detail.clone().into(),
+        };
+        let top_hint_text = self.hover_hint.clone().unwrap_or(default_top_text);
+        let top_hint_is_hover = self.hover_hint.is_some();
+
         let drag_grip = h_flex()
             .px_1()
             .py_1()
@@ -750,9 +676,15 @@ impl Render for RecordCapsuleView {
             .window_control_area(WindowControlArea::Drag)
             .child(Icon::new(icon(ActionIcon::DragHandle)).xsmall());
 
+        let make_sep = || {
+            Separator::vertical()
+                .h(px(14.0))
+                .mx(px(1.5))
+                .color(hud_theme::separator())
+        };
+
         let mut container = v_flex()
             .size_full()
-            .min_w_0()
             .px_2p5()
             .py_1p5()
             .gap_1()
@@ -765,14 +697,38 @@ impl Render for RecordCapsuleView {
             .shadow_lg()
             .text_xs()
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(Self::on_key_down));
+            .on_key_down(cx.listener(Self::on_key_down))
+            // 按钮顶部专属提示条：悬停任意图标时在顶部清晰展示，永不遮挡按钮
+            .child(
+                h_flex()
+                    .w_full()
+                    .h(px(16.0))
+                    .items_center()
+                    .px_1()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.0))
+                            .text_color(if top_hint_is_hover {
+                                hud_theme::text()
+                            } else {
+                                hud_theme::muted_text()
+                            })
+                            .child(top_hint_text),
+                    ),
+            );
 
-        let make_sep = || {
-            Separator::vertical()
-                .h(px(14.0))
-                .mx(px(2.0))
-                .color(hud_theme::separator())
-        };
+        fn bind_hint(
+            hint: &'static str,
+            cx: &mut Context<RecordCapsuleView>,
+        ) -> impl Fn(&bool, &mut Window, &mut gpui_kit::gpui::App) + 'static {
+            cx.listener(move |this, hovered: &bool, _, cx| {
+                this.set_hint(hovered.then(|| SharedString::from(hint)), cx);
+            })
+        }
 
         match &self.phase {
             CapsulePhase::Armed { .. } => {
@@ -781,36 +737,28 @@ impl Render for RecordCapsuleView {
                 let is_gif = self.format == RecordOutputFormat::AnimatedGif;
                 let is_normal = self.mode == RecordingWorkflowMode::Normal;
                 let rec_session = self.recoverable_session.clone();
+                let mp4_hint: SharedString =
+                    format!("MP4 高清硬编（{}Hz · {bitrate_mbps:.1} Mbps）", self.fps).into();
 
-                let row1 = h_flex()
+                let mut row = h_flex()
                     .w_full()
                     .gap_1()
                     .items_center()
                     .child(drag_grip)
                     .child(
-                        div()
-                            .size(px(8.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(hud_theme::warning()),
-                    )
-                    .child(
-                        div()
-                            .font_semibold()
-                            .font_family("Consolas")
-                            .flex_shrink_0()
-                            .child(region_text),
-                    )
-                    .child(make_sep())
-                    .child(
                         Button::new("rec-fmt-mp4")
                             .with_size(Size::XSmall)
                             .compact()
-                            .custom(if !is_normal && is_mp4 { btn_active } else { btn_neutral })
+                            .selected(!is_normal && is_mp4)
+                            .custom(if !is_normal && is_mp4 {
+                                btn_active
+                            } else {
+                                btn_neutral
+                            })
                             .label("MP4")
-                            .tooltip(format!(
-                                "MP4 H.264 硬件编码（自适应码率 {bitrate_mbps:.1} Mbps，支持 AAC 音频）"
-                            ))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                this.set_hint(hovered.then(|| mp4_hint.clone()), cx);
+                            }))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mode = RecordingWorkflowMode::Quick;
                                 this.format = RecordOutputFormat::Mp4H264;
@@ -821,9 +769,14 @@ impl Render for RecordCapsuleView {
                         Button::new("rec-fmt-webp")
                             .with_size(Size::XSmall)
                             .compact()
-                            .custom(if !is_normal && is_webp { btn_active } else { btn_neutral })
+                            .selected(!is_normal && is_webp)
+                            .custom(if !is_normal && is_webp {
+                                btn_active
+                            } else {
+                                btn_neutral
+                            })
                             .label("WebP")
-                            .tooltip("无 FFmpeg 动态 WebP 编码")
+                            .on_hover(bind_hint("无 FFmpeg 动态 WebP", cx))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mode = RecordingWorkflowMode::Quick;
                                 this.format = RecordOutputFormat::AnimatedWebp;
@@ -834,9 +787,14 @@ impl Render for RecordCapsuleView {
                         Button::new("rec-fmt-gif")
                             .with_size(Size::XSmall)
                             .compact()
-                            .custom(if !is_normal && is_gif { btn_active } else { btn_neutral })
+                            .selected(!is_normal && is_gif)
+                            .custom(if !is_normal && is_gif {
+                                btn_active
+                            } else {
+                                btn_neutral
+                            })
                             .label("GIF")
-                            .tooltip("无 FFmpeg 纯 Rust GIF 动图编码")
+                            .on_hover(bind_hint("纯 Rust GIF 动图", cx))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mode = RecordingWorkflowMode::Quick;
                                 this.format = RecordOutputFormat::AnimatedGif;
@@ -848,17 +806,21 @@ impl Render for RecordCapsuleView {
                         Button::new("rec-mode-normal")
                             .with_size(Size::XSmall)
                             .compact()
-                            .w(px(24.0))
+                            .w(px(26.0))
                             .h(px(24.0))
                             .p_0()
                             .rounded(px(6.0))
+                            .selected(is_normal)
                             .custom(if is_normal { btn_active } else { btn_ghost })
                             .icon(Icon::new(icon(ActionIcon::Film)).size(px(14.0)))
-                            .tooltip(if is_normal {
-                                "已开启普通剪辑模式：停止后进入回放剪辑窗（裁剪/裁边/倍速/双轨调音）"
-                            } else {
-                                "点击切换普通剪辑模式（停止后可裁剪、裁边、调倍速与独立音轨）"
-                            })
+                            .on_hover(bind_hint(
+                                if is_normal {
+                                    "剪辑模式：已开启（录完进入简易剪辑器）"
+                                } else {
+                                    "切换为剪辑模式（支持分割、删除片段与调音）"
+                                },
+                                cx,
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.mode = if this.mode == RecordingWorkflowMode::Normal {
                                     RecordingWorkflowMode::Quick
@@ -869,114 +831,14 @@ impl Render for RecordCapsuleView {
                             })),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .window_control_area(WindowControlArea::Drag),
-                    )
-                    .child(
-                        Button::new("rec-start")
-                            .with_size(Size::XSmall)
-                            .compact()
-                            .custom(btn_danger)
-                            .icon(icon(ActionIcon::Record))
-                            .label(if self.delay_secs > 0 {
-                                format!("{}s 后开始", self.delay_secs)
-                            } else {
-                                "录制".into()
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.begin_start_flow(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("rec-cancel")
-                            .with_size(Size::XSmall)
-                            .compact()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .p_0()
-                            .rounded(px(6.0))
-                            .custom(btn_ghost)
-                            .icon(Icon::new(icon(ActionIcon::Close)).size(px(13.0)))
-                            .tooltip("取消录屏 (Esc)")
-                            .on_click(cx.listener(|this, _, window, _| {
-                                this.cancel_preparation();
-                                window.remove_window();
-                            })),
-                    );
-
-                let mut row2 = h_flex()
-                    .w_full()
-                    .gap_1()
-                    .items_center()
-                    .child(
-                        Button::new("rec-fps")
-                            .with_size(Size::XSmall)
-                            .compact()
-                            .h(px(24.0))
-                            .rounded(px(6.0))
-                            .custom(btn_ghost)
-                            .icon(Icon::new(icon(ActionIcon::Gauge)).size(px(13.0)))
-                            .label(format!("{}", self.fps))
-                            .tooltip(format!(
-                                "帧率：{} FPS（点击切换 5 / 16 / 24 / 30 / 60）",
-                                self.fps
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| this.cycle_fps(cx))),
-                    )
-                    .child(
-                        Button::new("rec-delay")
-                            .with_size(Size::XSmall)
-                            .compact()
-                            .h(px(24.0))
-                            .rounded(px(6.0))
-                            .custom(if self.delay_secs > 0 {
-                                btn_active
-                            } else {
-                                btn_ghost
-                            })
-                            .icon(Icon::new(icon(ActionIcon::Timer)).size(px(13.0)))
-                            .label(format!("{}s", self.delay_secs))
-                            .tooltip(format!(
-                                "延迟倒计时：{}s（点击切换 0 / 1 / 2 / 3 / 5 / 10s）",
-                                self.delay_secs
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| this.cycle_delay(cx))),
-                    )
-                    .child(make_sep())
-                    .child(
-                        Button::new("rec-cursor")
-                            .with_size(Size::XSmall)
-                            .compact()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .p_0()
-                            .rounded(px(6.0))
-                            .custom(if self.include_cursor {
-                                btn_active
-                            } else {
-                                btn_ghost
-                            })
-                            .icon(Icon::new(icon(ActionIcon::Cursor)).size(px(14.0)))
-                            .tooltip(if self.include_cursor {
-                                "录制鼠标光标：开启"
-                            } else {
-                                "录制鼠标光标：关闭"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.include_cursor = !this.include_cursor;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
                         Button::new("rec-sys-audio")
                             .with_size(Size::XSmall)
                             .compact()
-                            .w(px(24.0))
+                            .w(px(26.0))
                             .h(px(24.0))
                             .p_0()
                             .rounded(px(6.0))
+                            .selected(self.audio_cfg.capture_system)
                             .custom(if self.audio_cfg.capture_system {
                                 btn_active
                             } else {
@@ -990,21 +852,25 @@ impl Render for RecordCapsuleView {
                                 }))
                                 .size(px(14.0)),
                             )
-                            .tooltip(if self.audio_cfg.capture_system {
-                                "WASAPI 系统声音内录：开启（仅 MP4 / 剪辑模式生效）"
-                            } else {
-                                "WASAPI 系统声音内录：关闭"
-                            })
+                            .on_hover(bind_hint(
+                                if self.audio_cfg.capture_system {
+                                    "系统声音内录：已开启"
+                                } else {
+                                    "系统声音内录：已关闭（点击开启）"
+                                },
+                                cx,
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_system_audio(cx))),
                     )
                     .child(
                         Button::new("rec-mic-audio")
                             .with_size(Size::XSmall)
                             .compact()
-                            .w(px(24.0))
+                            .w(px(26.0))
                             .h(px(24.0))
                             .p_0()
                             .rounded(px(6.0))
+                            .selected(self.audio_cfg.capture_mic)
                             .custom(if self.audio_cfg.capture_mic {
                                 btn_active
                             } else {
@@ -1018,54 +884,36 @@ impl Render for RecordCapsuleView {
                                 }))
                                 .size(px(14.0)),
                             )
-                            .tooltip(if self.audio_cfg.capture_mic {
-                                "WASAPI 麦克风采集：开启（仅 MP4 / 剪辑模式生效）"
-                            } else {
-                                "WASAPI 麦克风采集：关闭"
-                            })
+                            .on_hover(bind_hint(
+                                if self.audio_cfg.capture_mic {
+                                    "麦克风录音：已开启"
+                                } else {
+                                    "麦克风录音：已关闭（点击开启）"
+                                },
+                                cx,
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_mic_audio(cx))),
                     )
-                    .child(make_sep())
                     .child(
-                        Button::new("rec-exclude-cap")
-                            .with_size(Size::XSmall)
-                            .compact()
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .p_0()
-                            .rounded(px(6.0))
-                            .custom(if self.exclude_from_capture {
-                                btn_active
-                            } else {
-                                btn_ghost
-                            })
-                            .icon(
-                                Icon::new(icon(if self.exclude_from_capture {
-                                    ActionIcon::EyeOff
-                                } else {
-                                    ActionIcon::Eye
-                                }))
-                                .size(px(14.0)),
-                            )
-                            .tooltip(if self.exclude_from_capture {
-                                "工具栏防捕获已开启（录屏画面自动排除此控制条）"
-                            } else {
-                                "工具栏允许被捕获（点击开启防捕获）"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_exclude_from_capture(cx);
-                            })),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .window_control_area(WindowControlArea::Drag),
                     );
 
                 if let Some(sess_dir) = rec_session {
-                    row2 = row2.child(div().flex_1()).child(
+                    row = row.child(
                         Button::new("rec-recover")
                             .with_size(Size::XSmall)
                             .compact()
+                            .w(px(26.0))
+                            .h(px(24.0))
+                            .p_0()
+                            .rounded(px(6.0))
+                            .selected(true)
                             .custom(btn_danger)
-                            .icon(Icon::new(icon(ActionIcon::Retry)).size(px(12.0)))
-                            .label("恢复中断录制")
-                            .tooltip("检测到上次意外中断的普通录制会话，点击恢复剪辑")
+                            .icon(Icon::new(icon(ActionIcon::Retry)).size(px(13.0)))
+                            .on_hover(bind_hint("恢复上次意外中断的剪辑录制", cx))
                             .on_click(cx.listener(move |this, _, window, _| {
                                 this.services.router.open_record_replay(sess_dir.clone());
                                 this.cancel_preparation();
@@ -1074,35 +922,38 @@ impl Render for RecordCapsuleView {
                     );
                 }
 
-                container = container.child(row1).child(row2);
-            }
-            CapsulePhase::Countdown { remaining_secs, .. } => {
-                let secs = *remaining_secs;
-                container = container.child(
-                    h_flex()
-                        .w_full()
-                        .gap_2()
-                        .items_center()
-                        .child(drag_grip)
-                        .child(
-                            div()
-                                .font_semibold()
-                                .text_color(hud_theme::warning())
-                                .child(format!("即将开始录制：{secs} 秒…")),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("rec-cd-cancel")
-                                .with_size(Size::XSmall)
-                                .compact()
-                                .custom(btn_ghost)
-                                .label("取消 (Esc)")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this._ticker = None;
-                                    this.retry_arm(cx);
-                                })),
-                        ),
-                );
+                row = row
+                    .child(
+                        Button::new("rec-start")
+                            .with_size(Size::XSmall)
+                            .compact()
+                            .selected(true)
+                            .custom(btn_danger)
+                            .icon(icon(ActionIcon::Record))
+                            .label("录制")
+                            .on_hover(bind_hint("立即开始录制", cx))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_recording_now(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("rec-cancel")
+                            .with_size(Size::XSmall)
+                            .compact()
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .p_0()
+                            .rounded(px(6.0))
+                            .custom(btn_ghost)
+                            .icon(Icon::new(icon(ActionIcon::Close)).size(px(13.0)))
+                            .on_hover(bind_hint("取消录屏 (Esc)", cx))
+                            .on_click(cx.listener(|this, _, window, _| {
+                                this.cancel_preparation();
+                                window.remove_window();
+                            })),
+                    );
+
+                container = container.child(row);
             }
             CapsulePhase::Starting => {
                 container = container.child(
@@ -1116,27 +967,21 @@ impl Render for RecordCapsuleView {
                             div()
                                 .flex_1()
                                 .text_color(hud_theme::secondary_text())
-                                .child("正在准备输出目录与音频/编码管线…"),
+                                .child("正在准备硬件编码与音频管线…"),
                         ),
                 );
             }
             CapsulePhase::Recording {
                 active_elapsed,
                 paused,
-                normal_session_dir,
                 ..
             } => {
                 let is_paused = *paused;
                 let elapsed_str = Self::format_elapsed(*active_elapsed);
-                let label = if normal_session_dir.is_some() {
-                    "普通剪辑模式"
-                } else {
-                    self.format.label()
-                };
                 container = container.child(
                     h_flex()
                         .w_full()
-                        .gap_2()
+                        .gap_1p5()
                         .items_center()
                         .child(drag_grip)
                         .child(div().size(px(8.0)).flex_shrink_0().rounded_full().bg(
@@ -1157,41 +1002,45 @@ impl Render for RecordCapsuleView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .truncate()
-                                .text_color(hud_theme::secondary_text())
-                                .window_control_area(WindowControlArea::Drag)
-                                .child(format!("{label} · {}fps · {region_text}", self.fps)),
+                                .window_control_area(WindowControlArea::Drag),
                         )
                         .child(
                             Button::new("rec-restart")
                                 .with_size(Size::XSmall)
                                 .compact()
+                                .w(px(26.0))
+                                .h(px(24.0))
+                                .p_0()
+                                .rounded(px(6.0))
                                 .custom(btn_ghost)
-                                .icon(icon(ActionIcon::Retry))
-                                .label("重录")
-                                .tooltip("放弃当前录制并返回准备态重新录制 (R01)")
+                                .icon(Icon::new(icon(ActionIcon::Retry)).size(px(13.0)))
+                                .on_hover(bind_hint("放弃当前录制并重新录制", cx))
                                 .on_click(cx.listener(|this, _, _, cx| this.restart_recording(cx))),
                         )
                         .child(
                             Button::new("rec-pause")
                                 .with_size(Size::XSmall)
                                 .compact()
-                                .custom(btn_neutral)
+                                .selected(is_paused)
+                                .custom(if is_paused { btn_active } else { btn_neutral })
                                 .icon(icon(if is_paused {
                                     ActionIcon::Resume
                                 } else {
                                     ActionIcon::Pause
                                 }))
                                 .label(if is_paused { "继续" } else { "暂停" })
+                                .on_hover(bind_hint("暂停 / 继续 (Space)", cx))
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
                         )
                         .child(
                             Button::new("rec-stop")
                                 .with_size(Size::XSmall)
                                 .compact()
+                                .selected(true)
                                 .custom(btn_danger)
                                 .icon(icon(ActionIcon::Stop))
                                 .label("停止")
+                                .on_hover(bind_hint("停止录制并保存", cx))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.stop_and_save(window, cx);
                                 })),
@@ -1216,9 +1065,9 @@ impl Render for RecordCapsuleView {
             }
             CapsulePhase::Done {
                 summary,
-                detail,
                 saved_path,
                 is_error,
+                ..
             } => {
                 let status_color = if *is_error {
                     hud_theme::danger()
@@ -1226,9 +1075,7 @@ impl Render for RecordCapsuleView {
                     hud_theme::success()
                 };
                 let summary_text = summary.clone();
-                let detail_text = detail.clone();
                 let saved_open = saved_path.clone();
-                let saved_copy = saved_path.clone();
                 let is_err = *is_error;
 
                 let mut row = h_flex()
@@ -1237,17 +1084,12 @@ impl Render for RecordCapsuleView {
                     .items_center()
                     .child(drag_grip)
                     .child(
-                        Button::new("rec-done-msg")
-                            .with_size(Size::XSmall)
-                            .custom(
-                                hud_theme::ghost_button_variant(cx)
-                                    .foreground(status_color)
-                                    .hover_foreground(status_color),
-                            )
+                        div()
                             .flex_1()
                             .min_w_0()
-                            .tooltip(detail_text)
-                            .child(div().flex_1().min_w_0().truncate().child(summary_text)),
+                            .truncate()
+                            .text_color(status_color)
+                            .child(summary_text),
                     );
 
                 if is_err {
@@ -1255,34 +1097,23 @@ impl Render for RecordCapsuleView {
                         Button::new("rec-retry")
                             .with_size(Size::XSmall)
                             .compact()
+                            .selected(true)
                             .custom(btn_active)
                             .icon(icon(ActionIcon::Retry))
                             .label("重试")
                             .on_click(cx.listener(|this, _, _, cx| this.retry_arm(cx))),
                     );
                 } else {
-                    if let Some(path) = saved_copy {
-                        row = row.child(
-                            Button::new("rec-copy-file")
-                                .with_size(Size::XSmall)
-                                .compact()
-                                .custom(btn_neutral)
-                                .icon(icon(ActionIcon::Copy))
-                                .label("复制文件")
-                                .tooltip("将录屏文件复制到剪贴板（可直接粘贴发送）")
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.copy_saved_file(path.clone());
-                                })),
-                        );
-                    }
                     if let Some(path) = saved_open {
                         row = row.child(
                             Button::new("rec-open-folder")
                                 .with_size(Size::XSmall)
                                 .compact()
-                                .custom(btn_neutral)
+                                .selected(true)
+                                .custom(btn_active)
                                 .icon(icon(ActionIcon::FolderOpen))
-                                .label("定位")
+                                .label("打开位置")
+                                .on_hover(bind_hint("在资源管理器中精准定位并选中该视频文件", cx))
                                 .on_click(cx.listener(move |this, _, _, _| {
                                     this.open_saved_location(path.clone());
                                 })),
@@ -1294,6 +1125,7 @@ impl Render for RecordCapsuleView {
                             .compact()
                             .custom(btn_ghost)
                             .label("重录")
+                            .on_hover(bind_hint("返回准备态重新录制", cx))
                             .on_click(cx.listener(|this, _, _, cx| this.retry_arm(cx))),
                     );
                 }
@@ -1302,9 +1134,13 @@ impl Render for RecordCapsuleView {
                     Button::new("rec-close")
                         .with_size(Size::XSmall)
                         .compact()
+                        .w(px(24.0))
+                        .h(px(24.0))
+                        .p_0()
+                        .rounded(px(6.0))
                         .custom(btn_ghost)
-                        .icon(icon(ActionIcon::Close))
-                        .tooltip("关闭胶囊 (Esc)")
+                        .icon(Icon::new(icon(ActionIcon::Close)).size(px(13.0)))
+                        .on_hover(bind_hint("关闭胶囊 (Esc)", cx))
                         .on_click(|_, window, _| window.remove_window()),
                 );
                 container = container.child(row);
@@ -1340,10 +1176,10 @@ mod tests {
             bottom: 1040,
             scale_factor: 1.0,
         };
-        let (x, y, w, h) = compute_record_capsule_rect(monitor, crop, 540.0, 48.0, area);
-        assert_eq!((w, h), (540, 48));
+        let (x, y, w, h) = compute_record_capsule_rect(monitor, crop, 460.0, 66.0, area);
+        assert_eq!((w, h), (460, 66));
         assert!(y >= 600, "expected below crop bottom 600, got y={y}");
-        assert_eq!(x, 430);
+        assert_eq!(x, 470);
     }
 
     #[test]
@@ -1367,7 +1203,7 @@ mod tests {
             bottom: 1040,
             scale_factor: 1.0,
         };
-        let (x, y, w, h) = compute_record_capsule_rect(monitor, crop, 540.0, 48.0, area);
+        let (x, y, w, h) = compute_record_capsule_rect(monitor, crop, 460.0, 66.0, area);
         assert!(x >= area.left && x + w <= area.right);
         assert!(
             y + h <= 700,
@@ -1396,17 +1232,17 @@ mod tests {
             bottom: 320,
             scale_factor: 1.5,
         };
-        let (x, y, w, h) = compute_record_capsule_rect(monitor, crop, 540.0, 48.0, area);
+        let (x, y, w, h) = compute_record_capsule_rect(monitor, crop, 460.0, 66.0, area);
         assert!(x >= area.left && x + w <= area.right);
         assert!(y >= area.top && y + h <= area.bottom);
     }
 
     #[test]
     fn fps_presets_snap_to_nearest_r01_values() {
-        assert_eq!(nearest_preset_fps(5), 5);
-        assert_eq!(nearest_preset_fps(15), 16);
-        assert_eq!(nearest_preset_fps(24), 24);
-        assert_eq!(nearest_preset_fps(30), 30);
+        assert_eq!(nearest_preset_fps(30), 60);
         assert_eq!(nearest_preset_fps(60), 60);
+        assert_eq!(nearest_preset_fps(85), 90);
+        assert_eq!(nearest_preset_fps(90), 90);
+        assert_eq!(nearest_preset_fps(120), 120);
     }
 }

@@ -401,12 +401,19 @@ unsafe fn build_sink_writer(
         let out_type = MFCreateMediaType()?;
         out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+        out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
         out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)?;
         out_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        out_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        out_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        out_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        out_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32)?;
         out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
         out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
         out_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
         let stream_index = writer.AddStream(&out_type)?;
+
+        let enc_params = build_h264_encoder_params(fps, bitrate_bps).ok();
 
         let input_format = match try_set_input_media_type(
             &writer,
@@ -415,6 +422,7 @@ unsafe fn build_sink_writer(
             width,
             height,
             fps,
+            enc_params.as_ref(),
         ) {
             Ok(()) => Mp4InputFormat::Rgb32,
             Err(rgb_err) => {
@@ -430,6 +438,7 @@ unsafe fn build_sink_writer(
                     width,
                     height,
                     fps,
+                    enc_params.as_ref(),
                 )?;
                 Mp4InputFormat::Nv12
             }
@@ -452,6 +461,30 @@ unsafe fn build_sink_writer(
     }
 }
 
+unsafe fn build_h264_encoder_params(
+    fps: u32,
+    bitrate_bps: u32,
+) -> windows::core::Result<IMFAttributes> {
+    unsafe {
+        let mut enc: Option<IMFAttributes> = None;
+        MFCreateAttributes(&mut enc, 6)?;
+        let enc = enc.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))?;
+        // 质量优先 VBR（参考 OBS / Windows Screen Recorder 高清桌面录屏方案）：
+        // 桌面文字锐利不发糊，复杂滚动自动给足码率，静止画面自动省体积。
+        enc.SetUINT32(
+            &CODECAPI_AVEncCommonRateControlMode,
+            eAVEncCommonRateControlMode_Quality.0 as u32,
+        )?;
+        enc.SetUINT32(&CODECAPI_AVEncCommonQuality, 88)?;
+        enc.SetUINT32(&CODECAPI_AVEncCommonQualityVsSpeed, 75)?;
+        let max_bitrate = (u64::from(bitrate_bps) * 2).min(60_000_000) as u32;
+        enc.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, max_bitrate)?;
+        enc.SetUINT32(&CODECAPI_AVEncMPVGOPSize, (fps.max(1) * 2).clamp(10, 120))?;
+        enc.SetUINT32(&CODECAPI_AVLowLatencyMode, 0)?;
+        Ok(enc)
+    }
+}
+
 unsafe fn try_set_input_media_type(
     writer: &IMFSinkWriter,
     stream_index: u32,
@@ -459,16 +492,28 @@ unsafe fn try_set_input_media_type(
     width: u32,
     height: u32,
     fps: u32,
+    enc_params: Option<&IMFAttributes>,
 ) -> windows::core::Result<()> {
     unsafe {
         let in_type = MFCreateMediaType()?;
         in_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         in_type.SetGUID(&MF_MT_SUBTYPE, subtype)?;
         in_type.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
+        in_type.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
+        in_type.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+        in_type.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+        in_type.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_0_255.0 as u32)?;
         in_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(width, height))?;
         in_type.SetUINT64(&MF_MT_FRAME_RATE, pack_u64(fps, 1))?;
         in_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_u64(1, 1))?;
-        writer.SetInputMediaType(stream_index, &in_type, None)
+        match writer.SetInputMediaType(stream_index, &in_type, enc_params) {
+            Ok(()) => Ok(()),
+            Err(_) if enc_params.is_some() => {
+                // 部分旧显卡驱动不支持部分 ICodecAPI 扩展参数，自动回退为标准 High Profile 码率模式。
+                writer.SetInputMediaType(stream_index, &in_type, None)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 

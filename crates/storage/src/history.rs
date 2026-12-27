@@ -29,6 +29,9 @@ pub struct ScreenshotHistorySummary {
     pub ocr_text: String,
     #[serde(default)]
     pub has_draft: bool,
+    /// 若该历史记录对应已落盘的外部文件（长截图 / 录屏 MP4/GIF/WebP），记录其实际路径，免重复拷贝。
+    #[serde(default)]
+    pub saved_path: String,
 }
 
 pub struct HistoryStore {
@@ -97,7 +100,8 @@ impl HistoryStore {
                      favorite INTEGER NOT NULL DEFAULT 0,
                      total_bytes INTEGER NOT NULL,
                      ocr_text TEXT NOT NULL DEFAULT '',
-                     has_draft INTEGER NOT NULL DEFAULT 0
+                     has_draft INTEGER NOT NULL DEFAULT 0,
+                     saved_path TEXT NOT NULL DEFAULT ''
                  );
                  CREATE INDEX IF NOT EXISTS idx_history_created
                      ON history_entries(created_at_ms DESC);
@@ -105,6 +109,11 @@ impl HistoryStore {
                      ON history_entries(favorite, created_at_ms ASC);",
             )
             .map_err(|error| format!("初始化截图历史索引表失败：{error}"))?;
+            // 兼容老库平滑补齐 saved_path 列（已存在时忽略错误）
+            let _ = conn.execute(
+                "ALTER TABLE history_entries ADD COLUMN saved_path TEXT NOT NULL DEFAULT ''",
+                [],
+            );
             self.schema_ready.store(true, Ordering::Release);
         }
         Ok(database)
@@ -230,6 +239,7 @@ impl HistoryStore {
                     + base.map_or(0, |bytes| bytes.len() as u64),
                 ocr_text: String::new(),
                 has_draft: draft.is_some(),
+                saved_path: String::new(),
             };
             fs::rename(&temporary_dir, &final_dir)
                 .map_err(|error| format!("提交截图历史失败：{error}"))?;
@@ -247,6 +257,88 @@ impl HistoryStore {
             if let Err(error) = fs::remove_dir_all(&temporary_dir) {
                 tracing::warn!(?error, "fs::remove_dir_all failed");
             }
+        } else if let Err(error) = self.cleanup() {
+            tracing::warn!(target: "dock_mapper::history", %error, "截图历史自动清理失败");
+        }
+        result
+    }
+
+    /// 将已落盘的长截图（PNG/JPG）或录屏（MP4/GIF/WebP）登记到统一历史记录中。
+    /// 仅存轻量 WebP 缩略图与磁盘文件路径，不重复复制大原图/大视频。
+    pub fn create_external_file(
+        &self,
+        saved_path: &Path,
+        width: u32,
+        height: u32,
+        thumb_bgra: Option<(u32, u32, &[u8])>,
+        label: &str,
+    ) -> Result<ScreenshotHistorySummary, String> {
+        self.require_ready()?;
+        let file_bytes = fs::metadata(saved_path).map(|m| m.len()).unwrap_or(0);
+        let created_at_ms = now_ms();
+        let id = self.next_id(created_at_ms)?;
+        let final_dir = self.entry_path(&id)?;
+        let temporary_dir = self.root.join(format!(".tmp-{id}"));
+        fs::create_dir(&temporary_dir)
+            .map_err(|error| format!("创建外部媒体历史临时目录失败：{error}"))?;
+
+        let result = (|| {
+            if let Some((tw, th, bgra)) = thumb_bgra {
+                if tw > 0 && th > 0 && bgra.len() == (tw as usize) * (th as usize) * 4 {
+                    let mut rgba = vec![0u8; bgra.len()];
+                    for (dst, src) in rgba.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
+                        dst[0] = src[2];
+                        dst[1] = src[1];
+                        dst[2] = src[0];
+                        dst[3] = 255;
+                    }
+                    let mut webp = Vec::with_capacity(8192);
+                    let encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut webp);
+                    if image::ImageEncoder::write_image(
+                        encoder,
+                        &rgba,
+                        tw,
+                        th,
+                        image::ExtendedColorType::Rgba8,
+                    )
+                    .is_ok()
+                    {
+                        let _ = write_synced(&temporary_dir.join(THUMBNAIL_FILE), &webp);
+                    }
+                }
+            }
+            let file_name = saved_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            let ocr_text = if file_name.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label} · {file_name}")
+            };
+            let summary = ScreenshotHistorySummary {
+                id: id.clone(),
+                created_at_ms,
+                width: width.max(1),
+                height: height.max(1),
+                favorite: false,
+                total_bytes: file_bytes,
+                ocr_text,
+                has_draft: false,
+                saved_path: saved_path.to_string_lossy().to_string(),
+            };
+            fs::rename(&temporary_dir, &final_dir)
+                .map_err(|error| format!("提交外部媒体历史失败：{error}"))?;
+            if let Err(error) = self.insert_index_entry(&summary) {
+                let _ = fs::remove_dir_all(&final_dir);
+                return Err(error);
+            }
+            self.count.fetch_add(1, Ordering::AcqRel);
+            Ok(summary)
+        })();
+
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&temporary_dir);
         } else if let Err(error) = self.cleanup() {
             tracing::warn!(target: "dock_mapper::history", %error, "截图历史自动清理失败");
         }
@@ -447,8 +539,8 @@ impl HistoryStore {
         self.with_index(|conn| {
             conn.execute(
                 "INSERT INTO history_entries
-                    (id, created_at_ms, width, height, favorite, total_bytes, ocr_text, has_draft)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    (id, created_at_ms, width, height, favorite, total_bytes, ocr_text, has_draft, saved_path)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 rusqlite::params![
                     summary.id,
                     summary.created_at_ms as i64,
@@ -458,6 +550,7 @@ impl HistoryStore {
                     summary.total_bytes as i64,
                     summary.ocr_text,
                     if summary.has_draft { 1i64 } else { 0i64 },
+                    summary.saved_path,
                 ],
             )
             .map_err(|error| format!("写入截图历史索引失败：{error}"))?;
@@ -468,7 +561,7 @@ impl HistoryStore {
     fn read_index_entry(&self, id: &str) -> Result<ScreenshotHistorySummary, String> {
         self.with_index(|conn| {
             conn.query_row(
-                "SELECT id, created_at_ms, width, height, favorite, total_bytes, ocr_text, has_draft
+                "SELECT id, created_at_ms, width, height, favorite, total_bytes, ocr_text, has_draft, saved_path
                  FROM history_entries WHERE id = ?1",
                 rusqlite::params![id],
                 map_history_row,
@@ -481,7 +574,7 @@ impl HistoryStore {
         self.with_index(|conn| {
             let mut stmt = conn
                 .prepare(
-                    "SELECT id, created_at_ms, width, height, favorite, total_bytes, ocr_text, has_draft
+                    "SELECT id, created_at_ms, width, height, favorite, total_bytes, ocr_text, has_draft, saved_path
                      FROM history_entries ORDER BY created_at_ms DESC",
                 )
                 .map_err(|error| format!("构建截图历史索引查询失败：{error}"))?;
@@ -534,6 +627,12 @@ impl HistoryStore {
         }
         if summary.width == 0 || summary.height == 0 {
             return Err("截图历史图片尺寸无效".into());
+        }
+        if !summary.saved_path.is_empty() {
+            if Path::new(&summary.saved_path).is_file() {
+                return Ok(());
+            }
+            return Err("外部历史文件已移动或删除".into());
         }
         let metadata = fs::metadata(path.join(RESULT_FILE))
             .map_err(|error| format!("读取截图历史导出图信息失败：{error}"))?;
@@ -599,6 +698,7 @@ fn map_history_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ScreenshotHistor
         total_bytes: row.get::<_, i64>(5)?.max(0) as u64,
         ocr_text: row.get(6)?,
         has_draft: row.get::<_, i64>(7)? != 0,
+        saved_path: row.get::<_, String>(8).unwrap_or_default(),
     })
 }
 

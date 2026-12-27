@@ -14,6 +14,10 @@ impl Default for StudioConfig {
         }
     }
 }
+fn default_recorder_exclude_toolbar() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecorderConfig {
@@ -21,15 +25,19 @@ pub struct RecorderConfig {
     pub format: String,
     pub quality: f32,
     pub include_cursor: bool,
+    /// 录屏时是否排除悬浮控制胶囊（默认开启，不出现在录制画面中）。
+    #[serde(default = "default_recorder_exclude_toolbar")]
+    pub exclude_toolbar_from_capture: bool,
     pub shortcut: String,
 }
 impl Default for RecorderConfig {
     fn default() -> Self {
         Self {
-            fps: 30,
+            fps: 60,
             format: "mp4".into(),
-            quality: 80.0,
+            quality: 85.0,
             include_cursor: true,
+            exclude_toolbar_from_capture: true,
             shortcut: String::new(),
         }
     }

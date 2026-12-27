@@ -950,6 +950,7 @@ impl LocalSettingsBridge {
             record_fps: cfg.recorder.fps.clamp(5, 60),
             record_quality: cfg.recorder.quality.clamp(40.0, 100.0),
             record_include_cursor: cfg.recorder.include_cursor,
+            record_exclude_toolbar: cfg.recorder.exclude_toolbar_from_capture,
             minimize_to_tray: cfg.minimize_to_tray,
             autostart: autostart_enabled(AUTOSTART_APP_NAME),
             theme_mode: if cfg.theme.trim().is_empty() {
@@ -1091,6 +1092,7 @@ impl SettingsBridge for LocalSettingsBridge {
         next.recorder.fps = next_ui.record_fps.clamp(5, 60);
         next.recorder.quality = next_ui.record_quality.clamp(40.0, 100.0);
         next.recorder.include_cursor = next_ui.record_include_cursor;
+        next.recorder.exclude_toolbar_from_capture = next_ui.record_exclude_toolbar;
         next.recorder.shortcut.clear();
 
         next.clipboard.enabled = next_ui.clipboard_enabled;

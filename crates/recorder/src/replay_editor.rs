@@ -156,7 +156,7 @@ impl NormalBundleSink {
             dst[2] = px[2];
         }
         self.jpeg_scratch.clear();
-        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut self.jpeg_scratch, 92);
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut self.jpeg_scratch, 95);
         enc.write_image(&self.rgb_scratch, self.width, self.height, ExtendedColorType::Rgb8)
             .map_err(|e| RecordError::Capture(format!("缓存普通录制帧失败：{e}")))?;
 
@@ -281,10 +281,12 @@ impl ReplayExportFormat {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ReplayEditParams {
     pub trim_start_ms: u32,
     pub trim_end_ms: u32,
+    /// 可选多片段保留列表 `(start_ms, end_ms)`（支持分割、删除中间片段与拖拽调序）；为空时退化为单段 `[trim_start_ms, trim_end_ms]`。
+    pub segments: Vec<(u32, u32)>,
     pub crop_left: u32,
     pub crop_top: u32,
     pub crop_right: u32,
@@ -369,27 +371,32 @@ impl RecordedSessionBundle {
         let cb = h.saturating_sub(crop_bottom).max(ct + 16).min(h);
         let has_crop = cl > 0 || ct > 0 || cr < w || cb < h;
 
-        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
-        let raw = rgba.as_raw();
+        let mut bgra = rgba.into_raw();
+        if !has_crop {
+            for px in bgra.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                px[3] = 255;
+            }
+            return Ok((w, h, bgra));
+        }
+
         for y in 0..h {
             for x in 0..w {
                 let i = ((y as usize) * (w as usize) + (x as usize)) * 4;
-                let mut r = raw[i];
-                let mut g = raw[i + 1];
-                let mut b = raw[i + 2];
-                if has_crop {
-                    let outside = x < cl || x >= cr || y < ct || y >= cb;
-                    let on_border = !outside
-                        && (x < cl + 2 || x + 2 >= cr || y < ct + 2 || y + 2 >= cb);
-                    if outside {
-                        r /= 3;
-                        g /= 3;
-                        b /= 3;
-                    } else if on_border {
-                        r = 0x3B;
-                        g = 0x82;
-                        b = 0xF6;
-                    }
+                let mut r = bgra[i];
+                let mut g = bgra[i + 1];
+                let mut b = bgra[i + 2];
+                let outside = x < cl || x >= cr || y < ct || y >= cb;
+                let on_border = !outside
+                    && (x < cl + 2 || x + 2 >= cr || y < ct + 2 || y + 2 >= cb);
+                if outside {
+                    r /= 3;
+                    g /= 3;
+                    b /= 3;
+                } else if on_border {
+                    r = 0x3B;
+                    g = 0x82;
+                    b = 0xF6;
                 }
                 bgra[i] = b;
                 bgra[i + 1] = g;
@@ -424,6 +431,66 @@ impl RecordedSessionBundle {
         }
     }
 
+    /// 一次性计算系统音 + 麦克风合并后的归一化音频波形包络（`0.0..=1.0`），供剪辑时间轴绘制波浪线。
+    pub fn compute_audio_waveform(&self, bins: usize) -> Vec<f32> {
+        let bins = bins.clamp(16, 512);
+        if !self.manifest.has_system_audio && !self.manifest.has_mic_audio {
+            return Vec::new();
+        }
+        let read_peaks = |filename: &str| -> Vec<f32> {
+            let Ok(bytes) = std::fs::read(self.dir.join(filename)) else {
+                return Vec::new();
+            };
+            let sample_count = bytes.len() / 2;
+            if sample_count < 4 {
+                return Vec::new();
+            }
+            let per_bin = (sample_count / bins).max(1);
+            let mut out = vec![0.0_f32; bins];
+            for (b, slot) in out.iter_mut().enumerate() {
+                let start = (b * per_bin).min(sample_count);
+                let end = ((b + 1) * per_bin).min(sample_count);
+                if end <= start {
+                    break;
+                }
+                let stride = ((end - start) / 64).max(1);
+                let mut peak = 0.0_f32;
+                let mut i = start;
+                while i < end {
+                    let s = i16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]) as f32 / 32768.0;
+                    peak = peak.max(s.abs());
+                    i += stride;
+                }
+                *slot = peak;
+            }
+            out
+        };
+        let sys = if self.manifest.has_system_audio {
+            read_peaks("sys_audio.pcm")
+        } else {
+            Vec::new()
+        };
+        let mic = if self.manifest.has_mic_audio {
+            read_peaks("mic_audio.pcm")
+        } else {
+            Vec::new()
+        };
+        if sys.is_empty() && mic.is_empty() {
+            return Vec::new();
+        }
+        let mut merged = vec![0.0_f32; bins];
+        let mut global_max = 0.01_f32;
+        for i in 0..bins {
+            let v = sys.get(i).copied().unwrap_or(0.0).max(mic.get(i).copied().unwrap_or(0.0));
+            merged[i] = v;
+            global_max = global_max.max(v);
+        }
+        for v in &mut merged {
+            *v = (*v / global_max).powf(0.7).clamp(0.0, 1.0);
+        }
+        merged
+    }
+
     /// 执行剪辑导出（起止裁剪 + 四周裁边 + 0.2x–2.0x 倍速 + 双轨音频混音，零 FFmpeg，R04）。
     pub fn export_edited(
         &self,
@@ -435,8 +502,25 @@ impl RecordedSessionBundle {
         }
         let speed = params.speed.clamp(0.2, 2.0);
         let total_dur = self.duration_ms();
-        let t_start = params.trim_start_ms.min(total_dur.saturating_sub(40));
-        let t_end = params.trim_end_ms.clamp(t_start + 40, total_dur.max(t_start + 40));
+        let effective_segments: Vec<(u32, u32)> = if params.segments.is_empty() {
+            let t_start = params.trim_start_ms.min(total_dur.saturating_sub(40));
+            let t_end = params.trim_end_ms.clamp(t_start + 40, total_dur.max(t_start + 40));
+            vec![(t_start, t_end)]
+        } else {
+            let mut segs: Vec<(u32, u32)> = params
+                .segments
+                .iter()
+                .filter_map(|&(s, e)| {
+                    let s = s.min(total_dur.saturating_sub(40));
+                    let e = e.clamp(s + 40, total_dur.max(s + 40));
+                    (e > s).then_some((s, e))
+                })
+                .collect();
+            if segs.is_empty() {
+                segs.push((0, total_dur.max(40)));
+            }
+            segs
+        };
 
         let full_w = self.manifest.width;
         let full_h = self.manifest.height;
@@ -445,24 +529,30 @@ impl RecordedSessionBundle {
         let cw = (full_w.saturating_sub(cl + params.crop_right).max(16)) & !1;
         let ch = (full_h.saturating_sub(ct + params.crop_bottom).max(16)) & !1;
 
-        let selected_indices: Vec<usize> = self
-            .manifest
-            .frames
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.ts_ms >= t_start && f.ts_ms <= t_end)
-            .map(|(i, _)| i)
-            .collect();
-        let indices = if selected_indices.is_empty() {
-            vec![self.frame_index_at_ms(t_start)]
-        } else {
-            selected_indices
-        };
-
-        let base_ts = self.manifest.frames[indices[0]].ts_ms;
-        let out_duration_ms = (((t_end.saturating_sub(t_start)) as f64) / (speed as f64))
-            .round()
-            .max(40.0) as i32;
+        // 按保留片段顺序拼接帧列表并映射为连续输出时间戳（毫秒）
+        let mut timeline_frames: Vec<(usize, f64)> = Vec::new();
+        let mut acc_out_ms = 0.0_f64;
+        for &(seg_s, seg_e) in &effective_segments {
+            let mut seg_indices: Vec<usize> = self
+                .manifest
+                .frames
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.ts_ms >= seg_s && f.ts_ms <= seg_e)
+                .map(|(i, _)| i)
+                .collect();
+            if seg_indices.is_empty() {
+                seg_indices.push(self.frame_index_at_ms(seg_s));
+            }
+            let seg_base = self.manifest.frames[seg_indices[0]].ts_ms;
+            for idx in seg_indices {
+                let rel_ms =
+                    ((self.manifest.frames[idx].ts_ms.saturating_sub(seg_base)) as f64) / (speed as f64);
+                timeline_frames.push((idx, acc_out_ms + rel_ms));
+            }
+            acc_out_ms += ((seg_e.saturating_sub(seg_s)) as f64) / (speed as f64);
+        }
+        let out_duration_ms = acc_out_ms.round().max(40.0) as i32;
 
         let crop_frame = |rgba: RgbaImage| -> Vec<u8> {
             if cl == 0 && ct == 0 && cw == full_w && ch == full_h {
@@ -477,37 +567,31 @@ impl RecordedSessionBundle {
         match params.format {
             ReplayExportFormat::AnimatedWebp => {
                 let mut sink = WebpSink::new(cw, ch, params.quality)?;
-                for &idx in &indices {
-                    let f = &self.manifest.frames[idx];
-                    let rel_ms = (((f.ts_ms.saturating_sub(base_ts)) as f64) / (speed as f64))
-                        .round() as i32;
+                for &(idx, ts_ms) in &timeline_frames {
                     let raw = crop_frame(self.decode_frame_rgba(idx)?);
-                    let _ = sink.push_rgba_buffer(&raw, rel_ms)?;
+                    let _ = sink.push_rgba_buffer(&raw, ts_ms.round() as i32)?;
                 }
                 sink.finalize_to_file(out_duration_ms, output_path)?;
             }
             ReplayExportFormat::AnimatedGif => {
                 let mut sink = GifSink::new(cw, ch, params.quality, output_path)?;
-                for &idx in &indices {
-                    let f = &self.manifest.frames[idx];
-                    let rel_ms = (((f.ts_ms.saturating_sub(base_ts)) as f64) / (speed as f64))
-                        .round() as i32;
+                for &(idx, ts_ms) in &timeline_frames {
                     let raw = crop_frame(self.decode_frame_rgba(idx)?);
-                    let _ = sink.push_rgba_buffer(&raw, rel_ms)?;
+                    let _ = sink.push_rgba_buffer(&raw, ts_ms.round() as i32)?;
                 }
                 sink.finalize(out_duration_ms)?;
             }
             ReplayExportFormat::Mp4H264 => {
-                let sys_pcm = if self.manifest.has_system_audio && !params.system_muted {
-                    self.load_pcm_slice("sys_audio.pcm", t_start, t_end)
-                } else {
-                    Vec::new()
-                };
-                let mic_pcm = if self.manifest.has_mic_audio && !params.mic_muted {
-                    self.load_pcm_slice("mic_audio.pcm", t_start, t_end)
-                } else {
-                    Vec::new()
-                };
+                let mut sys_pcm = Vec::new();
+                let mut mic_pcm = Vec::new();
+                for &(seg_s, seg_e) in &effective_segments {
+                    if self.manifest.has_system_audio && !params.system_muted {
+                        sys_pcm.extend(self.load_pcm_slice("sys_audio.pcm", seg_s, seg_e));
+                    }
+                    if self.manifest.has_mic_audio && !params.mic_muted {
+                        mic_pcm.extend(self.load_pcm_slice("mic_audio.pcm", seg_s, seg_e));
+                    }
+                }
                 let mixed_pcm = mix_dual_tracks_pcm(
                     &sys_pcm,
                     if params.system_muted { 0.0 } else { params.system_volume },
@@ -519,19 +603,15 @@ impl RecordedSessionBundle {
 
                 let _com_mf = ComMfGuard::init(true)?;
                 let fps = self.manifest.fps.max(5);
-                let bitrate = ((u64::from(cw) * u64::from(ch) * u64::from(fps) / 10) as u32)
-                    .clamp(1_000_000, 16_000_000);
+                let bitrate = ((u64::from(cw) * u64::from(ch) * u64::from(fps) * 2 / 7) as u32)
+                    .clamp(6_000_000, 40_000_000);
                 let mut sink = Mp4ExportSink::new(cw, ch, fps, bitrate, output_path, has_audio)?;
                 let default_dur_hns = (10_000_000_i64) / i64::from(fps);
-                for (pos, &idx) in indices.iter().enumerate() {
-                    let f = &self.manifest.frames[idx];
-                    let rel_ms = ((f.ts_ms.saturating_sub(base_ts)) as f64) / (speed as f64);
-                    let ts_hns = (rel_ms * 10_000.0).round() as i64;
-                    let next_hns = indices.get(pos + 1).map(|&ni| {
-                        let nf = &self.manifest.frames[ni];
-                        let nrel = ((nf.ts_ms.saturating_sub(base_ts)) as f64) / (speed as f64);
-                        (nrel * 10_000.0).round() as i64
-                    });
+                for (pos, &(idx, ts_ms)) in timeline_frames.iter().enumerate() {
+                    let ts_hns = (ts_ms * 10_000.0).round() as i64;
+                    let next_hns = timeline_frames
+                        .get(pos + 1)
+                        .map(|&(_, n_ms)| (n_ms * 10_000.0).round() as i64);
                     let dur_hns = next_hns
                         .map(|n| (n - ts_hns).max(10_000))
                         .unwrap_or(default_dur_hns);
@@ -592,6 +672,7 @@ mod tests {
                 ReplayEditParams {
                     trim_start_ms: 50,
                     trim_end_ms: 250,
+                    segments: Vec::new(),
                     crop_left: 8,
                     crop_top: 6,
                     crop_right: 8,

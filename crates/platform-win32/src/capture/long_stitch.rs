@@ -89,23 +89,41 @@ pub struct LongPreviewSnapshot {
 struct LineSig {
     luma: [u8; SIG_SAMPLES],
     variance: u32,
+    /// 行内水平边缘梯度能量（用于 1D 梯度投影全局粗定位，专治大留白与重复卡片）。
+    grad_energy: u32,
 }
 
 impl LineSig {
     fn from_rgba_line(line: &[u8], cross_len: usize) -> Self {
         let mut luma = [0u8; SIG_SAMPLES];
         if cross_len == 0 || line.len() < cross_len * 4 {
-            return Self { luma, variance: 0 };
+            return Self {
+                luma,
+                variance: 0,
+                grad_energy: 0,
+            };
         }
+        // 忽略右侧 20px 滚动条/悬浮按钮与左侧 4px 边框，防止评论区滚动条滑块干扰匹配
+        let (x_start, x_span) = if cross_len > 120 {
+            (4usize, cross_len - 24)
+        } else {
+            (0usize, cross_len)
+        };
         let mut sum: u32 = 0;
+        let mut grad_energy: u32 = 0;
+        let mut prev_y: Option<u32> = None;
         for (k, slot) in luma.iter_mut().enumerate() {
-            let x = (k * cross_len) / SIG_SAMPLES;
+            let x = x_start + (k * x_span) / SIG_SAMPLES;
             let idx = x * 4;
             // ITU-R BT.601 快速整数亮度
             let y = ((77 * line[idx] as u32)
                 + (150 * line[idx + 1] as u32)
                 + (29 * line[idx + 2] as u32))
                 >> 8;
+            if let Some(py) = prev_y {
+                grad_energy += y.abs_diff(py);
+            }
+            prev_y = Some(y);
             *slot = y as u8;
             sum += y;
         }
@@ -118,6 +136,7 @@ impl LineSig {
         Self {
             luma,
             variance: var / (SIG_SAMPLES as u32),
+            grad_energy,
         }
     }
 
@@ -173,7 +192,165 @@ unsafe fn dist_l1_64_sse2(a: &[u8; SIG_SAMPLES], b: &[u8; SIG_SAMPLES]) -> u32 {
     _mm_cvtsi128_si64(_mm_add_epi64(sum, hi)) as u32
 }
 
-/// 粗到精 + 早退 L1 + 原地 Top-K 维护的长截图偏移搜索（零内层排序）。
+/// 1D 水平梯度能量曲线全局互相关定位（专治大留白、极小重叠区 15% 与重复卡片）：
+/// 将每行压成 1 个标量 `grad_energy`，对整个重叠活动区做快速 1D 归一化互相关，返回 Top-8 尖峰偏移。
+fn find_gradient_projection_candidates(
+    canvas_sigs: &[LineSig],
+    frame_sigs: &[LineSig],
+    effective_canvas_end: usize,
+    vp_start: usize,
+    active_start: usize,
+    active_end: usize,
+) -> Vec<(u64, usize)> {
+    let active_len = active_end.saturating_sub(active_start);
+    let min_ov = (active_len / 7).clamp(16, 48);
+    if active_len < min_ov || effective_canvas_end <= active_start + min_ov {
+        return Vec::new();
+    }
+    let max_pos = effective_canvas_end.saturating_sub(active_start + min_ov);
+    let start_pos = vp_start.saturating_sub(active_len.saturating_mul(2)).min(max_pos);
+
+    let mut scored: Vec<(f64, usize)> = Vec::new();
+    let stride = if max_pos.saturating_sub(start_pos) > 800 { 2 } else { 1 };
+    let mut pos = start_pos;
+    while pos <= max_pos {
+        let ov = (effective_canvas_end - (pos + active_start)).min(active_len);
+        if ov >= min_ov {
+            let step = (ov / 64).max(1);
+            let mut n = 0.0f64;
+            let mut sa = 0.0f64;
+            let mut sb = 0.0f64;
+            let mut saa = 0.0f64;
+            let mut sbb = 0.0f64;
+            let mut sab = 0.0f64;
+            let mut k = 0usize;
+            while k < ov {
+                let a = frame_sigs[active_start + k].grad_energy as f64;
+                let b = canvas_sigs[pos + active_start + k].grad_energy as f64;
+                sa += a;
+                sb += b;
+                saa += a * a;
+                sbb += b * b;
+                sab += a * b;
+                n += 1.0;
+                k += step;
+            }
+            if n >= 8.0 {
+                let ma = sa / n;
+                let mb = sb / n;
+                let va = (saa - n * ma * ma).max(0.0);
+                let vb = (sbb - n * mb * mb).max(0.0);
+                let denom = (va * vb).sqrt();
+                if denom > 1e-2 {
+                    let ncc = (sab - n * ma * mb) / denom;
+                    if ncc >= 0.55 {
+                        scored.push((ncc, pos));
+                    }
+                }
+            }
+        }
+        pos += stride;
+    }
+    scored.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let mut out: Vec<(u64, usize)> = Vec::with_capacity(12);
+    for &(score, best_p) in scored.iter().take(6) {
+        let lo = best_p.saturating_sub(stride);
+        let hi = (best_p + stride).min(max_pos);
+        for p in lo..=hi {
+            if !out.iter().any(|&(_, q)| q == p) {
+                let rank_key = ((1.0 - score.clamp(-1.0, 1.0)) * 10000.0) as u64;
+                out.push((rank_key, p));
+            }
+        }
+    }
+    out
+}
+
+/// 局部精确 1px 步长搜索（多条带联合投票，零相移、O(帧高) 恒定耗时）：
+/// 只要 4 条探测带中任意一条避开懒加载头像/悬浮按钮，即可精准锁定唯一滚动偏移。
+fn find_local_exact_candidates(
+    canvas_sigs: &[LineSig],
+    frame_sigs: &[LineSig],
+    effective_canvas_end: usize,
+    vp_start: usize,
+    frame_len: usize,
+    probes: &[usize],
+    probe_len: usize,
+) -> Vec<(u64, usize)> {
+    const TOP_K: usize = 16;
+    let mut top: Vec<(u64, usize)> = Vec::with_capacity(TOP_K);
+    let mut worst_idx = 0usize;
+    let mut worst_val = u64::MAX;
+
+    let search_min = vp_start.saturating_sub(frame_len.saturating_mul(2));
+
+    for &probe_in_frame in probes {
+        let max_pos = effective_canvas_end as isize - probe_in_frame as isize - probe_len as isize;
+        if max_pos < 0 {
+            continue;
+        }
+        let max_pos = max_pos as usize;
+        let start_pos = search_min.min(max_pos);
+        for pos in start_pos..=max_pos {
+            let canvas_probe = pos + probe_in_frame;
+            let limit = if top.len() == TOP_K { worst_val } else { u64::MAX };
+            let mut l1 = 0u64;
+            for k in 0..probe_len {
+                l1 += frame_sigs[probe_in_frame + k].dist_l1(&canvas_sigs[canvas_probe + k]) as u64;
+                if l1 >= limit {
+                    break;
+                }
+            }
+            if l1 < limit {
+                if let Some(existing) = top.iter_mut().find(|c| c.1 == pos) {
+                    if l1 < existing.0 {
+                        existing.0 = l1;
+                        let mut wi = 0usize;
+                        let mut wv = top[0].0;
+                        for (i, c) in top.iter().enumerate().skip(1) {
+                            if c.0 > wv {
+                                wv = c.0;
+                                wi = i;
+                            }
+                        }
+                        worst_idx = wi;
+                        worst_val = wv;
+                    }
+                } else if top.len() < TOP_K {
+                    top.push((l1, pos));
+                    if top.len() == TOP_K {
+                        let mut wi = 0usize;
+                        let mut wv = top[0].0;
+                        for (i, c) in top.iter().enumerate().skip(1) {
+                            if c.0 > wv {
+                                wv = c.0;
+                                wi = i;
+                            }
+                        }
+                        worst_idx = wi;
+                        worst_val = wv;
+                    }
+                } else {
+                    top[worst_idx] = (l1, pos);
+                    let mut wi = 0usize;
+                    let mut wv = top[0].0;
+                    for (i, c) in top.iter().enumerate().skip(1) {
+                        if c.0 > wv {
+                            wv = c.0;
+                            wi = i;
+                        }
+                    }
+                    worst_idx = wi;
+                    worst_val = wv;
+                }
+            }
+        }
+    }
+    top.sort_unstable_by_key(|c| c.0);
+    top
+}
+
+/// 全画布兜底粗到精 + 早退 L1 + 原地 Top-K 搜索（用于用户拖滚动条大幅回跳时恢复匹配）。
 fn find_top_stitch_candidates(
     canvas_sigs: &[LineSig],
     frame_sigs: &[LineSig],
@@ -182,9 +359,9 @@ fn find_top_stitch_candidates(
     tail_probe: usize,
     probe_len: usize,
 ) -> Vec<(u64, usize)> {
-    const TOP_K: usize = 12;
-    const COARSE_STRIDE: usize = 4;
-    const COARSE_POOL: usize = 24;
+    const TOP_K: usize = 16;
+    const COARSE_STRIDE: usize = 2;
+    const COARSE_POOL: usize = 48;
 
     let mut top: Vec<(u64, usize)> = Vec::with_capacity(TOP_K);
     let mut worst_idx = 0usize;
@@ -267,11 +444,11 @@ fn find_top_stitch_candidates(
                 }
             }
         } else {
-            // 阶段 1：stride=4 采样 1/4 的探测行（每隔 4 行）筛选最优粗候选
+            // 阶段 1：stride=2 采样 1/2 的探测行（避免 1px 锐利文字相位错位）筛选最优粗候选
             let mut coarse: Vec<(u64, usize)> = Vec::with_capacity(COARSE_POOL);
             let mut c_worst_idx = 0usize;
             let mut c_worst_val = u64::MAX;
-            let k_step = 4usize;
+            let k_step = 2usize;
             let mut pos = 0usize;
             while pos <= max_pos {
                 let canvas_probe = pos + probe_in_frame;
@@ -543,7 +720,7 @@ impl IncrementalStitcher {
             }
         }
 
-        // 2. 自动检测固定页眉/页脚（连续多行与上一帧几乎完全一致）
+        // 2. 自动检测固定页眉/页脚（连续多行与上一帧几乎完全一致，兼容纯色栏与带文字固定栏）
         let max_sticky = (flen / 4).min(160);
         let mut sticky_head = 0usize;
         while sticky_head < max_sticky
@@ -554,7 +731,6 @@ impl IncrementalStitcher {
         {
             sticky_head += 1;
         }
-        // 避免把纯空白顶部误当成固定导航栏（要求有真实内容纹理或至少 8px 且下方内容确实动了）
         let mut sticky_tail = 0usize;
         while sticky_tail < max_sticky
             && sticky_head + sticky_tail + 32 < flen
@@ -572,7 +748,7 @@ impl IncrementalStitcher {
             return self.progress();
         }
 
-        // 仅在活动滚动区间 [active_start..active_end] 内选取高纹理探测条带
+        // 仅在活动滚动区间 [active_start..active_end] 内选取多条高纹理探测带（抗懒加载/悬浮按钮）
         let active_start = sticky_head;
         let active_end = flen - sticky_tail;
         let active_len = active_end.saturating_sub(active_start);
@@ -581,116 +757,141 @@ impl IncrementalStitcher {
             return self.progress();
         }
 
-        // 3. 构建头/尾双探测条带（确保向前大幅滚动 80% 与向回滚动都能命中重叠区）
-        let probe_len = (active_len / 5).clamp(16, 48).min(active_len);
-        // 头部探测：优先选靠前且具有足够纹理的窗口（最大化允许的单步向下/向右滚动距离）
-        let head_limit = (active_start + active_len / 2).min(active_end.saturating_sub(probe_len));
-        let mut head_probe = active_start;
-        let mut head_var: u64 = frame_sigs[active_start..active_start + probe_len]
-            .iter()
-            .map(|s| s.variance as u64)
-            .sum();
-        if head_var < (probe_len as u64) * 16 {
-            let mut cand = active_start;
-            while cand <= head_limit {
+        // 3. 在活动区的 4 个分区内各选 1 条高纹理探测带，兼顾大幅前滚、评论区局部变化与回滚恢复
+        let probe_len = (active_len / 6).clamp(16, 40).min(active_len);
+        let max_probe_start = active_end.saturating_sub(probe_len);
+        let mut probes: Vec<usize> = Vec::with_capacity(4);
+        let mut best_probe_var = 0u64;
+        for sector in 0..4usize {
+            let sec_start = active_start + (active_len * sector) / 4;
+            let sec_end = (active_start + (active_len * (sector + 1)) / 4).min(max_probe_start);
+            if sec_start > max_probe_start {
+                continue;
+            }
+            let mut chosen = sec_start.min(max_probe_start);
+            let mut chosen_var: u64 = frame_sigs[chosen..chosen + probe_len]
+                .iter()
+                .map(|s| s.variance as u64)
+                .sum();
+            let mut cand = sec_start;
+            while cand <= sec_end {
                 let v: u64 = frame_sigs[cand..cand + probe_len]
                     .iter()
                     .map(|s| s.variance as u64)
                     .sum();
-                if v > head_var {
-                    head_var = v;
-                    head_probe = cand;
-                    if head_var >= (probe_len as u64) * 40 {
+                if v > chosen_var {
+                    chosen_var = v;
+                    chosen = cand;
+                    if chosen_var >= (probe_len as u64) * 50 {
                         break;
                     }
                 }
                 cand += 4;
             }
-        }
-        // 尾部探测：优先选靠后且有纹理的窗口（保障回滚匹配）
-        let tail_default = active_end.saturating_sub(probe_len);
-        let tail_min = (active_start + active_len / 2).min(tail_default);
-        let mut tail_probe = tail_default;
-        let mut tail_var: u64 = frame_sigs[tail_default..tail_default + probe_len]
-            .iter()
-            .map(|s| s.variance as u64)
-            .sum();
-        if tail_var < (probe_len as u64) * 16 {
-            let mut cand = tail_default;
-            while cand >= tail_min {
-                let v: u64 = frame_sigs[cand..cand + probe_len]
-                    .iter()
-                    .map(|s| s.variance as u64)
-                    .sum();
-                if v > tail_var {
-                    tail_var = v;
-                    tail_probe = cand;
-                    if tail_var >= (probe_len as u64) * 40 {
-                        break;
-                    }
-                }
-                if cand < 4 {
-                    break;
-                }
-                cand -= 4;
+            best_probe_var = best_probe_var.max(chosen_var);
+            if !probes.contains(&chosen) {
+                probes.push(chosen);
             }
         }
-        let best_probe_var = head_var.max(tail_var);
+        if probes.is_empty() {
+            probes.push(active_start);
+        }
+        let head_probe = probes[0];
+        let tail_probe = *probes.last().unwrap_or(&head_probe);
 
-        // 4. 在画布中用行签名 L1 粗搜所有可能偏移（覆盖前进续拼 + 回滚恢复）
-        // 优化：stride=4 粗搜 + 候选邻域 ±3 精搜 + 早退 L1 累加 + 原地 Top-K 维护（零内层排序）
-        let effective_sticky_tail = (self.sticky_tail_len as usize).max(sticky_tail);
+        // 4. 先在当前视口附近做 1px 精确局部多带搜索（恒定耗时、零相移、不受前文重复内容干扰）；
+        // 若局部未命中（例如用户大幅回滚到页面很靠前位置），再回退全画布粗到精搜索。
+        let effective_sticky_tail = if sticky_tail == 0 {
+            0
+        } else {
+            sticky_tail.min(max_sticky)
+        };
         let effective_canvas_end = total_len.saturating_sub(effective_sticky_tail);
-        let top_candidates = find_top_stitch_candidates(
+
+        let verify_candidates = |candidates: &[(u64, usize)]| -> Option<(usize, f64, f64)> {
+            let mut best_match: Option<(usize, f64, f64)> = None;
+            for &(_l1, pos) in candidates {
+                let ov_frame_start = active_start;
+                let ov_canvas_start = pos + active_start;
+                if ov_canvas_start >= effective_canvas_end {
+                    continue;
+                }
+                let max_ov =
+                    (effective_canvas_end - ov_canvas_start).min(active_end - ov_frame_start);
+                if max_ov < 16 {
+                    continue;
+                }
+                let (ncc, mad) = self.compute_overlap_ncc_mad(
+                    &frame_lines,
+                    ov_frame_start,
+                    ov_canvas_start,
+                    max_ov,
+                );
+                // 鲁棒门限（已剔除 20% 离群行，容忍评论区懒加载头像/悬浮按钮/ClearType 亚像素微抖）
+                let passes = if best_probe_var < (probe_len as u64) * 12 {
+                    mad <= 6.0 && ncc >= 0.65
+                } else {
+                    (ncc >= 0.78 && mad <= 22.0) || (mad <= 8.0 && ncc >= 0.68)
+                };
+                if !passes {
+                    continue;
+                }
+                let replace = match best_match {
+                    None => true,
+                    Some((prev_pos, prev_ncc, prev_mad)) => {
+                        if (ncc - prev_ncc).abs() > 0.02 {
+                            ncc > prev_ncc
+                        } else if (mad - prev_mad).abs() > 1.8 {
+                            mad < prev_mad
+                        } else {
+                            pos.abs_diff(vp_start) < prev_pos.abs_diff(vp_start)
+                        }
+                    }
+                };
+                if replace {
+                    best_match = Some((pos, ncc, mad));
+                }
+            }
+            best_match
+        };
+
+        let local_candidates = find_local_exact_candidates(
             &self.sigs,
             &frame_sigs,
             effective_canvas_end,
-            head_probe,
-            tail_probe,
+            vp_start,
+            flen,
+            &probes,
             probe_len,
         );
-
-        // 5. 对 Top 候选执行像素级局部 NCC + MAD 精确核验（覆盖完整重叠活动区）
-        let mut best_match: Option<(usize, f64, f64)> = None; // (pos, ncc, mad)
-
-        for &(_l1, pos) in &top_candidates {
-            let ov_frame_start = active_start;
-            let ov_canvas_start = pos + active_start;
-            if ov_canvas_start >= effective_canvas_end {
-                continue;
-            }
-            let max_ov = (effective_canvas_end - ov_canvas_start).min(active_end - ov_frame_start);
-            if max_ov < 16 {
-                continue;
-            }
-            let (ncc, mad) =
-                self.compute_overlap_ncc_mad(&frame_lines, ov_frame_start, ov_canvas_start, max_ov);
-            let passes = if best_probe_var < (probe_len as u64) * 12 {
-                // 低对比度均匀界面走严格 MAD 门限
-                mad <= 4.5 && ncc >= 0.70
-            } else {
-                ncc >= 0.86 && mad <= 20.0
-            };
-            if !passes {
-                continue;
-            }
-            let replace = match best_match {
-                None => true,
-                Some((prev_pos, prev_ncc, prev_mad)) => {
-                    if (ncc - prev_ncc).abs() > 0.015 {
-                        ncc > prev_ncc
-                    } else if (mad - prev_mad).abs() > 1.5 {
-                        mad < prev_mad
-                    } else {
-                        // 分数几乎相同时优先离当前视口更近的偏移，防止重复列表误跳
-                        pos.abs_diff(vp_start) < prev_pos.abs_diff(vp_start)
-                    }
+        let best_match = verify_candidates(&local_candidates)
+            .or_else(|| {
+                // 局部多带未命中时，用 1D 水平梯度能量曲线做全局互相关（专治 15% 极小重叠区/大留白）
+                let grad_candidates = find_gradient_projection_candidates(
+                    &self.sigs,
+                    &frame_sigs,
+                    effective_canvas_end,
+                    vp_start,
+                    active_start,
+                    active_end,
+                );
+                verify_candidates(&grad_candidates)
+            })
+            .or_else(|| {
+                if vp_start > flen * 2 {
+                    let global_candidates = find_top_stitch_candidates(
+                        &self.sigs,
+                        &frame_sigs,
+                        effective_canvas_end,
+                        head_probe,
+                        tail_probe,
+                        probe_len,
+                    );
+                    verify_candidates(&global_candidates)
+                } else {
+                    None
                 }
-            };
-            if replace {
-                best_match = Some((pos, ncc, mad));
-            }
-        }
+            });
 
         let Some((matched_pos, _ncc, _mad)) = best_match else {
             // 匹配失败：严禁丢弃或污染已拼接内容，保留当前绿框等待用户回滚重现（L02）
@@ -714,7 +915,34 @@ impl IncrementalStitcher {
             if target_end > total_len {
                 // 如果尾部含静态固定栏（含首帧已收录的旧底栏），先截掉旧尾栏再拼接新内容（含最新尾栏）
                 let old_sticky = effective_sticky_tail.min(total_len);
-                let keep_canvas_lines = total_len.saturating_sub(old_sticky);
+                let mut keep_canvas_lines = total_len.saturating_sub(old_sticky);
+                // 最小误差最佳接缝切割（Minimum-Error Seam Cut）：
+                // 在重叠区底部回退最多 32 行内寻找新旧两帧差异最小的行（通常是两行文字间的空白缝），
+                // 避免硬切在文字中间导致 ClearType 亚像素发虚或重影。
+                let overlap_start = matched_pos.saturating_add(active_start);
+                if keep_canvas_lines > overlap_start + 8 {
+                    let search_span = (keep_canvas_lines - overlap_start).min(32);
+                    let mut best_cut = keep_canvas_lines;
+                    let mut best_mad = f64::MAX;
+                    for back in 0..search_span {
+                        let cand_canvas = keep_canvas_lines - back;
+                        let cand_frame = cand_canvas - matched_pos;
+                        if cand_canvas == 0 || cand_canvas >= self.sigs.len() || cand_frame >= flen {
+                            continue;
+                        }
+                        let c_row = &self.lines[cand_canvas * stride..(cand_canvas + 1) * stride];
+                        let f_row = &frame_lines[cand_frame * stride..(cand_frame + 1) * stride];
+                        let mad = self.line_mad_raw(c_row, f_row);
+                        if mad < best_mad {
+                            best_mad = mad;
+                            best_cut = cand_canvas;
+                            if best_mad < 0.5 {
+                                break;
+                            }
+                        }
+                    }
+                    keep_canvas_lines = best_cut;
+                }
                 let append_from_in_frame = keep_canvas_lines.saturating_sub(matched_pos);
                 if append_from_in_frame < flen {
                     self.truncate_lines(keep_canvas_lines);
@@ -813,6 +1041,10 @@ impl IncrementalStitcher {
         if rows == 0 { 0.0 } else { sum / rows as f64 }
     }
 
+    /// 2D 网格分块 Trimmed-NCC + MAD（最多 8×8 = 64 个局部块）：
+    /// 1. 自动忽略右侧 20px（滚动条与悬浮按钮区）与左侧 4px；
+    /// 2. 按 2D 网格分块统计并自动剔除差异最大的 25% 离群块，
+    ///    即使左侧存在大面积播放中 GIF/懒加载大图，同一行右侧的文字块依然 100% 参与对齐！
     fn compute_overlap_ncc_mad(
         &self,
         frame_lines: &[u8],
@@ -822,23 +1054,37 @@ impl IncrementalStitcher {
     ) -> (f64, f64) {
         let cross = self.cross_len as usize;
         let stride = self.line_stride();
+        let (x_start, x_end) = if cross > 120 {
+            (4usize, cross - 20)
+        } else {
+            (0usize, cross)
+        };
+        let x_span = x_end.saturating_sub(x_start).max(1);
         let row_step = (len / 64).max(1);
-        let col_step = (cross / 96).max(1);
+        let col_step = (x_span / 96).max(1);
 
-        let mut n = 0.0f64;
-        let mut sum_a = 0.0f64;
-        let mut sum_b = 0.0f64;
-        let mut sum_aa = 0.0f64;
-        let mut sum_bb = 0.0f64;
-        let mut sum_ab = 0.0f64;
-        let mut mad_sum = 0.0f64;
+        const GRID_Y: usize = 8;
+        const GRID_X: usize = 8;
+        #[derive(Clone, Copy, Default)]
+        struct BlockStats {
+            n: f64,
+            sum_a: f64,
+            sum_b: f64,
+            sum_aa: f64,
+            sum_bb: f64,
+            sum_ab: f64,
+            mad_sum: f64,
+        }
+        let mut grid = [BlockStats::default(); GRID_Y * GRID_X];
 
         let mut r = 0;
         while r < len {
+            let gy = ((r * GRID_Y) / len.max(1)).min(GRID_Y - 1);
             let f_off = (frame_start + r) * stride;
             let c_off = (canvas_start + r) * stride;
-            let mut x = 0;
-            while x < cross {
+            let mut x = x_start;
+            while x < x_end {
+                let gx = (((x - x_start) * GRID_X) / x_span).min(GRID_X - 1);
                 let p = x * 4;
                 let fr = frame_lines[f_off + p] as f64;
                 let fg = frame_lines[f_off + p + 1] as f64;
@@ -847,18 +1093,51 @@ impl IncrementalStitcher {
                 let cg = self.lines[c_off + p + 1] as f64;
                 let cb = self.lines[c_off + p + 2] as f64;
 
-                mad_sum += ((fr - cr).abs() + (fg - cg).abs() + (fb - cb).abs()) / 3.0;
+                let cell = &mut grid[gy * GRID_X + gx];
+                cell.mad_sum += ((fr - cr).abs() + (fg - cg).abs() + (fb - cb).abs()) / 3.0;
                 let a = 0.299 * fr + 0.587 * fg + 0.114 * fb;
                 let b = 0.299 * cr + 0.587 * cg + 0.114 * cb;
-                sum_a += a;
-                sum_b += b;
-                sum_aa += a * a;
-                sum_bb += b * b;
-                sum_ab += a * b;
-                n += 1.0;
+                cell.sum_a += a;
+                cell.sum_b += b;
+                cell.sum_aa += a * a;
+                cell.sum_bb += b * b;
+                cell.sum_ab += a * b;
+                cell.n += 1.0;
                 x += col_step;
             }
             r += row_step;
+        }
+
+        let mut blocks: Vec<(f64, BlockStats)> = grid
+            .into_iter()
+            .filter(|b| b.n > 0.0)
+            .map(|b| (b.mad_sum / b.n, b))
+            .collect();
+        if blocks.is_empty() {
+            return (0.0, 255.0);
+        }
+        // 有效块充足时剔除最差 25% 离群 2D 局部块（动图/懒加载/悬浮按钮）
+        if blocks.len() >= 8 {
+            blocks.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            let keep = (blocks.len() * 3) / 4;
+            blocks.truncate(keep.max(6));
+        }
+
+        let mut n = 0.0f64;
+        let mut sum_a = 0.0f64;
+        let mut sum_b = 0.0f64;
+        let mut sum_aa = 0.0f64;
+        let mut sum_bb = 0.0f64;
+        let mut sum_ab = 0.0f64;
+        let mut mad_sum = 0.0f64;
+        for (_, b) in &blocks {
+            n += b.n;
+            sum_a += b.sum_a;
+            sum_b += b.sum_b;
+            sum_aa += b.sum_aa;
+            sum_bb += b.sum_bb;
+            sum_ab += b.sum_ab;
+            mad_sum += b.mad_sum;
         }
 
         if n < 1.0 {
@@ -880,30 +1159,55 @@ impl IncrementalStitcher {
     }
 
     /// 渲染实时侧边缩略图（BGRA8，供 GPUI `RenderImage` 直接上屏），并用 2px 绿框标出当前视口位置（L01）。
+    /// 当总图过长导致整图缩略图宽度 < 72px 时，自动切换为「跟随当前视口的局部清晰预览窗」（覆盖约 4 屏高度），
+    /// 避免超长图被压成细丝看不清绿框位置。
     pub fn render_preview_bgra(&self, max_w: u32, max_h: u32) -> Option<LongPreviewSnapshot> {
         let (total_w, total_h) = self.dimensions();
         if total_w == 0 || total_h == 0 || self.sigs.is_empty() {
             return None;
         }
+        let axis_total = self.axis_len().max(1);
         let mw = max_w.max(32) as f64;
         let mh = max_h.max(32) as f64;
-        let scale = (mw / total_w as f64).min(mh / total_h as f64).min(1.0);
-        let pw = ((total_w as f64 * scale).round() as u32).clamp(16, max_w.max(16));
-        let ph = ((total_h as f64 * scale).round() as u32).clamp(16, max_h.max(16));
+
+        // 判断是否需要局部跟随窗口（避免极端长宽比把预览图压成 16px 细条）
+        let full_scale = (mw / total_w as f64).min(mh / total_h as f64).min(1.0);
+        let full_minor = match self.direction {
+            StitchDirection::Vertical => (total_w as f64 * full_scale).round() as u32,
+            StitchDirection::Horizontal => (total_h as f64 * full_scale).round() as u32,
+        };
+        let (win_start, win_len) = if full_minor < 72 && axis_total > self.frame_axis_len * 3 {
+            let desired = (self.frame_axis_len.saturating_mul(4)).min(axis_total);
+            let vp_center = self.viewport_start.saturating_add(self.frame_axis_len / 2);
+            let start = vp_center
+                .saturating_sub(desired / 2)
+                .min(axis_total.saturating_sub(desired));
+            (start, desired.max(1))
+        } else {
+            (0u32, axis_total)
+        };
+
+        let (src_w, src_h) = match self.direction {
+            StitchDirection::Vertical => (self.cross_len, win_len),
+            StitchDirection::Horizontal => (win_len, self.cross_len),
+        };
+        let scale = (mw / src_w as f64).min(mh / src_h as f64).min(1.0);
+        let pw = ((src_w as f64 * scale).round() as u32).clamp(16, max_w.max(16));
+        let ph = ((src_h as f64 * scale).round() as u32).clamp(16, max_h.max(16));
         let mut bgra = vec![0u8; (pw as usize) * (ph as usize) * 4];
         let stride = self.line_stride();
 
         for py in 0..ph {
-            let sy = (((py as f64 + 0.5) / ph as f64) * total_h as f64)
+            let ly = (((py as f64 + 0.5) / ph as f64) * src_h as f64)
                 .floor()
-                .clamp(0.0, (total_h - 1) as f64) as usize;
+                .clamp(0.0, (src_h - 1) as f64) as usize;
             for px in 0..pw {
-                let sx = (((px as f64 + 0.5) / pw as f64) * total_w as f64)
+                let lx = (((px as f64 + 0.5) / pw as f64) * src_w as f64)
                     .floor()
-                    .clamp(0.0, (total_w - 1) as f64) as usize;
+                    .clamp(0.0, (src_w - 1) as f64) as usize;
                 let src_idx = match self.direction {
-                    StitchDirection::Vertical => sy * stride + sx * 4,
-                    StitchDirection::Horizontal => sx * stride + sy * 4,
+                    StitchDirection::Vertical => (win_start as usize + ly) * stride + lx * 4,
+                    StitchDirection::Horizontal => (win_start as usize + lx) * stride + ly * 4,
                 };
                 let dst_idx = ((py as usize) * (pw as usize) + (px as usize)) * 4;
                 // RGBA -> BGRA（GPUI RenderImage 契约）
@@ -920,18 +1224,21 @@ impl IncrementalStitcher {
         } else {
             (0x5Eu8, 0xC5u8, 0x22u8)
         };
-        let axis_total = self.axis_len().max(1) as f64;
-        let vp_s = self.viewport_start as f64;
-        let vp_e = (self.viewport_start + self.frame_axis_len).min(self.axis_len()) as f64;
+        let win_len_f = win_len.max(1) as f64;
+        let vp_s = self.viewport_start.saturating_sub(win_start) as f64;
+        let vp_e = (self.viewport_start + self.frame_axis_len)
+            .min(axis_total)
+            .saturating_sub(win_start)
+            .min(win_len) as f64;
         let (rx0, ry0, rx1, ry1) = match self.direction {
             StitchDirection::Vertical => {
-                let y0 = ((vp_s / axis_total) * ph as f64).floor() as u32;
-                let y1 = (((vp_e / axis_total) * ph as f64).ceil() as u32).clamp(y0 + 3, ph);
+                let y0 = ((vp_s / win_len_f) * ph as f64).floor() as u32;
+                let y1 = (((vp_e / win_len_f) * ph as f64).ceil() as u32).clamp(y0 + 3, ph);
                 (0u32, y0.min(ph.saturating_sub(3)), pw, y1)
             }
             StitchDirection::Horizontal => {
-                let x0 = ((vp_s / axis_total) * pw as f64).floor() as u32;
-                let x1 = (((vp_e / axis_total) * pw as f64).ceil() as u32).clamp(x0 + 3, pw);
+                let x0 = ((vp_s / win_len_f) * pw as f64).floor() as u32;
+                let x1 = (((vp_e / win_len_f) * pw as f64).ceil() as u32).clamp(x0 + 3, pw);
                 (x0.min(pw.saturating_sub(3)), 0u32, x1, ph)
             }
         };
@@ -1279,8 +1586,8 @@ pub fn inject_adaptive_scroll(
         StitchDirection::Vertical => crop_h,
         StitchDirection::Horizontal => crop_w,
     };
-    // 自适应速率：小选区柔和慢滚（120），大选区适度加快（最高 360，即 3 格滚轮）
-    let notches = ((axis_len as f32) / 360.0).clamp(1.0, 3.0).round() as i32;
+        // 自适应速率：温和步进（1–2 格滚轮），确保相邻帧始终保留充足重叠区，避免滚过头失配
+    let notches = ((axis_len as f32) / 520.0).clamp(1.0, 2.0).round() as i32;
     let delta = match direction {
         // 向下滚动为负值
         StitchDirection::Vertical => -(notches * 120),
@@ -1454,15 +1761,75 @@ mod tests {
     }
 
     #[test]
+    fn multi_page_non_aligned_scroll_never_mismatches() {
+        // 模拟 4,000px 长页面、非 4 的倍数步长（每步 97px）连续滚动 35 次，验证局部精确搜索零失配
+        let full = make_synthetic_strip(180, 4000);
+        let mut stitcher = IncrementalStitcher::new(StitchDirection::Vertical, false);
+        let mut y = 0u32;
+        let frame_h = 220u32;
+        let p0 = stitcher.feed_frame(&slice_frame(&full, 0, y, 180, frame_h));
+        assert_eq!(p0.status, MatchStatus::FirstFrame);
+        while y + 97 + frame_h <= 4000 {
+            y += 97;
+            let p = stitcher.feed_frame(&slice_frame(&full, 0, y, 180, frame_h));
+            assert_eq!(p.status, MatchStatus::Advanced(97), "failed at y={y}");
+        }
+        assert_eq!(stitcher.axis_len(), y + frame_h);
+        // 超长视口跟随预览图宽度保持可读（不压成 16px 细条）
+        let snap = stitcher.render_preview_bgra(264, 340).expect("preview");
+        assert!(snap.width >= 60, "preview width too narrow: {}", snap.width);
+    }
+
+    #[test]
+    fn comment_feed_with_scrollbar_and_lazy_overlay_stitches_robustly() {
+        // 模拟真实评论区：右侧移动滚动条 + 局部懒加载头像突变 + 底部悬浮按钮
+        let full = make_synthetic_strip(320, 2400);
+        let mut stitcher = IncrementalStitcher::new(StitchDirection::Vertical, false);
+        let frame_h = 260u32;
+        let mut y = 0u32;
+        for step in 0..20u32 {
+            let mut f = slice_frame(&full, 0, y, 320, frame_h);
+            // 右侧 14px 动态移动滚动条滑块
+            let thumb_y = ((step * 10) % (frame_h - 40)) as u32;
+            for py in 0..frame_h {
+                for px in 306..320 {
+                    let c = if py >= thumb_y && py < thumb_y + 36 {
+                        Rgba([140, 145, 155, 255])
+                    } else {
+                        Rgba([242, 244, 247, 255])
+                    };
+                    f.put_pixel(px, py, c);
+                }
+            }
+            // 每帧在局部注入一块 24×24 突发变化的“懒加载头像/悬停高亮”干扰块
+            let oy = 40 + (step % 3) * 30;
+            for py in oy..(oy + 24).min(frame_h) {
+                for px in 16..40 {
+                    f.put_pixel(px, py, Rgba([(step * 37) as u8, 200, 120, 255]));
+                }
+            }
+            let p = stitcher.feed_frame(&f);
+            if step == 0 {
+                assert_eq!(p.status, MatchStatus::FirstFrame);
+            } else {
+                assert_eq!(p.status, MatchStatus::Advanced(95), "mismatch at step {step}");
+            }
+            y += 95;
+        }
+    }
+
+    #[test]
     #[ignore = "release microbenchmark"]
     fn bench_delusional_long_stitch_dist_l1() {
         let mut a = LineSig {
             luma: [0u8; SIG_SAMPLES],
             variance: 0,
+            grad_energy: 0,
         };
         let mut b = LineSig {
             luma: [0u8; SIG_SAMPLES],
             variance: 0,
+            grad_energy: 0,
         };
         for i in 0..SIG_SAMPLES {
             a.luma[i] = (i * 7 + 11) as u8;
@@ -1510,7 +1877,11 @@ mod tests {
                 h ^= h >> 27;
                 *slot = (h & 0xFF) as u8;
             }
-            canvas.push(LineSig { luma, variance: 500 });
+            canvas.push(LineSig {
+                luma,
+                variance: 500,
+                grad_energy: 800,
+            });
         }
         let target_pos = 14_320usize;
         let frame_sigs: Vec<LineSig> = canvas[target_pos..target_pos + 600].to_vec();

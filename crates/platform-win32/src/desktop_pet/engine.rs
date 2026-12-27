@@ -219,6 +219,7 @@ pub struct Engine {
     pub y: f64,
     pub pointer: [f64; 2],
     pointer_velocity: [f64; 2],
+    pointer_speed_ema: f64,
     pointer_time: f64,
     velocity: f64,
     acceleration: f64,
@@ -261,7 +262,15 @@ pub struct Engine {
     last_tease: f64,
     ear_perk: f64,
     eye_open: f64,
+    work_bounds: Option<[f64; 4]>,
     rest_corner: Option<[f64; 2]>,
+    corner_settled: bool,
+    corner_arrived_at: Option<f64>,
+    idle_behavior: Option<(Action, f64)>,
+    idle_last_action: Option<Action>,
+    idle_seq: u32,
+    idle_wander_target: Option<[f64; 2]>,
+    idle_wander_until: f64,
     long_away: bool,
     reunion_pending: bool,
     last_zone: BodyZone,
@@ -298,6 +307,7 @@ impl Engine {
             y: y - 18.0,
             pointer: [x, y],
             pointer_velocity: [0.0; 2],
+            pointer_speed_ema: 0.0,
             pointer_time: now,
             velocity: 0.0,
             acceleration: 0.0,
@@ -340,7 +350,15 @@ impl Engine {
             last_tease: now,
             ear_perk: 0.25,
             eye_open: 1.0,
+            work_bounds: None,
             rest_corner: None,
+            corner_settled: false,
+            corner_arrived_at: None,
+            idle_behavior: None,
+            idle_last_action: None,
+            idle_seq: 0,
+            idle_wander_target: None,
+            idle_wander_until: now,
             long_away: false,
             reunion_pending: false,
             last_zone: BodyZone::Back,
@@ -350,12 +368,64 @@ impl Engine {
         self.weather = weather;
     }
     /// Provide the active monitor's work area (excluding taskbar) so the fox can quietly
-    /// trot to the bottom-right corner to nap when the user is focused/idle.
+    /// wander nearby and later trot to the bottom-right corner to nap when the user is idle.
     pub fn set_work_bounds(&mut self, left: f64, top: f64, right: f64, bottom: f64, dpi: f64) {
         let dpi = dpi.max(0.5);
+        self.work_bounds = Some([left, top, right, bottom]);
         let cx = (right - 108.0 * dpi).clamp(left + 40.0 * dpi, right - 40.0 * dpi);
         let cy = (bottom - 96.0 * dpi).clamp(top + 40.0 * dpi, bottom - 40.0 * dpi);
         self.rest_corner = Some([cx, cy]);
+    }
+    /// Pick a natural, posture-coherent idle action for the current idle stage:
+    /// - Standing stage (`seated == false`): calm standing behaviors (`Sniff`, `Tilt`, `Idle`),
+    ///   never randomly shaking or abruptly flopping down and standing back up.
+    /// - Seated stage (`seated == true`): calm seated behaviors (`Sit`, `Groom`, `Scratch`, `Yawn`),
+    ///   staying seated cleanly until transitioning into corner walk or lying down.
+    fn pick_next_idle_action(&mut self, now: f64, seated: bool) -> (Action, f64) {
+        const STAND_POOL: [Action; 3] = [Action::Sniff, Action::Tilt, Action::Idle];
+        const SIT_POOL: [Action; 4] = [Action::Sit, Action::Groom, Action::Scratch, Action::Yawn];
+        let pool: &[Action] = if seated { &SIT_POOL } else { &STAND_POOL };
+        self.idle_seq = self.idle_seq.wrapping_add(1);
+        let mix = (self.idle_seq as u64)
+            .wrapping_mul(2_654_435_761)
+            .wrapping_add((now * 100.0) as u64);
+        let mut idx = (mix as usize) % pool.len();
+        let mut chosen = pool[idx];
+        if Some(chosen) == self.idle_last_action {
+            idx = (idx + 1) % pool.len();
+            chosen = pool[idx];
+        }
+        self.idle_last_action = Some(chosen);
+        let dur = match chosen {
+            Action::Sit | Action::Idle => 2.6 + ((mix >> 8) % 12) as f64 * 0.1,
+            Action::Sniff | Action::Groom => 2.2 + ((mix >> 8) % 10) as f64 * 0.1,
+            _ => chosen.duration().max(1.4),
+        };
+        (chosen, dur)
+    }
+    /// Occasionally pick a gentle nearby spot to stroll to before resuming calm idle poses.
+    fn maybe_pick_idle_wander(&mut self, now: f64, dpi: f64) {
+        let mix = (self.idle_seq as u64)
+            .wrapping_mul(1_103_515_245)
+            .wrapping_add((now * 60.0) as u64);
+        let angle = ((mix % 360) as f64).to_radians();
+        let dist = (55.0 + ((mix >> 9) % 45) as f64) * dpi;
+        let mut tx = self.x + angle.cos() * dist;
+        let mut ty = self.y + angle.sin() * dist * ELEVATION_SIN;
+        if let Some([left, top, right, bottom]) = self.work_bounds {
+            let pad_x = 96.0 * dpi;
+            let pad_y = 88.0 * dpi;
+            if right - left > pad_x * 2.0 {
+                tx = tx.clamp(left + pad_x, right - pad_x);
+            }
+            if bottom - top > pad_y * 2.0 {
+                ty = ty.clamp(top + pad_y, bottom - pad_y);
+            }
+        }
+        if ((tx - self.x) / dpi).hypot((ty - self.y) / dpi) >= 28.0 {
+            self.idle_wander_target = Some([tx, ty]);
+            self.idle_wander_until = now + 3.2;
+        }
     }
     /// Classify where the cursor sits relative to the fox's facing direction (Head / Back / Tail).
     pub fn pointer_body_zone(&self, x: f64, y: f64) -> BodyZone {
@@ -516,9 +586,22 @@ impl Engine {
                     approach(self.pointer_velocity[0], v[0], 24.0, dt),
                     approach(self.pointer_velocity[1], v[1], 24.0, dt),
                 ];
+                // Track smoothed pointer speed (dip/s) so fast flicks make the fox sprint faster
+                // while gentle slow pointer drifts keep the fox trotting calmly.
+                let capped_speed = speed.min(1800.0);
+                let ema_rate = if capped_speed > self.pointer_speed_ema {
+                    14.0
+                } else {
+                    6.0
+                };
+                self.pointer_speed_ema = approach(self.pointer_speed_ema, capped_speed, ema_rate, dt);
                 self.pointer = [x, y];
                 self.pointer_time = now;
                 self.last_move = now;
+                self.corner_settled = false;
+                self.corner_arrived_at = None;
+                self.idle_behavior = None;
+                self.idle_wander_target = None;
                 if self.held
                     && (x - self.press[0]).hypot(y - self.press[1]) / self.input_dpi > 22.0
                 {
@@ -620,30 +703,62 @@ impl Engine {
         if mouse_distance > 140.0 && !safe_roll && !safe_pounce && !safe_startle && !safe_hop {
             self.reaction = None;
         }
-        // Focused-work avoidance: after 18s idle, if work-area corner is set and we're not there
-        // yet, quietly trot to the bottom-right corner before curling into Sleep!
-        let corner_target = if idle > 18.0 {
-            self.rest_corner.filter(|c| {
-                ((c[0] - self.x) / dpi).hypot((c[1] - self.y) / dpi) > 45.0
-            })
+        // Decay smoothed pointer speed gently after pointer stops so a fast flick carries
+        // sprint momentum for a moment while chasing, then settles smoothly.
+        if now - self.pointer_time > 0.14 {
+            self.pointer_speed_ema = approach(self.pointer_speed_ema, 0.0, 3.8, dt);
+        }
+        // Focused-work avoidance: after 22s idle (at the end of the seated stage, BEFORE lying down,
+        // so the fox never lies down, stands back up, and lies down again), trot quietly to the
+        // bottom-right corner and lock `corner_settled = true` on arrival.
+        const CORNER_IDLE_SECS: f64 = 22.0;
+        let corner_phase = idle > CORNER_IDLE_SECS && self.rest_corner.is_some();
+        let corner_target = if corner_phase && !self.corner_settled {
+            if let Some(c) = self.rest_corner {
+                let d_corner = ((c[0] - self.x) / dpi).hypot((c[1] - self.y) / dpi);
+                if d_corner <= 24.0 {
+                    self.corner_settled = true;
+                    self.corner_arrived_at = Some(now);
+                    None
+                } else {
+                    Some(c)
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // Clear any temporary idle stroll target once arrived, timed out, or leaving standing stage.
+        if let Some(wt) = self.idle_wander_target {
+            let d_wander = ((wt[0] - self.x) / dpi).hypot((wt[1] - self.y) / dpi);
+            if idle < 2.0 || idle > 11.5 || corner_phase || d_wander <= 18.0 || now >= self.idle_wander_until {
+                self.idle_wander_target = None;
+            }
+        }
+        let idle_wander_target = if !corner_phase && idle > 2.5 && idle <= 11.5 {
+            self.idle_wander_target
         } else {
             None
         };
         let hold_play = self.action == Action::Play
             && now - self.action_start < Action::Play.duration()
             && idle > 0.18;
-        // In Rainy weather (weather == 1), periodically shake off water droplets!
+        // In Rainy weather (weather == 1), occasionally shake off water droplets (only when awake & upright).
         if self.weather == 1
             && now >= self.next_rain_shake
             && !wake
             && !safe_roll
             && !hold_play
             && self.velocity < 35.0
-            && !matches!(self.action, Action::Sleep | Action::Run | Action::Spin)
+            && !matches!(
+                self.action,
+                Action::Sleep | Action::LieDown | Action::LieAlert | Action::Run | Action::Spin
+            )
         {
             self.reaction = Some((Action::Shake, now + Action::Shake.duration()));
-            // Deterministic varied interval (~4.2s - 5.8s) so it feels frequent & organic.
-            let jitter = ((now * 1.73).sin() * 0.8 + 5.0).clamp(4.0, 6.0);
+            // Calm, infrequent interval (~14s - 18s) so it never looks twitchy.
+            let jitter = ((now * 1.73).sin() * 2.0 + 16.0).clamp(14.0, 18.0);
             self.next_rain_shake = now + jitter;
         }
         let reaction = self.reaction.filter(|(_, until)| *until > now);
@@ -656,13 +771,20 @@ impl Engine {
         let ball_close = play_target.is_some_and(|p| {
             ((p[0] - self.x) / dpi).hypot((p[1] - self.y) / dpi) < 62.0
         });
-        let target = corner_target.or(play_target).unwrap_or(self.pointer);
-        let lead = if now - self.pointer_time < 0.07
-            && mouse_distance > 100.0
+        let settled_in_corner = corner_phase && self.corner_settled;
+        let auto_target = corner_target.or(idle_wander_target);
+        let target = if settled_in_corner {
+            [self.x, self.y]
+        } else {
+            auto_target.or(play_target).unwrap_or(self.pointer)
+        };
+        let chasing_pointer = !settled_in_corner && auto_target.is_none() && play_target.is_none();
+        let lead = if chasing_pointer
+            && now - self.pointer_time < 0.09
+            && mouse_distance > 85.0
             && !hold_reaction
-            && play_target.is_none()
         {
-            0.035
+            0.045
         } else {
             0.0
         };
@@ -670,7 +792,27 @@ impl Engine {
             target[0] + self.pointer_velocity[0].clamp(-1800.0 * dpi, 1800.0 * dpi) * lead,
             target[1] + self.pointer_velocity[1].clamp(-1800.0 * dpi, 1800.0 * dpi) * lead,
         ];
-        let gap = (36.0 * scale / dpi).clamp(20.0, 60.0);
+        // Pointer pursuit keeps a polite gap around the cursor, while autonomous corner/wander
+        // goals walk right to the target spot so they never stall just outside arrival radius.
+        let gap = if auto_target.is_some() || settled_in_corner {
+            0.0
+        } else {
+            (36.0 * scale / dpi).clamp(20.0, 60.0)
+        };
+        // Dynamic speed cap: faster mouse movement -> faster fox sprint (up to 900 dip/s);
+        // slow gentle mouse drift -> calm walk/trot; autonomous corner/wander -> unhurried walk.
+        let fast_factor = ((self.pointer_speed_ema - 240.0) / 960.0).clamp(0.0, 1.0);
+        let max_chase_speed = if corner_target.is_some() {
+            165.0
+        } else if idle_wander_target.is_some() {
+            125.0
+        } else if self.pointer_speed_ema > 10.0 && self.pointer_speed_ema < 180.0 && mouse_distance < 220.0 {
+            // Gentle slow cursor movement: stay relaxed and match pace
+            (220.0 + self.pointer_speed_ema * 0.9).min(380.0)
+        } else {
+            480.0 + fast_factor * 420.0
+        };
+        let chase_gain = 7.0 + fast_factor * 3.5;
         let mut desired_heading = self.heading;
         let mut desired_speed = 0.0;
         let mut ground = 0.0;
@@ -682,12 +824,31 @@ impl Engine {
             let dy = (target[1] - self.y) / dpi;
             let distance = dx.hypot(dy);
             let remaining = (distance - gap).max(0.0);
-            if distance > 0.1 {
+            if distance > 0.1 && !settled_in_corner {
                 desired_heading = dx.atan2(dy / ELEVATION_SIN);
             }
-            let turn_locked =
-                safe_roll || hold_reaction && reaction.is_some_and(|r| r.0 == Action::Spin);
-            let facing = if remaining > 0.8 && !turn_locked {
+            // When settling into corner nap or resting in place, gently turn to a 3/4 camera-facing
+            // pose (heading ≈ ±0.72 rad) so the user always sees the fox's face/head instead of its back!
+            let turn_toward_camera = settled_in_corner
+                && matches!(self.action, Action::Idle | Action::Walk | Action::LieAlert)
+                && self.heading.cos() < 0.45
+                || (idle > 11.0
+                    && remaining <= 0.8
+                    && !settled_in_corner
+                    && matches!(self.action, Action::Idle | Action::Sit | Action::LieAlert)
+                    && self.heading.cos() < 0.35);
+            let turn_locked = (settled_in_corner && !turn_toward_camera)
+                || safe_roll
+                || hold_reaction && reaction.is_some_and(|r| r.0 == Action::Spin);
+            let facing = if turn_toward_camera {
+                if settled_in_corner {
+                    -0.72 // From bottom-right corner, face left-forward toward screen center
+                } else if self.heading >= 0.0 {
+                    0.72
+                } else {
+                    -0.72
+                }
+            } else if remaining > 0.8 && !turn_locked {
                 desired_heading
             } else {
                 self.heading
@@ -718,11 +879,19 @@ impl Engine {
                 .cos()
                 .max(0.0)
                 .powi(2);
-            desired_speed = (remaining * 7.0)
+            desired_speed = (remaining * chase_gain)
                 .min((2.0 * 2100.0 * remaining).sqrt())
-                .min(if corner_target.is_some() { 155.0 } else { 480.0 })
+                .min(max_chase_speed)
                 * align;
-            if hold_reaction || wake || safe_roll || safe_pounce || safe_startle || safe_hop || hold_play {
+            if settled_in_corner
+                || hold_reaction
+                || wake
+                || safe_roll
+                || safe_pounce
+                || safe_startle
+                || safe_hop
+                || hold_play
+            {
                 desired_speed = 0.0;
             }
             let mut next = self.velocity;
@@ -740,9 +909,9 @@ impl Engine {
         }
         let speed = self.velocity;
         let run_threshold = if self.action == Action::Run {
-            145.0
+            145.0 - fast_factor * 25.0
         } else {
-            215.0
+            215.0 - fast_factor * 55.0
         };
         let braking = ((old_speed - speed) / dt / 1900.0).clamp(0.0, 1.0);
         let action = if wake {
@@ -760,18 +929,18 @@ impl Engine {
             Action::Pounce
         } else if hold_play {
             Action::Play
-        } else if corner_target.is_some() && speed > 7.0 {
+        } else if auto_target.is_some() && speed > 7.0 {
             Action::Walk
-        } else if mouse_distance > 140.0 && speed > run_threshold {
+        } else if chasing_pointer && mouse_distance > 140.0 && speed > run_threshold {
             self.reaction = None;
             Action::Run
         } else if hold_reaction {
             reaction.map(|r| r.0).unwrap_or(Action::Idle)
-        } else if desired_speed < speed * 0.65 && speed > 15.0 && mouse_distance < 160.0 {
+        } else if chasing_pointer && desired_speed < speed * 0.65 && speed > 15.0 && mouse_distance < 160.0 {
             Action::Brake
         } else if speed > run_threshold {
             Action::Run
-        } else if speed > 7.0 || (self.angular_velocity.abs() > 0.5 && mouse_distance > gap + 4.0) {
+        } else if speed > 7.0 || (self.angular_velocity.abs() > 0.5 && chasing_pointer && mouse_distance > gap + 4.0) {
             Action::Walk
         } else if self.action == Action::Wake
             || self.action == Action::Stretch
@@ -784,22 +953,57 @@ impl Engine {
             Action::Play
         } else if let Some((a, _)) = reaction {
             a
-        } else if idle > 19.5 {
-            Action::Sleep
-        } else if idle > 17.8 {
-            Action::LieDown
-        } else if idle > 14.2 {
-            Action::LieAlert
-        } else if idle > 12.2 {
-            Action::Yawn
-        } else if idle > 9.6 {
-            Action::Scratch
-        } else if idle > 7.2 {
-            Action::Groom
-        } else if idle > 5.0 {
-            Action::Sniff
-        } else if idle > 3.0 {
-            Action::Sit
+        } else if settled_in_corner {
+            // Monotonic corner settle: alert sphinx -> curl down -> deep sleep (never stands back up).
+            let since = now - self.corner_arrived_at.unwrap_or(now);
+            if since < 2.2 {
+                Action::LieAlert
+            } else if since < 3.8 {
+                Action::LieDown
+            } else {
+                Action::Sleep
+            }
+        } else if idle > 22.0 {
+            // No work bounds (e.g. preview pane): monotonic wind-down LieAlert -> LieDown -> Sleep.
+            if idle < 25.5 {
+                Action::LieAlert
+            } else if idle < 27.3 {
+                Action::LieDown
+            } else {
+                Action::Sleep
+            }
+        } else if idle > 11.5 {
+            // Stage 2 (11.5s..22s): seated relaxation only (Sit / Groom / Scratch / Yawn).
+            let active_idle = self
+                .idle_behavior
+                .filter(|(a, until)| {
+                    *until > now
+                        && matches!(a, Action::Sit | Action::Groom | Action::Scratch | Action::Yawn)
+                });
+            if let Some((a, _)) = active_idle {
+                a
+            } else {
+                let (next_action, dur) = self.pick_next_idle_action(now, true);
+                self.idle_behavior = Some((next_action, now + dur));
+                next_action
+            }
+        } else if idle > 2.5 {
+            // Stage 1 (2.5s..11.5s): calm standing exploration (Sniff / Tilt / Idle + occasional short stroll).
+            let active_idle = self
+                .idle_behavior
+                .filter(|(a, until)| {
+                    *until > now && matches!(a, Action::Sniff | Action::Tilt | Action::Idle)
+                });
+            if let Some((a, _)) = active_idle {
+                a
+            } else {
+                if self.work_bounds.is_some() && self.idle_seq == 1 {
+                    self.maybe_pick_idle_wander(now, dpi);
+                }
+                let (next_action, dur) = self.pick_next_idle_action(now, false);
+                self.idle_behavior = Some((next_action, now + dur));
+                next_action
+            }
         } else if self.action == Action::Brake && now - self.action_start < Action::Brake.duration()
         {
             Action::Brake
@@ -807,7 +1011,8 @@ impl Engine {
             Action::Idle
         };
         if action != self.action {
-            if action == Action::Stretch || self.action == Action::Stretch {
+            // Only reset `last_move` when finishing a post-wake stretch (not an idle stretch!).
+            if self.action == Action::Wake && action == Action::Stretch {
                 self.last_move = now;
             }
             self.action = action;
@@ -830,8 +1035,9 @@ impl Engine {
             10.0,
             dt,
         );
+        let max_run_hz = 3.2 + fast_factor * 0.65;
         let hz = if action == Action::Run {
-            (ground / dt / (4.0 * 23.0)).clamp(1.35, 3.2)
+            (ground / dt / (4.0 * 23.0)).clamp(1.35, max_run_hz)
         } else if action == Action::Walk || action == Action::Brake {
             (ground / dt / (3.2 * 23.0))
                 .clamp(0.0, 1.7)
@@ -1069,7 +1275,7 @@ mod tests {
                 for i in 1..=180 {
                     let old = [e.x, e.y];
                     let p = e.step_with_dpi(i as f64 / 60.0, 1.0 / 60.0, 0.78 * dpi, dpi);
-                    assert!(p.gait_hz <= 3.21);
+                    assert!(p.gait_hz <= 3.9);
                     assert!((e.velocity - last_speed).abs() <= 3000.0 / 60.0 + 0.01);
                     last_speed = e.velocity;
                     let step = [e.x - old[0], e.y - old[1]];
@@ -1105,18 +1311,33 @@ mod tests {
     #[test]
     fn idle_sits_lies_sleeps_then_recovers_before_chasing() {
         let mut e = Engine::new(0.0, 0.0, 0.0);
-        assert_eq!(e.step(4.0, 0.016, 1.0).kind, Action::Sit);
-        assert_eq!(e.step(6.0, 0.016, 1.0).kind, Action::Sniff);
-        assert_eq!(e.step(8.0, 0.016, 1.0).kind, Action::Groom);
-        assert_eq!(e.step(10.5, 0.016, 1.0).kind, Action::Scratch);
-        assert_eq!(e.step(13.0, 0.016, 1.0).kind, Action::Yawn);
-        assert_eq!(e.step(15.0, 0.016, 1.0).kind, Action::LieAlert);
-        assert_eq!(e.step(18.2, 0.016, 1.0).kind, Action::LieDown);
-        assert_eq!(e.step(20.5, 0.016, 1.0).kind, Action::Sleep);
-        e.input(Input::Move(800.0, 0.0), 20.51);
-        assert_eq!(e.step(20.52, 0.016, 1.0).kind, Action::Wake);
+        // Idle progression: standing (2.5..11.5s) -> seated (11.5..22s) -> lying -> sleep,
+        // with NO random shaking and NO standing back up once lying down.
+        let mut seen = Vec::new();
+        let mut entered_lying = false;
+        for i in 1..=200 {
+            let t = 2.6 + i as f64 * 0.14;
+            let k = e.step(t, 0.016, 1.0).kind;
+            assert_ne!(k, Action::Shake, "sunny idle must not randomly shake");
+            if matches!(k, Action::LieAlert | Action::LieDown | Action::Sleep) {
+                entered_lying = true;
+            } else if entered_lying {
+                panic!("fox must not stand/sit back up after lying down, got {k:?} at t={t:.2}");
+            }
+            if !seen.contains(&k) {
+                seen.push(k);
+            }
+        }
+        assert!(
+            seen.len() >= 4,
+            "idle should naturally mix multiple varied behaviors, only saw {seen:?}"
+        );
+        // Final state past 28s must be deep Sleep.
+        assert_eq!(e.step(31.0, 0.016, 1.0).kind, Action::Sleep);
+        e.input(Input::Move(800.0, 0.0), 31.01);
+        assert_eq!(e.step(31.02, 0.016, 1.0).kind, Action::Wake);
         for i in 1..=80 {
-            e.step(20.52 + i as f64 / 60.0, 1.0 / 60.0, 1.0);
+            e.step(31.02 + i as f64 / 60.0, 1.0 / 60.0, 1.0);
         }
         assert!(e.x > 80.0);
         assert!(matches!(
@@ -1331,16 +1552,62 @@ mod tests {
     }
     #[test]
     fn corner_sleep_reunion_hop_and_tail_zone_tease_work() {
-        // 1. Corner sleep: fox trots toward bottom-right work corner when idle > 18s
+        // 1. Corner sleep: fox trots toward bottom-right work corner when idle > 22s,
+        //    arrives cleanly without circling, turns to face camera, and settles into Sleep.
         let mut e = Engine::new(200.0, 200.0, 0.0);
         e.set_work_bounds(0.0, 0.0, 1920.0, 1040.0, 1.0);
         let start_x = e.x;
         for i in 0..90 {
-            e.step(18.5 + i as f64 / 60.0, 1.0 / 60.0, 1.0);
+            e.step(22.5 + i as f64 / 60.0, 1.0 / 60.0, 1.0);
         }
         assert!(e.x > start_x + 40.0, "idle fox should trot toward corner to avoid blocking work");
 
-        // 2. Reunion greeting: returning after >= 90s idle triggers HappyHop after Wake
+        // Place fox near the corner facing away (heading = PI) at large scale (1.6x):
+        // must turn to face camera (heading.cos() > 0.4) and settle into Sleep without circling.
+        let mut e_corner = Engine::new(200.0, 200.0, 0.0);
+        e_corner.set_work_bounds(0.0, 0.0, 1920.0, 1040.0, 1.0);
+        e_corner.x = 1760.0;
+        e_corner.y = 920.0;
+        e_corner.heading = std::f64::consts::PI;
+        let mut pose = Pose::default();
+        for i in 0..420 {
+            pose = e_corner.step(22.5 + i as f64 / 60.0, 1.0 / 60.0, 1.6);
+        }
+        assert_eq!(pose.kind, Action::Sleep, "fox must settle into Sleep at corner");
+        assert!(
+            e_corner.heading.cos() > 0.4,
+            "sleeping fox in corner should face camera 3/4 view instead of showing its back (heading={:.2})",
+            e_corner.heading
+        );
+        assert!(e_corner.velocity < 0.1 && e_corner.angular_velocity.abs() < 0.05, "fox must not circle in corner");
+
+        // 2. Fast mouse movement makes the fox sprint noticeably faster than gentle slow movement.
+        let mut slow = Engine::new(0.0, 0.0, 0.0);
+        slow.x = 0.0;
+        slow.y = 0.0;
+        let mut slow_peak = 0.0_f64;
+        for i in 1..=90 {
+            let t = i as f64 / 60.0;
+            slow.input(Input::Move(t * 110.0, 0.0), t);
+            slow.step(t, 1.0 / 60.0, 1.0);
+            slow_peak = slow_peak.max(slow.velocity);
+        }
+        let mut fast = Engine::new(0.0, 0.0, 0.0);
+        fast.x = 0.0;
+        fast.y = 0.0;
+        let mut fast_peak = 0.0_f64;
+        for i in 1..=90 {
+            let t = i as f64 / 60.0;
+            fast.input(Input::Move(t * 1100.0, 0.0), t);
+            fast.step(t, 1.0 / 60.0, 1.0);
+            fast_peak = fast_peak.max(fast.velocity);
+        }
+        assert!(
+            fast_peak > slow_peak * 2.2 && fast_peak > 620.0,
+            "fast mouse ({fast_peak:.1}) should make fox sprint much faster than slow mouse ({slow_peak:.1})"
+        );
+
+        // 3. Reunion greeting: returning after >= 90s idle triggers HappyHop after Wake
         let mut e2 = Engine::new(100.0, 100.0, 0.0);
         assert_eq!(e2.step(95.0, 0.016, 1.0).kind, Action::Sleep);
         e2.input(Input::Move(110.0, 100.0), 95.1);
@@ -1354,7 +1621,7 @@ mod tests {
         }
         assert!(saw_hop, "returning after long absence must trigger excited HappyHop greeting");
 
-        // 3. Body zone classification: head (+facing) vs tail (-facing)
+        // 4. Body zone classification: head (+facing) vs tail (-facing)
         let mut e3 = Engine::new(0.0, 0.0, 0.0);
         e3.x = 0.0;
         e3.y = 0.0;

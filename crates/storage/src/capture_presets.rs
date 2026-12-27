@@ -265,6 +265,10 @@ impl Default for CaptureToolbarVisibility {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// 截图交互、辅助线、联动操作与历史保留配置（S02 / S04 / S06 / S07 / S08）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -279,8 +283,8 @@ pub struct CaptureBehaviorConfig {
     /// 截图尺寸信息栏与编辑框默认使用逻辑单位 `dp`（`false` 为物理 `px`，要求 #15）。
     #[serde(default)]
     pub default_unit_dp: bool,
-    /// 截图开始时是否隐藏软件主窗口（默认关闭，允许直接截取本软件界面）。
-    #[serde(default)]
+    /// 截图开始时是否隐藏软件主窗口（默认开启）。
+    #[serde(default = "default_true")]
     pub hide_main_window_on_capture: bool,
     pub pin_also_copies: bool,
     pub copy_auto_pastes: bool,
@@ -306,7 +310,7 @@ impl Default for CaptureBehaviorConfig {
             show_guides_mode: GuidesMode::OnAlt,
             show_rule_of_thirds: false,
             default_unit_dp: false,
-            hide_main_window_on_capture: false,
+            hide_main_window_on_capture: true,
             pin_also_copies: false,
             copy_auto_pastes: false,
             auto_save_on_copy: false,

@@ -90,6 +90,10 @@ pub enum RouterCommand {
         screen_x: i32,
         screen_y: i32,
     },
+    ShowSaveToast {
+        title: String,
+        path: PathBuf,
+    },
     ApplyThemeAndFont {
         theme_mode: String,
         light_theme_name: String,
@@ -213,6 +217,10 @@ impl HostRouter for ChannelHostRouter {
         self.send(RouterCommand::NotifyUser { level, message });
     }
 
+    fn show_save_toast(&self, title: String, path: PathBuf) {
+        self.send(RouterCommand::ShowSaveToast { title, path });
+    }
+
     fn request_quit(&self) {
         self.send(RouterCommand::Quit);
     }
@@ -253,6 +261,7 @@ pub struct WindowRouter {
     quick_paste_window: Option<AnyWindowHandle>,
     tray_menu_window: Option<AnyWindowHandle>,
     tray_menu_hwnd: Option<isize>,
+    save_toast_window: Option<AnyWindowHandle>,
     tray_origin_target: Option<Arc<QuickPaste>>,
     capture_generation: AtomicU64,
     history_pin_cursor: HistoryPinCursor,
@@ -285,6 +294,7 @@ impl WindowRouter {
             quick_paste_window: None,
             tray_menu_window: None,
             tray_menu_hwnd: None,
+            save_toast_window: None,
             tray_origin_target: None,
             capture_generation: AtomicU64::new(1),
             history_pin_cursor: HistoryPinCursor::default(),
@@ -407,6 +417,9 @@ impl WindowRouter {
                 }
                 RouterCommand::OpenTrayMenu { screen_x, screen_y } => {
                     self.open_tray_menu_popup(screen_x, screen_y, cx).await;
+                }
+                RouterCommand::ShowSaveToast { title, path } => {
+                    self.open_save_toast_window(title, path, cx).await;
                 }
                 RouterCommand::ApplyThemeAndFont {
                     theme_mode,
@@ -1581,6 +1594,67 @@ impl WindowRouter {
             }
             Err(err) => {
                 tracing::error!("等待录屏控制胶囊打开失败：{err}");
+            }
+        }
+    }
+
+    async fn open_save_toast_window(&mut self, title: String, path: PathBuf, cx: &mut AsyncApp) {
+        if let Some(prev) = self.save_toast_window.take() {
+            cx.update(|cx| {
+                let _ = prev.update(cx, |_, window, _| window.remove_window());
+            });
+        }
+        let (cur_x, cur_y) = cursor_screen_pos();
+        let area = monitor_work_area_at(cur_x, cur_y);
+        let phys_w = (app_ui::save_toast_window::SAVE_TOAST_WIDTH * area.scale_factor).round() as i32;
+        let phys_h =
+            (app_ui::save_toast_window::SAVE_TOAST_HEIGHT * area.scale_factor).round() as i32;
+        let margin = (14.0 * area.scale_factor).round() as i32;
+        let desired_x = area.right - phys_w - margin;
+        let desired_y = area.bottom - phys_h - margin;
+        let (pos_x, pos_y, phys_w, phys_h) =
+            clamp_popup_rect(desired_x, desired_y, phys_w, phys_h, area);
+        let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
+        let opened_hwnd_slot = opened_hwnd.clone();
+
+        let open_task = cx.update(|cx| {
+            let bounds = Bounds::centered(
+                None,
+                size(
+                    px(app_ui::save_toast_window::SAVE_TOAST_WIDTH),
+                    px(app_ui::save_toast_window::SAVE_TOAST_HEIGHT),
+                ),
+                cx,
+            );
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: None,
+                focus: false,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                if let Some(hwnd) = extract_hwnd(window) {
+                    if let Ok(mut guard) = opened_hwnd_slot.lock() {
+                        *guard = Some(hwnd);
+                    }
+                }
+                cx.new(|cx| app_ui::save_toast_window::SaveToastView::new(title, path, window, cx))
+            })
+        });
+        match open_task.await {
+            Ok((handle, _)) => {
+                if let Some(hwnd) = opened_hwnd.lock().ok().and_then(|g| *g) {
+                    // activate=false + non-activating tool window：绝不抢占当前前台窗口焦点
+                    let _ = position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, false, false);
+                }
+                self.save_toast_window = Some(handle);
+            }
+            Err(err) => {
+                tracing::debug!("打开右下角保存提示条失败：{err}");
             }
         }
     }

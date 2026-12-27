@@ -58,7 +58,7 @@ struct StudioExportDialog {
     page_bounds: RectF,
     selection_bounds: Option<RectF>,
     filename_input: Entity<InputState>,
-    dir_input: Entity<InputState>,
+    default_dir: PathBuf,
     quality_slider: Entity<SliderState>,
     exporting: bool,
     error_message: Option<String>,
@@ -92,11 +92,6 @@ impl StudioExportDialog {
                 .placeholder("输入文件名（不含扩展名）")
                 .default_value(suggested)
         });
-        let dir_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("选择输出目录")
-                .default_value(default_dir.to_string_lossy().to_string())
-        });
         let quality_slider = cx.new(|_| {
             SliderState::new()
                 .min(50.0)
@@ -125,7 +120,7 @@ impl StudioExportDialog {
             }),
             selection_bounds,
             filename_input,
-            dir_input,
+            default_dir,
             quality_slider,
             exporting: false,
             error_message: None,
@@ -143,40 +138,17 @@ impl StudioExportDialog {
         }
     }
 
-    fn pick_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.exporting {
-            return;
-        }
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("选择导出目录".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(dir) = paths.into_iter().next() {
-                    let _ = this.update_in(cx, |dlg, window, cx| {
-                        dlg.dir_input.update(cx, |i, cx| {
-                            i.set_value(dir.to_string_lossy().to_string(), window, cx);
-                        });
-                        cx.notify();
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
     fn start_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.exporting {
             return;
         }
-        let dir_str = self.dir_input.read(cx).value().trim().to_string();
-        if dir_str.is_empty() {
-            self.error_message = Some("请选择有效的输出目录".into());
-            cx.notify();
-            return;
+        let dir = self.default_dir.clone();
+        if !dir.exists() {
+            if let Err(err) = std::fs::create_dir_all(&dir) {
+                self.error_message = Some(format!("创建保存目录失败：{err}"));
+                cx.notify();
+                return;
+            }
         }
         let raw_name = self.filename_input.read(cx).value().trim().to_string();
         let stem = if raw_name.is_empty() {
@@ -190,7 +162,7 @@ impl StudioExportDialog {
         } else {
             format!("{stem}.{ext}")
         };
-        let target_path = PathBuf::from(dir_str).join(filename);
+        let target_path = storage::config::unique_output_path_for_name(&dir, &filename);
         let config = self.config.clone();
         let session = self.session.clone();
 
@@ -439,40 +411,6 @@ impl Render for StudioExportDialog {
                         Input::new(&self.filename_input)
                             .with_size(Size::Small)
                             .disabled(self.exporting),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_medium()
-                            .text_color(fg)
-                            .child("输出目录"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.dir_input)
-                                        .with_size(Size::Small)
-                                        .disabled(self.exporting),
-                                ),
-                            )
-                            .child(
-                                Button::new("studio-export-pick-dir")
-                                    .with_size(Size::Small)
-                                    .secondary()
-                                    .disabled(self.exporting)
-                                    .icon(icon(ActionIcon::Folder))
-                                    .tooltip("选择输出目录")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.pick_directory(window, cx);
-                                    })),
-                            ),
                     ),
             )
             // 6. 底部动作栏
@@ -3159,33 +3097,26 @@ impl StudioShell {
         let existing = tab.overview.file_path.clone();
         let suggested = format!("{}.figcraft", tab.overview.title);
         let dir = self.services.current_save_dir();
-        let prompt = if existing.is_none() {
-            Some(cx.prompt_for_new_path(&dir, Some(&suggested)))
-        } else {
-            None
-        };
         self.busy_op = Some(StudioBusyOp::Save);
         self.status_message = Some("正在保存文档…".into());
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let target = if let Some(rx) = prompt {
-                match rx.await {
-                    Ok(Ok(path)) => Ok(path),
-                    Ok(Err(err)) => Err(err.to_string()),
-                    Err(err) => Err(err.to_string()),
-                }
-            } else {
-                Ok(existing)
-            };
-            let result = match target {
-                Ok(Some(path)) => Some(
-                    cx.background_executor()
-                        .spawn(async move { session.save_figcraft(Some(&path)) })
-                        .await,
-                ),
-                Ok(None) => None,
-                Err(err) => Some(Err(err)),
-            };
+            let result = Some(
+                cx.background_executor()
+                    .spawn(async move {
+                        let target = if let Some(path) = existing {
+                            path
+                        } else {
+                            if !dir.exists() {
+                                std::fs::create_dir_all(&dir)
+                                    .map_err(|e| format!("创建保存目录失败：{e}"))?;
+                            }
+                            storage::config::unique_output_path_for_name(&dir, &suggested)
+                        };
+                        session.save_figcraft(Some(&target))
+                    })
+                    .await,
+            );
             if let Err(err) = this.update_in(cx, |shell, window, cx| {
                 shell.busy_op = None;
                 let continue_exit = shell.quit_after_save;
