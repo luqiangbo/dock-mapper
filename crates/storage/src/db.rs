@@ -71,6 +71,15 @@ impl Database {
             .map_err(|_| "SQLite 连接锁已损坏".to_string())
     }
 
+    /// 主动收缩 SQLite 连接页缓存，在最小化到托盘或空闲时归还物理内存。
+    pub fn shrink_memory(&self) {
+        if let Ok(conn) = self.conn.lock() {
+            if let Err(err) = conn.execute_batch("PRAGMA shrink_memory;") {
+                tracing::debug!("收缩 SQLite 缓存忽略：{err}");
+            }
+        }
+    }
+
     fn configure(&self) -> Result<(), String> {
         let conn = self.lock()?;
         conn.execute_batch(
@@ -78,8 +87,8 @@ impl Database {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA temp_store = MEMORY;
-            PRAGMA mmap_size = 268435456;
-            PRAGMA cache_size = -16384;
+            PRAGMA mmap_size = 0;
+            PRAGMA cache_size = -2048;
             PRAGMA foreign_keys = ON;
             PRAGMA busy_timeout = 5000;
             CREATE TABLE IF NOT EXISTS schema_migrations (

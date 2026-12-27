@@ -591,23 +591,34 @@ impl Model {
         self.clips.iter().any(|c| c.name == name)
     }
     fn target(&self, p: &Pose) -> Vec<Transform> {
-        // Khronos official Fox.glb path (`Survey`, `Walk`, `Run` + Blender-authored rich fox clips):
-        // pure native animations with natural quadruped proportions + mouse gaze + spring tail!
+        // Khronos official Fox.glb path (`Survey`, `Walk`, `Run` + Blender-authored 21-clip fox library):
+        // pure native animations + real-time gaze, ear radar, organic blinking, jaw & spring tail/ears!
         if self.has_clip("Survey") && self.has_clip("Walk") && self.has_clip("Run") {
             let (clip_name, time, looping) = match p.kind {
-                Action::Walk | Action::Brake => ("Walk", p.phase * 0.72, true),
+                Action::Walk => ("Walk", p.phase * 0.72, true),
                 Action::Run => ("Run", p.phase * 1.15, true),
+                Action::Brake if self.has_clip("Brake") => ("Brake", p.action_time, false),
+                Action::Brake => ("Walk", p.phase * 0.72, true),
                 Action::Spin => ("Run", p.action_time * 1.35, true),
                 Action::Sit if self.has_clip("Sit") => ("Sit", p.clock, true),
-                Action::LieDown if self.has_clip("LieDown") => ("LieDown", p.clock, true),
+                Action::LieDown if self.has_clip("LieDown") => ("LieDown", p.action_time, false),
                 Action::Sleep if self.has_clip("Sleep") => ("Sleep", p.clock * 0.65, true),
+                Action::Wake if self.has_clip("Wake") => ("Wake", p.action_time, false),
                 Action::Stretch if self.has_clip("Stretch") => ("Stretch", p.action_time, false),
                 Action::PawLeft if self.has_clip("PawLeft") => ("PawLeft", p.action_time, false),
                 Action::PawRight if self.has_clip("PawRight") => ("PawRight", p.action_time, false),
+                Action::Tilt if self.has_clip("Tilt") => ("Tilt", p.action_time, false),
                 Action::Roll if self.has_clip("Roll") => ("Roll", p.action_time, false),
-                Action::Shake | Action::Scratch if self.has_clip("Shake") => {
-                    ("Shake", p.action_time, false)
-                }
+                Action::Shake if self.has_clip("Shake") => ("Shake", p.action_time, false),
+                Action::Scratch if self.has_clip("Scratch") => ("Scratch", p.action_time, false),
+                Action::Sniff if self.has_clip("Sniff") => ("Sniff", p.clock, true),
+                Action::Groom if self.has_clip("Groom") => ("Groom", p.clock, true),
+                Action::Yawn if self.has_clip("Yawn") => ("Yawn", p.action_time, false),
+                Action::Startle if self.has_clip("Startle") => ("Startle", p.action_time, false),
+                Action::PetEnjoy if self.has_clip("PetEnjoy") => ("PetEnjoy", p.clock, true),
+                Action::Pounce if self.has_clip("Pounce") => ("Pounce", p.action_time, false),
+                Action::HappyHop if self.has_clip("HappyHop") => ("HappyHop", p.action_time, false),
+                Action::LieAlert if self.has_clip("LieAlert") => ("LieAlert", p.clock, true),
                 Action::Play if self.has_clip("Pounce") => ("Pounce", p.clock, true),
                 Action::Play => ("Run", p.clock * 1.1, true),
                 Action::Sleep => ("Survey", p.clock * 0.25, true),
@@ -618,9 +629,14 @@ impl Model {
             } else {
                 self.sample_clamped(clip_name, time)
             };
-            if !matches!(p.kind, Action::Sleep | Action::Roll) {
+            // Attentive head gaze + curious head tilt when awake and not in a full-head clip
+            if !matches!(
+                p.kind,
+                Action::Sleep | Action::Roll | Action::Groom | Action::Scratch
+            ) {
                 let yaw = p.look.clamp(-0.90, 0.90);
                 let pitch = p.look_pitch.clamp(-0.28, 0.28);
+                let tilt = p.head_tilt.clamp(-0.40, 0.40);
                 self.rotate_world(
                     &mut pose,
                     "b_Neck_04",
@@ -629,8 +645,62 @@ impl Model {
                 self.rotate_world(
                     &mut pose,
                     "b_Head_05",
-                    Quat::from_rotation_y(yaw * 0.60) * Quat::from_rotation_x(pitch * 0.45),
+                    Quat::from_rotation_y(yaw * 0.60)
+                        * Quat::from_rotation_x(pitch * 0.45)
+                        * Quat::from_rotation_z(tilt),
                 );
+            }
+            // Independent ear radar & emotional ear posture on b_EarL / b_EarR
+            if !matches!(
+                p.kind,
+                Action::Sleep | Action::PetEnjoy | Action::Tilt | Action::Yawn | Action::Scratch
+            ) {
+                let perk = p.ear_perk.clamp(-1.0, 1.0);
+                let splay = (-perk).max(0.0) * 0.45;
+                if let Some(i) = self.nodes.iter().position(|n| n.name == "b_EarL") {
+                    let delta = Quat::from_euler(
+                        glam::EulerRot::XYZ,
+                        -perk * 0.32,
+                        p.ear_swivel[0].clamp(-0.45, 0.45),
+                        -splay,
+                    );
+                    pose[i].r = (pose[i].r * delta).normalize();
+                }
+                if let Some(i) = self.nodes.iter().position(|n| n.name == "b_EarR") {
+                    let delta = Quat::from_euler(
+                        glam::EulerRot::XYZ,
+                        -perk * 0.32,
+                        p.ear_swivel[1].clamp(-0.45, 0.45),
+                        splay,
+                    );
+                    pose[i].r = (pose[i].r * delta).normalize();
+                }
+            }
+            // Organic blinking & happy squint on b_EyeL / b_EyeR (composes with clip scale)
+            let eye_scale = p.eye_open.clamp(0.10, 1.0);
+            for eye_name in ["b_EyeL", "b_EyeR"] {
+                if let Some(i) = self.nodes.iter().position(|n| n.name == eye_name) {
+                    pose[i].s.y = pose[i].s.y.min(eye_scale).max(0.10);
+                }
+            }
+            // Subtle happy pant / open mouth on b_Jaw when not already in authored Yawn
+            if p.kind != Action::Yawn && p.jaw_open > 0.02 {
+                if let Some(i) = self.nodes.iter().position(|n| n.name == "b_Jaw") {
+                    let pant = (p.clock * 8.0).sin() * 0.04;
+                    let open = (p.jaw_open + pant).clamp(0.0, 0.35);
+                    pose[i].r = (pose[i].r * Quat::from_rotation_z(-open * 0.55)).normalize();
+                }
+            }
+            // Lively organic tail wag layered before SpringBone physics
+            if !matches!(p.kind, Action::Sleep | Action::PetEnjoy | Action::Roll)
+                && p.tail_wag > 0.05
+            {
+                let freq = 2.8 + p.tail_wag * 2.4;
+                let amp = (0.14 * p.tail_wag).min(0.38);
+                let w1 = (p.clock * freq).sin() * amp;
+                let w2 = (p.clock * freq - 0.55).sin() * amp * 1.15;
+                self.rotate_world(&mut pose, "b_Tail01_012", Quat::from_rotation_y(w1));
+                self.rotate_world(&mut pose, "b_Tail02_013", Quat::from_rotation_y(w2));
             }
             if p.kind == Action::Spin {
                 let spin_yaw = p.action_time * 4.2 * p.spin_dir;
@@ -662,7 +732,14 @@ impl Model {
                 | Action::Stretch
                 | Action::Shake
                 | Action::Scratch
-                | Action::Roll => ("TailWag", p.clock * 1.2, true),
+                | Action::Roll
+                | Action::Groom
+                | Action::Yawn
+                | Action::Startle
+                | Action::PetEnjoy
+                | Action::Pounce
+                | Action::HappyHop
+                | Action::LieAlert => ("TailWag", p.clock * 1.2, true),
                 Action::Idle => ("Idle", p.clock, true),
             };
             let mut pose = if looping {
@@ -1129,6 +1206,8 @@ impl Animator {
             ("b_Tail01_012", 190.0, 11.0, 0.10, 0.48),
             ("b_Tail02_013", 160.0, 10.0, 0.12, 0.56),
             ("b_Tail03_014", 130.0, 9.0, 0.14, 0.62),
+            ("b_EarL", 300.0, 15.0, 0.05, 0.26),
+            ("b_EarR", 300.0, 15.0, 0.05, 0.26),
             ("TailBase", 190.0, 11.0, 0.12, 0.55),
             ("TailMid", 160.0, 10.0, 0.15, 0.65),
             ("TailTip", 130.0, 9.0, 0.18, 0.72),
@@ -1458,6 +1537,26 @@ impl Animator {
             if min_clearance < 0.0 {
                 self.current[root_idx].t.y -= min_clearance;
             }
+        } else if let Some(root_idx) = self.model.nodes.iter().position(|n| n.name == "b_Root_00") {
+            let mut min_clearance = 0.0_f32;
+            for (name, margin) in [
+                ("b_LeftHand_011", 0.02),
+                ("b_RightHand_08", 0.02),
+                ("b_LeftFoot02_018", 0.02),
+                ("b_RightFoot02_022", 0.02),
+            ] {
+                if let Some(idx) = self.model.nodes.iter().position(|n| n.name == name) {
+                    let y = self
+                        .model
+                        .global(idx, &self.current)
+                        .transform_point3(Vec3::ZERO)
+                        .y;
+                    min_clearance = min_clearance.min(y - margin);
+                }
+            }
+            if min_clearance < 0.0 {
+                self.current[root_idx].t.y -= min_clearance;
+            }
         }
         let mut matrices = [Mat4::IDENTITY.to_cols_array(); MAX_JOINTS];
         for (j, node) in self.model.joints.iter().enumerate() {
@@ -1615,6 +1714,38 @@ mod tests {
         )
         .map_err(|e| e.to_string())?;
         Ok(())
+    }
+    #[test]
+    fn bundled_fox_has_expression_bones_and_all_21_clips_with_finite_skinning() {
+        let m = Model::bundled().expect("bundled fox rig");
+        assert_eq!(m.joints.len(), 29, "Fox.glb must have 29 joints including ears/jaw/eyes");
+        for clip in [
+            "Survey", "Walk", "Run", "Sit", "LieDown", "Sleep", "Wake", "Stretch", "PawLeft",
+            "PawRight", "Tilt", "Roll", "Brake", "Pounce", "Sniff", "Scratch", "Shake", "Groom",
+            "Yawn", "Startle", "PetEnjoy", "HappyHop", "LieAlert",
+        ] {
+            assert!(m.has_clip(clip), "Fox.glb missing clip: {clip}");
+        }
+        for bone in ["b_EarL", "b_EarR", "b_Jaw", "b_EyeL", "b_EyeR"] {
+            assert!(
+                m.nodes.iter().any(|n| n.name == bone),
+                "Fox.glb missing expression bone: {bone}"
+            );
+        }
+        let mut a = Animator::new(m);
+        for kind in Action::ALL {
+            for i in 0..8 {
+                let p = Pose {
+                    kind,
+                    clock: (i as f32 + 1.0) * 0.12,
+                    action_time: i as f32 * 0.12,
+                    phase: i as f32 / 8.0,
+                    ..Default::default()
+                };
+                let palette = a.matrices(&p);
+                assert!(palette.iter().flatten().all(|f| f.is_finite()));
+            }
+        }
     }
     #[test]
     fn rejects_external_buffers_and_truncated_documents() {

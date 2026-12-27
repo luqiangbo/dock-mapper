@@ -279,6 +279,9 @@ pub struct CaptureBehaviorConfig {
     /// 截图尺寸信息栏与编辑框默认使用逻辑单位 `dp`（`false` 为物理 `px`，要求 #15）。
     #[serde(default)]
     pub default_unit_dp: bool,
+    /// 截图开始时是否隐藏软件主窗口（默认关闭，允许直接截取本软件界面）。
+    #[serde(default)]
+    pub hide_main_window_on_capture: bool,
     pub pin_also_copies: bool,
     pub copy_auto_pastes: bool,
     pub auto_save_on_copy: bool,
@@ -303,6 +306,7 @@ impl Default for CaptureBehaviorConfig {
             show_guides_mode: GuidesMode::OnAlt,
             show_rule_of_thirds: false,
             default_unit_dp: false,
+            hide_main_window_on_capture: false,
             pin_also_copies: false,
             copy_auto_pastes: false,
             auto_save_on_copy: false,

@@ -112,6 +112,28 @@ pub fn set_window_exclude_from_capture(hwnd_raw: isize, exclude: bool) -> Result
     Ok(())
 }
 
+/// 向 Windows 内存管理器提示回收本进程当前未使用的堆与工作集物理页。
+///
+/// 仅在主窗口隐藏到托盘、截图窗口关闭或重型推理引擎卸载等低频时机调用，不阻塞常规渲染帧。
+pub fn trim_process_working_set() {
+    use windows::Win32::System::Memory::{
+        GetProcessHeap, HEAP_FLAGS, HeapCompact, SETPROCESSWORKINGSETSIZEEX_FLAGS,
+        SetProcessWorkingSetSizeEx,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        if let Ok(heap) = GetProcessHeap() {
+            let _ = HeapCompact(heap, HEAP_FLAGS(0));
+        }
+        let _ = SetProcessWorkingSetSizeEx(
+            GetCurrentProcess(),
+            usize::MAX,
+            usize::MAX,
+            SETPROCESSWORKINGSETSIZEEX_FLAGS(0),
+        );
+    }
+}
+
 /// 精确定位并显示置顶工具浮窗（物理像素坐标，补设 `WS_EX_TOOLWINDOW` / `WS_EX_TOPMOST`）。
 pub fn position_tool_window(
     hwnd_raw: isize,

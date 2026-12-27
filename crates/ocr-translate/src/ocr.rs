@@ -542,12 +542,12 @@ impl OcrService {
                 let mut engine = crate::ocr_engine_state::EngineState::<OcrEngine>::Empty;
                 let mut last_used = Instant::now();
                 loop {
-                    let job = match receiver.recv_timeout(Duration::from_secs(30)) {
+                    let job = match receiver.recv_timeout(Duration::from_secs(10)) {
                         Ok(job) => job,
                         Err(RecvTimeoutError::Timeout) => {
-                            if matches!(engine, crate::ocr_engine_state::EngineState::Ready(_)) && last_used.elapsed() >= Duration::from_secs(600) {
+                            if matches!(engine, crate::ocr_engine_state::EngineState::Ready(_)) && last_used.elapsed() >= Duration::from_secs(30) {
                                 engine = crate::ocr_engine_state::EngineState::Empty;
-                                tracing::info!(target: "dock_mapper::ocr", "OCR engine released after inactivity");
+                                tracing::info!(target: "dock_mapper::ocr", "OCR engine released after 30s inactivity");
                             }
                             continue;
                         }

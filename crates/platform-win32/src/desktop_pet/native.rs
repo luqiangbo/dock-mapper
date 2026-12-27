@@ -90,11 +90,18 @@ impl NativeWindow {
                 // Composition still supplies all pixels; no GDI surface is drawn.
                 SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)
                     .map_err(|e| format!("设置桌宠点击穿透失败：{e}"))?;
-                SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-                    .map_err(|e| format!("设置桌宠防捕获失败：{e}"))?;
             }
             Ok(window)
         }
+    }
+    fn set_exclude_from_capture(&self, exclude: bool) -> Result<(), String> {
+        let affinity = if exclude {
+            WDA_EXCLUDEFROMCAPTURE
+        } else {
+            WDA_NONE
+        };
+        unsafe { SetWindowDisplayAffinity(self.0, affinity) }
+            .map_err(|e| format!("设置桌宠截屏可见性失败：{e}"))
     }
     fn hide(&self) {
         unsafe {
@@ -147,6 +154,12 @@ impl Visuals {
             window.hide();
         }
     }
+    fn set_exclude_from_capture(&self, exclude: bool) -> Result<(), String> {
+        for window in &self.windows {
+            window.set_exclude_from_capture(exclude)?;
+        }
+        Ok(())
+    }
 }
 struct Worker {
     spec: Spec,
@@ -193,6 +206,9 @@ impl Worker {
         }
         if self.visuals.is_none() {
             self.visuals = Some(Visuals::new()?);
+        }
+        if let Some(v) = &self.visuals {
+            v.set_exclude_from_capture(self.spec.hide_on_capture)?;
         }
         if !self.input_registered {
             // Observe without NOLEGACY/CAPTUREMOUSE: application input continues normally.
@@ -259,6 +275,14 @@ impl Worker {
             self.engine = Engine::new(pointer.x as f64, pointer.y as f64, now);
         }
         self.monitor = Some(monitor_key);
+        let work = info.rcWork;
+        self.engine.set_work_bounds(
+            work.left as f64,
+            work.top as f64,
+            work.right as f64,
+            work.bottom as f64,
+            mx as f64 / 96.0,
+        );
         self.engine.set_weather(self.spec.weather);
         let pose = self.engine.step_with_dpi(now, dt, scale, mx as f64 / 96.0);
         self.engine.x = self.engine.x.clamp(bounds.left as f64, bounds.right as f64);
@@ -340,6 +364,7 @@ pub(super) fn run(
                 size: 78,
                 replace_pointer: false,
                 weather: 0,
+                hide_on_capture: false,
             },
             engine: Engine::new(0.0, 0.0, 0.0),
             visuals: None,

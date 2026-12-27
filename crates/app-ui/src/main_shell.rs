@@ -109,7 +109,7 @@ pub struct MainShell {
     active_nav: MainNav,
     last_capture_nav: MainNav,
     sidebar_collapsed_override: Option<bool>,
-    studio: Entity<StudioShell>,
+    studio: Option<Entity<StudioShell>>,
     dashboard: Option<Entity<DashboardPage>>,
     capture_settings: Option<Entity<CaptureSettingsPage>>,
     history: Option<Entity<HistoryPage>>,
@@ -126,7 +126,6 @@ pub struct MainShell {
 
 impl MainShell {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let studio = cx.new(|cx| StudioShell::new(services.clone(), window, cx));
         let dashboard = Some(cx.new(|cx| DashboardPage::new(services.clone(), window, cx)));
         let _preview_sub = cx
             .observe_global::<crate::components::antd::image_preview::ActiveImagePreview>(
@@ -139,7 +138,7 @@ impl MainShell {
             active_nav: MainNav::DEFAULT,
             last_capture_nav: MainNav::History,
             sidebar_collapsed_override: None,
-            studio,
+            studio: None,
             dashboard,
             capture_settings: None,
             history: None,
@@ -156,17 +155,47 @@ impl MainShell {
     }
 
     pub fn has_pending_work(&self, cx: &gpui_kit::gpui::App) -> bool {
-        self.studio.read(cx).has_pending_work()
+        self.studio
+            .as_ref()
+            .is_some_and(|s| s.read(cx).has_pending_work())
     }
 
     pub fn save_all_and_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.studio.is_none() {
+            return;
+        }
         self.select_nav(MainNav::Studio, window, cx);
-        self.studio
-            .update(cx, |studio, cx| studio.save_all_and_quit(window, cx));
+        if let Some(studio) = &self.studio {
+            studio.update(cx, |studio, cx| studio.save_all_and_quit(window, cx));
+        }
     }
 
     pub fn file_operation_busy(&self, cx: &gpui_kit::gpui::App) -> bool {
-        self.studio.read(cx).file_operation_busy()
+        self.studio
+            .as_ref()
+            .is_some_and(|s| s.read(cx).file_operation_busy())
+    }
+
+    /// 主窗口隐藏到系统托盘时调用：释放桌宠预览的第二套 D3D11 设备以及无未保存状态的只读重型页，降低常驻内存。
+    pub fn release_background_resources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = &self.desktop_pet {
+            page.update(cx, |p, cx| p.set_active(false, window, cx));
+        }
+        if self.active_nav != MainNav::History {
+            self.history = None;
+        }
+        if self.active_nav != MainNav::Clipboard {
+            self.clipboard = None;
+        }
+        if self.active_nav != MainNav::PinGroups {
+            self.pin_groups = None;
+        }
+        if self.active_nav != MainNav::DesktopPet {
+            self.desktop_pet = None;
+        }
+        if self.active_nav != MainNav::Studio && !self.has_pending_work(cx) {
+            self.studio = None;
+        }
     }
 
     pub fn select_nav(&mut self, nav: MainNav, window: &mut Window, cx: &mut Context<Self>) {
@@ -229,7 +258,11 @@ impl MainShell {
     fn ensure_page(&mut self, nav: MainNav, window: &mut Window, cx: &mut Context<Self>) {
         let services = self.services.clone();
         match nav {
-            MainNav::Studio => {}
+            MainNav::Studio => {
+                if self.studio.is_none() {
+                    self.studio = Some(cx.new(|cx| StudioShell::new(services, window, cx)));
+                }
+            }
             MainNav::Dashboard => {
                 if self.dashboard.is_none() {
                     self.dashboard = Some(cx.new(|cx| DashboardPage::new(services, window, cx)));
@@ -324,9 +357,11 @@ impl MainShell {
 
     pub fn open_new_studio_board(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.select_nav(MainNav::Studio, window, cx);
-        self.studio.update(cx, |studio, cx| {
-            studio.open_new_blank_tab(window, cx);
-        });
+        if let Some(studio) = &self.studio {
+            studio.update(cx, |studio, cx| {
+                studio.open_new_blank_tab(window, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -338,9 +373,11 @@ impl MainShell {
         cx: &mut Context<Self>,
     ) {
         self.select_nav(MainNav::Studio, window, cx);
-        self.studio.update(cx, |studio, cx| {
-            studio.open_transferred_session(title, session, window, cx);
-        });
+        if let Some(studio) = &self.studio {
+            studio.update(cx, |studio, cx| {
+                studio.open_transferred_session(title, session, window, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -352,9 +389,11 @@ impl MainShell {
         cx: &mut Context<Self>,
     ) {
         self.select_nav(MainNav::Studio, window, cx);
-        self.studio.update(cx, |studio, cx| {
-            studio.open_image_path(title, path, window, cx);
-        });
+        if let Some(studio) = &self.studio {
+            studio.update(cx, |studio, cx| {
+                studio.open_image_path(title, path, window, cx);
+            });
+        }
         cx.notify();
     }
 }
@@ -631,7 +670,7 @@ impl Render for MainShell {
                 .min_h_0()
                 .h_full()
                 .overflow_hidden()
-                .child(self.studio.clone()),
+                .children(self.studio.clone()),
             MainNav::DesktopPet => div()
                 .flex_1()
                 .min_w_0()

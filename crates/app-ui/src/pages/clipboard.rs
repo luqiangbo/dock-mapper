@@ -1,5 +1,7 @@
 mod qr_share;
 
+use crate::components::antd::grid::{Col, Row};
+use crate::components::antd::setting_row::{SettingFlexCard, SettingPairCard};
 use crate::components::autosave::{AUTOSAVE_DEBOUNCE_MS, AutoSaveTracker};
 use crate::components::hotkey_picker::{
     HotkeyPicker, HotkeyPickerEvent, canonicalize_hotkey,
@@ -256,6 +258,7 @@ pub struct ClipboardPage {
     loading: bool,
     load_task: Option<Task<()>>,
     load_error: Option<String>,
+    visible_limit: usize,
     image_paths: HashMap<String, PathBuf>,
     search_task: Option<Task<()>>,
     filter: ClipboardFilter,
@@ -341,6 +344,7 @@ impl ClipboardPage {
             loading: true,
             load_task: None,
             load_error: None,
+            visible_limit: 36,
             image_paths: HashMap::new(),
             search_task: None,
             filter: ClipboardFilter::All,
@@ -468,12 +472,7 @@ impl ClipboardPage {
         }
     }
 
-    fn render_settings_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let win_w: f32 = window.viewport_size().width.into();
-        let expanded = win_w >= 1280.0;
-        let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-
+    fn render_settings_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hotkey_card = GroupBox::new()
             .id("clip-settings-hotkey")
             .fill()
@@ -486,18 +485,13 @@ impl ClipboardPage {
                 )
             })
             .child(
-                v_flex()
-                    .w_full()
-                    .min_w_0()
-                    .gap_1p5()
-                    .child(div().text_sm().font_medium().text_color(fg).child("快捷粘贴快捷键"))
-                    .child(div().w_full().max_w(px(380.0)).child(self.paste_hotkey.clone()))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("在任意应用窗口按下此组合键，即可呼出快捷粘贴浮窗并一键回填。"),
-                    ),
+                SettingPairCard::new().item(
+                    "快捷粘贴快捷键",
+                    div()
+                        .w(px(320.0))
+                        .max_w_full()
+                        .child(self.paste_hotkey.clone()),
+                ),
             );
 
         let monitor_card = GroupBox::new()
@@ -506,82 +500,36 @@ impl ClipboardPage {
             .min_w_0()
             .title("历史监听与记录")
             .child(
-                v_flex()
-                    .gap_2p5()
+                SettingFlexCard::new()
                     .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(div().text_sm().text_color(fg).child("启用剪贴板历史监听"))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("自动记录复制的文本、代码、链接与颜色"),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("clip-cfg-enabled")
-                                    .with_size(Size::Small)
-                                    .checked(self.settings_draft.clipboard_enabled)
-                                    .on_change(cx.listener(|this, value, window, cx| {
-                                        this.settings_draft.clipboard_enabled = *value;
-                                        this.schedule_settings_autosave(window, cx);
-                                    })),
-                            ),
+                        Switch::new("clip-cfg-enabled")
+                            .with_size(Size::Small)
+                            .tooltip("自动记录复制的文本、代码、链接与颜色")
+                            .checked(self.settings_draft.clipboard_enabled)
+                            .label("启用剪贴板历史监听")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.settings_draft.clipboard_enabled = *value;
+                                this.schedule_settings_autosave(window, cx);
+                            })),
                     )
-                    .child(Separator::horizontal())
                     .child(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(div().text_sm().text_color(fg).child("剪贴板记录图片"))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(muted)
-                                            .child("开启监听时同时归档剪贴板位图与截图"),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("clip-cfg-images")
-                                    .with_size(Size::Small)
-                                    .disabled(!self.settings_draft.clipboard_enabled)
-                                    .checked(self.settings_draft.clipboard_record_images)
-                                    .on_change(cx.listener(|this, value, window, cx| {
-                                        this.settings_draft.clipboard_record_images = *value;
-                                        this.schedule_settings_autosave(window, cx);
-                                    })),
-                            ),
+                        Switch::new("clip-cfg-images")
+                            .with_size(Size::Small)
+                            .tooltip("开启监听时同时归档剪贴板位图与截图")
+                            .disabled(!self.settings_draft.clipboard_enabled)
+                            .checked(self.settings_draft.clipboard_record_images)
+                            .label("剪贴板记录图片")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.settings_draft.clipboard_record_images = *value;
+                                this.schedule_settings_autosave(window, cx);
+                            })),
                     ),
             );
 
-        let grid = if expanded {
-            h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_4()
-                .items_start()
-                .child(div().flex_1().min_w_0().child(hotkey_card))
-                .child(div().flex_1().min_w_0().child(monitor_card))
-                .into_any_element()
-        } else {
-            v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_4()
-                .child(hotkey_card)
-                .child(monitor_card)
-                .into_any_element()
-        };
+        let grid = Row::new()
+            .gutter(16.0)
+            .col(Col::new(24).lg(12).child(hotkey_card))
+            .col(Col::new(24).lg(12).child(monitor_card));
 
         div()
             .id("clip-settings-scroll")
@@ -1450,9 +1398,12 @@ impl Render for ClipboardPage {
             let gap = 12.0;
             let col_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0);
 
+            let visible_count = self.items.len().min(self.visible_limit.max(36));
+            let remaining_count = self.items.len().saturating_sub(visible_count);
             let est_heights: Vec<f32> = self
                 .items
                 .iter()
+                .take(visible_count)
                 .map(|it| estimate_clipboard_card_height(it, col_w))
                 .collect();
             let column_buckets = distribute_masonry_columns(&est_heights, cols);
@@ -1892,6 +1843,24 @@ impl Render for ClipboardPage {
                                 }))
                         })),
                 )
+                .when(remaining_count > 0, |el| {
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .justify_center()
+                            .pt_4()
+                            .pb_2()
+                            .child(
+                                Button::new("clip-load-more")
+                                    .small()
+                                    .label(format!("加载更多（剩余 {remaining_count} 条）"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.visible_limit = this.visible_limit.saturating_add(36);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                })
                 .into_any_element()
         };
 

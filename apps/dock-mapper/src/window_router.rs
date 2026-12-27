@@ -46,7 +46,7 @@ use platform_win32::taskbar_widget::TaskbarWidgetService;
 use platform_win32::window_style::{
     apply_capture_overlay, bring_to_front, clamp_popup_rect, cursor_screen_pos, flush_dwm_frames,
     hide_window, hide_window_instant, is_window_active_on_desktop, is_window_visible_on_screen,
-    monitor_work_area_at, position_tool_window, set_window_icon,
+    monitor_work_area_at, position_tool_window, set_window_icon, trim_process_working_set,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::path::PathBuf;
@@ -365,10 +365,14 @@ impl WindowRouter {
                 RouterCommand::CaptureWindowClosed => {
                     self.capture_window = None;
                     self.set_taskbar_widget_capture_suspended(false);
+                    if let Ok(mut mgr) = shared_capture_manager().lock() {
+                        mgr.clear();
+                    }
                     if self.main_hidden_for_capture {
                         self.main_hidden_for_capture = false;
                         self.restore_main_window_if_alive(cx);
                     }
+                    trim_process_working_set();
                 }
                 RouterCommand::TriggerQuickPin => {
                     self.trigger_quick_pin_from_history(cx).await;
@@ -467,7 +471,7 @@ impl WindowRouter {
     }
 
     async fn toggle_main_window(&mut self, cx: &mut AsyncApp) {
-        if let Some((handle, _)) = self.main_window.clone() {
+        if let Some((handle, entity)) = self.main_window.clone() {
             // 先在 cx.update 内只读提取 HWND，释放 App 可变借用后再调用 Win32 ShowWindow，
             // 避免同步触发 WM_ACTIVATE / WM_MOUSELEAVE 重入 GPUI 造成 RefCell already borrowed。
             let hwnd = cx.update(|cx| {
@@ -478,9 +482,18 @@ impl WindowRouter {
             });
             if let Some(hwnd) = hwnd {
                 if is_window_active_on_desktop(hwnd) {
+                    cx.update(|cx| {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            entity.update(cx, |shell, cx| {
+                                shell.release_background_resources(window, cx);
+                            });
+                        });
+                    });
                     if let Err(err) = hide_window(hwnd) {
                         tracing::warn!("托盘左键隐藏主窗口失败：{err}");
                     } else {
+                        self.services.storage.database.shrink_memory();
+                        trim_process_working_set();
                         return;
                     }
                 }
@@ -563,15 +576,29 @@ impl WindowRouter {
                 let min_flag = minimize_flag.clone();
                 let quit_flag = quitting_flag.clone();
                 let router_close = router_for_close.clone();
+                let storage_for_close = services.storage.clone();
+                let shell_entity_slot: Arc<Mutex<Option<Entity<MainShell>>>> =
+                    Arc::new(Mutex::new(None));
+                let shell_for_close = shell_entity_slot.clone();
                 window.on_window_should_close(cx, move |window, cx| {
                     if !quit_flag.load(Ordering::Acquire) && min_flag.load(Ordering::Acquire) {
                         if let Some(hwnd) = extract_hwnd(window) {
+                            if let Ok(guard) = shell_for_close.lock() {
+                                if let Some(shell) = guard.as_ref() {
+                                    shell.update(cx, |s, cx| {
+                                        s.release_background_resources(window, cx);
+                                    });
+                                }
+                            }
+                            let storage_trim = storage_for_close.clone();
                             // 延后到下一个 UI tick（App 借用已释放）执行 ShowWindow(SW_HIDE)，防止同步 WndProc 重入。
                             cx.foreground_executor()
                                 .spawn(async move {
                                     if let Err(err) = hide_window(hwnd) {
                                         tracing::warn!("最小化主窗口到托盘失败：{err}");
                                     } else {
+                                        storage_trim.database.shrink_memory();
+                                        trim_process_working_set();
                                         tracing::info!("主窗口已隐藏到系统托盘，后台服务继续运行");
                                     }
                                 })
@@ -586,13 +613,17 @@ impl WindowRouter {
                     true
                 });
 
-                cx.new(|cx| {
+                let shell_entity = cx.new(|cx| {
                     let mut shell = MainShell::new(services, window, cx);
                     if let Some(f) = action {
                         f(&mut shell, window, cx);
                     }
                     shell
-                })
+                });
+                if let Ok(mut guard) = shell_entity_slot.lock() {
+                    *guard = Some(shell_entity.clone());
+                }
+                shell_entity
             })
         });
 
@@ -637,12 +668,32 @@ impl WindowRouter {
     }
 
     async fn open_capture_overlay(&mut self, intent: CaptureIntent, cx: &mut AsyncApp) {
-        let cat_pause = match self.services.desktop_pet.suspend("截图与取色") {
-            Ok(token) => token,
-            Err(err) => {
-                self.deliver_user_notice(UserNoticeLevel::Error, format!("无法暂停桌面宠物：{err}"), cx);
-                return;
+        let hide_main_on_capture = self
+            .services
+            .settings
+            .load_settings()
+            .capture_behavior
+            .hide_main_window_on_capture;
+        let hide_pet_on_capture = self
+            .services
+            .desktop_pet
+            .snapshot()
+            .map(|s| s.config.hide_on_capture)
+            .unwrap_or(false);
+        let cat_pause = if hide_pet_on_capture {
+            match self.services.desktop_pet.suspend("截图与取色") {
+                Ok(token) => token,
+                Err(err) => {
+                    self.deliver_user_notice(
+                        UserNoticeLevel::Error,
+                        format!("无法暂停桌面宠物：{err}"),
+                        cx,
+                    );
+                    return;
+                }
             }
+        } else {
+            platform_win32::desktop_pet::Suspension::inactive()
         };
         let t_trigger = std::time::Instant::now();
         if let Some(prev) = self.capture_window.take() {
@@ -667,20 +718,22 @@ impl WindowRouter {
                 }
             });
         }
-        if let Some((handle, _)) = self.main_window.clone() {
-            let main_hwnd = cx.update(|cx| {
-                handle
-                    .update(cx, |_, window, _| extract_hwnd(window))
-                    .ok()
-                    .flatten()
-            });
-            if let Some(hwnd) = main_hwnd {
-                if is_window_visible_on_screen(hwnd) {
-                    if let Err(err) = hide_window_instant(hwnd) {
-                        tracing::warn!("截图前瞬时隐藏主窗口失败：{err}");
-                    } else {
-                        self.main_hidden_for_capture = true;
-                        hid_any_app_window = true;
+        if hide_main_on_capture {
+            if let Some((handle, _)) = self.main_window.clone() {
+                let main_hwnd = cx.update(|cx| {
+                    handle
+                        .update(cx, |_, window, _| extract_hwnd(window))
+                        .ok()
+                        .flatten()
+                });
+                if let Some(hwnd) = main_hwnd {
+                    if is_window_visible_on_screen(hwnd) {
+                        if let Err(err) = hide_window_instant(hwnd) {
+                            tracing::warn!("截图前瞬时隐藏主窗口失败：{err}");
+                        } else {
+                            self.main_hidden_for_capture = true;
+                            hid_any_app_window = true;
+                        }
                     }
                 }
             }
@@ -1409,12 +1462,26 @@ impl WindowRouter {
         if self.focus_active_recording(cx) {
             return;
         }
-        let cat_pause = match self.services.desktop_pet.suspend("区域录屏") {
-            Ok(token) => token,
-            Err(err) => {
-                self.deliver_user_notice(UserNoticeLevel::Error, format!("无法暂停桌面宠物：{err}"), cx);
-                return;
+        let hide_pet_on_capture = self
+            .services
+            .desktop_pet
+            .snapshot()
+            .map(|s| s.config.hide_on_capture)
+            .unwrap_or(false);
+        let cat_pause = if hide_pet_on_capture {
+            match self.services.desktop_pet.suspend("区域录屏") {
+                Ok(token) => token,
+                Err(err) => {
+                    self.deliver_user_notice(
+                        UserNoticeLevel::Error,
+                        format!("无法暂停桌面宠物：{err}"),
+                        cx,
+                    );
+                    return;
+                }
             }
+        } else {
+            platform_win32::desktop_pet::Suspension::inactive()
         };
         if let Some((prev, _)) = self.capsule_window.take() {
             cx.update(|cx| {
@@ -1575,12 +1642,26 @@ impl WindowRouter {
     }
 
     async fn open_long_capture_window(&mut self, req: LongCaptureLaunchRequest, cx: &mut AsyncApp) {
-        let cat_pause = match self.services.desktop_pet.suspend("长截图") {
-            Ok(token) => token,
-            Err(err) => {
-                self.deliver_user_notice(UserNoticeLevel::Error, format!("无法暂停桌面宠物：{err}"), cx);
-                return;
+        let hide_pet_on_capture = self
+            .services
+            .desktop_pet
+            .snapshot()
+            .map(|s| s.config.hide_on_capture)
+            .unwrap_or(false);
+        let cat_pause = if hide_pet_on_capture {
+            match self.services.desktop_pet.suspend("长截图") {
+                Ok(token) => token,
+                Err(err) => {
+                    self.deliver_user_notice(
+                        UserNoticeLevel::Error,
+                        format!("无法暂停桌面宠物：{err}"),
+                        cx,
+                    );
+                    return;
+                }
             }
+        } else {
+            platform_win32::desktop_pet::Suspension::inactive()
         };
         if let Some(prev) = self.long_capture_window.take() {
             cx.update(|cx| {

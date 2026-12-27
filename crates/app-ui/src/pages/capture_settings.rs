@@ -1,7 +1,11 @@
 use crate::components::autosave::{AUTOSAVE_DEBOUNCE_MS, AutoSaveTracker};
 use crate::components::hotkey_picker::{HotkeyPicker, HotkeyPickerEvent, canonicalize_hotkey};
+use crate::components::antd::flex::Flex;
+use crate::components::antd::grid::{Col, Row};
 use crate::components::antd::number_stepper::NumberStepper;
-use crate::components::antd::setting_row::{SettingRow, SettingSection};
+use crate::components::antd::segmented::Segmented;
+use crate::components::antd::setting_row::{SettingFlexCard, SettingPairCard};
+use crate::components::antd::space_compact::SpaceCompact;
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::services::{AppServices, GeneralSettingsSnapshot, RecordOutputFormat};
@@ -742,10 +746,7 @@ impl CaptureSettingsPage {
 }
 
 impl Render for CaptureSettingsPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let win_w: f32 = window.viewport_size().width.into();
-        let compact = win_w < 840.0;
-        let expanded = win_w >= 1280.0;
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let webp = self.draft.record_format == RecordOutputFormat::AnimatedWebp;
@@ -841,14 +842,16 @@ impl Render for CaptureSettingsPage {
             .min_w_0()
             .title("全局快捷键")
             .child(
-                Switch::new("cap-auto-translate")
-                    .with_size(Size::Small)
-                    .checked(self.draft.auto_translate_after_ocr)
-                    .label("OCR 识别后自动翻译")
-                    .on_change(cx.listener(|this, value, window, cx| {
-                        this.draft.auto_translate_after_ocr = *value;
-                        this.schedule_autosave(window, cx);
-                    })),
+                SettingFlexCard::new().child(
+                    Switch::new("cap-auto-translate")
+                        .with_size(Size::Small)
+                        .checked(self.draft.auto_translate_after_ocr)
+                        .label("OCR 识别后自动翻译")
+                        .on_change(cx.listener(|this, value, window, cx| {
+                            this.draft.auto_translate_after_ocr = *value;
+                            this.schedule_autosave(window, cx);
+                        })),
+                ),
             )
             .when(!self.hotkey_warnings.is_empty(), |box_el| {
                 box_el.child(
@@ -900,22 +903,12 @@ impl Render for CaptureSettingsPage {
                     ),
             )
             .child(
-                v_flex()
-                    .w_full()
-                    .max_w(px(420.0))
-                    .gap_1p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_medium()
-                            .text_color(fg)
-                            .child("文件命名格式（无固定前缀）"),
-                    )
-                    .child(Select::new(&self.naming_select).with_size(Size::Small))
-                    .child(div().text_xs().text_color(muted).child(format!(
-                        "示例：{}（同名自动追加 _1、_2 序号）",
-                        self.draft.file_naming_pattern.example("png")
-                    ))),
+                SettingPairCard::new().item(
+                    "文件命名格式",
+                    div()
+                        .w(px(260.0))
+                        .child(Select::new(&self.naming_select).with_size(Size::Small)),
+                ),
             );
 
         let recorder = GroupBox::new()
@@ -924,127 +917,80 @@ impl Render for CaptureSettingsPage {
             .min_w_0()
             .title("区域录屏")
             .child(
-                h_flex()
-                    .gap_3()
-                    .min_w_0()
-                    .when(compact, |e| e.flex_col().items_stretch())
-                    .items_end()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w(px(180.0))
-                            .max_w(px(280.0))
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(fg)
-                                    .child("输出格式"),
-                            )
+                SettingPairCard::new()
+                    .item(
+                        "输出格式",
+                        div()
+                            .w(px(190.0))
                             .child(Select::new(&self.format_select).with_size(Size::Small)),
                     )
-                    .child(
-                        v_flex()
-                            .w(px(140.0))
-                            .gap_1p5()
-                            .child(div().text_sm().font_medium().text_color(fg).child("帧率"))
+                    .item(
+                        "帧率",
+                        div()
+                            .w(px(120.0))
                             .child(Select::new(&self.fps_select).with_size(Size::Small)),
+                    )
+                    .item(
+                        "WebP 质量",
+                        div().when(!webp, |e| e.opacity(0.55)).child(
+                            NumberStepper::new(
+                                "cap-rec-quality",
+                                self.draft.record_quality.clamp(40.0, 100.0).round() as i32,
+                            )
+                            .range(40, 100)
+                            .step(5)
+                            .unit("%")
+                            .disabled(!webp)
+                            .width(px(124.0))
+                            .on_change(cx.listener(|this, val, window, cx| {
+                                this.draft.record_quality = (*val as f32).clamp(40.0, 100.0);
+                                this.schedule_autosave(window, cx);
+                            })),
+                        ),
                     ),
             )
             .child(
-                h_flex()
-                    .gap_4()
-                    .min_w_0()
-                    .when(compact, |e| e.flex_col().items_stretch())
-                    .items_end()
-                    .child(
-                        v_flex()
-                            .w(px(200.0))
-                            .gap_1p5()
-                            .when(!webp, |e| e.opacity(0.55))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(fg)
-                                    .child("WebP 编码质量"),
-                            )
-                            .child(
-                                NumberStepper::new(
-                                    "cap-rec-quality",
-                                    self.draft.record_quality.clamp(40.0, 100.0).round() as i32,
-                                )
-                                .range(40, 100)
-                                .step(5)
-                                .unit("%")
-                                .disabled(!webp)
-                                .width(px(124.0))
-                                .on_change(cx.listener(|this, val, window, cx| {
-                                    this.draft.record_quality = (*val as f32).clamp(40.0, 100.0);
-                                    this.schedule_autosave(window, cx);
-                                })),
-                            )
-                            .child(div().text_xs().text_color(muted).child(if webp {
-                                "范围 40%–100%，步进 5%"
-                            } else {
-                                "仅 WebP 动图模式生效"
-                            })),
-                    )
-                    .child(
-                        div().pb_5().child(
-                            Switch::new("cap-rec-cursor")
-                                .with_size(Size::Small)
-                                .checked(self.draft.record_include_cursor)
-                                .label("录制鼠标指针")
-                                .on_change(cx.listener(|this, value, window, cx| {
-                                    this.draft.record_include_cursor = *value;
-                                    this.schedule_autosave(window, cx);
-                                })),
-                        ),
-                    ),
+                SettingFlexCard::new().child(
+                    Switch::new("cap-rec-cursor")
+                        .with_size(Size::Small)
+                        .checked(self.draft.record_include_cursor)
+                        .label("录制鼠标指针")
+                        .on_change(cx.listener(|this, value, window, cx| {
+                            this.draft.record_include_cursor = *value;
+                            this.schedule_autosave(window, cx);
+                        })),
+                ),
             );
 
-        let mut color_fmt_rows = v_flex().w_full().gap_2();
         let sample_rgba = [4u8, 133, 247, 255];
+        let mut color_fmt_card = SettingFlexCard::new().gap_px(12.0);
         for idx in 0..self.draft.color_formats.len() {
             let entry = self.draft.color_formats[idx].clone();
             let preview = format_color_template(&entry.template, sample_rgba);
             let is_builtin = entry.builtin;
-            let row = h_flex()
-                .w_full()
+            let item = h_flex()
                 .min_w_0()
                 .items_center()
-                .justify_between()
-                .gap_2()
+                .gap_1p5()
                 .child(
-                    h_flex()
-                        .min_w_0()
-                        .flex_1()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            Switch::new(("cap-cfmt-en", idx))
-                                .with_size(Size::Small)
-                                .checked(entry.enabled)
-                                .label(entry.name.clone())
-                                .on_change(cx.listener(move |this, value, window, cx| {
-                                    if let Some(item) = this.draft.color_formats.get_mut(idx) {
-                                        item.enabled = *value;
-                                        normalize_color_formats(&mut this.draft.color_formats);
-                                        this.schedule_autosave(window, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family("Consolas")
-                                .text_xs()
-                                .text_color(muted)
-                                .child(preview),
-                        ),
+                    Switch::new(("cap-cfmt-en", idx))
+                        .with_size(Size::Small)
+                        .checked(entry.enabled)
+                        .label(entry.name.clone())
+                        .on_change(cx.listener(move |this, value, window, cx| {
+                            if let Some(item) = this.draft.color_formats.get_mut(idx) {
+                                item.enabled = *value;
+                                normalize_color_formats(&mut this.draft.color_formats);
+                                this.schedule_autosave(window, cx);
+                            }
+                        })),
+                )
+                .child(
+                    div()
+                        .font_family("Consolas")
+                        .text_xs()
+                        .text_color(muted)
+                        .child(preview),
                 )
                 .when(!is_builtin, |r| {
                     r.child(
@@ -1062,321 +1008,214 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                 });
-            color_fmt_rows = color_fmt_rows.child(row);
+            color_fmt_card = color_fmt_card.child(item);
         }
 
         let live_tpl = self.custom_fmt_tpl.read(cx).value().to_string();
-        let live_preview = if live_tpl.trim().is_empty() {
-            "可用占位符：%Re %Gr %Bl %Al（后缀 b/x/X/h/H/f/F）、%Hu %Sb %Va %Sl %Li %Cy %Ma %Ye %Ke %Na".to_string()
-        } else {
+        let live_preview = (!live_tpl.trim().is_empty()).then(|| {
             format!(
-                "实时预览（#0485F7）：{}",
+                "预览：{}",
                 format_color_template(&live_tpl, sample_rgba)
             )
-        };
+        });
 
-        let wm_summary = if self.draft.watermark.text.trim().is_empty() {
-            "当前未保存水印文案，可在截图工具栏选择「水印 (Shift+-)」进行配置".to_string()
-        } else {
-            format!(
-                "已保存水印：「{}」· {} · 不透明度 {}% · 字号 {}",
-                self.draft
-                    .watermark
-                    .text
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim(),
-                self.draft.watermark.position.label(),
-                self.draft.watermark.opacity,
-                self.draft.watermark.font_size
-            )
-        };
-
-        let color_and_watermark = GroupBox::new()
-            .id("cap-settings-color-wm")
+        let color_card = GroupBox::new()
+            .id("cap-settings-color")
             .fill()
             .min_w_0()
-            .title("取色格式与水印")
+            .title("取色格式")
+            .child(color_fmt_card)
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
+                SpaceCompact::new()
                     .child(
-                        h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_medium()
-                                    .text_color(fg)
-                                    .child("放大镜颜色格式（Shift 循环切换）"),
-                            )
-                            .child(
-                                Button::new("cap-cfmt-reset")
-                                    .with_size(Size::XSmall)
-                                    .ghost()
-                                    .label("恢复内置")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.draft.color_formats = default_color_formats();
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            ),
+                        div()
+                            .w(px(110.0))
+                            .child(Input::new(&self.custom_fmt_name).with_size(Size::Small)),
                     )
-                    .child(color_fmt_rows)
                     .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_end()
-                            .child(div().w(px(120.0)).child(Input::new(&self.custom_fmt_name).with_size(Size::Small)))
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.custom_fmt_tpl).with_size(Size::Small)))
-                            .child(
-                                Button::new("cap-cfmt-add")
-                                    .with_size(Size::Small)
-                                    .secondary()
-                                    .icon(icon(ActionIcon::Add))
-                                    .label("添加")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let name = this.custom_fmt_name.read(cx).value().trim().to_string();
-                                        let tpl = this.custom_fmt_tpl.read(cx).value().trim().to_string();
-                                        if name.is_empty() || tpl.is_empty() {
-                                            return;
-                                        }
-                                        let id = format!(
-                                            "custom-{}",
-                                            std::time::SystemTime::now()
-                                                .duration_since(std::time::UNIX_EPOCH)
-                                                .map(|d| d.as_millis())
-                                                .unwrap_or(0)
-                                        );
-                                        this.draft.color_formats.push(ColorFormatEntry {
-                                            id,
-                                            name,
-                                            template: tpl,
-                                            enabled: true,
-                                            builtin: false,
-                                        });
-                                        this.custom_fmt_name.update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.custom_fmt_tpl.update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            ),
+                        div()
+                            .flex_1()
+                            .min_w(px(140.0))
+                            .child(Input::new(&self.custom_fmt_tpl).with_size(Size::Small)),
                     )
-                    .child(div().text_xs().text_color(muted).child(live_preview)),
+                    .child(
+                        Button::new("cap-cfmt-add")
+                            .with_size(Size::Small)
+                            .secondary()
+                            .icon(icon(ActionIcon::Add))
+                            .label("添加")
+                            .tooltip("占位符：%Re %Gr %Bl %Al %Hu %Sb %Va %Sl %Li %Cy %Ma %Ye %Ke %Na")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let name =
+                                    this.custom_fmt_name.read(cx).value().trim().to_string();
+                                let tpl = this.custom_fmt_tpl.read(cx).value().trim().to_string();
+                                if name.is_empty() || tpl.is_empty() {
+                                    return;
+                                }
+                                let id = format!(
+                                    "custom-{}",
+                                    std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis())
+                                        .unwrap_or(0)
+                                );
+                                this.draft.color_formats.push(ColorFormatEntry {
+                                    id,
+                                    name,
+                                    template: tpl,
+                                    enabled: true,
+                                    builtin: false,
+                                });
+                                this.custom_fmt_name
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                this.custom_fmt_tpl
+                                    .update(cx, |i, cx| i.set_value("", window, cx));
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("cap-cfmt-reset")
+                            .with_size(Size::Small)
+                            .ghost()
+                            .label("恢复内置")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.draft.color_formats = default_color_formats();
+                                this.schedule_autosave(window, cx);
+                            })),
+                    ),
             )
-            .child(Separator::horizontal())
-            .child({
-                let _ = &wm_summary;
-                let sub_border = cx.theme().border.opacity(0.65);
-                let sub_bg = cx.theme().background.opacity(0.55);
-                let sub_radius = cx.theme().radius;
-                v_flex()
-                    .w_full()
-                    .gap_2p5()
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(div().text_sm().font_medium().text_color(fg).child("默认水印"))
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .items_center()
-                                    .child(
-                                        Switch::new("cap-wm-auto-apply")
-                                            .with_size(Size::Small)
-                                            .checked(self.draft.watermark.auto_apply)
-                                            .label("自动添加")
-                                            .on_change(cx.listener(|this, value, window, cx| {
-                                                this.draft.watermark.auto_apply = *value;
-                                                this.schedule_autosave(window, cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Switch::new("cap-wm-stroke-enabled")
-                                            .with_size(Size::Small)
-                                            .checked(self.draft.watermark.stroke_enabled)
-                                            .label("自动描边")
-                                            .on_change(cx.listener(|this, value, window, cx| {
-                                                this.draft.watermark.stroke_enabled = *value;
-                                                this.schedule_autosave(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.wm_text_input).with_size(Size::Small)),
-                            )
-                            .child(
-                                Button::new("cap-wm-ins-date")
-                                    .with_size(Size::XSmall)
-                                    .secondary()
-                                    .label("日期")
-                                    .tooltip("插入 $yyyy-MM-dd$")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let cur = this.wm_text_input.read(cx).value().to_string();
-                                        let next = if cur.is_empty() {
-                                            "$yyyy-MM-dd$".to_string()
-                                        } else {
-                                            format!("{cur} $yyyy-MM-dd$")
-                                        };
-                                        this.draft.watermark.text = next.clone();
-                                        this.wm_text_input
-                                            .update(cx, |i, cx| i.set_value(next, window, cx));
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("cap-wm-ins-time")
-                                    .with_size(Size::XSmall)
-                                    .secondary()
-                                    .label("时间")
-                                    .tooltip("插入 $HH:mm$")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let cur = this.wm_text_input.read(cx).value().to_string();
-                                        let next = if cur.is_empty() {
-                                            "$HH:mm$".to_string()
-                                        } else {
-                                            format!("{cur} $HH:mm$")
-                                        };
-                                        this.draft.watermark.text = next.clone();
-                                        this.wm_text_input
-                                            .update(cx, |i, cx| i.set_value(next, window, cx));
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .gap_2p5()
-                            .px_3()
-                            .py_2p5()
-                            .rounded(sub_radius)
-                            .border_1()
-                            .border_color(sub_border)
-                            .bg(sub_bg)
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .flex_wrap()
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().text_xs().text_color(muted).child("水印位置"))
-                                            .child(
-                                                div().w(px(140.0)).child(
-                                                    Select::new(&self.wm_pos_select)
-                                                        .with_size(Size::Small),
-                                                ),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().text_xs().text_color(muted).child("文字颜色"))
-                                            .child(
-                                                ColorPicker::new(&self.wm_color_picker)
-                                                    .with_size(Size::Small),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .w_full()
-                                    .gap_4()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().text_xs().text_color(muted).child("不透明度"))
-                                            .child(
-                                                NumberStepper::new(
-                                                    "cap-wm-set-op",
-                                                    self.draft.watermark.opacity as i32,
-                                                )
-                                                .range(10, 100)
-                                                .step(5)
-                                                .unit("%")
-                                                .on_change(cx.listener(|this, val, window, cx| {
-                                                    this.draft.watermark.opacity = *val as u8;
-                                                    this.schedule_autosave(window, cx);
-                                                })),
-                                            ),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(div().text_xs().text_color(muted).child("字号"))
-                                            .child(
-                                                NumberStepper::new(
-                                                    "cap-wm-set-fs",
-                                                    self.draft.watermark.font_size as i32,
-                                                )
-                                                .range(8, 80)
-                                                .step(2)
-                                                .unit("px")
-                                                .on_change(cx.listener(|this, val, window, cx| {
-                                                    this.draft.watermark.font_size = *val as u8;
-                                                    this.schedule_autosave(window, cx);
-                                                })),
-                                            ),
-                                    )
-                                    .when(
-                                        self.draft.watermark.position
-                                            == storage::config::WatermarkPosition::Tile,
-                                        |el| {
-                                            el.child(
-                                                h_flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(div().text_xs().text_color(muted).child("平铺间距"))
-                                                    .child(
-                                                        NumberStepper::new(
-                                                            "cap-wm-set-sp",
-                                                            self.draft.watermark.spacing as i32,
-                                                        )
-                                                        .range(0, 100)
-                                                        .step(10)
-                                                        .on_change(cx.listener(
-                                                            |this, val, window, cx| {
-                                                                this.draft.watermark.spacing =
-                                                                    *val as u8;
-                                                                this.schedule_autosave(window, cx);
-                                                            },
-                                                        )),
-                                                    ),
-                                            )
-                                        },
-                                    ),
-                            ),
-                    )
+            .when_some(live_preview, |el, preview| {
+                el.child(
+                    div()
+                        .font_family("Consolas")
+                        .text_xs()
+                        .text_color(muted)
+                        .child(preview),
+                )
             });
 
-        let sub_border = cx.theme().border.opacity(0.65);
-        let sub_bg = cx.theme().background.opacity(0.55);
-        let sub_radius = cx.theme().radius;
+        let mut wm_params_card = SettingPairCard::new()
+            .item(
+                "位置",
+                div()
+                    .w(px(136.0))
+                    .child(Select::new(&self.wm_pos_select).with_size(Size::Small)),
+            )
+            .item(
+                "颜色",
+                ColorPicker::new(&self.wm_color_picker).with_size(Size::Small),
+            )
+            .item(
+                "不透明度",
+                NumberStepper::new("cap-wm-set-op", self.draft.watermark.opacity as i32)
+                    .range(10, 100)
+                    .step(5)
+                    .unit("%")
+                    .on_change(cx.listener(|this, val, window, cx| {
+                        this.draft.watermark.opacity = *val as u8;
+                        this.schedule_autosave(window, cx);
+                    })),
+            )
+            .item(
+                "字号",
+                NumberStepper::new("cap-wm-set-fs", self.draft.watermark.font_size as i32)
+                    .range(8, 80)
+                    .step(2)
+                    .unit("px")
+                    .on_change(cx.listener(|this, val, window, cx| {
+                        this.draft.watermark.font_size = *val as u8;
+                        this.schedule_autosave(window, cx);
+                    })),
+            );
+        if self.draft.watermark.position == storage::config::WatermarkPosition::Tile {
+            wm_params_card = wm_params_card.item(
+                "平铺间距",
+                NumberStepper::new("cap-wm-set-sp", self.draft.watermark.spacing as i32)
+                    .range(0, 100)
+                    .step(10)
+                    .on_change(cx.listener(|this, val, window, cx| {
+                        this.draft.watermark.spacing = *val as u8;
+                        this.schedule_autosave(window, cx);
+                    })),
+            );
+        }
+
+        let watermark_card = GroupBox::new()
+            .id("cap-settings-wm")
+            .fill()
+            .min_w_0()
+            .title("默认水印")
+            .child(
+                SettingFlexCard::new()
+                    .child(
+                        Switch::new("cap-wm-auto-apply")
+                            .with_size(Size::Small)
+                            .checked(self.draft.watermark.auto_apply)
+                            .label("自动添加")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.draft.watermark.auto_apply = *value;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("cap-wm-stroke-enabled")
+                            .with_size(Size::Small)
+                            .checked(self.draft.watermark.stroke_enabled)
+                            .label("自动描边")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.draft.watermark.stroke_enabled = *value;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                SpaceCompact::new()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(150.0))
+                            .child(Input::new(&self.wm_text_input).with_size(Size::Small)),
+                    )
+                    .child(
+                        Button::new("cap-wm-ins-date")
+                            .with_size(Size::XSmall)
+                            .secondary()
+                            .label("日期")
+                            .tooltip("插入 $yyyy-MM-dd$")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let cur = this.wm_text_input.read(cx).value().to_string();
+                                let next = if cur.is_empty() {
+                                    "$yyyy-MM-dd$".to_string()
+                                } else {
+                                    format!("{cur} $yyyy-MM-dd$")
+                                };
+                                this.draft.watermark.text = next.clone();
+                                this.wm_text_input
+                                    .update(cx, |i, cx| i.set_value(next, window, cx));
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("cap-wm-ins-time")
+                            .with_size(Size::XSmall)
+                            .secondary()
+                            .label("时间")
+                            .tooltip("插入 $HH:mm$")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let cur = this.wm_text_input.read(cx).value().to_string();
+                                let next = if cur.is_empty() {
+                                    "$HH:mm$".to_string()
+                                } else {
+                                    format!("{cur} $HH:mm$")
+                                };
+                                this.draft.watermark.text = next.clone();
+                                this.wm_text_input
+                                    .update(cx, |i, cx| i.set_value(next, window, cx));
+                                this.schedule_autosave(window, cx);
+                            })),
+                    ),
+            )
+            .child(wm_params_card);
 
         let behavior = &self.draft.capture_behavior;
         let behavior_box = GroupBox::new()
@@ -1385,214 +1224,141 @@ impl Render for CaptureSettingsPage {
             .min_w_0()
             .title("截屏交互与联动")
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_2p5()
-                    .px_3()
-                    .py_2p5()
-                    .rounded(sub_radius)
-                    .border_1()
-                    .border_color(sub_border)
-                    .bg(sub_bg)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(div().text_sm().font_medium().text_color(fg).child("默认自动定位模式（Tab 切换）"))
-                            .child(
-                                TabBar::new("cap-beh-detect-tab")
-                                    .pill()
-                                    .with_size(Size::XSmall)
-                                    .selected_index(
-                                        UiDetectMode::ALL
-                                            .iter()
-                                            .position(|&m| m == behavior.ui_detect_mode)
-                                            .unwrap_or(0),
-                                    )
-                                    .children(
-                                        UiDetectMode::ALL.iter().map(|m| Tab::new().label(m.label())),
-                                    )
-                                    .on_click(cx.listener(|this, idx: &usize, window, cx| {
-                                        if let Some(&mode) = UiDetectMode::ALL.get(*idx) {
-                                            this.draft.capture_behavior.ui_detect_mode = mode;
-                                            this.schedule_autosave(window, cx);
-                                        }
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(div().text_xs().text_color(muted).child("元素检测边距"))
-                            .child(
-                                NumberStepper::new(
-                                    "cap-beh-margin",
-                                    behavior.element_detect_margin,
-                                )
-                                .range(-32, 32)
-                                .step(2)
-                                .unit("px")
-                                .on_change(cx.listener(|this, val, window, cx| {
-                                    this.draft.capture_behavior.element_detect_margin = *val;
+                SettingPairCard::new()
+                    .item(
+                        "自动定位",
+                        Segmented::new("cap-beh-detect-tab")
+                            .small()
+                            .selected(
+                                UiDetectMode::ALL
+                                    .iter()
+                                    .position(|&m| m == behavior.ui_detect_mode)
+                                    .unwrap_or(0),
+                            )
+                            .options(UiDetectMode::ALL.iter().map(|m| m.label()))
+                            .on_change(cx.listener(|this, idx: &usize, window, cx| {
+                                if let Some(&mode) = UiDetectMode::ALL.get(*idx) {
+                                    this.draft.capture_behavior.ui_detect_mode = mode;
                                     this.schedule_autosave(window, cx);
-                                })),
-                            ),
+                                }
+                            })),
                     )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(div().text_xs().text_color(muted).child("辅助指示线"))
-                            .child(
-                                TabBar::new("cap-beh-guides-tab")
-                                    .pill()
-                                    .with_size(Size::XSmall)
-                                    .selected_index(
-                                        GuidesMode::ALL
-                                            .iter()
-                                            .position(|&m| m == behavior.show_guides_mode)
-                                            .unwrap_or(0),
-                                    )
-                                    .children(GuidesMode::ALL.iter().map(|m| Tab::new().label(m.label())))
-                                    .on_click(cx.listener(|this, idx: &usize, window, cx| {
-                                        if let Some(&mode) = GuidesMode::ALL.get(*idx) {
-                                            this.draft.capture_behavior.show_guides_mode = mode;
-                                            this.schedule_autosave(window, cx);
-                                        }
-                                    })),
-                            ),
+                    .item(
+                        "检测边距",
+                        NumberStepper::new("cap-beh-margin", behavior.element_detect_margin)
+                            .range(-32, 32)
+                            .step(2)
+                            .unit("px")
+                            .on_change(cx.listener(|this, val, window, cx| {
+                                this.draft.capture_behavior.element_detect_margin = *val;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .item(
+                        "辅助指示线",
+                        Segmented::new("cap-beh-guides-tab")
+                            .small()
+                            .selected(
+                                GuidesMode::ALL
+                                    .iter()
+                                    .position(|&m| m == behavior.show_guides_mode)
+                                    .unwrap_or(0),
+                            )
+                            .options(GuidesMode::ALL.iter().map(|m| m.label()))
+                            .on_change(cx.listener(|this, idx: &usize, window, cx| {
+                                if let Some(&mode) = GuidesMode::ALL.get(*idx) {
+                                    this.draft.capture_behavior.show_guides_mode = mode;
+                                    this.schedule_autosave(window, cx);
+                                }
+                            })),
                     ),
             )
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .px_3()
-                    .py_2p5()
-                    .rounded(sub_radius)
-                    .border_1()
-                    .border_color(sub_border)
-                    .bg(sub_bg)
+                SettingFlexCard::new()
                     .child(
-                        h_flex()
-                            .w_full()
-                            .gap_4()
-                            .flex_wrap()
-                            .child(
-                                Switch::new("cap-beh-thirds")
-                                    .with_size(Size::Small)
-                                    .checked(behavior.show_rule_of_thirds)
-                                    .label("三分法九宫格")
-                                    .on_change(cx.listener(|this, value, window, cx| {
-                                        this.draft.capture_behavior.show_rule_of_thirds = *value;
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Switch::new("cap-beh-cursor")
-                                    .with_size(Size::Small)
-                                    .checked(behavior.show_cursor_default)
-                                    .label("包含鼠标指针")
-                                    .on_change(cx.listener(|this, value, window, cx| {
-                                        this.draft.capture_behavior.show_cursor_default = *value;
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Switch::new("cap-beh-unit-dp")
-                                    .with_size(Size::Small)
-                                    .checked(behavior.default_unit_dp)
-                                    .label("尺寸使用 dp 单位")
-                                    .on_change(cx.listener(|this, value, window, cx| {
-                                        this.draft.capture_behavior.default_unit_dp = *value;
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            ),
+                        Switch::new("cap-beh-thirds")
+                            .with_size(Size::Small)
+                            .checked(behavior.show_rule_of_thirds)
+                            .label("三分法九宫格")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.draft.capture_behavior.show_rule_of_thirds = *value;
+                                this.schedule_autosave(window, cx);
+                            })),
                     )
                     .child(
-                        h_flex()
-                            .w_full()
-                            .gap_4()
-                            .flex_wrap()
-                            .child(
-                                Switch::new("cap-beh-pin-copy")
-                                    .with_size(Size::Small)
-                                    .checked(behavior.pin_also_copies)
-                                    .label("贴图同时复制")
-                                    .on_change(cx.listener(|this, value, window, cx| {
-                                        this.draft.capture_behavior.pin_also_copies = *value;
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Switch::new("cap-beh-copy-paste")
-                                    .with_size(Size::Small)
-                                    .checked(behavior.copy_auto_pastes)
-                                    .label("复制后自动粘贴")
-                                    .on_change(cx.listener(|this, value, window, cx| {
-                                        this.draft.capture_behavior.copy_auto_pastes = *value;
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Switch::new("cap-beh-copy-save")
-                                    .with_size(Size::Small)
-                                    .checked(behavior.auto_save_on_copy)
-                                    .label("复制时自动保存")
-                                    .on_change(cx.listener(|this, value, window, cx| {
-                                        this.draft.capture_behavior.auto_save_on_copy = *value;
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            ),
+                        Switch::new("cap-beh-cursor")
+                            .with_size(Size::Small)
+                            .checked(behavior.show_cursor_default)
+                            .label("包含鼠标指针")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.draft.capture_behavior.show_cursor_default = *value;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("cap-beh-unit-dp")
+                            .with_size(Size::Small)
+                            .checked(behavior.default_unit_dp)
+                            .label("尺寸使用 dp 单位")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.draft.capture_behavior.default_unit_dp = *value;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("cap-beh-hide-main")
+                            .with_size(Size::Small)
+                            .checked(behavior.hide_main_window_on_capture)
+                            .label("截图时隐藏主窗口")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.draft.capture_behavior.hide_main_window_on_capture = *value;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("cap-beh-pin-copy")
+                            .with_size(Size::Small)
+                            .checked(behavior.pin_also_copies)
+                            .label("贴图同时复制")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.draft.capture_behavior.pin_also_copies = *value;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("cap-beh-copy-paste")
+                            .with_size(Size::Small)
+                            .checked(behavior.copy_auto_pastes)
+                            .label("复制后自动粘贴")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.draft.capture_behavior.copy_auto_pastes = *value;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new("cap-beh-copy-save")
+                            .with_size(Size::Small)
+                            .checked(behavior.auto_save_on_copy)
+                            .label("复制时自动保存")
+                            .on_change(cx.listener(|this, value, window, cx| {
+                                this.draft.capture_behavior.auto_save_on_copy = *value;
+                                this.schedule_autosave(window, cx);
+                            })),
                     ),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_4()
-                    .flex_wrap()
-                    .px_3()
-                    .py_2p5()
-                    .rounded(sub_radius)
-                    .border_1()
-                    .border_color(sub_border)
-                    .bg(sub_bg)
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(div().text_xs().text_color(muted).child("左键双击"))
-                            .child(
-                                div()
-                                    .w(px(150.0))
-                                    .child(Select::new(&self.dbl_click_select).with_size(Size::Small)),
-                            ),
+                SettingPairCard::new()
+                    .item(
+                        "左键双击",
+                        div()
+                            .w(px(150.0))
+                            .child(Select::new(&self.dbl_click_select).with_size(Size::Small)),
                     )
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w(px(200.0))
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(div().text_xs().text_color(muted).child("中键单击"))
-                            .child(
-                                div()
-                                    .w(px(150.0))
-                                    .child(Select::new(&self.mid_click_select).with_size(Size::Small)),
-                            ),
+                    .item(
+                        "中键单击",
+                        div()
+                            .w(px(150.0))
+                            .child(Select::new(&self.mid_click_select).with_size(Size::Small)),
                     ),
             );
 
@@ -1603,10 +1369,7 @@ impl Render for CaptureSettingsPage {
             .min_w_0()
             .title("贴图行为")
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_4()
-                    .flex_wrap()
+                SettingFlexCard::new()
                     .child(
                         Switch::new("cap-pin-copy-orig")
                             .with_size(Size::Small)
@@ -1656,15 +1419,7 @@ impl Render for CaptureSettingsPage {
                                 this.draft.pin_prefs.lock_blocks_close = *value;
                                 this.schedule_autosave(window, cx);
                             })),
-                    ),
-            )
-            .child(Separator::horizontal())
-            .child(
-                h_flex()
-                    .w_full()
-                    .gap_4()
-                    .flex_wrap()
-                    .items_center()
+                    )
                     .child(
                         Switch::new("cap-pin-shadow")
                             .with_size(Size::Small)
@@ -1684,36 +1439,23 @@ impl Render for CaptureSettingsPage {
                                 this.draft.pin_prefs.default_always_on_top = *value;
                                 this.schedule_autosave(window, cx);
                             })),
-                    )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_xs().text_color(muted).child("默认透明"))
-                            .child(
-                                NumberStepper::new(
-                                    "cap-pin-op",
-                                    pin_prefs.default_opacity as i32,
-                                )
-                                .range(30, 100)
-                                .step(10)
-                                .unit("%")
-                                .on_change(cx.listener(|this, val, window, cx| {
-                                    this.draft.pin_prefs.default_opacity = *val as u8;
-                                    this.schedule_autosave(window, cx);
-                                })),
-                            ),
                     ),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(div().text_xs().text_color(muted).child("外部工具条方位（空间不足自动翻转）"))
-                    .child(
+                SettingPairCard::new()
+                    .item(
+                        "默认透明",
+                        NumberStepper::new("cap-pin-op", pin_prefs.default_opacity as i32)
+                            .range(30, 100)
+                            .step(10)
+                            .unit("%")
+                            .on_change(cx.listener(|this, val, window, cx| {
+                                this.draft.pin_prefs.default_opacity = *val as u8;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .item(
+                        "外部工具条方位",
                         TabBar::new("cap-pin-tb-pos-tab")
                             .pill()
                             .with_size(Size::XSmall)
@@ -1744,62 +1486,43 @@ impl Render for CaptureSettingsPage {
             .min_w_0()
             .title("长截图默认参数")
             .child(
-                SettingSection::new()
-                    .child(
-                        SettingRow::new("默认拼接方向").compact().control(
-                            TabBar::new("cap-lc-dir-tab")
-                                .pill()
-                                .with_size(Size::XSmall)
-                                .selected_index(usize::from(lc.horizontal))
-                                .child(Tab::new().label("纵向"))
-                                .child(Tab::new().label("横向"))
-                                .on_click(cx.listener(|this, idx: &usize, window, cx| {
-                                    this.draft.capture_behavior.long_capture.horizontal = *idx == 1;
-                                    this.schedule_autosave(window, cx);
-                                })),
-                        ),
+                SettingPairCard::new()
+                    .item(
+                        "默认拼接方向",
+                        Segmented::new("cap-lc-dir-tab")
+                            .small()
+                            .selected(usize::from(lc.horizontal))
+                            .options(["纵向", "横向"])
+                            .on_change(cx.listener(|this, idx: &usize, window, cx| {
+                                this.draft.capture_behavior.long_capture.horizontal = *idx == 1;
+                                this.schedule_autosave(window, cx);
+                            })),
                     )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .flex_wrap()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().text_xs().text_color(muted).child("自动滚动间隔"))
-                                    .child(
-                                        NumberStepper::new(
-                                            "cap-lc-int",
-                                            lc.scroll_interval_ms as i32,
-                                        )
-                                        .range(60, 300)
-                                        .step(20)
-                                        .unit("ms")
-                                        .width(px(116.0))
-                                        .on_change(cx.listener(|this, val, window, cx| {
-                                            this.draft
-                                                .capture_behavior
-                                                .long_capture
-                                                .scroll_interval_ms = *val as u32;
-                                            this.schedule_autosave(window, cx);
-                                        })),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("cap-lc-auto-trim")
-                                    .with_size(Size::Small)
-                                    .checked(lc.auto_trim)
-                                    .label("自动裁剪重复头尾")
-                                    .on_change(cx.listener(|this, value, window, cx| {
-                                        this.draft.capture_behavior.long_capture.auto_trim = *value;
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            ),
+                    .item(
+                        "自动滚动间隔",
+                        NumberStepper::new("cap-lc-int", lc.scroll_interval_ms as i32)
+                            .range(60, 300)
+                            .step(20)
+                            .unit("ms")
+                            .width(px(116.0))
+                            .on_change(cx.listener(|this, val, window, cx| {
+                                this.draft.capture_behavior.long_capture.scroll_interval_ms =
+                                    *val as u32;
+                                this.schedule_autosave(window, cx);
+                            })),
                     ),
+            )
+            .child(
+                SettingFlexCard::new().child(
+                    Switch::new("cap-lc-auto-trim")
+                        .with_size(Size::Small)
+                        .checked(lc.auto_trim)
+                        .label("自动裁剪重复头尾")
+                        .on_change(cx.listener(|this, value, window, cx| {
+                            this.draft.capture_behavior.long_capture.auto_trim = *value;
+                            this.schedule_autosave(window, cx);
+                        })),
+                ),
             );
 
         let bf = &self.draft.capture_beautify;
@@ -1809,116 +1532,62 @@ impl Render for CaptureSettingsPage {
             .min_w_0()
             .title("默认截图美化")
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_2p5()
-                    .px_3()
-                    .py_2p5()
-                    .rounded(sub_radius)
-                    .border_1()
-                    .border_color(sub_border)
-                    .bg(sub_bg)
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                Switch::new("cap-bf-set-rounded")
-                                    .with_size(Size::Small)
-                                    .checked(bf.rounded_enabled)
-                                    .label("启用圆角")
-                                    .on_change(cx.listener(|this, value, window, cx| {
-                                        this.draft.capture_beautify.rounded_enabled = *value;
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            )
-                            .child(div().text_xs().text_color(muted).child("默认不美化，开启后影响后续所有截图")),
-                    )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(div().text_xs().text_color(muted).child("边缘效果"))
-                            .child(
-                                TabBar::new("cap-bf-set-mode")
-                                    .pill()
-                                    .with_size(Size::XSmall)
-                                    .selected_index(
-                                        CaptureBorderMode::ALL
-                                            .iter()
-                                            .position(|&m| m == bf.effect_mode)
-                                            .unwrap_or(0),
-                                    )
-                                    .children(
-                                        CaptureBorderMode::ALL
-                                            .iter()
-                                            .map(|m| Tab::new().label(m.label())),
-                                    )
-                                    .on_click(cx.listener(|this, idx: &usize, window, cx| {
-                                        if let Some(&mode) = CaptureBorderMode::ALL.get(*idx) {
-                                            this.draft.capture_beautify.effect_mode = mode;
-                                            this.schedule_autosave(window, cx);
-                                        }
-                                    })),
-                            ),
-                    ),
+                SettingFlexCard::new().child(
+                    Switch::new("cap-bf-set-rounded")
+                        .with_size(Size::Small)
+                        .checked(bf.rounded_enabled)
+                        .label("启用圆角")
+                        .on_change(cx.listener(|this, value, window, cx| {
+                            this.draft.capture_beautify.rounded_enabled = *value;
+                            this.schedule_autosave(window, cx);
+                        })),
+                ),
             )
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_4()
-                    .flex_wrap()
-                    .items_center()
-                    .px_3()
-                    .py_2p5()
-                    .rounded(sub_radius)
-                    .border_1()
-                    .border_color(sub_border)
-                    .bg(sub_bg)
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_xs().text_color(muted).child("圆角"))
-                            .child(
-                                NumberStepper::new("cap-bf-set-rad", bf.corner_radius as i32)
-                                    .range(0, 48)
-                                    .step(2)
-                                    .unit("px")
-                                    .on_change(cx.listener(|this, val, window, cx| {
-                                        this.draft.capture_beautify.corner_radius = *val as u32;
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            ),
+                SettingPairCard::new()
+                    .item(
+                        "边缘效果",
+                        Segmented::new("cap-bf-set-mode")
+                            .small()
+                            .selected(
+                                CaptureBorderMode::ALL
+                                    .iter()
+                                    .position(|&m| m == bf.effect_mode)
+                                    .unwrap_or(0),
+                            )
+                            .options(CaptureBorderMode::ALL.iter().map(|m| m.label()))
+                            .on_change(cx.listener(|this, idx: &usize, window, cx| {
+                                if let Some(&mode) = CaptureBorderMode::ALL.get(*idx) {
+                                    this.draft.capture_beautify.effect_mode = mode;
+                                    this.schedule_autosave(window, cx);
+                                }
+                            })),
                     )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_xs().text_color(muted).child("强度"))
-                            .child(
-                                NumberStepper::new("cap-bf-set-str", bf.strength as i32)
-                                    .range(0, 100)
-                                    .step(5)
-                                    .unit("%")
-                                    .on_change(cx.listener(|this, val, window, cx| {
-                                        this.draft.capture_beautify.strength = *val as u8;
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            ),
+                    .item(
+                        "圆角",
+                        NumberStepper::new("cap-bf-set-rad", bf.corner_radius as i32)
+                            .range(0, 48)
+                            .step(2)
+                            .unit("px")
+                            .on_change(cx.listener(|this, val, window, cx| {
+                                this.draft.capture_beautify.corner_radius = *val as u32;
+                                this.schedule_autosave(window, cx);
+                            })),
                     )
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_xs().text_color(muted).child("颜色"))
-                            .child(ColorPicker::new(&self.bf_color_picker).with_size(Size::Small)),
+                    .item(
+                        "强度",
+                        NumberStepper::new("cap-bf-set-str", bf.strength as i32)
+                            .range(0, 100)
+                            .step(5)
+                            .unit("%")
+                            .on_change(cx.listener(|this, val, window, cx| {
+                                this.draft.capture_beautify.strength = *val as u8;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .item(
+                        "颜色",
+                        ColorPicker::new(&self.bf_color_picker).with_size(Size::Small),
                     ),
             );
 
@@ -1929,254 +1598,144 @@ impl Render for CaptureSettingsPage {
             .min_w_0()
             .title("默认标注样式")
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .px_3()
-                    .py_2p5()
-                    .rounded(sub_radius)
-                    .border_1()
-                    .border_color(sub_border)
-                    .bg(sub_bg)
-                    .child(div().text_xs().font_medium().text_color(muted).child("画笔与文字"))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_4()
-                            .flex_wrap()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().text_xs().text_color(muted).child("默认颜色"))
-                                    .child(
-                                        ColorPicker::new(&self.ann_color_picker)
-                                            .with_size(Size::Small),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().text_xs().text_color(muted).child("线宽"))
-                                    .child(
-                                        NumberStepper::new("cap-ann-sw", ann.stroke_width as i32)
-                                            .range(1, 24)
-                                            .step(1)
-                                            .unit("px")
-                                            .on_change(cx.listener(|this, val, window, cx| {
-                                                this.draft
-                                                    .capture_behavior
-                                                    .annotation_defaults
-                                                    .stroke_width = *val as u8;
-                                                this.schedule_autosave(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().text_xs().text_color(muted).child("字号"))
-                                    .child(
-                                        NumberStepper::new("cap-ann-fs", ann.text_font_size as i32)
-                                            .range(8, 96)
-                                            .step(2)
-                                            .unit("px")
-                                            .on_change(cx.listener(|this, val, window, cx| {
-                                                this.draft
-                                                    .capture_behavior
-                                                    .annotation_defaults
-                                                    .text_font_size = *val as u8;
-                                                this.schedule_autosave(window, cx);
-                                            })),
-                                    ),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .px_3()
-                    .py_2p5()
-                    .rounded(sub_radius)
-                    .border_1()
-                    .border_color(sub_border)
-                    .bg(sub_bg)
-                    .child(div().text_xs().font_medium().text_color(muted).child("马赛克与橡皮擦"))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .justify_between()
-                            .gap_3()
-                            .flex_wrap()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().text_xs().text_color(muted).child("马赛克"))
-                                    .child(
-                                        TabBar::new("cap-ann-mosaic-tab")
-                                            .pill()
-                                            .with_size(Size::XSmall)
-                                            .selected_index(usize::from(ann.mosaic_blur))
-                                            .child(Tab::new().label("像素"))
-                                            .child(Tab::new().label("模糊"))
-                                            .on_click(cx.listener(|this, idx: &usize, window, cx| {
-                                                this.draft.capture_behavior.annotation_defaults.mosaic_blur =
-                                                    *idx == 1;
-                                                this.schedule_autosave(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().text_xs().text_color(muted).child("粒度"))
-                                    .child(
-                                        NumberStepper::new(
-                                            "cap-ann-mb",
-                                            ann.mosaic_block_size as i32,
-                                        )
-                                        .range(4, 48)
-                                        .step(2)
-                                        .unit("px")
-                                        .on_change(cx.listener(|this, val, window, cx| {
-                                            this.draft
-                                                .capture_behavior
-                                                .annotation_defaults
-                                                .mosaic_block_size = *val as u8;
-                                            this.schedule_autosave(window, cx);
-                                        })),
-                                    ),
-                            ),
+                SettingPairCard::new()
+                    .title("画笔与文字")
+                    .item(
+                        "默认颜色",
+                        ColorPicker::new(&self.ann_color_picker).with_size(Size::Small),
                     )
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_4()
-                            .flex_wrap()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().text_xs().text_color(muted).child("橡皮擦半径"))
-                                    .child(
-                                        NumberStepper::new(
-                                            "cap-ann-er",
-                                            ann.eraser_radius as i32,
-                                        )
-                                        .range(6, 48)
-                                        .step(2)
-                                        .unit("px")
-                                        .on_change(cx.listener(|this, val, window, cx| {
-                                            this.draft
-                                                .capture_behavior
-                                                .annotation_defaults
-                                                .eraser_radius = *val as u8;
-                                            this.schedule_autosave(window, cx);
-                                        })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().text_xs().text_color(muted).child("步骤起始号"))
-                                    .child(
-                                        NumberStepper::new("cap-ann-st", ann.step_start as i32)
-                                            .range(1, 99)
-                                            .step(1)
-                                            .on_change(cx.listener(|this, val, window, cx| {
-                                                this.draft
-                                                    .capture_behavior
-                                                    .annotation_defaults
-                                                    .step_start = *val as u32;
-                                                this.schedule_autosave(window, cx);
-                                            })),
-                                    ),
-                            ),
+                    .item(
+                        "线宽",
+                        NumberStepper::new("cap-ann-sw", ann.stroke_width as i32)
+                            .range(1, 24)
+                            .step(1)
+                            .unit("px")
+                            .on_change(cx.listener(|this, val, window, cx| {
+                                this.draft
+                                    .capture_behavior
+                                    .annotation_defaults
+                                    .stroke_width = *val as u8;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .item(
+                        "字号",
+                        NumberStepper::new("cap-ann-fs", ann.text_font_size as i32)
+                            .range(8, 96)
+                            .step(2)
+                            .unit("px")
+                            .on_change(cx.listener(|this, val, window, cx| {
+                                this.draft
+                                    .capture_behavior
+                                    .annotation_defaults
+                                    .text_font_size = *val as u8;
+                                this.schedule_autosave(window, cx);
+                            })),
                     ),
             )
             .child(
-                v_flex()
-                    .w_full()
-                    .gap_2()
-                    .px_3()
-                    .py_2p5()
-                    .rounded(sub_radius)
-                    .border_1()
-                    .border_color(sub_border)
-                    .bg(sub_bg)
-                    .child(div().text_xs().font_medium().text_color(muted).child("聚光灯默认样式"))
-                    .child(
-                        h_flex()
-                            .w_full()
-                            .gap_4()
-                            .flex_wrap()
-                            .items_center()
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(div().text_xs().text_color(muted).child("形状"))
-                                    .child(
-                                        TabBar::new("cap-ann-spot-shape")
-                                            .pill()
-                                            .with_size(Size::XSmall)
-                                            .selected_index(usize::from(ann.spotlight_ellipse))
-                                            .child(Tab::new().label("矩形"))
-                                            .child(Tab::new().label("椭圆"))
-                                            .on_click(cx.listener(|this, idx: &usize, window, cx| {
-                                                this.draft
-                                                    .capture_behavior
-                                                    .annotation_defaults
-                                                    .spotlight_ellipse = *idx == 1;
-                                                this.schedule_autosave(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().text_xs().text_color(muted).child("暗化"))
-                                    .child(
-                                        NumberStepper::new(
-                                            "cap-ann-sp-op",
-                                            ann.spotlight_opacity as i32,
-                                        )
-                                        .range(10, 100)
-                                        .step(5)
-                                        .unit("%")
-                                        .on_change(cx.listener(|this, val, window, cx| {
-                                            this.draft
-                                                .capture_behavior
-                                                .annotation_defaults
-                                                .spotlight_opacity = *val as u8;
-                                            this.schedule_autosave(window, cx);
-                                        })),
-                                    ),
-                            )
-                            .child(
-                                Switch::new("cap-ann-spot-stroke")
-                                    .with_size(Size::Small)
-                                    .checked(ann.spotlight_stroke_enabled)
-                                    .label("启用描边")
-                                    .on_change(cx.listener(|this, value, window, cx| {
-                                        this.draft
-                                            .capture_behavior
-                                            .annotation_defaults
-                                            .spotlight_stroke_enabled = *value;
-                                        this.schedule_autosave(window, cx);
-                                    })),
-                            ),
+                SettingPairCard::new()
+                    .title("马赛克与橡皮擦")
+                    .item(
+                        "马赛克",
+                        Segmented::new("cap-ann-mosaic-tab")
+                            .small()
+                            .selected(usize::from(ann.mosaic_blur))
+                            .options(["像素", "模糊"])
+                            .on_change(cx.listener(|this, idx: &usize, window, cx| {
+                                this.draft.capture_behavior.annotation_defaults.mosaic_blur =
+                                    *idx == 1;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .item(
+                        "粒度",
+                        NumberStepper::new("cap-ann-mb", ann.mosaic_block_size as i32)
+                            .range(4, 48)
+                            .step(2)
+                            .unit("px")
+                            .on_change(cx.listener(|this, val, window, cx| {
+                                this.draft
+                                    .capture_behavior
+                                    .annotation_defaults
+                                    .mosaic_block_size = *val as u8;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .item(
+                        "橡皮擦半径",
+                        NumberStepper::new("cap-ann-er", ann.eraser_radius as i32)
+                            .range(6, 48)
+                            .step(2)
+                            .unit("px")
+                            .on_change(cx.listener(|this, val, window, cx| {
+                                this.draft
+                                    .capture_behavior
+                                    .annotation_defaults
+                                    .eraser_radius = *val as u8;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .item(
+                        "步骤起始号",
+                        NumberStepper::new("cap-ann-st", ann.step_start as i32)
+                            .range(1, 99)
+                            .step(1)
+                            .on_change(cx.listener(|this, val, window, cx| {
+                                this.draft
+                                    .capture_behavior
+                                    .annotation_defaults
+                                    .step_start = *val as u32;
+                                this.schedule_autosave(window, cx);
+                            })),
                     ),
+            )
+            .child(
+                SettingPairCard::new()
+                    .title("聚光灯默认样式")
+                    .item(
+                        "形状",
+                        Segmented::new("cap-ann-spot-shape")
+                            .small()
+                            .selected(usize::from(ann.spotlight_ellipse))
+                            .options(["矩形", "椭圆"])
+                            .on_change(cx.listener(|this, idx: &usize, window, cx| {
+                                this.draft
+                                    .capture_behavior
+                                    .annotation_defaults
+                                    .spotlight_ellipse = *idx == 1;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .item(
+                        "暗化",
+                        NumberStepper::new("cap-ann-sp-op", ann.spotlight_opacity as i32)
+                            .range(10, 100)
+                            .step(5)
+                            .unit("%")
+                            .on_change(cx.listener(|this, val, window, cx| {
+                                this.draft
+                                    .capture_behavior
+                                    .annotation_defaults
+                                    .spotlight_opacity = *val as u8;
+                                this.schedule_autosave(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                SettingFlexCard::new().child(
+                    Switch::new("cap-ann-spot-stroke")
+                        .with_size(Size::Small)
+                        .checked(ann.spotlight_stroke_enabled)
+                        .label("聚光灯启用描边")
+                        .on_change(cx.listener(|this, value, window, cx| {
+                            this.draft
+                                .capture_behavior
+                                .annotation_defaults
+                                .spotlight_stroke_enabled = *value;
+                            this.schedule_autosave(window, cx);
+                        })),
+                ),
             );
 
         let vis = self.draft.capture_behavior.toolbar_visibility;
@@ -2186,10 +1745,7 @@ impl Render for CaptureSettingsPage {
             .min_w_0()
             .title("工具栏按钮显示")
             .child(
-                h_flex()
-                    .w_full()
-                    .gap_4()
-                    .flex_wrap()
+                SettingFlexCard::new()
                     .child(
                         Switch::new("cap-vis-spotlight")
                             .with_size(Size::Small)
@@ -2243,7 +1799,6 @@ impl Render for CaptureSettingsPage {
                     ),
             );
 
-        let two_col = !compact || expanded;
         let tab_bar = h_flex()
             .w_full()
             .px_6()
@@ -2265,95 +1820,37 @@ impl Render for CaptureSettingsPage {
             );
 
         let grid = match self.active_tab {
-            0 => {
-                if two_col {
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_3()
-                        .items_start()
-                        .child(v_flex().flex_1().min_w_0().gap_3().child(hotkeys))
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_3()
-                                .child(storage)
-                                .child(recorder),
-                        )
-                        .into_any_element()
-                } else {
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_3()
-                        .child(hotkeys)
-                        .child(storage)
-                        .child(recorder)
-                        .into_any_element()
-                }
-            }
-            1 => {
-                if two_col {
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_3()
-                        .items_start()
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_3()
-                                .child(behavior_box)
-                                .child(toolbar_vis_box),
-                        )
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_3()
-                                .child(annotation_box)
-                                .child(beautify_box),
-                        )
-                        .into_any_element()
-                } else {
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_3()
-                        .child(behavior_box)
-                        .child(annotation_box)
-                        .child(beautify_box)
-                        .child(toolbar_vis_box)
-                        .into_any_element()
-                }
-            }
-            2 => {
-                if two_col {
-                    h_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_3()
-                        .items_start()
-                        .child(v_flex().flex_1().min_w_0().gap_3().child(pin_prefs_box))
-                        .child(v_flex().flex_1().min_w_0().gap_3().child(long_capture_box))
-                        .into_any_element()
-                } else {
-                    v_flex()
-                        .w_full()
-                        .min_w_0()
-                        .gap_3()
-                        .child(pin_prefs_box)
-                        .child(long_capture_box)
-                        .into_any_element()
-                }
-            }
-            _ => v_flex()
-                .w_full()
-                .min_w_0()
-                .gap_3()
-                .child(color_and_watermark)
+            0 => Row::new()
+                .gutter(12.0)
+                .col(Col::new(24).md(12).child(hotkeys))
+                .col(
+                    Col::new(24)
+                        .md(12)
+                        .child(Flex::column().gap_px(12.0).child(storage).child(recorder)),
+                )
+                .into_any_element(),
+            1 => Row::new()
+                .gutter(12.0)
+                .col(
+                    Col::new(24)
+                        .md(12)
+                        .child(Flex::column().gap_px(12.0).child(behavior_box).child(toolbar_vis_box)),
+                )
+                .col(
+                    Col::new(24)
+                        .md(12)
+                        .child(Flex::column().gap_px(12.0).child(annotation_box).child(beautify_box)),
+                )
+                .into_any_element(),
+            2 => Row::new()
+                .gutter(12.0)
+                .col(Col::new(24).md(12).child(pin_prefs_box))
+                .col(Col::new(24).md(12).child(long_capture_box))
+                .into_any_element(),
+            _ => Row::new()
+                .gutter(12.0)
+                .col(Col::new(24).md(12).child(color_card))
+                .col(Col::new(24).md(12).child(watermark_card))
                 .into_any_element(),
         };
 

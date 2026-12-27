@@ -31,6 +31,8 @@ pub struct DesktopPetConfig {
     pub size: u16,
     pub replace_pointer: bool,
     pub weather: DesktopPetWeather,
+    /// 截屏、长截图与录屏时是否隐藏桌面宠物（默认关闭，允许被截取到画面中）。
+    pub hide_on_capture: bool,
 }
 impl Default for DesktopPetConfig {
     fn default() -> Self {
@@ -39,6 +41,7 @@ impl Default for DesktopPetConfig {
             size: 78,
             replace_pointer: false,
             weather: DesktopPetWeather::Sunny,
+            hide_on_capture: false,
         }
     }
 }

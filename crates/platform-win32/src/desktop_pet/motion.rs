@@ -17,31 +17,41 @@ pub fn duration(a: Action) -> f32 {
         Action::Wake => 1.25,
         Action::Stretch => 2.1,
         Action::Tilt => 1.35,
-        Action::Brake => 0.72,
+        Action::Brake => 0.85,
         Action::Spin => 2.25,
         Action::Roll => 2.8,
         Action::Play => 1.45,
         Action::PawLeft | Action::PawRight => 1.35,
         Action::Sniff => 2.1,
-        Action::Scratch => 2.2,
-        Action::Shake => 1.15,
+        Action::Scratch => 2.0,
+        Action::Shake => 1.25,
+        Action::Groom => 2.2,
+        Action::Yawn => 1.85,
+        Action::Startle => 1.10,
+        Action::PetEnjoy => 1.80,
+        Action::Pounce => 2.25,
+        Action::HappyHop => 1.50,
         _ => 0.0,
     }
 }
-/// Curated, zero-overlap preview modes aligned with 2D pixel-art pet animations.
+/// Curated, zero-overlap preview modes showcasing realistic fox behaviors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewPreset {
     Locomotion,
-    Swipe,
+    Pounce,
+    Petting,
+    GroomYawn,
     Rest,
     ShakeRoll,
     Spin,
     Play,
 }
 impl PreviewPreset {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Locomotion,
-        Self::Swipe,
+        Self::Pounce,
+        Self::Petting,
+        Self::GroomYawn,
         Self::Rest,
         Self::ShakeRoll,
         Self::Spin,
@@ -50,8 +60,10 @@ impl PreviewPreset {
     pub fn label(self) -> &'static str {
         match self {
             Self::Locomotion => "散步奔跑",
-            Self::Swipe => "挥爪互动",
-            Self::Rest => "趴卧休息",
+            Self::Pounce => "潜行扑击",
+            Self::Petting => "撸毛互动",
+            Self::GroomYawn => "理毛哈欠",
+            Self::Rest => "蜷尾熟睡",
             Self::ShakeRoll => "抖毛翻滚",
             Self::Spin => "追尾转圈",
             Self::Play => "玩球互动",
@@ -69,20 +81,53 @@ impl PreviewPreset {
                     demonstration(Action::Brake, 0.6 + (t - 3.0), clock, heading)
                 }
             }
-            Self::Swipe => {
-                let t = elapsed.rem_euclid(2.7);
-                if t < 1.35 {
-                    demonstration(Action::PawLeft, t, clock, heading)
+            Self::Pounce => {
+                let t = elapsed.rem_euclid(3.6);
+                if t < 2.35 {
+                    demonstration(Action::Pounce, t, clock, heading)
                 } else {
-                    demonstration(Action::Tilt, t - 1.35, clock, heading)
+                    demonstration(Action::Startle, t - 2.35, clock, heading)
+                }
+            }
+            Self::Petting => {
+                let t = elapsed.rem_euclid(4.8);
+                if t < 1.9 {
+                    let mut p = demonstration(Action::PetEnjoy, t, clock, heading);
+                    p.eye_open = 0.22;
+                    p.ear_perk = -0.85;
+                    p.tail_wag = 1.75;
+                    p
+                } else if t < 3.4 {
+                    demonstration(Action::HappyHop, t - 1.9, clock, heading)
+                } else {
+                    demonstration(Action::Tilt, t - 3.4, clock, heading)
+                }
+            }
+            Self::GroomYawn => {
+                let t = elapsed.rem_euclid(4.1);
+                if t < 2.2 {
+                    let mut p = demonstration(Action::Groom, t, clock, heading);
+                    p.eye_open = 0.38;
+                    p
+                } else {
+                    let yt = t - 2.2;
+                    let mut p = demonstration(Action::Yawn, yt, clock, heading);
+                    p.eye_open = 1.0 - 0.78 * hold(yt, 0.25, 0.65, 1.15, 1.65);
+                    p.jaw_open = hold(yt, 0.20, 0.62, 1.15, 1.70);
+                    p
                 }
             }
             Self::Rest => {
-                let t = elapsed.rem_euclid(4.4);
-                if t < 1.4 {
+                let t = elapsed.rem_euclid(5.6);
+                if t < 1.3 {
                     demonstration(Action::Sit, t, clock, heading)
+                } else if t < 3.0 {
+                    demonstration(Action::LieAlert, t - 1.3, clock, heading)
                 } else {
-                    demonstration(Action::Sleep, t - 1.4, clock, heading)
+                    let mut p = demonstration(Action::Sleep, t - 3.0, clock, heading);
+                    p.eye_open = 0.08;
+                    p.ear_perk = -0.58;
+                    p
                 }
             }
             Self::ShakeRoll => {

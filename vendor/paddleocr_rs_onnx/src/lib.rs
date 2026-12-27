@@ -312,8 +312,29 @@ fn configure_session_builder(
     builder: ort::session::builder::SessionBuilder,
     device: AccelerationDevice,
 ) -> Result<ort::session::builder::SessionBuilder, PaddleOcrError> {
+    let map_builder_err = |e: ort::Error<ort::session::builder::SessionBuilder>| {
+        PaddleOcrError::General(e.to_string())
+    };
+    let builder = builder
+        .with_intra_threads(2)
+        .map_err(map_builder_err)?
+        .with_inter_threads(1)
+        .map_err(map_builder_err)?
+        .with_parallel_execution(false)
+        .map_err(map_builder_err)?
+        .with_memory_pattern(false)
+        .map_err(map_builder_err)?
+        .with_intra_op_spinning(false)
+        .map_err(map_builder_err)?
+        .with_inter_op_spinning(false)
+        .map_err(map_builder_err)?;
     match device {
-        AccelerationDevice::Cpu => Ok(builder),
+        AccelerationDevice::Cpu => {
+            let cpu_ep = ort::ep::CPU::default().with_arena_allocator(false).build();
+            builder
+                .with_execution_providers([cpu_ep])
+                .map_err(map_builder_err)
+        }
         AccelerationDevice::DirectML => {
             #[cfg(feature = "directml")]
             {
@@ -570,20 +591,10 @@ impl OcrEngine {
             model_classes.saturating_sub(1),
         );
 
-        // build session pool for concurrent recognition
-        let cores = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(2);
-                // Mobile optimization: use smaller pool size on Android/iOS
-        let pool_size = {
-            #[cfg(target_os = "android")]
-            { 1 }
-            #[cfg(target_os = "ios")]
-            { 1 }
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
-            { (cores / 2).max(1) }
-        };
-        info!("[ocr] creating rec session pool of size {} (cores={})", pool_size, cores);
+        // Single recognition session keeps ONNX Runtime memory footprint compact
+        // (avoids multiplying model weights and activation buffers across core/2 sessions).
+        let pool_size: usize = 1;
+        info!("[ocr] creating rec session pool of size {}", pool_size);
 
         let mut sessions = VecDeque::with_capacity(pool_size);
         sessions.push_back(rec_session);

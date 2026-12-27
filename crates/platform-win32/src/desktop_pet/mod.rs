@@ -27,6 +27,7 @@ pub struct Spec {
     pub size: u16,
     pub replace_pointer: bool,
     pub weather: u8,
+    pub hide_on_capture: bool,
 }
 #[derive(Debug, Clone, Default)]
 pub struct Status {

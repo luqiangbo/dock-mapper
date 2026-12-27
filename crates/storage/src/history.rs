@@ -86,7 +86,8 @@ impl HistoryStore {
                 "PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = NORMAL;
                  PRAGMA temp_store = MEMORY;
-                 PRAGMA mmap_size = 268435456;
+                 PRAGMA mmap_size = 0;
+                 PRAGMA cache_size = -2048;
                  PRAGMA busy_timeout = 5000;
                  CREATE TABLE IF NOT EXISTS history_entries (
                      id TEXT PRIMARY KEY,

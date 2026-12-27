@@ -1,5 +1,7 @@
 use crate::components::antd::empty_state::EmptyState;
-use crate::components::antd::setting_row::{SettingRow, SettingSection};
+use crate::components::antd::grid::{Col, Row};
+use crate::components::antd::segmented::Segmented;
+use crate::components::antd::setting_row::{SettingFlexCard, SettingPairCard};
 use crate::components::autosave::{AUTOSAVE_DEBOUNCE_MS, AutoSaveTracker};
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
@@ -18,13 +20,13 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IndexPath, Sizable as _, Size, StyledExt as _,
+    ActiveTheme as _, Icon, IndexPath, Sizable as _, Size,
     VirtualListScrollHandle, WindowExt as _, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::component::{
     group_box::{GroupBox, GroupBoxVariants as _},
     separator::Separator,
-    tab::{Tab, TabBar},
+    tab::TabBar,
     ColorName,
     tag::Tag,
 };
@@ -698,67 +700,52 @@ impl SettingsAndLogsPage {
 
     fn render_general_tab(
         &mut self,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let bp = Breakpoint::from_window(window);
-        let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
 
-        let mut behavior_rows = v_flex().gap_2p5();
-        let mut toggle_section = SettingSection::new().title("启动与托盘");
-        for (idx, (title, desc, checked)) in [
-            ("开机自动启动", "登录 Windows 后自动在后台启动 DockMapper", self.draft.autostart),
-            ("关闭到托盘", "点击主窗口关闭按钮时隐藏至系统托盘继续常驻", self.draft.minimize_to_tray),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if idx > 0 {
-                toggle_section = toggle_section.child(Separator::horizontal());
-            }
-            toggle_section = toggle_section.child(
-                SettingRow::new(title).description(desc).control(
-                    Switch::new(("settings-behavior", idx))
-                        .accessibility_label(title)
-                        .tooltip(desc)
-                        .with_size(Size::Small)
-                        .checked(checked)
-                        .on_change(cx.listener(move |this, value, window, cx| {
-                            if idx == 0 {
+        let behavior_rows = v_flex()
+            .gap_2p5()
+            .child(
+                SettingFlexCard::new()
+                    .child(
+                        Switch::new(("settings-behavior", 0usize))
+                            .accessibility_label("开机自动启动")
+                            .tooltip("登录 Windows 后自动后台启动")
+                            .with_size(Size::Small)
+                            .checked(self.draft.autostart)
+                            .label("开机自动启动")
+                            .on_change(cx.listener(|this, value, window, cx| {
                                 this.draft.autostart = *value;
-                            } else {
+                                this.schedule_autosave(window, cx);
+                            })),
+                    )
+                    .child(
+                        Switch::new(("settings-behavior", 1usize))
+                            .accessibility_label("关闭到托盘")
+                            .tooltip("关闭主窗口时隐藏至系统托盘")
+                            .with_size(Size::Small)
+                            .checked(self.draft.minimize_to_tray)
+                            .label("关闭到托盘")
+                            .on_change(cx.listener(|this, value, window, cx| {
                                 this.draft.minimize_to_tray = *value;
-                            }
-                            this.schedule_autosave(window, cx);
-                        })),
-                ),
-            );
-        }
-        behavior_rows = behavior_rows
-            .child(toggle_section)
-            .child(
-                SettingSection::new().title("系统监控").child(
-                    SettingRow::new("监控记录保留时长")
-                        .description("每分钟保存一次快照，缩短保留期后超期记录会自动清除。")
-                        .control(
-                            div()
-                                .w(px(150.0))
-                                .child(Select::new(&self.monitor_retention_select).with_size(Size::Small)),
-                        ),
-                ),
+                                this.schedule_autosave(window, cx);
+                            })),
+                    ),
             )
-            .child(Separator::horizontal())
             .child(
-                div()
-                    .text_xs()
-                    .text_color(muted)
-                    .child("提示：快捷粘贴热键与剪贴板监听开关已归位至「剪贴板 → 剪贴板设置」页面统一管理。"),
+                SettingPairCard::new().item(
+                    "监控记录保留时长",
+                    div()
+                        .w(px(150.0))
+                        .child(Select::new(&self.monitor_retention_select).with_size(Size::Small)),
+                ),
             );
 
         let behavior_card = GroupBox::new()
             .id("settings-behavior-group")
             .fill()
+            .min_w_0()
             .title("应用行为")
             .child(behavior_rows);
 
@@ -768,153 +755,75 @@ impl SettingsAndLogsPage {
             _ => 2,
         };
 
-        let light_theme_field = v_flex()
-            .flex_1()
-            .min_w_0()
-            .max_w(px(360.0))
-            .gap_1p5()
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().text_sm().font_medium().text_color(fg).child("亮色主题"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{} 套可选", LIGHT_THEME_CATALOG.len())),
-                    ),
+        let theme_pair_row = SettingPairCard::new()
+            .item_min_width(210.0)
+            .item(
+                "亮色主题",
+                div().w(px(155.0)).child(
+                    Select::new(&self.light_theme_select)
+                        .with_size(Size::Small)
+                        .placeholder("选择亮色主题"),
+                ),
             )
-            .child(
-                Select::new(&self.light_theme_select)
-                    .with_size(Size::Small)
-                    .placeholder("选择亮色主题"),
+            .item(
+                "暗色主题",
+                div().w(px(155.0)).child(
+                    Select::new(&self.dark_theme_select)
+                        .with_size(Size::Small)
+                        .placeholder("选择暗色主题"),
+                ),
             );
-
-        let dark_theme_field = v_flex()
-            .flex_1()
-            .min_w_0()
-            .max_w(px(360.0))
-            .gap_1p5()
-            .child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(div().text_sm().font_medium().text_color(fg).child("暗色主题"))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(format!("{} 套可选", DARK_THEME_CATALOG.len())),
-                    ),
-            )
-            .child(
-                Select::new(&self.dark_theme_select)
-                    .with_size(Size::Small)
-                    .placeholder("选择暗色主题"),
-            );
-
-        let theme_pair_row = if bp.is_compact() {
-            v_flex()
-                .w_full()
-                .gap_3()
-                .child(light_theme_field)
-                .child(dark_theme_field)
-                .into_any_element()
-        } else {
-            h_flex()
-                .w_full()
-                .gap_3()
-                .items_start()
-                .child(light_theme_field)
-                .child(dark_theme_field)
-                .into_any_element()
-        };
 
         let appearance_card = GroupBox::new()
             .id("settings-appearance")
             .fill()
+            .min_w_0()
             .title("外观与主题")
             .child(
-                v_flex()
-                    .gap_2()
-                    .child(div().text_sm().font_medium().text_color(fg).child("外观模式"))
-                    .child(
-                        div().max_w(px(360.0)).child(
-                            TabBar::new("settings-theme")
-                                .pill()
-                                .with_size(Size::Small)
-                                .selected_index(theme_index)
-                                .children(
-                                    [
-                                        (ActionIcon::Sun, "浅色"),
-                                        (ActionIcon::Moon, "深色"),
-                                        (ActionIcon::System, "跟随系统"),
-                                    ]
-                                    .into_iter()
-                                    .map(|(i, label)| Tab::new().icon(icon(i)).label(label)),
-                                )
-                                .on_click(cx.listener(|this, index: &usize, window, cx| {
-                                    this.persist_appearance(
-                                        Some(["light", "dark", "system"][*index].into()),
-                                        None,
-                                        None,
-                                        None,
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child("浅色与深色模式各自独立记忆主题，顶栏一键切换或跟随系统时自动映射。"),
-                    ),
+                SettingPairCard::new().item(
+                    "外观模式",
+                    Segmented::new("settings-theme")
+                        .small()
+                        .selected(theme_index)
+                        .options(["浅色", "深色", "跟随系统"])
+                        .on_change(cx.listener(|this, index: &usize, window, cx| {
+                            this.persist_appearance(
+                                Some(["light", "dark", "system"][*index].into()),
+                                None,
+                                None,
+                                None,
+                                window,
+                                cx,
+                            );
+                        })),
+                ),
             )
-            .child(Separator::horizontal())
             .child(theme_pair_row)
-            .child(Separator::horizontal())
             .child(
-                v_flex()
-                    .gap_2()
-                    .max_w(px(360.0))
-                    .child(div().text_sm().font_medium().text_color(fg).child("界面字体"))
-                    .child(
+                SettingPairCard::new().item(
+                    "界面字体",
+                    div().w(px(210.0)).child(
                         Select::new(&self.font_select)
                             .with_size(Size::Small)
                             .placeholder("选择界面字体"),
                     ),
+                ),
             )
             .when(self.using_custom_font, |el| {
                 el.child(
-                    v_flex()
-                        .max_w(px(360.0))
-                        .gap_1p5()
-                        .child(div().text_sm().font_medium().text_color(fg).child("自定义字体名"))
-                        .child(Input::new(&self.font_input).with_size(Size::Small)),
+                    SettingPairCard::new().item(
+                        "自定义字体名",
+                        div()
+                            .w(px(210.0))
+                            .child(Input::new(&self.font_input).with_size(Size::Small)),
+                    ),
                 )
             });
 
-        let grid_body = if bp == Breakpoint::Expanded {
-            h_flex()
-                .w_full()
-                .gap_4()
-                .items_start()
-                .child(div().flex_1().min_w_0().child(appearance_card))
-                .child(div().flex_1().min_w_0().child(behavior_card))
-                .into_any_element()
-        } else {
-            v_flex()
-                .w_full()
-                .gap_4()
-                .child(appearance_card)
-                .child(behavior_card)
-                .into_any_element()
-        };
+        let grid_body = Row::new()
+            .gutter(16.0)
+            .col(Col::new(24).lg(12).child(appearance_card))
+            .col(Col::new(24).lg(12).child(behavior_card));
 
         v_flex()
             .flex_1()

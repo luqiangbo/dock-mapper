@@ -14,6 +14,7 @@ fn spec(c: &DesktopPetConfig) -> Spec {
         size: c.size,
         replace_pointer: c.replace_pointer,
         weather: c.weather.as_u8(),
+        hide_on_capture: c.hide_on_capture,
     }
 }
 impl LocalDesktopPetBridge {

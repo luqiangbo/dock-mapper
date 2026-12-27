@@ -215,6 +215,7 @@ pub struct HistoryPage {
     loading: bool,
     load_task: Option<Task<()>>,
     load_error: Option<String>,
+    visible_limit: usize,
     _subs: Vec<Subscription>,
     _watch_task: Task<()>,
 }
@@ -287,6 +288,7 @@ impl HistoryPage {
             loading: true,
             load_task: None,
             load_error: None,
+            visible_limit: 36,
             _subs: vec![search_sub],
             _watch_task: watch_task,
         };
@@ -956,9 +958,12 @@ impl HistoryPage {
         let gap = 12.0;
         let col_w = ((avail_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(160.0);
 
+        let visible_count = self.filtered.len().min(self.visible_limit.max(36));
+        let remaining_count = self.filtered.len().saturating_sub(visible_count);
         let thumb_heights: Vec<f32> = self
             .filtered
             .iter()
+            .take(visible_count)
             .map(|e| estimate_history_thumb_height(e.width, e.height, col_w))
             .collect();
         let card_heights: Vec<f32> = thumb_heights.iter().map(|h| h + 46.0).collect();
@@ -1140,6 +1145,24 @@ impl HistoryPage {
                             }))
                     })),
             )
+            .when(remaining_count > 0, |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
+                        .justify_center()
+                        .pt_4()
+                        .pb_2()
+                        .child(
+                            Button::new("hist-load-more")
+                                .small()
+                                .label(format!("加载更多（剩余 {remaining_count} 条）"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.visible_limit = this.visible_limit.saturating_add(36);
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .into_any_element()
     }
 }

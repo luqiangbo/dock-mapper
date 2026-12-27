@@ -3,7 +3,8 @@ use crate::{
         antd::{
             badge::{BadgeStatus, StatusBadge},
             number_stepper::NumberStepper,
-            setting_row::{SettingRow, SettingSection},
+            segmented::Segmented,
+            setting_row::{SettingFlexCard, SettingPairCard, SettingSection},
         },
         page_header::page_header,
     },
@@ -129,8 +130,9 @@ impl DesktopPetPage {
     pub fn set_active(&mut self, active: bool, _window: &mut Window, _cx: &mut Context<Self>) {
         self.active = active;
         if !active {
-            if let Ok(state) = self.preview.lock() {
-                state.hide();
+            if let Ok(mut state) = self.preview.lock() {
+                // 切离桌面宠物页时彻底销毁第二套 D3D11/DirectComposition 预览设备，避免常驻 GPU/驱动内存。
+                state.native = None;
             }
         }
         self.last = self.start.elapsed().as_secs_f64();
@@ -243,7 +245,7 @@ impl Render for DesktopPetPage {
         };
         let header = page_header(
             "桌面宠物",
-            Some("3D 小狐狸桌面陪伴 · 走跑、坐趴蜷睡、天气氛围、3D 玩球与鼠标互动".into()),
+            Some("3D 拟真小狐狸桌面陪伴".into()),
             Some(StatusBadge::new(badge, label).into_any_element()),
             None,
             None,
@@ -504,26 +506,37 @@ impl Render for DesktopPetPage {
                     SettingSection::new()
                         .title("桌面陪伴")
                         .child(
-                            SettingRow::new("启用桌面宠物")
-                                .description("截图、长截图和录屏时自动暂停，结束后恢复。")
-                                .control(
+                            SettingFlexCard::new()
+                                .child(
                                     Switch::new("companion-enabled")
+                                        .with_size(Size::Small)
                                         .checked(self.config.enabled)
                                         .disabled(busy)
+                                        .label("启用桌面宠物")
                                         .on_click(cx.listener(|p, value: &bool, window, cx| {
                                             let mut next = p.config.clone();
                                             next.enabled = *value;
                                             p.apply(next, window, cx);
                                         })),
-                                ),
-                        )
-                        .child(
-                            SettingRow::new("红点替代系统光标")
-                                .description("默认保留系统光标；替换模式带独立异常恢复守护。")
-                                .control(
+                                )
+                                .child(
+                                    Switch::new("companion-hide-on-capture")
+                                        .with_size(Size::Small)
+                                        .checked(self.config.hide_on_capture)
+                                        .disabled(busy)
+                                        .label("截屏时隐藏桌面宠物")
+                                        .on_click(cx.listener(|p, value: &bool, window, cx| {
+                                            let mut next = p.config.clone();
+                                            next.hide_on_capture = *value;
+                                            p.apply(next, window, cx);
+                                        })),
+                                )
+                                .child(
                                     Switch::new("companion-pointer")
+                                        .with_size(Size::Small)
                                         .checked(self.config.replace_pointer)
                                         .disabled(busy)
+                                        .label("红点替代系统光标")
                                         .on_click(cx.listener(|p, value: &bool, window, cx| {
                                             let mut next = p.config.clone();
                                             next.replace_pointer = *value;
@@ -532,20 +545,28 @@ impl Render for DesktopPetPage {
                                 ),
                         )
                         .child(
-                            SettingRow::new("天气氛围")
-                                .description("全 GPU 光照色温、阴影长度与轻粒子氛围，同步作用于桌面与预览。")
-                                .control(
-                                    TabBar::new("companion-weather")
-                                        .pill()
-                                        .with_size(Size::Small)
-                                        .selected_index(self.config.weather.as_u8() as usize)
-                                        .children(
-                                            DesktopPetWeather::ALL
-                                                .into_iter()
-                                                .map(|w| Tab::new().label(w.label())),
-                                        )
-                                        .on_click(cx.listener(|p, index: &usize, window, cx| {
-                                            if let Some(&weather) = DesktopPetWeather::ALL.get(*index)
+                            SettingPairCard::new()
+                                .item(
+                                    "桌宠大小",
+                                    NumberStepper::new("companion-size", self.config.size as i32)
+                                        .range(35, 180)
+                                        .step(5)
+                                        .disabled(busy)
+                                        .on_change(cx.listener(|p, value: &i32, window, cx| {
+                                            let mut next = p.config.clone();
+                                            next.size = *value as u16;
+                                            p.apply(next, window, cx);
+                                        })),
+                                )
+                                .item(
+                                    "天气氛围",
+                                    Segmented::new("companion-weather")
+                                        .small()
+                                        .selected(self.config.weather.as_u8() as usize)
+                                        .options(DesktopPetWeather::ALL.iter().map(|w| w.label()))
+                                        .on_change(cx.listener(|p, index: &usize, window, cx| {
+                                            if let Some(&weather) =
+                                                DesktopPetWeather::ALL.get(*index)
                                             {
                                                 let mut next = p.config.clone();
                                                 next.weather = weather;
@@ -553,19 +574,6 @@ impl Render for DesktopPetPage {
                                             }
                                         })),
                                 ),
-                        )
-                        .child(
-                            SettingRow::new("桌宠大小").control(
-                                NumberStepper::new("companion-size", self.config.size as i32)
-                                    .range(35, 180)
-                                    .step(5)
-                                    .disabled(busy)
-                                    .on_change(cx.listener(|p, value: &i32, window, cx| {
-                                        let mut next = p.config.clone();
-                                        next.size = *value as u16;
-                                        p.apply(next, window, cx);
-                                    })),
-                            ),
                         )
                         .child(
                             h_flex()
@@ -612,7 +620,7 @@ impl Render for DesktopPetPage {
                     div()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child("点击上方页签切换「互动跟随」或演示动作；跟随模式下：画圈追尾、单击坐姿握手、轻滚挠痒/抖毛、快滚翻身露肚、拖拽滚球、静置嗅闻入睡。"),
+                        .child("互动：轻抚头/背眯眼翻肚 · 逗尾追尾 · 双击扑击 · 拖拽抛球 · 静置角落团睡"),
                 ),
         )
     }

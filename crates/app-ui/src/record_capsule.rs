@@ -338,13 +338,19 @@ impl RecordCapsuleView {
     }
 
     fn start_recording_now(&mut self, cx: &mut Context<Self>) {
-        if self.cat_pause.is_none() {
+        let hide_pet = self
+            .services
+            .desktop_pet
+            .snapshot()
+            .map(|s| s.config.hide_on_capture)
+            .unwrap_or(false);
+        if hide_pet && self.cat_pause.is_none() {
             match self.services.desktop_pet.suspend("区域录屏") {
                 Ok(token) => self.cat_pause = Some(token),
                 Err(err) => {
                     self.services
                         .router
-                        .notify_user(UserNoticeLevel::Error, format!("无法暂停猫猫光标：{err}"));
+                        .notify_user(UserNoticeLevel::Error, format!("无法暂停桌面宠物：{err}"));
                     return;
                 }
             }

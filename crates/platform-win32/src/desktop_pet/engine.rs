@@ -29,9 +29,16 @@ pub enum Action {
     Sniff,
     Scratch,
     Shake,
+    Groom,
+    Yawn,
+    Startle,
+    PetEnjoy,
+    Pounce,
+    HappyHop,
+    LieAlert,
 }
 impl Action {
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 25] = [
         Self::Idle,
         Self::Walk,
         Self::Run,
@@ -50,6 +57,13 @@ impl Action {
         Self::Sniff,
         Self::Scratch,
         Self::Shake,
+        Self::Groom,
+        Self::Yawn,
+        Self::Startle,
+        Self::PetEnjoy,
+        Self::Pounce,
+        Self::HappyHop,
+        Self::LieAlert,
     ];
     pub fn duration(self) -> f64 {
         super::motion::duration(self) as f64
@@ -74,6 +88,13 @@ impl Action {
             Self::Sniff => "sniff",
             Self::Scratch => "scratch",
             Self::Shake => "shake",
+            Self::Groom => "groom",
+            Self::Yawn => "yawn",
+            Self::Startle => "startle",
+            Self::PetEnjoy => "petEnjoy",
+            Self::Pounce => "pounce",
+            Self::HappyHop => "happyHop",
+            Self::LieAlert => "lieAlert",
         }
     }
     pub fn label(self) -> &'static str {
@@ -83,21 +104,34 @@ impl Action {
             Self::Run => "奔跑",
             Self::Sit => "坐下",
             Self::LieDown => "趴下",
-            Self::Sleep => "熟睡",
+            Self::Sleep => "蜷尾熟睡",
             Self::Wake => "苏醒",
             Self::Stretch => "伸懒腰",
             Self::PawLeft => "左爪握手",
             Self::PawRight => "右爪握手",
-            Self::Tilt => "歪头",
+            Self::Tilt => "好奇歪头",
             Self::Spin => "追尾转圈",
             Self::Roll => "翻身露肚",
-            Self::Brake => "刹停",
+            Self::Brake => "急刹停",
             Self::Play => "玩球",
             Self::Sniff => "嗅闻地面",
             Self::Scratch => "挠痒痒",
             Self::Shake => "舒压抖毛",
+            Self::Groom => "舔爪理毛",
+            Self::Yawn => "打哈欠",
+            Self::Startle => "受惊后跳",
+            Self::PetEnjoy => "撸毛享受",
+            Self::Pounce => "潜行扑击",
+            Self::HappyHop => "开心小蹦",
+            Self::LieAlert => "趴卧张望",
         }
     }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BodyZone {
+    Head,
+    Back,
+    Tail,
 }
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pose {
@@ -127,6 +161,18 @@ pub struct Pose {
     pub spin_dir: f32,
     /// 0 = Sunny, 1 = Rainy, 2 = Snowy, 3 = Night
     pub weather: u8,
+    /// Eyelid openness (0.08 = closed, 0.25..0.38 = happy squint, 1.0 = wide open).
+    pub eye_open: f32,
+    /// Ear posture (-1.0 = airplane/flattened happy or shy, 0.0 = neutral, +1.0 = alert perked).
+    pub ear_perk: f32,
+    /// Independent [left, right] ear radar swivel toward cursor/sound (radians).
+    pub ear_swivel: [f32; 2],
+    /// Lower jaw opening (0.0 = closed, 0.15 = happy pant, 1.0 = wide yawn).
+    pub jaw_open: f32,
+    /// Tail wag intensity multiplier (0.0..2.0).
+    pub tail_wag: f32,
+    /// Petting affection level (0.0..1.0).
+    pub affection: f32,
 }
 impl Default for Pose {
     fn default() -> Self {
@@ -154,6 +200,12 @@ impl Default for Pose {
             head_tilt: 0.0,
             spin_dir: 1.0,
             weather: 0,
+            eye_open: 1.0,
+            ear_perk: 0.25,
+            ear_swivel: [0.0; 2],
+            jaw_open: 0.0,
+            tail_wag: 0.5,
+            affection: 0.0,
         }
     }
 }
@@ -199,6 +251,20 @@ pub struct Engine {
     input_dpi: f64,
     gaze_yaw: f64,
     gaze_pitch: f64,
+    pet_strokes: u8,
+    last_pet_stroke: f64,
+    pet_since: Option<f64>,
+    affection: f64,
+    startle_cooldown: f64,
+    last_click_time: f64,
+    tease_wiggles: u8,
+    last_tease: f64,
+    ear_perk: f64,
+    eye_open: f64,
+    rest_corner: Option<[f64; 2]>,
+    long_away: bool,
+    reunion_pending: bool,
+    last_zone: BodyZone,
 }
 fn approach(v: f64, t: f64, rate: f64, dt: f64) -> f64 {
     v + (t - v) * (1.0 - (-rate * dt).exp())
@@ -264,10 +330,46 @@ impl Engine {
             input_dpi: 1.0,
             gaze_yaw: 0.0,
             gaze_pitch: 0.0,
+            pet_strokes: 0,
+            last_pet_stroke: now,
+            pet_since: None,
+            affection: 0.0,
+            startle_cooldown: now,
+            last_click_time: now - 10.0,
+            tease_wiggles: 0,
+            last_tease: now,
+            ear_perk: 0.25,
+            eye_open: 1.0,
+            rest_corner: None,
+            long_away: false,
+            reunion_pending: false,
+            last_zone: BodyZone::Back,
         }
     }
     pub fn set_weather(&mut self, weather: u8) {
         self.weather = weather;
+    }
+    /// Provide the active monitor's work area (excluding taskbar) so the fox can quietly
+    /// trot to the bottom-right corner to nap when the user is focused/idle.
+    pub fn set_work_bounds(&mut self, left: f64, top: f64, right: f64, bottom: f64, dpi: f64) {
+        let dpi = dpi.max(0.5);
+        let cx = (right - 108.0 * dpi).clamp(left + 40.0 * dpi, right - 40.0 * dpi);
+        let cy = (bottom - 96.0 * dpi).clamp(top + 40.0 * dpi, bottom - 40.0 * dpi);
+        self.rest_corner = Some([cx, cy]);
+    }
+    /// Classify where the cursor sits relative to the fox's facing direction (Head / Back / Tail).
+    pub fn pointer_body_zone(&self, x: f64, y: f64) -> BodyZone {
+        let fx = self.heading.sin();
+        let fy = self.heading.cos() * ELEVATION_SIN;
+        let norm = fx.hypot(fy).max(0.001);
+        let proj = ((x - self.x) * (fx / norm) + (y - self.y) * (fy / norm)) / self.input_dpi;
+        if proj > 12.0 {
+            BodyZone::Head
+        } else if proj < -16.0 {
+            BodyZone::Tail
+        } else {
+            BodyZone::Back
+        }
     }
     pub fn input(&mut self, input: Input, now: f64) {
         match input {
@@ -305,7 +407,89 @@ impl Engine {
                 }
                 let dot = (v[0] * self.pointer_velocity[0] + v[1] * self.pointer_velocity[1])
                     / self.input_dpi.powi(2);
-                if near && speed > 450.0 && dot < -40000.0 {
+                let zone = self.pointer_body_zone(x, y);
+                self.last_zone = zone;
+                // 1. Body-zone aware petting / tail-teasing detection:
+                //    - Head: extra-cozy squint & faster affection
+                //    - Back: cozy PetEnjoy, sustained strokes -> happy belly-up Roll
+                //    - Tail: playful look-back Tilt / tail-chase Spin!
+                if dist_dip < 85.0 && speed > 24.0 && speed < 720.0 && dot < -600.0 {
+                    if now - self.last_pet_stroke < 1.1 {
+                        self.pet_strokes = self.pet_strokes.saturating_add(1);
+                    } else {
+                        self.pet_strokes = 1;
+                    }
+                    self.last_pet_stroke = now;
+                    if zone == BodyZone::Tail && self.action != Action::PetEnjoy {
+                        if self.pet_strokes >= 2 && now > self.cooldown {
+                            self.spin_dir = if (x - self.x) >= 0.0 { 1.0 } else { -1.0 };
+                            self.reaction = Some((Action::Spin, now + Action::Spin.duration()));
+                            self.cooldown = now + Action::Spin.duration() + 0.8;
+                            self.pet_strokes = 0;
+                        } else if now > self.cooldown {
+                            self.reaction = Some((Action::Tilt, now + Action::Tilt.duration()));
+                        }
+                    } else if self.pet_strokes >= 2 {
+                        let start = *self.pet_since.get_or_insert(now);
+                        let boost = if zone == BodyZone::Head { 0.24 } else { 0.16 };
+                        self.affection = (self.affection + boost).min(1.0);
+                        if now - start >= 2.2 && now > self.cooldown {
+                            // Sustained petting makes the fox happily flop belly-up!
+                            self.reaction = Some((Action::Roll, now + Action::Roll.duration()));
+                            self.cooldown = now + Action::Roll.duration() + 0.8;
+                            self.pet_since = None;
+                            self.pet_strokes = 0;
+                        } else if !matches!(self.reaction.map(|r| r.0), Some(Action::Roll)) {
+                            self.reaction =
+                                Some((Action::PetEnjoy, now + Action::PetEnjoy.duration()));
+                        }
+                    }
+                } else if dist_dip > 110.0 {
+                    self.pet_strokes = 0;
+                    self.pet_since = None;
+                }
+                // 2. Sudden close slash startles a calm/resting fox (with generous cooldown).
+                let calm_state = matches!(
+                    self.action,
+                    Action::Idle | Action::Sit | Action::Sniff | Action::Groom | Action::LieDown
+                );
+                if calm_state
+                    && dist_dip < 58.0
+                    && speed > 1800.0
+                    && self.reversals == 0
+                    && now > self.startle_cooldown
+                    && now > self.cooldown
+                {
+                    self.reaction = Some((Action::Startle, now + Action::Startle.duration()));
+                    self.startle_cooldown = now + 4.5;
+                    self.cooldown = now + Action::Startle.duration() + 0.4;
+                }
+                // 3. Teasing wiggle at medium stalking range triggers Fox Pounce!
+                if dist_dip >= 88.0
+                    && dist_dip <= 185.0
+                    && speed > 110.0
+                    && speed < 440.0
+                    && dot < -1800.0
+                    && calm_state
+                {
+                    self.tease_wiggles = if now - self.last_tease < 0.75 {
+                        self.tease_wiggles.saturating_add(1)
+                    } else {
+                        1
+                    };
+                    self.last_tease = now;
+                    if self.tease_wiggles >= 3 && now > self.cooldown {
+                        self.reaction = Some((Action::Pounce, now + Action::Pounce.duration()));
+                        self.cooldown = now + Action::Pounce.duration() + 1.2;
+                        self.tease_wiggles = 0;
+                    }
+                }
+                if near
+                    && speed > 680.0
+                    && dot < -40000.0
+                    && self.pet_strokes < 2
+                    && self.action != Action::PetEnjoy
+                {
                     self.reversals = if now - self.last_reversal < 0.4 {
                         self.reversals + 1
                     } else {
@@ -318,7 +502,13 @@ impl Engine {
                         self.cooldown = now + 3.5;
                         self.reversals = 0;
                     }
-                } else if near && speed > 12.0 && speed < 170.0 && now > self.cooldown {
+                } else if near
+                    && dist_dip > 52.0
+                    && speed > 12.0
+                    && speed < 170.0
+                    && now > self.cooldown
+                    && self.pet_strokes < 2
+                {
                     self.reaction = Some((Action::Tilt, now + Action::Tilt.duration()));
                     self.cooldown = now + Action::Tilt.duration() + 0.6;
                 }
@@ -329,12 +519,10 @@ impl Engine {
                 self.pointer = [x, y];
                 self.pointer_time = now;
                 self.last_move = now;
-                if self.held && (x - self.press[0]).hypot(y - self.press[1]) / self.input_dpi > 12.0
+                if self.held
+                    && (x - self.press[0]).hypot(y - self.press[1]) / self.input_dpi > 22.0
                 {
                     self.dragged = true;
-                    if near {
-                        self.ball = Some((self.pointer, [0.0; 2], now + 4.0));
-                    }
                 }
             }
             Input::Button(down) if down != self.held => {
@@ -344,28 +532,42 @@ impl Engine {
                     self.press = self.pointer;
                     self.dragged = false;
                 } else if self.dragged {
-                    if (self.pointer[0] - self.x).hypot(self.pointer[1] - self.y) / self.input_dpi
-                        < 220.0
-                    {
+                    // Only spawn & throw a ball if the drag intentionally started right on/near
+                    // the fox (so normal text selection or window dragging never pops a random ball).
+                    let press_near = (self.press[0] - self.x).hypot(self.press[1] - self.y)
+                        / self.input_dpi
+                        < 85.0;
+                    let release_near = (self.pointer[0] - self.x).hypot(self.pointer[1] - self.y)
+                        / self.input_dpi
+                        < 240.0;
+                    if press_near && release_near {
                         self.ball = Some((
                             self.pointer,
-                            self.pointer_velocity.map(|v| v.clamp(-700.0, 700.0) * 0.35),
-                            now + 4.0,
+                            self.pointer_velocity.map(|v| v.clamp(-700.0, 700.0) * 0.42),
+                            now + 4.5,
                         ));
-                        self.reaction = Some((Action::Play, now + 1.5));
+                        self.play_hit = false;
                     }
                 } else if (self.pointer[0] - self.x).hypot(self.pointer[1] - self.y)
                     / self.input_dpi
                     < 150.0
                 {
-                    self.reaction = Some((
-                        if self.pointer[0] < self.x {
-                            Action::PawLeft
-                        } else {
-                            Action::PawRight
-                        },
-                        now + Action::PawLeft.duration(),
-                    ));
+                    if now - self.last_click_time < 0.42 {
+                        // Quick double-click near the fox triggers playful Fox Pounce!
+                        self.reaction = Some((Action::Pounce, now + Action::Pounce.duration()));
+                        self.cooldown = now + Action::Pounce.duration() + 0.5;
+                        self.last_click_time = now - 10.0;
+                    } else {
+                        self.last_click_time = now;
+                        self.reaction = Some((
+                            if self.pointer[0] < self.x {
+                                Action::PawLeft
+                            } else {
+                                Action::PawRight
+                            },
+                            now + Action::PawLeft.duration(),
+                        ));
+                    }
                 }
             }
             Input::Wheel(delta)
@@ -394,6 +596,13 @@ impl Engine {
         let dpi = dpi.max(0.5);
         self.input_dpi = dpi;
         let idle = now - self.last_move;
+        // Track long user absence (>= 90s) so returning triggers an excited reunion greeting!
+        if idle >= 90.0 {
+            self.long_away = true;
+        } else if self.long_away && idle < 0.5 {
+            self.long_away = false;
+            self.reunion_pending = true;
+        }
         let mouse_distance =
             ((self.pointer[0] - self.x) / dpi).hypot((self.pointer[1] - self.y) / dpi);
         let wake_rate = if mouse_distance > 140.0 { 2.0 } else { 1.0 };
@@ -402,9 +611,24 @@ impl Engine {
                 && (now - self.action_start) * wake_rate < Action::Wake.duration();
         let safe_roll =
             self.action == Action::Roll && now - self.action_start < Action::Roll.duration();
-        if mouse_distance > 140.0 && !safe_roll {
+        let safe_pounce =
+            self.action == Action::Pounce && now - self.action_start < Action::Pounce.duration();
+        let safe_startle =
+            self.action == Action::Startle && now - self.action_start < Action::Startle.duration();
+        let safe_hop =
+            self.action == Action::HappyHop && now - self.action_start < Action::HappyHop.duration();
+        if mouse_distance > 140.0 && !safe_roll && !safe_pounce && !safe_startle && !safe_hop {
             self.reaction = None;
         }
+        // Focused-work avoidance: after 18s idle, if work-area corner is set and we're not there
+        // yet, quietly trot to the bottom-right corner before curling into Sleep!
+        let corner_target = if idle > 18.0 {
+            self.rest_corner.filter(|c| {
+                ((c[0] - self.x) / dpi).hypot((c[1] - self.y) / dpi) > 45.0
+            })
+        } else {
+            None
+        };
         let hold_play = self.action == Action::Play
             && now - self.action_start < Action::Play.duration()
             && idle > 0.18;
@@ -427,9 +651,12 @@ impl Engine {
             && reaction.is_some_and(|(a, _)| !matches!(a, Action::Play | Action::Tilt));
         let play_target = self
             .ball
-            .filter(|(_, _, until)| *until > now && !self.held && idle > 0.18)
+            .filter(|(_, _, until)| *until > now && !self.held)
             .map(|(p, _, _)| p);
-        let target = play_target.unwrap_or(self.pointer);
+        let ball_close = play_target.is_some_and(|p| {
+            ((p[0] - self.x) / dpi).hypot((p[1] - self.y) / dpi) < 62.0
+        });
+        let target = corner_target.or(play_target).unwrap_or(self.pointer);
         let lead = if now - self.pointer_time < 0.07
             && mouse_distance > 100.0
             && !hold_reaction
@@ -493,9 +720,9 @@ impl Engine {
                 .powi(2);
             desired_speed = (remaining * 7.0)
                 .min((2.0 * 2100.0 * remaining).sqrt())
-                .min(480.0)
+                .min(if corner_target.is_some() { 155.0 } else { 480.0 })
                 * align;
-            if hold_reaction || wake || safe_roll || hold_play {
+            if hold_reaction || wake || safe_roll || safe_pounce || safe_startle || safe_hop || hold_play {
                 desired_speed = 0.0;
             }
             let mut next = self.velocity;
@@ -520,10 +747,21 @@ impl Engine {
         let braking = ((old_speed - speed) / dt / 1900.0).clamp(0.0, 1.0);
         let action = if wake {
             Action::Wake
+        } else if safe_hop {
+            Action::HappyHop
+        } else if self.reunion_pending && !matches!(self.action, Action::Sleep | Action::Wake) {
+            self.reunion_pending = false;
+            Action::HappyHop
         } else if safe_roll {
             Action::Roll
+        } else if safe_startle {
+            Action::Startle
+        } else if safe_pounce {
+            Action::Pounce
         } else if hold_play {
             Action::Play
+        } else if corner_target.is_some() && speed > 7.0 {
+            Action::Walk
         } else if mouse_distance > 140.0 && speed > run_threshold {
             self.reaction = None;
             Action::Run
@@ -542,16 +780,22 @@ impl Engine {
             Action::Stretch
         } else if self.action == Action::Play && now - self.action_start < Action::Play.duration() {
             Action::Play
-        } else if play_target.is_some() {
+        } else if ball_close {
             Action::Play
         } else if let Some((a, _)) = reaction {
             a
-        } else if idle > 14.0 {
+        } else if idle > 19.5 {
             Action::Sleep
-        } else if idle > 10.5 {
+        } else if idle > 17.8 {
             Action::LieDown
-        } else if idle > 7.5 {
+        } else if idle > 14.2 {
+            Action::LieAlert
+        } else if idle > 12.2 {
+            Action::Yawn
+        } else if idle > 9.6 {
             Action::Scratch
+        } else if idle > 7.2 {
+            Action::Groom
         } else if idle > 5.0 {
             Action::Sniff
         } else if idle > 3.0 {
@@ -670,6 +914,81 @@ impl Engine {
         };
         self.gaze_yaw = approach(self.gaze_yaw, target_yaw, 14.0, dt);
         self.gaze_pitch = approach(self.gaze_pitch, target_pitch, 12.0, dt);
+        // Gentle affection decay when not actively petting
+        if action != Action::PetEnjoy {
+            self.affection = (self.affection - 0.08 * dt).max(0.0);
+        }
+        let act_t = (now - self.action_start) as f32;
+        // Organic automatic blinking every ~3.8s with occasional quick double-blink
+        let blink_cycle = now.rem_euclid(4.1);
+        let single_blink = if blink_cycle < 0.16 {
+            1.0 - (blink_cycle / 0.16 * std::f64::consts::PI).sin() * 0.90
+        } else if blink_cycle > 0.24 && blink_cycle < 0.38 && (now / 4.1).floor() as u64 % 3 == 0 {
+            1.0 - ((blink_cycle - 0.24) / 0.14 * std::f64::consts::PI).sin() * 0.86
+        } else {
+            1.0
+        };
+        let target_eye = match action {
+            Action::Sleep => 0.08,
+            Action::PetEnjoy => if self.last_zone == BodyZone::Head { 0.20 } else { 0.26 },
+            Action::Groom => 0.38,
+            Action::Scratch => 0.32,
+            Action::Yawn => {
+                let yw = super::motion::ramp(act_t, 0.25, 0.65)
+                    * (1.0 - super::motion::ramp(act_t, 1.15, 1.65));
+                1.0 - 0.78 * yw as f64
+            }
+            Action::Roll => 0.35,
+            Action::LieDown => 0.68 * single_blink,
+            Action::LieAlert => 0.95 * single_blink,
+            Action::HappyHop => 0.80,
+            _ => single_blink,
+        };
+        self.eye_open = approach(self.eye_open, target_eye, 22.0, dt);
+        let proximity_alert = ((180.0 - mouse_distance) / 140.0).clamp(0.0, 1.0) * 0.35;
+        let target_ear_perk = match action {
+            Action::PetEnjoy => if self.last_zone == BodyZone::Head { -0.88 } else { -0.78 },
+            Action::Sleep => -0.58,
+            Action::LieDown => -0.32,
+            Action::LieAlert => 0.62 + proximity_alert * 0.6,
+            Action::Brake => -0.52,
+            Action::Groom => -0.18,
+            Action::Yawn => -0.35,
+            Action::Startle | Action::Pounce | Action::Run | Action::HappyHop => 0.95,
+            Action::Tilt | Action::Sniff | Action::Play => 0.68,
+            _ => 0.25 + proximity_alert,
+        };
+        self.ear_perk = approach(self.ear_perk, target_ear_perk, 12.0, dt);
+        // Independent left/right ear radar + subtle micro-twitches
+        let twitch_l = ((now * 1.9).sin().powi(9)) * 0.18;
+        let twitch_r = ((now * 1.43 + 2.1).sin().powi(9)) * 0.18;
+        let ear_swivel = if matches!(action, Action::Sleep | Action::PetEnjoy) {
+            [0.0, 0.0]
+        } else {
+            [
+                (self.gaze_yaw.clamp(-0.6, 0.8) * 0.45 + twitch_l) as f32,
+                (self.gaze_yaw.clamp(-0.8, 0.6) * 0.45 + twitch_r) as f32,
+            ]
+        };
+        let jaw_open = match action {
+            Action::Yawn => {
+                super::motion::ramp(act_t, 0.20, 0.62)
+                    * (1.0 - super::motion::ramp(act_t, 1.15, 1.70))
+            }
+            Action::PetEnjoy => 0.14 + (self.affection as f32) * 0.10,
+            Action::Run | Action::Play | Action::Pounce => 0.16,
+            _ => 0.0,
+        };
+        let tail_wag = match action {
+            Action::PetEnjoy | Action::HappyHop => 1.75,
+            Action::Play | Action::Pounce | Action::PawLeft | Action::PawRight => 1.45,
+            Action::Spin | Action::Run => 1.35,
+            Action::Sleep => 0.04,
+            Action::LieDown => 0.15,
+            Action::LieAlert => 0.35,
+            Action::Startle => 0.20,
+            _ => (0.45 + self.affection as f32 * 0.85).min(1.4),
+        };
         Pose {
             action: action.name(),
             kind: action,
@@ -722,6 +1041,12 @@ impl Engine {
             head_tilt,
             spin_dir: self.spin_dir,
             weather: self.weather,
+            eye_open: self.eye_open as f32,
+            ear_perk: self.ear_perk as f32,
+            ear_swivel,
+            jaw_open,
+            tail_wag,
+            affection: self.affection as f32,
         }
     }
 
@@ -782,13 +1107,16 @@ mod tests {
         let mut e = Engine::new(0.0, 0.0, 0.0);
         assert_eq!(e.step(4.0, 0.016, 1.0).kind, Action::Sit);
         assert_eq!(e.step(6.0, 0.016, 1.0).kind, Action::Sniff);
-        assert_eq!(e.step(8.5, 0.016, 1.0).kind, Action::Scratch);
-        assert_eq!(e.step(11.5, 0.016, 1.0).kind, Action::LieDown);
-        assert_eq!(e.step(15.0, 0.016, 1.0).kind, Action::Sleep);
-        e.input(Input::Move(800.0, 0.0), 15.01);
-        assert_eq!(e.step(15.02, 0.016, 1.0).kind, Action::Wake);
+        assert_eq!(e.step(8.0, 0.016, 1.0).kind, Action::Groom);
+        assert_eq!(e.step(10.5, 0.016, 1.0).kind, Action::Scratch);
+        assert_eq!(e.step(13.0, 0.016, 1.0).kind, Action::Yawn);
+        assert_eq!(e.step(15.0, 0.016, 1.0).kind, Action::LieAlert);
+        assert_eq!(e.step(18.2, 0.016, 1.0).kind, Action::LieDown);
+        assert_eq!(e.step(20.5, 0.016, 1.0).kind, Action::Sleep);
+        e.input(Input::Move(800.0, 0.0), 20.51);
+        assert_eq!(e.step(20.52, 0.016, 1.0).kind, Action::Wake);
         for i in 1..=80 {
-            e.step(15.02 + i as f64 / 60.0, 1.0 / 60.0, 1.0);
+            e.step(20.52 + i as f64 / 60.0, 1.0 / 60.0, 1.0);
         }
         assert!(e.x > 80.0);
         assert!(matches!(
@@ -820,7 +1148,7 @@ mod tests {
         assert_eq!(e.reaction, first);
         e.input(Input::Wheel(3.0), 2.5);
         assert_eq!(e.reaction.map(|r| r.0), Some(Action::Roll));
-        assert_eq!(Action::ALL.len(), 18);
+        assert_eq!(Action::ALL.len(), 25);
     }
     #[test]
     fn circling_mouse_around_dog_triggers_directional_spin() {
@@ -840,10 +1168,20 @@ mod tests {
         let mut e = Engine::new(0.0, 0.0, 0.0);
         e.input(Input::Button(true), 0.1);
         e.input(Input::Move(25.0, 0.0), 0.2);
+        // Mid-drag must not prematurely pop a ball before release.
+        assert!(e.step(0.21, 0.016, 1.0).ball.is_none());
         e.input(Input::Button(false), 0.3);
         assert!(e.step(0.31, 0.016, 1.0).ball.is_some());
         assert!(!e.play_hit);
-        assert!(e.step(5.0, 0.016, 1.0).ball.is_none());
+        assert!(e.step(5.5, 0.016, 1.0).ball.is_none());
+
+        // Dragging from far away (e.g. selecting text / moving a window) into fox's area must NOT spawn a ball.
+        let mut e2 = Engine::new(0.0, 0.0, 0.0);
+        e2.input(Input::Move(300.0, 0.0), 0.1);
+        e2.input(Input::Button(true), 0.2);
+        e2.input(Input::Move(30.0, -10.0), 0.3);
+        e2.input(Input::Button(false), 0.4);
+        assert!(e2.step(0.41, 0.016, 1.0).ball.is_none());
     }
     #[test]
     fn play_preview_pushes_on_contact_then_follows_the_rolling_ball() {
@@ -944,5 +1282,85 @@ mod tests {
             }
         }
         assert!(shook, "dog must periodically shake off rain when weather is Rainy");
+    }
+    #[test]
+    fn gentle_petting_triggers_pet_enjoy_and_sustained_petting_rolls_belly_up() {
+        let mut e = Engine::new(0.0, 0.0, 0.0);
+        e.x = 0.0;
+        e.y = 0.0;
+        let mut saw_pet_enjoy = false;
+        let mut saw_roll = false;
+        for i in 0..24 {
+            let t = 0.1 + i as f64 * 0.16;
+            let x = if i % 2 == 0 { 26.0 } else { -26.0 };
+            e.input(Input::Move(x, 0.0), t);
+            let p = e.step(t + 0.01, 0.016, 1.0);
+            if p.kind == Action::PetEnjoy {
+                saw_pet_enjoy = true;
+                assert!(p.affection > 0.0);
+            }
+            if p.kind == Action::Roll {
+                saw_roll = true;
+                break;
+            }
+        }
+        assert!(saw_pet_enjoy, "gentle strokes over fox must trigger PetEnjoy");
+        assert!(e.ear_perk < 0.0, "petting should fold airplane ears");
+        assert!(saw_roll, "sustained petting must trigger happy belly-up Roll");
+    }
+    #[test]
+    fn sudden_close_slash_startles_with_cooldown_and_double_click_pounces() {
+        let mut e = Engine::new(0.0, 0.0, 0.0);
+        e.x = 0.0;
+        e.y = 0.0;
+        e.input(Input::Move(-25.0, 0.0), 0.10);
+        e.input(Input::Move(25.0, 0.0), 0.12); // speed = 2500 dip/s at dist 25
+        let p = e.step(0.13, 0.016, 1.0);
+        assert_eq!(p.kind, Action::Startle);
+        assert!(p.ear_perk > 0.3);
+
+        let mut e2 = Engine::new(0.0, 0.0, 0.0);
+        e2.x = 0.0;
+        e2.y = 0.0;
+        e2.input(Input::Move(60.0, 0.0), 0.10);
+        e2.input(Input::Button(true), 0.20);
+        e2.input(Input::Button(false), 0.24);
+        e2.input(Input::Button(true), 0.36);
+        e2.input(Input::Button(false), 0.40);
+        assert_eq!(e2.step(0.41, 0.016, 1.0).kind, Action::Pounce);
+    }
+    #[test]
+    fn corner_sleep_reunion_hop_and_tail_zone_tease_work() {
+        // 1. Corner sleep: fox trots toward bottom-right work corner when idle > 18s
+        let mut e = Engine::new(200.0, 200.0, 0.0);
+        e.set_work_bounds(0.0, 0.0, 1920.0, 1040.0, 1.0);
+        let start_x = e.x;
+        for i in 0..90 {
+            e.step(18.5 + i as f64 / 60.0, 1.0 / 60.0, 1.0);
+        }
+        assert!(e.x > start_x + 40.0, "idle fox should trot toward corner to avoid blocking work");
+
+        // 2. Reunion greeting: returning after >= 90s idle triggers HappyHop after Wake
+        let mut e2 = Engine::new(100.0, 100.0, 0.0);
+        assert_eq!(e2.step(95.0, 0.016, 1.0).kind, Action::Sleep);
+        e2.input(Input::Move(110.0, 100.0), 95.1);
+        let mut saw_hop = false;
+        for i in 1..=140 {
+            let p = e2.step(95.1 + i as f64 / 60.0, 1.0 / 60.0, 1.0);
+            if p.kind == Action::HappyHop {
+                saw_hop = true;
+                break;
+            }
+        }
+        assert!(saw_hop, "returning after long absence must trigger excited HappyHop greeting");
+
+        // 3. Body zone classification: head (+facing) vs tail (-facing)
+        let mut e3 = Engine::new(0.0, 0.0, 0.0);
+        e3.x = 0.0;
+        e3.y = 0.0;
+        e3.heading = std::f64::consts::FRAC_PI_2; // facing +X
+        assert_eq!(e3.pointer_body_zone(30.0, 0.0), BodyZone::Head);
+        assert_eq!(e3.pointer_body_zone(0.0, 0.0), BodyZone::Back);
+        assert_eq!(e3.pointer_body_zone(-30.0, 0.0), BodyZone::Tail);
     }
 }

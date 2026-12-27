@@ -1,3 +1,6 @@
+use crate::components::antd::grid::{Col, Row};
+use crate::components::antd::segmented::Segmented;
+use crate::components::antd::setting_row::{SettingFlexCard, SettingPairCard};
 use crate::components::page_header::page_header;
 use crate::icons::{ActionIcon, icon};
 use crate::services::AppServices;
@@ -392,8 +395,7 @@ impl TaskbarWidgetPage {
 }
 
 impl Render for TaskbarWidgetPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let viewport_w = f32::from(window.viewport_size().width);
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let telemetry = self.latest_telemetry();
         let preview_spec = to_preview_spec(&self.config);
         let est_width = estimate_preferred_width(&preview_spec).round() as i32;
@@ -985,92 +987,68 @@ impl Render for TaskbarWidgetPage {
         // 卡片 3：排版与间距
         // ====================================================================
         let layout_card = GroupBox::new().outline().title("排版与间距").child(
-            v_flex()
-                .gap_3()
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            v_flex()
-                                .child(div().text_xs().font_medium().child("字体粗细"))
-                                .child(div().text_size(px(11.0)).text_color(muted_fg).child("固定字体：微软雅黑 · 固定宽度防晃动")),
-                        )
-                        .child(
-                            div()
-                                .w(px(136.0))
-                                .child(Select::new(&self.weight_select).with_size(Size::Small)),
-                        ),
+            SettingPairCard::new()
+                .item(
+                    "字体粗细",
+                    div()
+                        .w(px(136.0))
+                        .child(Select::new(&self.weight_select).with_size(Size::Small)),
                 )
-                .child(Separator::horizontal())
-                .child(
-                    v_flex()
-                        .gap_2()
-                        .child(div().text_xs().font_medium().child("布局密度预设"))
-                        .child({
-                            let selected_density = if !self.config.compact_units {
-                                3
-                            } else if self.config.group_gap <= 7.0
-                                && self.config.double_row_font_size <= 9.75
-                            {
-                                0
-                            } else if self.config.group_gap >= 14.0 {
-                                2
-                            } else {
-                                1
-                            };
-                            TabBar::new("taskbar-density-preset")
-                                .pill()
-                                .xsmall()
-                                .selected_index(selected_density)
-                                .on_click(cx.listener(|this, idx: &usize, window, cx| {
-                                    this.update_config(
-                                        |c| match *idx {
-                                            0 => {
-                                                c.compact_units = true;
-                                                c.single_row_font_size = 12.0;
-                                                c.double_row_font_size = 9.5;
-                                                c.group_gap = 6.0;
-                                                c.horizontal_offset = 0;
-                                            }
-                                            2 => {
-                                                c.compact_units = true;
-                                                c.single_row_font_size = 14.0;
-                                                c.double_row_font_size = 11.5;
-                                                c.group_gap = 16.0;
-                                                c.horizontal_offset = 0;
-                                            }
-                                            3 => {
-                                                c.compact_units = false;
-                                                c.single_row_font_size = 13.0;
-                                                c.double_row_font_size = 10.5;
-                                                c.group_gap = 12.0;
-                                                c.horizontal_offset = 0;
-                                            }
-                                            _ => {
-                                                c.compact_units = true;
-                                                c.single_row_font_size = 13.0;
-                                                c.double_row_font_size = 10.5;
-                                                c.group_gap = 10.0;
-                                                c.horizontal_offset = 0;
-                                            }
-                                        },
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .child(Tab::new().label("紧凑"))
-                                .child(Tab::new().label("正常"))
-                                .child(Tab::new().label("稀疏"))
-                                .child(Tab::new().label("自适应宽"))
-                        })
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("紧凑 / 正常 / 稀疏为固定槽宽（上下左右紧凑排布）；自适应宽按完整单位动态伸缩。"),
-                        ),
+                .item(
+                    "布局密度",
+                    {
+                        let selected_density = if !self.config.compact_units {
+                            3
+                        } else if self.config.group_gap <= 7.0
+                            && self.config.double_row_font_size <= 9.75
+                        {
+                            0
+                        } else if self.config.group_gap >= 14.0 {
+                            2
+                        } else {
+                            1
+                        };
+                        Segmented::new("taskbar-density-preset")
+                            .small()
+                            .selected(selected_density)
+                            .options(["紧凑", "正常", "稀疏", "自适应宽"])
+                            .on_change(cx.listener(|this, idx: &usize, window, cx| {
+                                this.update_config(
+                                    |c| match *idx {
+                                        0 => {
+                                            c.compact_units = true;
+                                            c.single_row_font_size = 12.0;
+                                            c.double_row_font_size = 9.5;
+                                            c.group_gap = 6.0;
+                                            c.horizontal_offset = 0;
+                                        }
+                                        2 => {
+                                            c.compact_units = true;
+                                            c.single_row_font_size = 14.0;
+                                            c.double_row_font_size = 11.5;
+                                            c.group_gap = 16.0;
+                                            c.horizontal_offset = 0;
+                                        }
+                                        3 => {
+                                            c.compact_units = false;
+                                            c.single_row_font_size = 13.0;
+                                            c.double_row_font_size = 10.5;
+                                            c.group_gap = 12.0;
+                                            c.horizontal_offset = 0;
+                                        }
+                                        _ => {
+                                            c.compact_units = true;
+                                            c.single_row_font_size = 13.0;
+                                            c.double_row_font_size = 10.5;
+                                            c.group_gap = 10.0;
+                                            c.horizontal_offset = 0;
+                                        }
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }))
+                    },
                 ),
         );
 
@@ -1079,78 +1057,50 @@ impl Render for TaskbarWidgetPage {
         // ====================================================================
         let metrics_card = GroupBox::new().outline().title("指标与进度条").child(
             v_flex()
-                .gap_3()
+                .gap_2p5()
                 .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(div().text_xs().font_medium().child("内存显示模式"))
-                        .child(
+                    SettingPairCard::new()
+                        .item(
+                            "内存显示",
                             div()
                                 .w(px(148.0))
                                 .child(Select::new(&self.mem_mode_select).with_size(Size::Small)),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(div().text_xs().font_medium().child("显存显示模式"))
-                        .child(
+                        )
+                        .item(
+                            "显存显示",
                             div()
                                 .w(px(148.0))
                                 .child(Select::new(&self.vram_mode_select).with_size(Size::Small)),
-                        ),
-                )
-                .child(Separator::horizontal())
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(div().text_xs().child("底部微可视化（全指标）"))
-                        .child(
-                            TabBar::new("widget-bottom-visual-tabs")
-                                .pill()
-                                .xsmall()
-                                .selected_index(self.config.bottom_visual.index())
-                                .child(Tab::new().label("关闭"))
-                                .child(Tab::new().label("极细底条"))
-                                .child(Tab::new().label("迷你折线"))
-                                .on_click(cx.listener(|this, idx: &usize, window, cx| {
+                        )
+                        .item(
+                            "底部微可视化",
+                            Segmented::new("widget-bottom-visual-tabs")
+                                .small()
+                                .selected(self.config.bottom_visual.index())
+                                .options(["关闭", "极细底条", "迷你折线"])
+                                .on_change(cx.listener(|this, idx: &usize, window, cx| {
                                     let next = TaskbarBottomVisual::from_index(*idx);
-                                    this.update_config(
-                                        |c| c.bottom_visual = next,
-                                        window,
-                                        cx,
-                                    );
+                                    this.update_config(|c| c.bottom_visual = next, window, cx);
                                 })),
                         ),
                 )
                 .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_xs().child("极简单位（0K / 45K / 1.2M）"))
+                    SettingFlexCard::new()
                         .child(
                             Switch::new("widget-compact-units")
+                                .with_size(Size::Small)
                                 .checked(self.config.compact_units)
+                                .label("极简单位（0K / 1.2M）")
                                 .on_click(cx.listener(|this, v: &bool, window, cx| {
                                     let b = *v;
                                     this.update_config(|c| c.compact_units = b, window, cx);
                                 })),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_xs().child("零速弱化（< 1 KB/s 半透明）"))
+                        )
                         .child(
                             Switch::new("widget-dim-zero")
+                                .with_size(Size::Small)
                                 .checked(self.config.dim_zero_speed)
+                                .label("零速弱化（< 1 KB/s）")
                                 .on_click(cx.listener(|this, v: &bool, window, cx| {
                                     let b = *v;
                                     this.update_config(|c| c.dim_zero_speed = b, window, cx);
@@ -1159,23 +1109,11 @@ impl Render for TaskbarWidgetPage {
                 ),
         );
 
-        // 2 张平衡参数卡片：宽屏等宽双列并排，窄屏单列堆叠
-        let params_section = if viewport_w >= 840.0 {
-            h_flex()
-                .w_full()
-                .items_start()
-                .gap_4()
-                .child(div().flex_1().min_w_0().child(layout_card))
-                .child(div().flex_1().min_w_0().child(metrics_card))
-                .into_any_element()
-        } else {
-            v_flex()
-                .w_full()
-                .gap_4()
-                .child(layout_card)
-                .child(metrics_card)
-                .into_any_element()
-        };
+        // 2 张平衡参数卡片：基于 Ant Design 24 栅格，中宽屏双列并排，窄屏单列堆叠
+        let params_section = Row::new()
+            .gutter(16.0)
+            .col(Col::new(24).md(12).child(layout_card))
+            .col(Col::new(24).md(12).child(metrics_card));
 
         v_flex()
             .size_full()
