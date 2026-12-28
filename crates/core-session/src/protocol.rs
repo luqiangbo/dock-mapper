@@ -609,6 +609,10 @@ pub struct TranslationOverlayBlock {
     pub is_heading: bool,
     /// 边缘采样得到的背景遮罩色（RGBA 0..255）
     pub bg_rgba: [u8; 4],
+    /// 渐变背景终点色（当外围四边存在明显色差时启用渐变擦除，None 表示纯色）
+    pub bg_gradient_end_rgba: Option<[u8; 4]>,
+    /// 渐变方向角度（度：180.0 = 纵向自上而下，90.0 = 横向自左向右）
+    pub bg_gradient_angle_deg: f32,
     /// 高对比文字色（RGBA 0..255）
     pub text_rgba: [u8; 4],
 }

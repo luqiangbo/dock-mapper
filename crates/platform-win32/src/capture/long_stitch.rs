@@ -817,6 +817,8 @@ impl IncrementalStitcher {
             sticky_tail.min(max_sticky)
         };
         let effective_canvas_end = total_len.saturating_sub(effective_sticky_tail);
+        let motion_cross =
+            self.detect_motion_cross_range(&frame_lines, active_start, active_end);
 
         let verify_candidates = |candidates: &[(u64, usize)]| -> Option<(usize, f64, f64)> {
             let mut best_match: Option<(usize, f64, f64)> = None;
@@ -836,6 +838,7 @@ impl IncrementalStitcher {
                     ov_frame_start,
                     ov_canvas_start,
                     max_ov,
+                    motion_cross,
                 );
                 // 鲁棒门限（已剔除 20% 离群行，容忍评论区懒加载头像/悬浮按钮/ClearType 亚像素微抖）
                 let passes = if best_probe_var < (probe_len as u64) * 12 {
@@ -1020,8 +1023,62 @@ impl IncrementalStitcher {
         if rows == 0 { 0.0 } else { sum / rows as f64 }
     }
 
+    /// 帧差动态列掩码（Motion Mask）：按 32 个副轴分桶计算当前帧与上一帧的像素差分，
+    /// 自动剔除左右两侧完全静止的固定导航栏/目录栏/滚动条，仅保留真实发生滚动的活跃列区间。
+    fn detect_motion_cross_range(
+        &self,
+        frame_lines: &[u8],
+        active_start: usize,
+        active_end: usize,
+    ) -> Option<(usize, usize)> {
+        let cross = self.cross_len as usize;
+        if cross < 96 || active_end <= active_start + 8 || self.last_frame_lines.len() < frame_lines.len() {
+            return None;
+        }
+        const BUCKETS: usize = 32;
+        let stride = self.line_stride();
+        let rows = active_end - active_start;
+        let row_step = (rows / 24).max(1);
+        let mut bucket_mad = [0.0f64; BUCKETS];
+        let mut bucket_cnt = [0u64; BUCKETS];
+
+        let mut r = active_start;
+        while r < active_end {
+            let fa = &frame_lines[r * stride..(r + 1) * stride];
+            let la = &self.last_frame_lines[r * stride..(r + 1) * stride];
+            for b in 0..BUCKETS {
+                let bx0 = (b * cross) / BUCKETS;
+                let bx1 = (((b + 1) * cross) / BUCKETS).max(bx0 + 1);
+                let mid = (bx0 + bx1) / 2;
+                let i = mid * 4;
+                let diff = (fa[i] as i32 - la[i] as i32).unsigned_abs() as u64
+                    + (fa[i + 1] as i32 - la[i + 1] as i32).unsigned_abs() as u64
+                    + (fa[i + 2] as i32 - la[i + 2] as i32).unsigned_abs() as u64;
+                bucket_mad[b] += diff as f64 / 3.0;
+                bucket_cnt[b] += 1;
+            }
+            r += row_step;
+        }
+
+        let is_moving = |b: usize| -> bool {
+            bucket_cnt[b] > 0 && (bucket_mad[b] / bucket_cnt[b] as f64) >= 1.5
+        };
+        let first_moving = (0..BUCKETS).find(|&b| is_moving(b))?;
+        let last_moving = (0..BUCKETS).rev().find(|&b| is_moving(b))?;
+        if first_moving == 0 && last_moving + 1 == BUCKETS {
+            return None;
+        }
+        let x_start = (first_moving * cross) / BUCKETS;
+        let x_end = (((last_moving + 1) * cross) / BUCKETS).min(cross);
+        if x_end.saturating_sub(x_start) >= (cross / 4).max(32) {
+            Some((x_start, x_end))
+        } else {
+            None
+        }
+    }
+
     /// 2D 网格分块 Trimmed-NCC + MAD（最多 8×8 = 64 个局部块）：
-    /// 1. 自动忽略右侧 20px（滚动条与悬浮按钮区）与左侧 4px；
+    /// 1. 优先采用帧差动态列掩码自动剔除静止侧边栏/悬浮条，否则忽略右侧 20px（滚动条）与左侧 4px；
     /// 2. 按 2D 网格分块统计并自动剔除差异最大的 25% 离群块，
     ///    即使左侧存在大面积播放中 GIF/懒加载大图，同一行右侧的文字块依然 100% 参与对齐！
     fn compute_overlap_ncc_mad(
@@ -1030,10 +1087,13 @@ impl IncrementalStitcher {
         frame_start: usize,
         canvas_start: usize,
         len: usize,
+        motion_cross: Option<(usize, usize)>,
     ) -> (f64, f64) {
         let cross = self.cross_len as usize;
         let stride = self.line_stride();
-        let (x_start, x_end) = if cross > 120 {
+        let (x_start, x_end) = if let Some((ms, me)) = motion_cross {
+            (ms, me)
+        } else if cross > 120 {
             (4usize, cross - 20)
         } else {
             (0usize, cross)

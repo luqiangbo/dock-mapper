@@ -282,15 +282,28 @@ impl CaptureShell {
                 &block.masks_world
             };
             for mask in masks {
-                root = root.child(
-                    div()
-                        .absolute()
-                        .left(px(mask.x))
-                        .top(px(mask.y))
-                        .w(px(mask.w))
-                        .h(px(mask.h))
-                        .bg(rgba(u32::from_be_bytes(block.bg_rgba))),
-                );
+                let mut el = div()
+                    .absolute()
+                    .left(px(mask.x))
+                    .top(px(mask.y))
+                    .w(px(mask.w))
+                    .h(px(mask.h));
+                if let Some(end_rgba) = block.bg_gradient_end_rgba {
+                    el = el.bg(gpui_kit::gpui::linear_gradient(
+                        block.bg_gradient_angle_deg,
+                        gpui_kit::gpui::linear_color_stop(
+                            rgba(u32::from_be_bytes(block.bg_rgba)),
+                            0.0,
+                        ),
+                        gpui_kit::gpui::linear_color_stop(
+                            rgba(u32::from_be_bytes(end_rgba)),
+                            1.0,
+                        ),
+                    ));
+                } else {
+                    el = el.bg(rgba(u32::from_be_bytes(block.bg_rgba)));
+                }
+                root = root.child(el);
             }
         }
         for (index, block) in self.translation_overlay.active_blocks().iter().enumerate() {

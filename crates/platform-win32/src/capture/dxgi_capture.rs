@@ -25,7 +25,11 @@ use windows::{
                 ID3D11Texture2D,
             },
             Dxgi::{
-                CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
+                Common::{
+                    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R10G10B10A2_UNORM,
+                    DXGI_FORMAT_R16G16B16A16_FLOAT,
+                },
+                CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutput5,
                 IDXGIOutputDuplication,
             },
         },
@@ -210,10 +214,28 @@ impl CaptureManager {
                 };
                 let desc = unsafe { output.GetDesc() }.map_err(display_error)?;
                 if rect_from_dxgi(desc.DesktopCoordinates) == wanted {
-                    let output: IDXGIOutput1 = output.cast().map_err(display_error)?;
                     let (device, context) = create_d3d11_device_for_adapter(&adapter)?;
-                    let duplication =
-                        unsafe { output.DuplicateOutput(&device) }.map_err(display_error)?;
+                    // 优先使用 IDXGIOutput5::DuplicateOutput1 声明支持 HDR(FP16/10-bit) + SDR(BGRA8)，
+                    // 避免 Windows HDR 开启时桌面抓屏被强制截断发灰；旧驱动自动回退 DuplicateOutput。
+                    let supported_formats = [
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        DXGI_FORMAT_R10G10B10A2_UNORM,
+                    ];
+                    let duplication = if let Ok(output5) = output.cast::<IDXGIOutput5>() {
+                        match unsafe { output5.DuplicateOutput1(&device, 0, &supported_formats) } {
+                            Ok(dup) => dup,
+                            Err(_) => {
+                                let output1: IDXGIOutput1 =
+                                    output.cast().map_err(display_error)?;
+                                unsafe { output1.DuplicateOutput(&device) }
+                                    .map_err(display_error)?
+                            }
+                        }
+                    } else {
+                        let output1: IDXGIOutput1 = output.cast().map_err(display_error)?;
+                        unsafe { output1.DuplicateOutput(&device) }.map_err(display_error)?
+                    };
                     self.outputs.insert(
                         wanted,
                         OutputCapture {
@@ -331,7 +353,14 @@ impl OutputCapture {
             if desc.Width != self.width || desc.Height != self.height {
                 return Err("DXGI output size changed".into());
             }
-            if self.staging.is_none() {
+            let recreate_staging = self.staging.as_ref().is_none_or(|st| {
+                let mut sdesc = Default::default();
+                unsafe { st.GetDesc(&mut sdesc) };
+                sdesc.Format != desc.Format
+                    || sdesc.Width != desc.Width
+                    || sdesc.Height != desc.Height
+            });
+            if recreate_staging {
                 let staging_desc = D3D11_TEXTURE2D_DESC {
                     Width: desc.Width,
                     Height: desc.Height,
@@ -363,17 +392,13 @@ impl OutputCapture {
                     .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
             }
             .map_err(display_error)?;
-            let row_bytes = self.width as usize * 4;
-            let mut bytes = vec![0_u8; row_bytes * self.height as usize];
-            for row in 0..self.height as usize {
-                let source = unsafe {
-                    slice::from_raw_parts(
-                        (mapped.pData as *const u8).add(row * mapped.RowPitch as usize),
-                        row_bytes,
-                    )
-                };
-                bytes[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(source);
-            }
+            let bytes = convert_mapped_desktop_to_bgra(
+                mapped.pData as *const u8,
+                mapped.RowPitch as usize,
+                self.width as usize,
+                self.height as usize,
+                desc.Format,
+            )?;
             unsafe { self.context.Unmap(staging, 0) };
             Ok(Some(BgraFrame {
                 width: self.width,
@@ -427,13 +452,132 @@ fn frame_is_acceptable(last_present_time: i64, not_before: Option<i64>) -> bool 
     }
 }
 
+/// 将 DXGI 映射桌面帧（SDR BGRA8 / HDR scRGB FP16 / 10-bit R10G10B10A2）统一转换为 sRGB BGRA8。
+fn convert_mapped_desktop_to_bgra(
+    src_ptr: *const u8,
+    row_pitch: usize,
+    width: usize,
+    height: usize,
+    format: DXGI_FORMAT,
+) -> Result<Vec<u8>, String> {
+    let row_bytes = width * 4;
+    let mut bytes = vec![0_u8; row_bytes * height];
+    if format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+        for row in 0..height {
+            let src = unsafe { slice::from_raw_parts(src_ptr.add(row * row_pitch), width * 8) };
+            let dst = &mut bytes[row * row_bytes..(row + 1) * row_bytes];
+            for x in 0..width {
+                let s = x * 8;
+                let r = f16_to_f32(u16::from_le_bytes([src[s], src[s + 1]]));
+                let g = f16_to_f32(u16::from_le_bytes([src[s + 2], src[s + 3]]));
+                let b = f16_to_f32(u16::from_le_bytes([src[s + 4], src[s + 5]]));
+                let (sr, sg, sb) = hdr_linear_to_srgb_u8(r, g, b);
+                let d = x * 4;
+                dst[d] = sb;
+                dst[d + 1] = sg;
+                dst[d + 2] = sr;
+                dst[d + 3] = 255;
+            }
+        }
+    } else if format == DXGI_FORMAT_R10G10B10A2_UNORM {
+        for row in 0..height {
+            let src = unsafe { slice::from_raw_parts(src_ptr.add(row * row_pitch), row_bytes) };
+            let dst = &mut bytes[row * row_bytes..(row + 1) * row_bytes];
+            for x in 0..width {
+                let s = x * 4;
+                let packed = u32::from_le_bytes([src[s], src[s + 1], src[s + 2], src[s + 3]]);
+                let r = ((packed & 0x3FF) * 255 / 1023) as u8;
+                let g = (((packed >> 10) & 0x3FF) * 255 / 1023) as u8;
+                let b = (((packed >> 20) & 0x3FF) * 255 / 1023) as u8;
+                let d = x * 4;
+                dst[d] = b;
+                dst[d + 1] = g;
+                dst[d + 2] = r;
+                dst[d + 3] = 255;
+            }
+        }
+    } else {
+        for row in 0..height {
+            let source = unsafe { slice::from_raw_parts(src_ptr.add(row * row_pitch), row_bytes) };
+            bytes[row * row_bytes..(row + 1) * row_bytes].copy_from_slice(source);
+        }
+    }
+    Ok(bytes)
+}
+
+/// 纯 Rust IEEE-754 half-precision (f16) → f32 解码，零额外依赖。
+#[inline]
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = ((bits >> 15) as u32) << 31;
+    let exp = ((bits >> 10) & 0x1F) as u32;
+    let mant = (bits & 0x03FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e = 127 - 14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        f32::from_bits(sign | (e << 23) | (m << 13))
+    } else if exp == 31 {
+        f32::from_bits(sign | (0xFF << 23) | (mant << 13))
+    } else {
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+}
+
+/// Windows HDR scRGB 线性像素 → ACES Filmic 色调映射 + sRGB Gamma 编码，避免 HDR 截屏发灰或高光死白。
+#[inline]
+fn hdr_linear_to_srgb_u8(r: f32, g: f32, b: f32) -> (u8, u8, u8) {
+    let tone_srgb = |v: f32| -> u8 {
+        let x = v.max(0.0);
+        // 若位于常规 SDR [0..1] 区间，近似保持原色；高光 > 1.0 平滑 ACES 压缩
+        let mapped = if x <= 1.0 {
+            x
+        } else {
+            let a = 2.51;
+            let b_c = 0.03;
+            let c = 2.43;
+            let d = 0.59;
+            let e = 0.14;
+            ((x * (a * x + b_c)) / (x * (c * x + d) + e)).clamp(0.0, 1.0)
+        };
+        let srgb = if mapped <= 0.0031308 {
+            mapped * 12.92
+        } else {
+            1.055 * mapped.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb.clamp(0.0, 1.0) * 255.0).round() as u8
+    };
+    (tone_srgb(r), tone_srgb(g), tone_srgb(b))
+}
+
 fn display_error(error: windows::core::Error) -> String {
     format!("DXGI capture failed: {error}")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{MonitorRect, frame_is_acceptable, frame_is_current};
+    use super::{
+        MonitorRect, f16_to_f32, frame_is_acceptable, frame_is_current, hdr_linear_to_srgb_u8,
+    };
+
+    #[test]
+    fn f16_and_hdr_tone_mapping_preserve_sdr_and_compress_highlights() {
+        assert!((f16_to_f32(0x3C00) - 1.0).abs() < 1e-4);
+        assert!((f16_to_f32(0x0000) - 0.0).abs() < 1e-6);
+        assert!((f16_to_f32(0x4400) - 4.0).abs() < 1e-3);
+        let (r0, g0, b0) = hdr_linear_to_srgb_u8(0.0, 0.5, 1.0);
+        assert_eq!(r0, 0);
+        assert!(g0 > 180 && g0 < 195);
+        assert_eq!(b0, 255);
+        let (rh, _, _) = hdr_linear_to_srgb_u8(4.0, 4.0, 4.0);
+        assert!(rh >= 245);
+    }
 
     #[test]
     fn cached_desktop_and_mouse_only_frames_cannot_reintroduce_a_hidden_window() {

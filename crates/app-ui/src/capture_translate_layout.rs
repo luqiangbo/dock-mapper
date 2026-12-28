@@ -294,6 +294,131 @@ pub fn sample_edge_background_and_contrast(
     (bg, fg)
 }
 
+/// 分别采样文字框外围上/下/左/右四条边的中位色，用于检测渐变背景并构造平滑线性渐变擦除。
+fn sample_edge_background_gradient_and_contrast(
+    crop_rgba: Option<&RgbaImage>,
+    rect_px: [f32; 4],
+) -> ([u8; 4], Option<[u8; 4]>, f32, [u8; 4]) {
+    let (bg, fg) = sample_edge_background_and_contrast(crop_rgba, rect_px);
+    let Some(img) = crop_rgba else {
+        return (bg, None, 180.0, fg);
+    };
+    let (w, h) = img.dimensions();
+    if w < 4 || h < 4 {
+        return (bg, None, 180.0, fg);
+    }
+    let x0 = (rect_px[0].floor() as i32 - 2).clamp(0, w as i32 - 1) as u32;
+    let y0 = (rect_px[1].floor() as i32 - 2).clamp(0, h as i32 - 1) as u32;
+    let x1 = ((rect_px[0] + rect_px[2]).ceil() as i32 + 1).clamp(0, w as i32 - 1) as u32;
+    let y1 = ((rect_px[1] + rect_px[3]).ceil() as i32 + 1).clamp(0, h as i32 - 1) as u32;
+
+    let median_rgb = |mut rs: Vec<u8>, mut gs: Vec<u8>, mut bs: Vec<u8>| -> Option<[u8; 3]> {
+        if rs.is_empty() {
+            return None;
+        }
+        rs.sort_unstable();
+        gs.sort_unstable();
+        bs.sort_unstable();
+        let m = rs.len() / 2;
+        Some([rs[m], gs[m], bs[m]])
+    };
+
+    let sample_h = |y: u32| -> Option<[u8; 3]> {
+        let step = ((x1.saturating_sub(x0)) / 12).max(1);
+        let (mut rs, mut gs, mut bs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut x = x0;
+        while x <= x1 {
+            let p = img.get_pixel(x, y);
+            rs.push(p[0]);
+            gs.push(p[1]);
+            bs.push(p[2]);
+            x = x.saturating_add(step);
+        }
+        median_rgb(rs, gs, bs)
+    };
+    let sample_v = |x: u32| -> Option<[u8; 3]> {
+        let step = ((y1.saturating_sub(y0)) / 10).max(1);
+        let (mut rs, mut gs, mut bs) = (Vec::new(), Vec::new(), Vec::new());
+        let mut y = y0;
+        while y <= y1 {
+            let p = img.get_pixel(x, y);
+            rs.push(p[0]);
+            gs.push(p[1]);
+            bs.push(p[2]);
+            y = y.saturating_add(step);
+        }
+        median_rgb(rs, gs, bs)
+    };
+
+    let rgb_dist = |a: [u8; 3], b: [u8; 3]| -> u32 {
+        a[0].abs_diff(b[0]) as u32 + a[1].abs_diff(b[1]) as u32 + a[2].abs_diff(b[2]) as u32
+    };
+    let (Some(top), Some(bot), Some(left), Some(right)) =
+        (sample_h(y0), sample_h(y1), sample_v(x0), sample_v(x1))
+    else {
+        return (bg, None, 180.0, fg);
+    };
+
+    let dv = rgb_dist(top, bot);
+    let dh = rgb_dist(left, right);
+    // 仅当存在平滑渐变（14..=420 RGB 累积色差）时启用线性渐变擦除，避免极端黑白跳变产生刺眼色块
+    if dv >= dh && (14..=420).contains(&dv) {
+        let start = [top[0], top[1], top[2], 250];
+        let end = [bot[0], bot[1], bot[2], 250];
+        return (start, Some(end), 180.0, fg);
+    }
+    if dh > dv && (14..=420).contains(&dh) {
+        let start = [left[0], left[1], left[2], 250];
+        let end = [right[0], right[1], right[2], 250];
+        return (start, Some(end), 90.0, fg);
+    }
+    (bg, None, 180.0, fg)
+}
+
+/// 纯 Rust 四边双线性插值背景擦除：用文字框外围 1px 上下左右像素做双线性插值填补内部区域。
+pub fn erase_rect_bilinear_rgba(img: &mut RgbaImage, rect: [u32; 4]) {
+    let (w, h) = img.dimensions();
+    if w < 3 || h < 3 || rect[2] == 0 || rect[3] == 0 {
+        return;
+    }
+    let x0 = rect[0].min(w - 1);
+    let y0 = rect[1].min(h - 1);
+    let x1 = rect[0].saturating_add(rect[2]).min(w);
+    let y1 = rect[1].saturating_add(rect[3]).min(h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let bx0 = x0.saturating_sub(1);
+    let bx1 = x1.min(w - 1);
+    let by0 = y0.saturating_sub(1);
+    let by1 = y1.min(h - 1);
+    let top_row: Vec<[u8; 4]> = (x0..x1).map(|x| img.get_pixel(x, by0).0).collect();
+    let bot_row: Vec<[u8; 4]> = (x0..x1).map(|x| img.get_pixel(x, by1).0).collect();
+    let left_col: Vec<[u8; 4]> = (y0..y1).map(|y| img.get_pixel(bx0, y).0).collect();
+    let right_col: Vec<[u8; 4]> = (y0..y1).map(|y| img.get_pixel(bx1, y).0).collect();
+    let rw = (x1 - x0).max(1) as f32;
+    let rh = (y1 - y0).max(1) as f32;
+
+    for (iy, y) in (y0..y1).enumerate() {
+        let v = (iy as f32 + 0.5) / rh;
+        let lc = left_col[iy];
+        let rc = right_col[iy];
+        for (ix, x) in (x0..x1).enumerate() {
+            let u = (ix as f32 + 0.5) / rw;
+            let tc = top_row[ix];
+            let bc = bot_row[ix];
+            let mut out = [0u8; 4];
+            for ch in 0..3 {
+                let horiz = lc[ch] as f32 * (1.0 - u) + rc[ch] as f32 * u;
+                let vert = tc[ch] as f32 * (1.0 - v) + bc[ch] as f32 * v;
+                out[ch] = ((horiz + vert) * 0.5).round().clamp(0.0, 255.0) as u8;
+            }
+            out[3] = 255;
+            img.put_pixel(x, y, image::Rgba(out));
+        }
+    }
+}
+
 fn contrast(a: [u8; 3], b: [u8; 3]) -> f32 {
     let luminance = |rgb: [u8; 3]| {
         let linear = rgb.map(|c| {
@@ -403,7 +528,8 @@ pub fn build_translation_overlay_blocks(
                 needed_h = estimate_wrapped_height(&t.translated, final_w, font_size);
             }
 
-            let (bg_rgba, text_rgba) = sample_edge_background_and_contrast(crop_rgba, t.rect_px);
+            let (bg_rgba, bg_gradient_end_rgba, bg_gradient_angle_deg, text_rgba) =
+                sample_edge_background_gradient_and_contrast(crop_rgba, t.rect_px);
 
             TranslationOverlayBlock {
                 masks_world: {
@@ -444,6 +570,8 @@ pub fn build_translation_overlay_blocks(
                 font_size_px: font_size,
                 is_heading,
                 bg_rgba,
+                bg_gradient_end_rgba,
+                bg_gradient_angle_deg,
                 text_rgba,
             }
         })
@@ -661,6 +789,8 @@ mod tests {
             font_size_px: 14.0,
             is_heading: false,
             bg_rgba: [255, 255, 255, 244],
+            bg_gradient_end_rgba: None,
+            bg_gradient_angle_deg: 180.0,
             text_rgba: [17, 24, 39, 255],
         };
         state.store_and_show(1, vec![blk]);
@@ -691,5 +821,33 @@ mod tests {
         assert!(!state.visible);
         assert!(!state.has_valid_cache(2));
         assert!(state.blocks.is_empty());
+    }
+
+    #[test]
+    fn gradient_background_sampling_and_bilinear_erasure_preserve_smooth_transitions() {
+        let mut img = RgbaImage::new(80, 40);
+        for y in 0..40 {
+            let v = (40 + y * 4) as u8;
+            for x in 0..80 {
+                img.put_pixel(x, y, image::Rgba([v, v, 200, 255]));
+            }
+        }
+        let (start, end, angle, _fg) =
+            sample_edge_background_gradient_and_contrast(Some(&img), [10.0, 8.0, 60.0, 24.0]);
+        assert!(end.is_some(), "vertical gradient should produce gradient end color");
+        assert!((angle - 180.0).abs() < 1e-3);
+        assert!(end.unwrap()[0] > start[0] + 40);
+
+        // 写入黑色模拟文字后用双线性插值擦除，中心像素应恢复接近原渐变值
+        for y in 14..26 {
+            for x in 20..60 {
+                img.put_pixel(x, y, image::Rgba([0, 0, 0, 255]));
+            }
+        }
+        erase_rect_bilinear_rgba(&mut img, [20, 14, 40, 12]);
+        let mid = img.get_pixel(40, 20).0;
+        let expected = (40 + 20 * 4) as i32;
+        assert!((mid[0] as i32 - expected).abs() <= 4, "mid={mid:?}, expected={expected}");
+        assert!((mid[2] as i32 - 200).abs() <= 2);
     }
 }

@@ -443,6 +443,8 @@ fn batch8_capture_rect_corner_radius_line_arrow_geometry_and_layered_export() {
                 font_size_px: 10.0,
                 is_heading: false,
                 bg_rgba: [20, 30, 40, 255],
+                bg_gradient_end_rgba: None,
+                bg_gradient_angle_deg: 180.0,
                 text_rgba: [255, 255, 255, 255],
             }],
         )
