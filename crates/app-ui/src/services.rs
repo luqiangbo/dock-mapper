@@ -298,6 +298,9 @@ pub struct GeneralSettingsSnapshot {
     pub record_format: RecordOutputFormat,
     pub record_fps: u32,
     pub record_quality: f32,
+    pub record_mp4: storage::config::RecorderFormatProfile,
+    pub record_webp: storage::config::RecorderFormatProfile,
+    pub record_gif: storage::config::RecorderFormatProfile,
     pub record_include_cursor: bool,
     pub record_exclude_toolbar: bool,
     pub minimize_to_tray: bool,
@@ -375,6 +378,16 @@ impl RecordOutputFormat {
     }
 }
 
+impl GeneralSettingsSnapshot {
+    pub fn active_record_profile(&self) -> storage::config::RecorderFormatProfile {
+        match self.record_format {
+            RecordOutputFormat::Mp4H264 => self.record_mp4,
+            RecordOutputFormat::AnimatedWebp => self.record_webp,
+            RecordOutputFormat::AnimatedGif => self.record_gif,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RecordLaunchRequest {
     pub monitor: MonitorRect,
@@ -382,6 +395,7 @@ pub struct RecordLaunchRequest {
     pub save_dir: PathBuf,
     pub fps: u32,
     pub quality: f32,
+    pub countdown_secs: u8,
     pub format: RecordOutputFormat,
     pub include_cursor: bool,
 }
@@ -546,7 +560,6 @@ pub trait HostRouter: Send + Sync {
     fn open_session_in_studio(&self, title: String, session: Arc<CoreSession>);
     fn open_image_in_studio(&self, title: String, path: PathBuf);
     fn start_region_recording(&self, req: RecordLaunchRequest);
-    fn open_record_replay(&self, _session_dir: PathBuf) {}
     fn start_long_capture(&self, _req: LongCaptureLaunchRequest) {}
     fn trigger_screenshot(&self);
     fn open_custom_capture(&self);

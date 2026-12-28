@@ -105,11 +105,16 @@ impl RenderOnce for InlinePopconfirm {
                 .tooltip(self.trigger_tooltip);
             if self.dark_hud {
                 btn = btn
-                    .w(px(30.0))
-                    .h(px(28.0))
-                    .p_0()
-                    .rounded_full()
+                    .h(px(22.0))
+                    .rounded(px(5.0))
                     .custom(crate::hud_theme::ghost_button_variant(cx));
+                if let Some(lbl) = self.trigger_label {
+                    btn = btn
+                        .px(px(6.0))
+                        .child(crate::hud_theme::hud_label(lbl));
+                } else {
+                    btn = btn.w(px(24.0)).p_0();
+                }
             } else if let Some(lbl) = self.trigger_label {
                 btn = btn.ghost().danger().label(lbl);
             } else {
@@ -140,21 +145,27 @@ impl RenderOnce for InlinePopconfirm {
 
         h_flex()
             .id(self.id)
-            .h(px(28.0))
-            .px_2()
+            .h(px(if self.dark_hud { 24.0 } else { 28.0 }))
+            .px(px(if self.dark_hud { 6.0 } else { 8.0 }))
             .gap_1()
             .items_center()
             .rounded_full()
             .bg(bg)
             .border_1()
             .border_color(danger.opacity(0.6))
-            .child(div().text_xs().text_color(text_color).child(self.prompt))
+            .child(
+                div()
+                    .text_size(px(if self.dark_hud { 11.0 } else { 12.0 }))
+                    .whitespace_nowrap()
+                    .text_color(text_color)
+                    .child(self.prompt),
+            )
             .child(
                 Button::new(SharedString::from(format!("{id_str}-ok")))
                     .with_size(Size::XSmall)
                     .compact()
-                    .w(px(22.0))
-                    .h(px(22.0))
+                    .w(px(if self.dark_hud { 20.0 } else { 22.0 }))
+                    .h(px(if self.dark_hud { 20.0 } else { 22.0 }))
                     .p_0()
                     .rounded_full()
                     .danger()
@@ -170,8 +181,8 @@ impl RenderOnce for InlinePopconfirm {
                 Button::new(SharedString::from(format!("{id_str}-cancel")))
                     .with_size(Size::XSmall)
                     .compact()
-                    .w(px(22.0))
-                    .h(px(22.0))
+                    .w(px(if self.dark_hud { 20.0 } else { 22.0 }))
+                    .h(px(if self.dark_hud { 20.0 } else { 22.0 }))
                     .p_0()
                     .rounded_full()
                     .when(self.dark_hud, |b| {

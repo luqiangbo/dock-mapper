@@ -343,6 +343,14 @@ fn batch8_capture_rect_corner_radius_line_arrow_geometry_and_layered_export() {
     });
     let session = CoreSession::new();
     session.set_capture_source(src).unwrap();
+    let region = RectF { x: 5., y: 7., w: 12., h: 8. };
+    let copied = session.try_copy_plain_capture(region, |w, h, stride, data| {
+        assert_eq!((w, h, stride), (12, 8, 256));
+        assert_eq!(data.len(), 7 * stride + 12 * 4);
+        assert_eq!(&data[..4], &[240, 200, 180, 255]);
+        Ok(())
+    }).unwrap();
+    assert_eq!(copied, Some((12, 8)));
 
     // Add rounded rect, line, and arrow
     session
@@ -356,6 +364,7 @@ fn batch8_capture_rect_corner_radius_line_arrow_geometry_and_layered_export() {
         )
         .unwrap();
     let ov_after_rect = session.document_overview().unwrap();
+    assert!(session.try_copy_plain_capture(region, |_, _, _, _| panic!("标注不能被跳过")).unwrap().is_none());
     assert_eq!(ov_after_rect.layers.len(), 1);
     let rect_id = ov_after_rect.layers[0].id;
     session

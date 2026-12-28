@@ -13,8 +13,8 @@ use std::time::Duration;
 use windows::Win32::Media::Audio::{
     AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, IAudioCaptureClient,
-    IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX,
-    eCapture, eConsole, eRender,
+    IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM, WAVEFORMATEX, eCapture,
+    eConsole, eRender,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -178,7 +178,11 @@ fn run_wasapi_loop(
     buffer: Arc<Mutex<Vec<i16>>>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) {
-    let kind_label = if loopback { "系统音频(Loopback)" } else { "麦克风" };
+    let kind_label = if loopback {
+        "系统音频(Loopback)"
+    } else {
+        "麦克风"
+    };
     unsafe {
         if let Err(err) = CoInitializeEx(None, COINIT_MULTITHREADED).ok() {
             let _ = ready_tx.send(Err(format!("{kind_label} COM 初始化失败：{err}")));
@@ -301,38 +305,12 @@ pub fn mix_dual_tracks_pcm(
     out
 }
 
-/// 按播放倍速（`0.2..=2.0`）对 48kHz 立体声 PCM 执行线性插值变速重采样（供 R04 回放剪辑导出使用）。
-pub fn resample_stereo_pcm_for_speed(pcm: &[i16], speed: f32) -> Vec<i16> {
-    let speed = speed.clamp(0.2, 2.0);
-    let in_frames = pcm.len() / 2;
-    if in_frames == 0 || (speed - 1.0).abs() < 1e-3 {
-        return pcm.to_vec();
-    }
-    let out_frames = ((in_frames as f64) / (speed as f64)).round().max(1.0) as usize;
-    let mut out = Vec::with_capacity(out_frames * 2);
-    for of in 0..out_frames {
-        let src_pos = (of as f64) * (speed as f64);
-        let idx0 = (src_pos.floor() as usize).min(in_frames - 1);
-        let idx1 = (idx0 + 1).min(in_frames - 1);
-        let frac = (src_pos - idx0 as f64) as f32;
-        for ch in 0..2 {
-            let s0 = pcm[idx0 * 2 + ch] as f32;
-            let s1 = pcm[idx1 * 2 + ch] as f32;
-            let val = (s0 + (s1 - s0) * frac)
-                .round()
-                .clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-            out.push(val);
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn dual_track_mix_and_speed_resample_work_accurately() {
+    fn dual_track_mix_works_accurately() {
         let sys = vec![10_000i16, -10_000, 20_000, -20_000];
         let mic = vec![25_000i16, -5_000];
         let mixed = mix_dual_tracks_pcm(&sys, 1.0, &mic, 1.0);
@@ -342,12 +320,5 @@ mod tests {
         // 静音某一轨
         let mic_only = mix_dual_tracks_pcm(&sys, 0.0, &mic, 0.5);
         assert_eq!(mic_only, vec![12500, -2500, 0, 0]);
-
-        // 2.0x 倍速长度减半，0.5x 倍速长度翻倍
-        let stereo = vec![1000i16, -1000, 2000, -2000, 3000, -3000, 4000, -4000];
-        let fast = resample_stereo_pcm_for_speed(&stereo, 2.0);
-        assert_eq!(fast.len(), 4);
-        let slow = resample_stereo_pcm_for_speed(&stereo, 0.5);
-        assert_eq!(slow.len(), 16);
     }
 }

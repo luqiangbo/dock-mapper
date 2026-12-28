@@ -4,7 +4,7 @@
 //! - 持有 4 条 2px 外扩 `WDA_EXCLUDEFROMCAPTURE` Win32 镂空边框窗（鼠标穿透，用户自由滚动目标窗口）；
 //! - 后台线程以局部 DXGI 显存裁剪持续喂入 `IncrementalStitcher`，零阻塞 GPUI 主线程；
 //! - 实时展示带绿框/橙框当前视口指示的侧边总图缩略图（严格 `cx.drop_image` 释放旧纹理）；
-//! - 支持纵向/横向切换、`A` 自动滚动、`J`/`K` 头尾裁剪、回滚自动裁剪、`WDA_EXCLUDEFROMCAPTURE` 实时开关、
+//! - 支持手动滚动、纵向/横向切换、`WDA_EXCLUDEFROMCAPTURE` 实时开关、
 //!   `L` 清空重截，以及常规后置操作（`E` 编辑 / `Shift+C` OCR / `Ctrl+T` 自适应贴图 / `Ctrl+C` 复制 / `Ctrl+S` 保存）
 //!   与 >29,000px 超长流式分块保存（PNG / JPG）。
 
@@ -15,7 +15,7 @@ use crate::services::{
 };
 use canvas_bridge::pixel::bgra_to_render_image;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, Size, StyledExt as _, h_flex, v_flex};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _, Size, StyledExt as _, h_flex};
 use gpui_kit::gpui::{
     Bounds, Context, Corners, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
     ParentElement, Render, RenderImage, Styled, Task, Window, WindowControlArea, canvas, div, px,
@@ -23,7 +23,7 @@ use gpui_kit::gpui::{
 };
 use platform_win32::capture::long_stitch::{
     IncrementalStitcher, LocalCropSampler, LongCropRect, LongPreviewSnapshot, MatchStatus,
-    SUPER_LONG_THRESHOLD_PX, StitchDirection, inject_adaptive_scroll,
+    SUPER_LONG_THRESHOLD_PX, StitchDirection,
 };
 use platform_win32::pin::pin_geometry::PinWindowGeometry;
 use platform_win32::pin::pin_runtime::PinOptions;
@@ -34,17 +34,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-pub const LONG_CAPTURE_PANEL_WIDTH: f32 = 256.0;
-pub const LONG_CAPTURE_PANEL_HEIGHT: f32 = 388.0;
+pub const LONG_CAPTURE_PANEL_WIDTH: f32 = 264.0;
+pub const LONG_CAPTURE_PANEL_HEIGHT: f32 = 352.0;
 
 static LONG_PIN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LongCaptureKeyAction {
     None,
-    ToggleAutoScroll,
-    TrimBefore,
-    TrimAfter,
     Reset,
     EditInStudio,
     OcrCopy,
@@ -81,9 +78,6 @@ pub(crate) fn decide_long_capture_key_action(
         };
     }
     match key {
-        "a" | "A" => LongCaptureKeyAction::ToggleAutoScroll,
-        "j" | "J" => LongCaptureKeyAction::TrimBefore,
-        "k" | "K" => LongCaptureKeyAction::TrimAfter,
         "l" | "L" => LongCaptureKeyAction::Reset,
         "e" | "E" if !is_super_long => LongCaptureKeyAction::EditInStudio,
         _ => LongCaptureKeyAction::None,
@@ -123,9 +117,6 @@ pub fn compute_long_capture_window_rect(
 
 enum WorkerCmd {
     SetDirection(StitchDirection),
-    SetAutoScroll(bool),
-    TrimBefore,
-    TrimAfter,
     Reset,
     Materialize(mpsc::Sender<Result<image::RgbaImage, String>>),
     SaveStreaming {
@@ -139,7 +130,6 @@ enum WorkerCmd {
 struct SharedWorkerState {
     latest_preview: Mutex<Option<LongPreviewSnapshot>>,
     preview_rev: AtomicU64,
-    auto_scroll: AtomicBool,
     notice: Mutex<Option<String>>,
     stop: AtomicBool,
 }
@@ -155,6 +145,7 @@ pub struct LongCaptureView {
     worker_join: Option<std::thread::JoinHandle<()>>,
 
     direction: StitchDirection,
+    pending_restart: Option<StitchDirection>,
     busy: bool,
     status_text: String,
     status_is_error: bool,
@@ -187,19 +178,19 @@ impl LongCaptureView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        if let Some(h) = hwnd {
+            platform_win32::window_style::round_capture_tool(h);
+        }
         let lc_defaults = services.settings.load_settings().capture_behavior.long_capture;
         let init_dir = if lc_defaults.horizontal {
             StitchDirection::Horizontal
         } else {
             StitchDirection::Vertical
         };
-        let init_interval_ms = lc_defaults.scroll_interval_ms.clamp(60, 300) as u64;
-        let init_auto_trim = lc_defaults.auto_trim;
 
         let shared = Arc::new(SharedWorkerState {
             latest_preview: Mutex::new(None),
             preview_rev: AtomicU64::new(0),
-            auto_scroll: AtomicBool::new(false),
             notice: Mutex::new(None),
             stop: AtomicBool::new(false),
         });
@@ -212,8 +203,6 @@ impl LongCaptureView {
                 run_stitch_worker(
                     worker_req,
                     init_dir,
-                    init_auto_trim,
-                    init_interval_ms,
                     cmd_rx,
                     worker_shared,
                 )
@@ -241,8 +230,9 @@ impl LongCaptureView {
             shared,
             worker_join,
             direction: init_dir,
+            pending_restart: None,
             busy: false,
-            status_text: "滚动选区开始拼接".into(),
+            status_text: "在选区内缓慢滚动，内容加载后再继续".into(),
             status_is_error: false,
             rendered_rev: 0,
             preview_image: None,
@@ -268,6 +258,7 @@ impl LongCaptureView {
             let still_alive = this
                 .update_in(cx, |view, window, cx| {
                     let mut dirty = false;
+                    if view.busy { return; }
                     if let Some(msg) = pending_notice {
                         view.status_is_error = false;
                         view.status_text = msg;
@@ -289,26 +280,22 @@ impl LongCaptureView {
                             }
                             if snap.status == MatchStatus::Mismatch {
                                 view.status_is_error = true;
-                                view.status_text = "失配，回滚至绿框续拼".into();
+                                view.status_text = "拼接中断 · 请回滚至绿框处".into();
                             } else if snap.is_super_long {
                                 view.status_is_error = false;
                                 view.status_text = format!(
                                     "超 {}px，已切流式保存",
                                     SUPER_LONG_THRESHOLD_PX
                                 );
-                            } else if view.shared.auto_scroll.load(Ordering::Acquire) {
+                            } else if snap.status == MatchStatus::Refreshed {
                                 view.status_is_error = false;
-                                view.status_text = "自动滚动中… (A 停止)".into();
+                                view.status_text = "内容已更新，可继续滚动".into();
                             } else if matches!(snap.status, MatchStatus::Advanced(_)) {
                                 view.status_is_error = false;
-                                view.status_text = format!(
-                                    "已拼 {}×{} ({} 帧)",
-                                    snap.total_width, snap.total_height, snap.frame_count
-                                );
-                            } else if matches!(snap.status, MatchStatus::RolledBack { trimmed, .. } if trimmed)
-                            {
+                                view.status_text = "继续滚动拼接  ·  Ctrl+C 复制".into();
+                            } else if matches!(snap.status, MatchStatus::RolledBack { .. }) {
                                 view.status_is_error = false;
-                                view.status_text = "回滚已裁掉多余尾部".into();
+                                view.status_text = "已回滚，已拼内容保留".into();
                             }
                             view.preview_meta = Some((
                                 snap.width,
@@ -339,50 +326,30 @@ impl LongCaptureView {
         self.preview_meta.is_some_and(|m| m.4)
     }
 
+    fn request_restart(&mut self, dir: StitchDirection, cx: &mut Context<Self>) {
+        if self.busy { return; }
+        if self.preview_meta.is_some_and(|m| m.6 > 1) {
+            self.pending_restart = Some(dir);
+            cx.notify();
+        } else if dir == self.direction {
+            self.reset_capture(cx);
+        } else {
+            self.toggle_direction(dir, cx);
+        }
+    }
+
     fn toggle_direction(&mut self, dir: StitchDirection, cx: &mut Context<Self>) {
         if self.direction == dir || self.busy {
             return;
         }
         self.direction = dir;
-        self.shared.auto_scroll.store(false, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCmd::SetDirection(dir));
         self.status_is_error = false;
         self.status_text = format!("已切换为{}，已重新开始采样", dir.label());
         cx.notify();
     }
 
-    fn toggle_auto_scroll(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        let next = !self.shared.auto_scroll.load(Ordering::Acquire);
-        self.shared.auto_scroll.store(next, Ordering::Release);
-        let _ = self.cmd_tx.send(WorkerCmd::SetAutoScroll(next));
-        self.status_is_error = false;
-        self.status_text = if next {
-            "自动滚动已开启（请保持鼠标在选区内，按 A 停止）".into()
-        } else {
-            "自动滚动已暂停".into()
-        };
-        cx.notify();
-    }
-
-    fn trim_before(&mut self, cx: &mut Context<Self>) {
-        let _ = self.cmd_tx.send(WorkerCmd::TrimBefore);
-        self.status_is_error = false;
-        self.status_text = "已裁掉当前画面之前的内容（J）".into();
-        cx.notify();
-    }
-
-    fn trim_after(&mut self, cx: &mut Context<Self>) {
-        let _ = self.cmd_tx.send(WorkerCmd::TrimAfter);
-        self.status_is_error = false;
-        self.status_text = "已裁掉当前画面之后的内容（K）".into();
-        cx.notify();
-    }
-
     fn reset_capture(&mut self, cx: &mut Context<Self>) {
-        self.shared.auto_scroll.store(false, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCmd::Reset);
         self.status_is_error = false;
         self.status_text = "已清空重截（L）".into();
@@ -391,7 +358,6 @@ impl LongCaptureView {
 
     /// 在创建红框的同一主线程上立即释放 4 条 Win32 红框窗口并停止后台采样线程，彻底杜绝红框残留。
     pub fn cleanup_resources(&mut self) {
-        self.shared.auto_scroll.store(false, Ordering::Release);
         self.shared.stop.store(true, Ordering::Release);
         self._poller = None;
         self._border = None;
@@ -407,8 +373,6 @@ impl LongCaptureView {
         if self.busy {
             return;
         }
-        self.shared.auto_scroll.store(false, Ordering::Release);
-        let _ = self.cmd_tx.send(WorkerCmd::SetAutoScroll(false));
         self.busy = true;
         self.status_is_error = false;
         self.status_text = if as_jpeg {
@@ -493,8 +457,6 @@ impl LongCaptureView {
         if self.busy || self.is_super_long() {
             return;
         }
-        self.shared.auto_scroll.store(false, Ordering::Release);
-        let _ = self.cmd_tx.send(WorkerCmd::SetAutoScroll(false));
         self.busy = true;
         self.status_is_error = false;
         self.status_text = match action {
@@ -622,26 +584,23 @@ impl LongCaptureView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || event.is_held { return; }
         let key = event.keystroke.key.as_str();
+        if self.pending_restart.is_some() {
+            if key == "escape" {
+                cx.stop_propagation();
+                self.pending_restart = None;
+                cx.notify();
+            }
+            return;
+        }
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
         match decide_long_capture_key_action(key, ctrl, shift, self.is_super_long()) {
             LongCaptureKeyAction::None => {}
-            LongCaptureKeyAction::ToggleAutoScroll => {
-                cx.stop_propagation();
-                self.toggle_auto_scroll(cx);
-            }
-            LongCaptureKeyAction::TrimBefore => {
-                cx.stop_propagation();
-                self.trim_before(cx);
-            }
-            LongCaptureKeyAction::TrimAfter => {
-                cx.stop_propagation();
-                self.trim_after(cx);
-            }
             LongCaptureKeyAction::Reset => {
                 cx.stop_propagation();
-                self.reset_capture(cx);
+                self.request_restart(self.direction, cx);
             }
             LongCaptureKeyAction::EditInStudio => {
                 cx.stop_propagation();
@@ -673,7 +632,6 @@ impl LongCaptureView {
 
 impl Drop for LongCaptureView {
     fn drop(&mut self) {
-        self.shared.auto_scroll.store(false, Ordering::Release);
         self.shared.stop.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(WorkerCmd::Stop);
         if let Some(join) = self.worker_join.take() {
@@ -685,8 +643,6 @@ impl Drop for LongCaptureView {
 fn run_stitch_worker(
     req: LongCaptureLaunchRequest,
     init_dir: StitchDirection,
-    init_auto_trim: bool,
-    scroll_interval_ms: u64,
     cmd_rx: mpsc::Receiver<WorkerCmd>,
     shared: Arc<SharedWorkerState>,
 ) {
@@ -696,15 +652,10 @@ fn run_stitch_worker(
         width: req.crop.width,
         height: req.crop.height,
     };
-    let screen_left = req.monitor.x.saturating_add(crop.x as i32);
-    let screen_top = req.monitor.y.saturating_add(crop.y as i32);
     let mut sampler = LocalCropSampler::new(req.monitor, crop);
-    let mut stitcher = IncrementalStitcher::new(init_dir, init_auto_trim);
+    let mut stitcher = IncrementalStitcher::new(init_dir);
     let mut has_first = false;
-    let mut unchanged_streak = 0u32;
-    let mut mismatch_streak = 0u32;
     let mut was_mismatch = false;
-    let mut last_scroll_at = Instant::now();
     let mut last_preview_at = Instant::now() - Duration::from_secs(1);
     let mut preview_dirty = false;
 
@@ -728,29 +679,11 @@ fn run_stitch_worker(
                 WorkerCmd::SetDirection(dir) => {
                     stitcher.set_direction(dir);
                     has_first = false;
-                    unchanged_streak = 0;
-                    mismatch_streak = 0;
                     was_mismatch = false;
-                }
-                WorkerCmd::SetAutoScroll(on) => {
-                    shared.auto_scroll.store(on, Ordering::Release);
-                    unchanged_streak = 0;
-                    mismatch_streak = 0;
-                    last_scroll_at = Instant::now();
-                }
-                WorkerCmd::TrimBefore => {
-                    stitcher.trim_before_current();
-                    publish_preview(&stitcher, &shared);
-                }
-                WorkerCmd::TrimAfter => {
-                    stitcher.trim_after_current();
-                    publish_preview(&stitcher, &shared);
                 }
                 WorkerCmd::Reset => {
                     stitcher.reset();
                     has_first = false;
-                    unchanged_streak = 0;
-                    mismatch_streak = 0;
                     was_mismatch = false;
                 }
                 WorkerCmd::Materialize(reply) => {
@@ -778,8 +711,6 @@ fn run_stitch_worker(
                 has_first = true;
                 match prog.status {
                     MatchStatus::Unchanged => {
-                        unchanged_streak = unchanged_streak.saturating_add(1);
-                        mismatch_streak = 0;
                         // 从失配状态回滚对齐回绿框后，立刻刷新预览并恢复正常绿框状态
                         if was_mismatch {
                             was_mismatch = false;
@@ -796,8 +727,6 @@ fn run_stitch_worker(
                         }
                     }
                     MatchStatus::Mismatch => {
-                        unchanged_streak = 0;
-                        mismatch_streak = mismatch_streak.saturating_add(1);
                         let first_mismatch = !was_mismatch;
                         was_mismatch = true;
                         if first_mismatch || last_preview_at.elapsed() >= Duration::from_millis(60)
@@ -808,18 +737,9 @@ fn run_stitch_worker(
                         } else {
                             preview_dirty = true;
                         }
-                        // 自动滚动期间连续失配必须立即停滚，防止一路狂滚彻底脱离重叠区
-                        if shared.auto_scroll.load(Ordering::Acquire) && mismatch_streak >= 3 {
-                            shared.auto_scroll.store(false, Ordering::Release);
-                            if let Ok(mut g) = shared.notice.lock() {
-                                *g = Some("滚太快已暂停，回滚续拼".into());
-                            }
-                        }
                     }
                     _ => {
                         got_motion = true;
-                        unchanged_streak = 0;
-                        mismatch_streak = 0;
                         let recovered = was_mismatch;
                         was_mismatch = false;
                         // 预览缩略图 50ms 节流，把 100% 算力留给 60–120Hz 全速拼接
@@ -834,7 +754,6 @@ fn run_stitch_worker(
                 }
             }
             Ok(None) => {
-                unchanged_streak = unchanged_streak.saturating_add(1);
                 if preview_dirty {
                     preview_dirty = false;
                     last_preview_at = Instant::now();
@@ -843,30 +762,6 @@ fn run_stitch_worker(
             }
             Err(err) => {
                 tracing::debug!("长截图采样跳过：{err}");
-            }
-        }
-
-        // 3. 自动滚动（L02）：鼠标位于选区内时按选区尺寸自适应速率注入滚轮，触底自动停滚
-        if shared.auto_scroll.load(Ordering::Acquire)
-            && last_scroll_at.elapsed() >= Duration::from_millis(scroll_interval_ms)
-        {
-            last_scroll_at = Instant::now();
-            if unchanged_streak >= 14 {
-                shared.auto_scroll.store(false, Ordering::Release);
-                if let Ok(mut g) = shared.notice.lock() {
-                    *g = Some("已到底部，自动滚动停止".into());
-                }
-            } else if !inject_adaptive_scroll(
-                stitcher.direction(),
-                screen_left,
-                screen_top,
-                crop.width,
-                crop.height,
-            ) {
-                shared.auto_scroll.store(false, Ordering::Release);
-                if let Ok(mut g) = shared.notice.lock() {
-                    *g = Some("鼠标移出选区，已暂停".into());
-                }
             }
         }
 
@@ -885,15 +780,11 @@ fn run_stitch_worker(
 
 impl Render for LongCaptureView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hud_bg = hud_theme::surface();
-        let hud_border = hud_theme::border();
-        let hud_text = hud_theme::text();
+        let hud_border = hud_theme::subtle_border();
         let hud_muted = hud_theme::muted_text();
         let hud_ghost = hud_theme::ghost_button_variant(cx);
-        let hud_active = hud_theme::active_button_variant(cx);
-        let hud_primary = hud_theme::active_button_variant(cx);
+        let hud_primary = hud_theme::tool_action(cx);
 
-        let auto_scroll = self.shared.auto_scroll.load(Ordering::Acquire);
         let super_long = self.is_super_long();
         let (total_w, total_h, frame_count, mismatch) = self
             .preview_meta
@@ -935,24 +826,13 @@ impl Render for LongCaptureView {
 
         let is_vertical = self.direction == StitchDirection::Vertical;
 
-        let mut root = v_flex()
+        let controls_locked = self.busy || self.pending_restart.is_some();
+        let unavailable = controls_locked || self.preview_meta.is_none();
+        let mut root = hud_theme::tool_panel()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .size_full()
-            .p_2()
-            .gap_1p5()
-            .rounded(px(12.0))
-            .shadow_lg()
-            .bg(hud_bg)
-            .border_1()
-            .border_color(if mismatch {
-                rgb(0xF59E0B).into()
-            } else {
-                hud_border
-            })
-            .text_xs()
-            .text_color(hud_text)
-            // 顶部拖拽栏 + 紧凑图标方向切换 + 关闭
+            .p(px(8.0))
+            .gap(px(6.0))
             .child(
                 h_flex()
                     .flex_shrink_0()
@@ -971,48 +851,58 @@ impl Render for LongCaptureView {
                                     .size(px(12.0))
                                     .text_color(hud_muted),
                             )
-                            .child(div().font_semibold().truncate().child("长截图")),
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_semibold()
+                                    .truncate()
+                                    .child("长截图"),
+                            ),
                     )
                     .child(
                         h_flex()
                             .flex_shrink_0()
-                            .gap_0p5()
+                            .items_center()
+                            .gap(px(3.0))
                             .child(
-                                Button::new("long-dir-toggle")
+                                crate::components::antd::segmented::Segmented::new("stitch-axis")
+                                    .hud()
+                                    .small()
+                                    .options(["纵向", "横向"])
+                                    .selected(if is_vertical { 0 } else { 1 })
+                                    .on_change(cx.listener(|this, index: &usize, _, cx| {
+                                        let next = if *index == 0 {
+                                            StitchDirection::Vertical
+                                        } else {
+                                            StitchDirection::Horizontal
+                                        };
+                                        if this.direction != next {
+                                            this.request_restart(next, cx);
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("long-reset")
                                     .with_size(Size::XSmall)
                                     .compact()
-                                    .w(px(24.0))
+                                    .w(px(22.0))
                                     .h(px(22.0))
                                     .p_0()
                                     .rounded(px(5.0))
-                                    .custom(hud_active)
-                                    .icon(
-                                        Icon::new(icon(if is_vertical {
-                                            ActionIcon::ArrowDown
-                                        } else {
-                                            ActionIcon::ChevronRight
-                                        }))
-                                        .size(px(13.0)),
-                                    )
-                                    .tooltip(if is_vertical {
-                                        "当前纵向拼接（点击切换为横向）"
-                                    } else {
-                                        "当前横向拼接（点击切换为纵向）"
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let next = if is_vertical {
-                                            StitchDirection::Horizontal
-                                        } else {
-                                            StitchDirection::Vertical
-                                        };
-                                        this.toggle_direction(next, cx);
+                                    .custom(hud_ghost)
+                                    .icon(Icon::new(icon(ActionIcon::Retry)).size(px(12.0)))
+                                    .disabled(unavailable)
+                                    .tooltip("清空并重新拼接 (L)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.request_restart(this.direction, cx)
                                     })),
                             )
                             .child(
                                 Button::new("long-close")
+                                    .disabled(self.busy)
                                     .with_size(Size::XSmall)
                                     .compact()
-                                    .w(px(24.0))
+                                    .w(px(22.0))
                                     .h(px(22.0))
                                     .p_0()
                                     .rounded(px(5.0))
@@ -1031,14 +921,16 @@ impl Render for LongCaptureView {
                     .flex_shrink_0()
                     .items_center()
                     .justify_between()
-                    .px_2()
-                    .py_0p5()
-                    .rounded(px(6.0))
-                    .bg(rgba(0x0F172A99))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(5.0))
+                    .bg(hud_theme::elevated())
+                    .text_size(px(10.5))
                     .child(
                         div()
                             .font_family("Consolas")
-                            .child(format!("{total_w}×{total_h} · {frame_count}帧")),
+                            .text_color(hud_theme::secondary_text())
+                            .child(format!("{total_w}×{total_h} · {frame_count} 帧")),
                     )
                     .child(
                         div()
@@ -1053,10 +945,10 @@ impl Render for LongCaptureView {
                                 "超长"
                             } else if mismatch {
                                 "待回滚"
-                            } else if auto_scroll {
-                                "滚动中"
+                            } else if frame_count <= 1 {
+                                "就绪"
                             } else {
-                                "同步"
+                                "已拼接"
                             }),
                     ),
             )
@@ -1064,110 +956,192 @@ impl Render for LongCaptureView {
             .child(
                 div()
                     .flex_1()
-                    .min_h(px(160.0))
+                    .min_h(px(72.0))
                     .w_full()
                     .p_0p5()
-                    .rounded(px(8.0))
-                    .bg(rgba(0x020617CC))
+                    .rounded(px(6.0))
+                    .bg(rgba(0x0C1017FF))
                     .border_1()
-                    .border_color(hud_border)
+                    .border_color(if mismatch {
+                        hud_theme::warning()
+                    } else {
+                        hud_border
+                    })
                     .child(preview_canvas),
             );
 
-        // 底部极简操作栏：仅保留「转入画板」与「保存」（超长 >29,000px 自动切换流式 PNG / JPG）
-        if super_long {
-            root = root.child(
-                h_flex()
-                    .gap_1p5()
-                    .child(
-                        Button::new("long-stream-png")
-                            .with_size(Size::XSmall)
-                            .compact()
-                            .h(px(26.0))
-                            .rounded(px(6.0))
-                            .custom(hud_primary)
-                            .flex_1()
-                            .disabled(self.busy)
-                            .icon(Icon::new(icon(ActionIcon::Save)).size(px(13.0)))
-                            .label("流式 PNG")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.finish_streaming_save(false, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("long-stream-jpg")
-                            .with_size(Size::XSmall)
-                            .compact()
-                            .h(px(26.0))
-                            .rounded(px(6.0))
-                            .custom(hud_ghost)
-                            .flex_1()
-                            .disabled(self.busy)
-                            .icon(Icon::new(icon(ActionIcon::Save)).size(px(13.0)))
-                            .label("流式 JPG")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.finish_streaming_save(true, window, cx);
-                            })),
-                    ),
-            );
+        let btn_sz = px(hud_theme::HUD_BTN_SIZE);
+        let icon_sz = px(hud_theme::HUD_ICON_SIZE);
+        let btn_r = px(hud_theme::HUD_BTN_RADIUS);
+        let actions = h_flex().gap(px(4.0)).flex_shrink_0().items_center();
+        let actions = if let Some(next) = self.pending_restart {
+            let prompt = if next == self.direction {
+                "清空重截？"
+            } else {
+                "切换方向？"
+            };
+            actions.justify_center().child(
+                crate::components::antd::popconfirm::InlinePopconfirm::new("stitch-confirm", true)
+                    .dark_hud()
+                    .prompt(prompt)
+                    .on_confirm(cx.listener(|this, _, _, cx| {
+                        if let Some(next) = this.pending_restart.take() {
+                            if next == this.direction {
+                                this.reset_capture(cx);
+                            } else {
+                                this.toggle_direction(next, cx);
+                            }
+                        }
+                    }))
+                    .on_cancel(cx.listener(|this, _, _, cx| {
+                        this.pending_restart = None;
+                        cx.notify();
+                    })),
+            )
+        } else if super_long {
+            actions
+                .child(
+                    Button::new("long-stream-png")
+                        .with_size(Size::XSmall)
+                        .compact()
+                        .h(btn_sz)
+                        .flex_1()
+                        .rounded(btn_r)
+                        .custom(hud_primary)
+                        .disabled(unavailable)
+                        .icon(Icon::new(icon(ActionIcon::Save)).size(icon_sz))
+                        .child(hud_theme::hud_label("PNG"))
+                        .tooltip("流式保存 PNG (Ctrl+S)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.finish_streaming_save(false, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("long-stream-jpg")
+                        .with_size(Size::XSmall)
+                        .compact()
+                        .h(btn_sz)
+                        .flex_1()
+                        .rounded(btn_r)
+                        .custom(hud_ghost)
+                        .disabled(unavailable)
+                        .icon(Icon::new(icon(ActionIcon::Save)).size(icon_sz))
+                        .child(hud_theme::hud_label("JPG"))
+                        .tooltip("流式保存 JPG")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.finish_streaming_save(true, window, cx)
+                        })),
+                )
         } else {
-            root = root.child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .child(
-                        Button::new("long-edit")
-                            .with_size(Size::XSmall)
-                            .compact()
-                            .h(px(26.0))
-                            .flex_1()
-                            .rounded(px(6.0))
-                            .custom(hud_ghost)
-                            .disabled(self.busy)
-                            .icon(Icon::new(icon(ActionIcon::Studio)).size(px(14.0)))
-                            .label("转入画板")
-                            .tooltip("转入 Studio 画板编辑 (E)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.finish_normal_action(2, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("long-save")
-                            .with_size(Size::XSmall)
-                            .compact()
-                            .h(px(26.0))
-                            .flex_1()
-                            .rounded(px(6.0))
-                            .custom(hud_primary)
-                            .disabled(self.busy)
-                            .icon(Icon::new(icon(ActionIcon::Save)).size(px(14.0)))
-                            .label("保存")
-                            .tooltip("保存 PNG (Ctrl+S)")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.finish_streaming_save(false, window, cx);
-                            })),
-                    ),
-            );
-        }
+            actions
+                .child(
+                    Button::new("long-edit")
+                        .with_size(Size::XSmall)
+                        .compact()
+                        .w(btn_sz)
+                        .h(btn_sz)
+                        .p_0()
+                        .rounded(btn_r)
+                        .custom(hud_ghost)
+                        .icon(Icon::new(icon(ActionIcon::Studio)).size(icon_sz))
+                        .disabled(unavailable)
+                        .tooltip("转入画板 (E)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.finish_normal_action(2, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("long-pin")
+                        .with_size(Size::XSmall)
+                        .compact()
+                        .w(btn_sz)
+                        .h(btn_sz)
+                        .p_0()
+                        .rounded(btn_r)
+                        .custom(hud_ghost)
+                        .icon(Icon::new(icon(ActionIcon::Pin)).size(icon_sz))
+                        .disabled(unavailable)
+                        .tooltip("贴图 (Ctrl+T)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.finish_normal_action(1, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("long-ocr")
+                        .with_size(Size::XSmall)
+                        .compact()
+                        .w(btn_sz)
+                        .h(btn_sz)
+                        .p_0()
+                        .rounded(btn_r)
+                        .custom(hud_ghost)
+                        .icon(Icon::new(icon(ActionIcon::Ocr)).size(icon_sz))
+                        .disabled(unavailable)
+                        .tooltip("识别文字 (Shift+C)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.finish_normal_action(3, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("long-save")
+                        .with_size(Size::XSmall)
+                        .compact()
+                        .h(btn_sz)
+                        .flex_1()
+                        .rounded(btn_r)
+                        .custom(hud_ghost)
+                        .icon(Icon::new(icon(ActionIcon::Save)).size(icon_sz))
+                        .child(hud_theme::hud_label("保存"))
+                        .disabled(unavailable)
+                        .tooltip("保存 PNG (Ctrl+S)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.finish_streaming_save(false, window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("long-copy")
+                        .with_size(Size::XSmall)
+                        .compact()
+                        .h(btn_sz)
+                        .flex_1()
+                        .rounded(btn_r)
+                        .custom(hud_primary)
+                        .icon(Icon::new(icon(ActionIcon::Copy)).size(icon_sz))
+                        .child(hud_theme::hud_label("复制"))
+                        .disabled(unavailable)
+                        .tooltip("复制长截图 (Ctrl+C)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.finish_normal_action(0, window, cx)
+                        })),
+                )
+        };
+        // 状态/提示条置于底部动作图标上方，悬停或操作反馈紧贴图标顶部
+        root = root
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .min_h(px(15.0))
+                    .text_size(px(10.5))
+                    .px_0p5()
+                    .line_height(px(14.0))
+                    .truncate()
+                    .text_color(if self.status_is_error {
+                        hud_theme::danger()
+                    } else if mismatch {
+                        rgb(0xFB923C).into()
+                    } else {
+                        hud_muted
+                    })
+                    .child(if self.pending_restart.is_some() {
+                        "Esc 取消，保留当前拼接结果".to_string()
+                    } else {
+                        self.status_text.clone()
+                    }),
+            )
+            .child(actions);
 
-        // 状态提示栏（固定不收缩 + 完整行高，杜绝下部文字截断）
-        root.child(
-            div()
-                .flex_shrink_0()
-                .w_full()
-                .min_h(px(20.0))
-                .px_1()
-                .py_0p5()
-                .line_height(px(16.0))
-                .text_color(if self.status_is_error {
-                    hud_theme::danger()
-                } else if mismatch {
-                    rgb(0xFB923C).into()
-                } else {
-                    hud_muted
-                })
-                .child(self.status_text.clone()),
-        )
+        hud_theme::tool_window(rgb(0x161B24).into(), root)
     }
 }
 
@@ -1177,18 +1151,12 @@ mod tests {
 
     #[test]
     fn long_capture_key_routing_respects_super_long_mode_gating() {
-        assert_eq!(
-            decide_long_capture_key_action("a", false, false, false),
-            LongCaptureKeyAction::ToggleAutoScroll
-        );
-        assert_eq!(
-            decide_long_capture_key_action("j", false, false, false),
-            LongCaptureKeyAction::TrimBefore
-        );
-        assert_eq!(
-            decide_long_capture_key_action("k", false, false, false),
-            LongCaptureKeyAction::TrimAfter
-        );
+        for key in ["a", "A", "j", "J", "k", "K"] {
+            assert_eq!(
+                decide_long_capture_key_action(key, false, false, false),
+                LongCaptureKeyAction::None
+            );
+        }
         assert_eq!(
             decide_long_capture_key_action("l", false, false, false),
             LongCaptureKeyAction::Reset
@@ -1213,7 +1181,7 @@ mod tests {
             decide_long_capture_key_action("s", true, false, false),
             LongCaptureKeyAction::SavePng
         );
-        // 超长模式（>29,000px）禁用编辑/OCR/贴图/复制，保留保存与裁剪
+        // 超长模式（>29,000px）禁用编辑/OCR/贴图/复制，保留保存
         assert_eq!(
             decide_long_capture_key_action("e", false, false, true),
             LongCaptureKeyAction::None

@@ -18,6 +18,7 @@ pub struct Segmented {
     options: Vec<SharedString>,
     selected: usize,
     small: bool,
+    hud: bool,
     on_change: Option<ChangeHandler>,
 }
 
@@ -28,8 +29,14 @@ impl Segmented {
             options: Vec::new(),
             selected: 0,
             small: false,
+            hud: false,
             on_change: None,
         }
+    }
+
+    pub fn hud(mut self) -> Self {
+        self.hud = true;
+        self
     }
 
     pub fn small(mut self) -> Self {
@@ -68,16 +75,24 @@ impl RenderOnce for Segmented {
         let active_bg = cx.theme().background;
         let active_fg = cx.theme().foreground;
         let inactive_fg = cx.theme().muted_foreground;
-        let radius = cx.theme().radius;
+        let (track_bg, track_border, active_bg, active_fg, inactive_fg) = if self.hud {
+            use crate::hud_theme as hud;
+            (hud::elevated(), hud::subtle_border(), hud::button_hover(), hud::text(), hud::secondary_text())
+        } else {
+            (track_bg, track_border, active_bg, active_fg, inactive_fg)
+        };
+        let radius = if self.hud { px(6.0) } else { cx.theme().radius };
         let small = self.small;
+        let hud = self.hud;
         let selected = self.selected.min(self.options.len().saturating_sub(1));
         let on_change = self.on_change;
 
         h_flex()
             .id(self.id.clone())
+            .flex_shrink_0()
             .items_center()
-            .gap(px(2.0))
-            .p(px(2.0))
+            .gap(px(if hud { 1.5 } else { 2.0 }))
+            .p(px(if hud { 1.5 } else { 2.0 }))
             .rounded(radius)
             .border_1()
             .border_color(track_border)
@@ -88,9 +103,16 @@ impl RenderOnce for Segmented {
                 div()
                     .id((self.id.clone(), SharedString::from(idx.to_string())))
                     .cursor_pointer()
+                    .whitespace_nowrap()
                     .rounded(px(4.0))
-                    .when(small, |e| e.px_2().py(px(2.0)).text_xs())
-                    .when(!small, |e| e.px_2p5().py(px(3.0)).text_xs())
+                    .when(hud, |e| {
+                        e.px(px(6.0))
+                            .py(px(1.5))
+                            .text_size(px(11.0))
+                            .line_height(px(14.0))
+                    })
+                    .when(!hud && small, |e| e.px_2().py(px(2.0)).text_xs())
+                    .when(!hud && !small, |e| e.px_2p5().py(px(3.0)).text_xs())
                     .when(is_active, |e| {
                         e.bg(active_bg)
                             .text_color(active_fg)

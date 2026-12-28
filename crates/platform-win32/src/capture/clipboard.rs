@@ -263,6 +263,87 @@ pub fn write_html_and_text(html: &str, plain: &str) -> Result<(), String> {
     })
 }
 
+fn fill_capture_dib(dst: &mut [u8], row_bytes: usize, bgra: &[u8], stride: usize) {
+    // 正高度 DIB 兼容 Office，倒序复制物理行，跳过选区以外的像素。
+    for (row, src) in dst.rchunks_exact_mut(row_bytes).zip(bgra.chunks(stride)) {
+        row.copy_from_slice(&src[..row_bytes]);
+    }
+}
+
+/// 普通不透明截图直接写入无损 DIBV5，避免持有剪贴板期间压缩大幅 PNG。
+pub fn write_capture_bgra(
+    owner: isize,
+    width: u32,
+    height: u32,
+    stride: usize,
+    bgra: &[u8],
+) -> Result<(), String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{BI_BITFIELDS, BITMAPV5HEADER, LCS_GM_IMAGES};
+    use windows::Win32::System::Ole::CF_DIBV5;
+
+    let byte_len = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or("截图剪贴板尺寸过大")?;
+    let row_bytes = width as usize * 4;
+    if owner == 0
+        || byte_len == 0
+        || stride < row_bytes
+        || bgra.len() < row_bytes
+        || (bgra.len() - row_bytes) / stride < height as usize - 1
+    {
+        return Err("截图剪贴板尺寸无效".into());
+    }
+    let header_len = size_of::<BITMAPV5HEADER>();
+    let header = BITMAPV5HEADER {
+        bV5Size: header_len as u32,
+        bV5Width: width as i32,
+        bV5Height: height as i32,
+        bV5Planes: 1,
+        bV5BitCount: 32,
+        bV5Compression: BI_BITFIELDS,
+        bV5SizeImage: byte_len,
+        bV5RedMask: 0x00ff0000,
+        bV5GreenMask: 0x0000ff00,
+        bV5BlueMask: 0x000000ff,
+        bV5AlphaMask: 0xff000000,
+        bV5CSType: 0x7352_4742, // LCS_sRGB
+        bV5Intent: LCS_GM_IMAGES as u32,
+        ..Default::default()
+    };
+    // SAFETY: 分配完整头部和像素区，锁定期间独占写入。仅 SetClipboardData 成功后转移所有权。
+    unsafe {
+        let mem = GlobalAlloc(GMEM_MOVEABLE, header_len + byte_len as usize)
+            .map_err(|e| e.to_string())?;
+        let ptr = GlobalLock(mem).cast::<u8>();
+        if ptr.is_null() {
+            drop(GlobalFree(Some(mem)));
+            return Err("锁定截图剪贴板内存失败".into());
+        }
+        ptr.cast::<BITMAPV5HEADER>().write(header);
+        let pixels = std::slice::from_raw_parts_mut(ptr.add(header_len), byte_len as usize);
+        fill_capture_dib(pixels, row_bytes, bgra, stride);
+        // 最后一次解锁返回零，不能据此判定失败。
+        let _ = GlobalUnlock(mem);
+        let result = with_clipboard_retry(CLIPBOARD_RETRY_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || {
+            OpenClipboard(Some(HWND(owner as *mut _))).map_err(|e| e.to_string())?;
+            let result = EmptyClipboard()
+                .and_then(|()| SetClipboardData(CF_DIBV5.0 as u32, Some(HANDLE(mem.0))))
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            if let Err(err) = CloseClipboard() {
+                tracing::warn!("关闭截图剪贴板失败：{err}");
+            }
+            result
+        });
+        if result.is_err() {
+            drop(GlobalFree(Some(mem)));
+        }
+        result
+    }
+}
+
 pub fn write_rgba(width: u32, height: u32, raw: &[u8]) -> Result<(), String> {
     with_clipboard_retry(CLIPBOARD_RETRY_ATTEMPTS, CLIPBOARD_RETRY_DELAY, || {
         Clipboard::new()
@@ -378,6 +459,19 @@ pub fn write_text(value: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn truncated_capture_is_rejected_before_opening_clipboard() {
+        assert!(write_capture_bgra(1, 1, 2, 8, &[0; 11]).is_err());
+        assert!(write_capture_bgra(1, 2, 1, 4, &[0; 8]).is_err());
+    }
+
+    #[test]
+    fn capture_dib_preserves_colors_and_bottom_up_rows() {
+        let mut out = [0; 8];
+        fill_capture_dib(&mut out, 4, &[1, 2, 3, 255, 0, 0, 0, 0, 7, 8, 9, 255], 8);
+        assert_eq!(out, [7, 8, 9, 255, 1, 2, 3, 255]);
+    }
 
     #[test]
     fn retries_transient_clipboard_lock_until_success() {

@@ -214,6 +214,32 @@ impl FigCanvasView {
         }
     }
 
+    /// 复用同一张原始纹理，仅更新截图会话的逻辑到物理像素映射。
+    pub fn capture_source_at_scale(
+        &self,
+        scale: f32,
+    ) -> Result<Arc<dyn core_session::CaptureBgraSource>, String> {
+        let image = self.base_capture.as_ref().ok_or("截图底图已释放")?;
+        Ok(Self::source_for_image(image, scale))
+    }
+
+    pub fn capture_image(&self) -> Option<Arc<RenderImage>> {
+        self.base_capture.clone()
+    }
+
+    pub fn source_for_image(
+        image: &Arc<RenderImage>,
+        scale: f32,
+    ) -> Arc<dyn core_session::CaptureBgraSource> {
+        let size = image.size(0);
+        Arc::new(crate::RenderImageBgraSource {
+            image: Arc::clone(image),
+            width: size.width.0 as u32,
+            height: size.height.0 as u32,
+            scale,
+        })
+    }
+
     /// 原子替换极速截图底层 GPU 纹理（严格调用 `cx.drop_image` 释放旧 Sprite Atlas 显存，防止显存泄漏）。
     pub fn replace_base_capture(
         &mut self,

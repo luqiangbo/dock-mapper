@@ -212,32 +212,12 @@ impl CaptureAnnotationDefaults {
     }
 }
 
-/// 长截图默认参数（方向 / 自动滚动间隔 / 自动去重头尾）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// 长截图默认拼接方向。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LongCaptureDefaults {
     /// `false` = 纵向拼接，`true` = 横向拼接。
     pub horizontal: bool,
-    /// 自动滚动间隔（毫秒 60..=300，默认 120ms）。
-    pub scroll_interval_ms: u32,
-    /// 是否自动裁剪重复的固定顶栏/底栏。
-    pub auto_trim: bool,
-}
-
-impl Default for LongCaptureDefaults {
-    fn default() -> Self {
-        Self {
-            horizontal: false,
-            scroll_interval_ms: 120,
-            auto_trim: true,
-        }
-    }
-}
-
-impl LongCaptureDefaults {
-    pub fn normalize(&mut self) {
-        self.scroll_interval_ms = self.scroll_interval_ms.clamp(60, 300);
-    }
 }
 
 /// 截图主工具栏可选按钮显隐配置（日常不用的工具可隐藏以保持简洁）。
@@ -330,7 +310,6 @@ impl CaptureBehaviorConfig {
         self.element_detect_margin = self.element_detect_margin.clamp(-32, 32);
         self.crop_history_limit = self.crop_history_limit.min(500);
         self.annotation_defaults.normalize();
-        self.long_capture.normalize();
     }
 }
 

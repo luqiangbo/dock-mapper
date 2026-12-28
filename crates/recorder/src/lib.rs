@@ -9,7 +9,6 @@ pub mod border_window;
 pub mod d3d_crop;
 pub mod gif_sink;
 pub mod mp4_sink;
-pub mod replay_editor;
 pub mod session;
 pub mod wasapi_audio;
 pub mod webp_sink;
@@ -50,7 +49,10 @@ impl CropRect {
                 "显示器尺寸过小: {monitor_w}x{monitor_h}"
             )));
         }
-        if aligned.x >= monitor_w || aligned.y >= monitor_h || right > monitor_w || bottom > monitor_h
+        if aligned.x >= monitor_w
+            || aligned.y >= monitor_h
+            || right > monitor_w
+            || bottom > monitor_h
         {
             return Err(RecordError::InvalidConfig(format!(
                 "录制选区 ({}, {}, {}x{}) 超出显示器物理边界 ({monitor_w}x{monitor_h})",
@@ -63,11 +65,15 @@ impl CropRect {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RecordFormat {
-    AnimatedWebp { quality: f32 },
-    AnimatedGif { quality: f32 },
-    Mp4H264 { bitrate_bps: u32 },
-    /// 普通录制模式：落盘到崩溃安全会话缓存目录，结束后转入回放剪辑窗（R04）。
-    NormalBundle,
+    AnimatedWebp {
+        quality: f32,
+    },
+    AnimatedGif {
+        quality: f32,
+    },
+    Mp4H264 {
+        bitrate_bps: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -98,14 +104,45 @@ pub enum RecordError {
     Io(#[from] std::io::Error),
 }
 
+#[derive(Default)]
+pub(crate) struct AudioMeters {
+    pub live: [AtomicBool; 2],
+    muted: [AtomicBool; 2],
+    peak: [std::sync::atomic::AtomicU16; 2],
+}
+
+impl AudioMeters {
+    fn process(&self, idx: usize, samples: &mut [i16]) {
+        if self.muted[idx].load(Ordering::Relaxed) {
+            samples.fill(0);
+        }
+        self.peak[idx].fetch_max(
+            samples.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0),
+            Ordering::Relaxed,
+        );
+    }
+}
+
 pub struct RecorderHandle {
+    audio: Arc<AudioMeters>,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<Result<PathBuf, RecordError>>>,
 }
 
 impl RecorderHandle {
+    pub fn track_live(&self, mic: bool) -> bool {
+        self.audio.live[mic as usize].load(Ordering::Relaxed)
+    }
+    pub fn mute_track(&self, mic: bool, mute: bool) {
+        self.audio.muted[mic as usize].store(mute, Ordering::Relaxed);
+    }
+    pub fn take_peak(&self, mic: bool) -> f32 {
+        (self.audio.peak[mic as usize].swap(0, Ordering::Relaxed) as f32 / 32768.0).sqrt()
+    }
+
     pub(crate) fn new(
+        audio: Arc<AudioMeters>,
         paused: Arc<AtomicBool>,
         stop: Arc<AtomicBool>,
         join: JoinHandle<Result<PathBuf, RecordError>>,
@@ -113,6 +150,7 @@ impl RecorderHandle {
         Self {
             paused,
             stop,
+            audio,
             join: Some(join),
         }
     }
@@ -170,6 +208,20 @@ pub fn start_recording_on_monitor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silent_track_retains_duration_and_does_not_mute_the_other() {
+        let audio = AudioMeters::default();
+        audio.muted[1].store(true, Ordering::Relaxed);
+        let mut sys = [42, -1000];
+        let mut mic = [7000, -333];
+        audio.process(0, &mut sys);
+        audio.process(1, &mut mic);
+        assert_eq!(sys, [42, -1000]);
+        assert_eq!(mic, [0, 0]);
+        assert_eq!(audio.peak[0].load(Ordering::Relaxed), 1000);
+        assert_eq!(audio.peak[1].load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn crop_rect_aligned_even_rounds_down_and_clamps_min() {

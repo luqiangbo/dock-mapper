@@ -355,7 +355,7 @@ pub fn capture_active_screen_bgra_fast(
 
     // 多屏时优先合并各显示器到虚拟桌面外接矩形（单屏直接走零拷贝单输出路径）。
     let (screen, frame, backend, scale_factor) = if monitors.len() <= 1 {
-        let (frame, backend) = capture_single_screen_bgra(manager, &active)?;
+        let (frame, backend) = capture_single_screen_bgra(manager, &active, None)?;
         let scale = frame.width as f64 / active.bounds.width.max(1.0);
         (active, frame, backend, scale)
     } else {
@@ -395,53 +395,8 @@ pub fn capture_active_screen_bgra_fast(
             physical_width: total_w,
             physical_height: total_h,
         };
-        let mut canvas = vec![0u8; total_w as usize * total_h as usize * 4];
-        for px in canvas.chunks_exact_mut(4) {
-            px[3] = 255;
-        }
-        let mut all_dxgi = true;
-        let mut ok_any = false;
-        for m in &monitors {
-            match capture_single_screen_bgra(manager, m) {
-                Ok((mf, b)) => {
-                    if b != "dxgi" {
-                        all_dxgi = false;
-                    }
-                    ok_any = true;
-                    let dst_x0 = (m.physical_origin_x - min_x).max(0) as usize;
-                    let dst_y0 = (m.physical_origin_y - min_y).max(0) as usize;
-                    let copy_w = (mf.width as usize).min(total_w as usize - dst_x0);
-                    let copy_h = (mf.height as usize).min(total_h as usize - dst_y0);
-                    for row in 0..copy_h {
-                        let src_off = row * mf.width as usize * 4;
-                        let dst_off = ((dst_y0 + row) * total_w as usize + dst_x0) * 4;
-                        let len = copy_w * 4;
-                        canvas[dst_off..dst_off + len]
-                            .copy_from_slice(&mf.bytes[src_off..src_off + len]);
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(%err, "多屏单显示器抓取失败，回退 GDI 虚拟桌面抓取");
-                    ok_any = false;
-                    break;
-                }
-            }
-        }
-        if ok_any {
-            (
-                virtual_screen,
-                dxgi_capture::BgraFrame {
-                    width: total_w,
-                    height: total_h,
-                    bytes: canvas,
-                },
-                if all_dxgi { "dxgi" } else { "dxgi+gdi" },
-                scale,
-            )
-        } else {
-            let gdi = capture_gdi_bgra(&virtual_screen)?;
-            (virtual_screen, gdi, "gdi", scale)
-        }
+        let (frame, backend) = capture_virtual_desktop(manager, &virtual_screen, &monitors, None)?;
+        (virtual_screen, frame, backend, scale)
     };
 
     let cursor = cursor_capture::capture(screen.physical_origin_x, screen.physical_origin_y)
@@ -470,9 +425,72 @@ pub fn capture_active_screen_bgra_fast(
     })
 }
 
+fn copy_monitor_rows(
+    dst: &mut [u8],
+    desktop: (u32, u32),
+    offset: (i32, i32),
+    frame: &dxgi_capture::BgraFrame,
+) -> Result<(), String> {
+    let (w, h) = desktop;
+    let (x, y) = offset;
+    if x < 0 || y < 0
+        || (x as u32).saturating_add(frame.width) > w
+        || (y as u32).saturating_add(frame.height) > h
+        || frame.width == 0 || frame.height == 0
+        || frame.bytes.len() != frame.width as usize * frame.height as usize * 4
+    {
+        return Err("显示器布局已改变，请重新截图".into());
+    }
+    let row_bytes = frame.width as usize * 4;
+    for (index, row) in frame.bytes.chunks_exact(row_bytes).enumerate() {
+        let start = ((y as usize + index) * w as usize + x as usize) * 4;
+        dst[start..start + row_bytes].copy_from_slice(row);
+    }
+    Ok(())
+}
+
+fn capture_virtual_desktop(
+    manager: &mut dxgi_capture::CaptureManager,
+    screen: &ActiveScreen,
+    monitors: &[ActiveScreen],
+    not_before: Option<i64>,
+) -> Result<(dxgi_capture::BgraFrame, &'static str), String> {
+    let (min_x, min_y) = (screen.physical_origin_x, screen.physical_origin_y);
+    let (total_w, total_h) = (screen.physical_width, screen.physical_height);
+    let mut canvas = vec![0u8; total_w as usize * total_h as usize * 4];
+    for px in canvas.chunks_exact_mut(4) {
+        px[3] = 255;
+    }
+    let mut all_dxgi = true;
+    for m in monitors {
+        match capture_single_screen_bgra(manager, m, not_before) {
+            Ok((mf, b)) => {
+                if b != "dxgi" {
+                    all_dxgi = false;
+                }
+                copy_monitor_rows(
+                    &mut canvas,
+                    (total_w, total_h),
+                    (m.physical_origin_x - min_x, m.physical_origin_y - min_y),
+                    &mf,
+                )?;
+            }
+            Err(err) => {
+                tracing::warn!(%err, "多屏单显示器抓取失败，回退 GDI 虚拟桌面抓取");
+                return Ok((capture_gdi_bgra(screen)?, "gdi"));
+            }
+        }
+    }
+    Ok((
+        dxgi_capture::BgraFrame { width: total_w, height: total_h, bytes: canvas },
+        if all_dxgi { "dxgi" } else { "dxgi+gdi" },
+    ))
+}
+
 fn capture_single_screen_bgra(
     manager: &mut dxgi_capture::CaptureManager,
     screen: &ActiveScreen,
+    not_before: Option<i64>,
 ) -> Result<(dxgi_capture::BgraFrame, &'static str), String> {
     let rect = dxgi_capture::MonitorRect {
         x: screen.physical_origin_x,
@@ -480,7 +498,7 @@ fn capture_single_screen_bgra(
         width: screen.physical_width,
         height: screen.physical_height,
     };
-    let dxgi = manager.capture(rect, 35, None).map(|mut frame| {
+    let dxgi = manager.capture(rect, 35, not_before).map(|mut frame| {
         for px in frame.bytes.chunks_exact_mut(4) {
             px[3] = 255;
         }
@@ -492,16 +510,24 @@ fn capture_single_screen_bgra(
     })
 }
 
-/// 刷新指定屏幕区域的最新底图与光标（供截图态 `F5` 单次/持续刷新复用，保留原选区与标注）。
+/// 在隐藏覆盖窗之前记录时间，过滤缓存中的旧桌面帧。
+pub fn refresh_timestamp() -> Option<i64> {
+    let mut counter = 0;
+    unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&mut counter) }
+        .ok().map(|()| counter)
+}
+
+/// 刷新当前虚拟桌面，沿用首次抓屏的单输出捕获与拼接逻辑。
 pub fn refresh_screen_bgra(
     manager: &mut dxgi_capture::CaptureManager,
     screen: ActiveScreen,
     monitors: &[ActiveScreen],
+    not_before: Option<i64>,
 ) -> Result<(dxgi_capture::BgraFrame, Option<cursor_capture::CursorCapture>), String> {
     let frame = if monitors.len() <= 1 {
-        capture_single_screen_bgra(manager, &screen)?.0
+        capture_single_screen_bgra(manager, &screen, not_before)?.0
     } else {
-        capture_gdi_bgra(&screen)?
+        capture_virtual_desktop(manager, &screen, monitors, not_before)?.0
     };
     let cursor = cursor_capture::capture(screen.physical_origin_x, screen.physical_origin_y)
         .unwrap_or(None);
@@ -614,6 +640,19 @@ mod monitor_identity_tests {
             screen_identity(None, -1920, 0)
         );
         assert_ne!(screen_identity(None, 0, 0), screen_identity(None, -1920, 0));
+    }
+
+    #[test]
+    fn refresh_preserves_monitor_pixels_and_gaps() {
+        let frame = dxgi_capture::BgraFrame {
+            width: 2, height: 2, bytes: (1..=16).collect(),
+        };
+        let mut desktop = [0; 60];
+        copy_monitor_rows(&mut desktop, (5, 3), (3, 1), &frame).unwrap();
+        assert_eq!(&desktop[32..40], &frame.bytes[..8]);
+        assert_eq!(&desktop[52..60], &frame.bytes[8..]);
+        assert!(desktop[40..52].iter().all(|&p| p == 0));
+        assert!(copy_monitor_rows(&mut desktop, (5, 3), (4, 1), &frame).is_err());
     }
 
     #[test]

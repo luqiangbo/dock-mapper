@@ -11,7 +11,6 @@ pub mod pages;
 pub mod pin_group_popup;
 pub mod quick_paste_popup;
 pub mod record_capsule;
-pub mod record_replay_window;
 pub mod save_toast_window;
 pub mod services;
 pub mod studio_shell;

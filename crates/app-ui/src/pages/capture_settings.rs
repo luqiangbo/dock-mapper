@@ -49,69 +49,6 @@ const DEFAULT_RESTORE_PIN_HOTKEY: &str = "Ctrl+4";
 const DEFAULT_SWITCH_GROUP_HOTKEY: &str = "Ctrl+5";
 
 #[derive(Clone, Debug)]
-struct FormatOption {
-    format: RecordOutputFormat,
-    label: SharedString,
-}
-
-impl SelectItem for FormatOption {
-    type Value = RecordOutputFormat;
-
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.format
-    }
-}
-
-#[derive(Clone, Debug)]
-struct FpsOption {
-    fps: u32,
-    label: SharedString,
-}
-
-impl SelectItem for FpsOption {
-    type Value = u32;
-
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
-
-    fn value(&self) -> &Self::Value {
-        &self.fps
-    }
-}
-
-fn format_options() -> Vec<FormatOption> {
-    vec![
-        FormatOption {
-            format: RecordOutputFormat::Mp4H264,
-            label: "MP4 (H.264 硬件编码)".into(),
-        },
-        FormatOption {
-            format: RecordOutputFormat::AnimatedWebp,
-            label: "WebP 动图".into(),
-        },
-        FormatOption {
-            format: RecordOutputFormat::AnimatedGif,
-            label: "GIF 动图 (纯 Rust 无 FFmpeg)".into(),
-        },
-    ]
-}
-
-fn fps_options() -> Vec<FpsOption> {
-    [60u32, 90, 120]
-        .into_iter()
-        .map(|fps| FpsOption {
-            fps,
-            label: format!("{fps} Hz").into(),
-        })
-        .collect()
-}
-
-#[derive(Clone, Debug)]
 struct NamingPatternOption {
     pattern: FileNamingPattern,
     label: SharedString,
@@ -218,8 +155,6 @@ pub struct CaptureSettingsPage {
     switch_group_hotkey: Entity<HotkeyPicker>,
     save_dir_input: Entity<InputState>,
     naming_select: Entity<SelectState<Vec<NamingPatternOption>>>,
-    format_select: Entity<SelectState<Vec<FormatOption>>>,
-    fps_select: Entity<SelectState<Vec<FpsOption>>>,
     dbl_click_select: Entity<SelectState<Vec<MouseActionOption>>>,
     mid_click_select: Entity<SelectState<Vec<MouseActionOption>>>,
     wm_pos_select: Entity<SelectState<Vec<WatermarkPosOption>>>,
@@ -280,29 +215,6 @@ impl CaptureSettingsPage {
             .unwrap_or(0);
         let naming_select = cx
             .new(|cx| SelectState::new(naming_opts, Some(IndexPath::new(naming_idx)), window, cx));
-
-        let fmt_opts = format_options();
-        let fmt_idx = fmt_opts
-            .iter()
-            .position(|o| o.format == draft.record_format)
-            .unwrap_or(0);
-        let format_select =
-            cx.new(|cx| SelectState::new(fmt_opts, Some(IndexPath::new(fmt_idx)), window, cx));
-
-        let fps_opts = fps_options();
-        let fps_idx = fps_opts
-            .iter()
-            .position(|o| o.fps == draft.record_fps)
-            .or_else(|| {
-                fps_opts
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, o)| o.fps.abs_diff(draft.record_fps))
-                    .map(|(i, _)| i)
-            })
-            .unwrap_or(2);
-        let fps_select =
-            cx.new(|cx| SelectState::new(fps_opts, Some(IndexPath::new(fps_idx)), window, cx));
 
         let custom_fmt_name = cx.new(|cx| InputState::new(window, cx).placeholder("名称，如 CSS"));
         let custom_fmt_tpl = cx.new(|cx| {
@@ -383,26 +295,6 @@ impl CaptureSettingsPage {
             |this, _, ev: &SelectEvent<Vec<NamingPatternOption>>, window, cx| {
                 if let SelectEvent::Confirm(Some(pattern)) = ev {
                     this.draft.file_naming_pattern = *pattern;
-                    this.schedule_autosave(window, cx);
-                }
-            },
-        ));
-        subs.push(cx.subscribe_in(
-            &format_select,
-            window,
-            |this, _, ev: &SelectEvent<Vec<FormatOption>>, window, cx| {
-                if let SelectEvent::Confirm(Some(fmt)) = ev {
-                    this.draft.record_format = *fmt;
-                    this.schedule_autosave(window, cx);
-                }
-            },
-        ));
-        subs.push(cx.subscribe_in(
-            &fps_select,
-            window,
-            |this, _, ev: &SelectEvent<Vec<FpsOption>>, window, cx| {
-                if let SelectEvent::Confirm(Some(fps)) = ev {
-                    this.draft.record_fps = (*fps).clamp(60, 120);
                     this.schedule_autosave(window, cx);
                 }
             },
@@ -495,8 +387,6 @@ impl CaptureSettingsPage {
             switch_group_hotkey,
             save_dir_input,
             naming_select,
-            format_select,
-            fps_select,
             dbl_click_select,
             mid_click_select,
             wm_pos_select,
@@ -549,8 +439,12 @@ impl CaptureSettingsPage {
         }
         next.file_naming_pattern = self.draft.file_naming_pattern;
         next.record_format = self.draft.record_format;
-        next.record_fps = self.draft.record_fps;
-        next.record_quality = self.draft.record_quality.clamp(40.0, 100.0).round();
+        next.record_mp4 = self.draft.record_mp4;
+        next.record_webp = self.draft.record_webp;
+        next.record_gif = self.draft.record_gif;
+        let active_profile = next.active_record_profile();
+        next.record_fps = active_profile.fps;
+        next.record_quality = active_profile.quality.clamp(40.0, 100.0).round();
         next.record_include_cursor = self.draft.record_include_cursor;
         next.record_exclude_toolbar = self.draft.record_exclude_toolbar;
         next.auto_translate_after_ocr = self.draft.auto_translate_after_ocr;
@@ -602,15 +496,6 @@ impl CaptureSettingsPage {
         self.naming_select.update(cx, |s, cx| {
             s.set_selected_value(&snap.file_naming_pattern, window, cx)
         });
-        self.format_select.update(cx, |s, cx| {
-            s.set_selected_value(&snap.record_format, window, cx)
-        });
-        let nearest_fps = [60u32, 90, 120]
-            .into_iter()
-            .min_by_key(|f| f.abs_diff(snap.record_fps))
-            .unwrap_or(60);
-        self.fps_select
-            .update(cx, |s, cx| s.set_selected_value(&nearest_fps, window, cx));
         self.dbl_click_select.update(cx, |s, cx| {
             s.set_selected_value(&snap.capture_behavior.double_click_action, window, cx)
         });
@@ -701,8 +586,11 @@ impl CaptureSettingsPage {
         next.save_directory = storage::config::default_save_dir();
         next.file_naming_pattern = FileNamingPattern::default();
         next.record_format = RecordOutputFormat::Mp4H264;
-        next.record_fps = 60;
-        next.record_quality = 80.0;
+        next.record_mp4 = storage::config::RecorderFormatProfile::default_mp4();
+        next.record_webp = storage::config::RecorderFormatProfile::default_webp();
+        next.record_gif = storage::config::RecorderFormatProfile::default_gif();
+        next.record_fps = next.record_mp4.fps;
+        next.record_quality = next.record_mp4.quality;
         next.record_include_cursor = true;
         next.record_exclude_toolbar = true;
         next.auto_translate_after_ocr = false;
@@ -781,7 +669,6 @@ impl Render for CaptureSettingsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
-        let webp = self.draft.record_format == RecordOutputFormat::AnimatedWebp;
 
         let field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
@@ -952,58 +839,148 @@ impl Render for CaptureSettingsPage {
                 ),
             );
 
+        let quality_idx = |q: f32| {
+            if q < 70.0 {
+                0
+            } else if q >= 95.0 {
+                2
+            } else {
+                1
+            }
+        };
+        let countdown_idx = |secs: u8| match secs {
+            3 => 1,
+            5 => 2,
+            _ => 0,
+        };
+        let rec_fmt = self.draft.record_format;
+        let rec_fmt_idx = match rec_fmt {
+            RecordOutputFormat::Mp4H264 => 0,
+            RecordOutputFormat::AnimatedWebp => 1,
+            RecordOutputFormat::AnimatedGif => 2,
+        };
+        let active_prof = self.draft.active_record_profile();
+        let (fps_labels, fps_values, fps_selected): ([&'static str; 3], [u32; 3], usize) =
+            match rec_fmt {
+                RecordOutputFormat::Mp4H264 => (
+                    ["60 Hz", "90 Hz", "120 Hz"],
+                    [60, 90, 120],
+                    match active_prof.fps {
+                        76..=104 => 1,
+                        105.. => 2,
+                        _ => 0,
+                    },
+                ),
+                RecordOutputFormat::AnimatedWebp => (
+                    ["15 Hz", "30 Hz", "60 Hz"],
+                    [15, 30, 60],
+                    match active_prof.fps {
+                        0..=22 => 0,
+                        23..=45 => 1,
+                        _ => 2,
+                    },
+                ),
+                RecordOutputFormat::AnimatedGif => (
+                    ["10 Hz", "15 Hz", "24 Hz"],
+                    [10, 15, 24],
+                    match active_prof.fps {
+                        0..=12 => 0,
+                        13..=19 => 1,
+                        _ => 2,
+                    },
+                ),
+            };
+
         let recorder = GroupBox::new()
             .id("cap-settings-recorder")
             .fill()
             .min_w_0()
             .title("区域录屏")
             .child(
+                SettingPairCard::new().item(
+                    "输出格式",
+                    TabBar::new("cap-rec-fmt-tabs")
+                        .pill()
+                        .with_size(Size::Small)
+                        .selected_index(rec_fmt_idx)
+                        .child(Tab::new().icon(icon(ActionIcon::Record)).label("MP4"))
+                        .child(Tab::new().icon(icon(ActionIcon::Film)).label("WebP"))
+                        .child(Tab::new().icon(icon(ActionIcon::History)).label("GIF"))
+                        .on_click(cx.listener(|this, idx: &usize, window, cx| {
+                            this.draft.record_format = match *idx {
+                                1 => RecordOutputFormat::AnimatedWebp,
+                                2 => RecordOutputFormat::AnimatedGif,
+                                _ => RecordOutputFormat::Mp4H264,
+                            };
+                            this.schedule_autosave(window, cx);
+                        })),
+                ),
+            )
+            .child(
                 SettingPairCard::new()
                     .item(
-                        "输出格式",
-                        div()
-                            .w(px(190.0))
-                            .child(Select::new(&self.format_select).with_size(Size::Small)),
+                        "帧率",
+                        Segmented::new(("cap-rec-fps", rec_fmt_idx))
+                            .small()
+                            .options(fps_labels)
+                            .selected(fps_selected)
+                            .on_change(cx.listener(move |this, idx, window, cx| {
+                                let fps = fps_values[*idx];
+                                match this.draft.record_format {
+                                    RecordOutputFormat::Mp4H264 => this.draft.record_mp4.fps = fps,
+                                    RecordOutputFormat::AnimatedWebp => {
+                                        this.draft.record_webp.fps = fps
+                                    }
+                                    RecordOutputFormat::AnimatedGif => {
+                                        this.draft.record_gif.fps = fps
+                                    }
+                                }
+                                this.schedule_autosave(window, cx);
+                            })),
                     )
                     .item(
-                        "默认帧率",
-                        Segmented::new("cap-rec-fps-seg")
-                            .options(["60 Hz", "90 Hz", "120 Hz"])
-                            .selected(match self.draft.record_fps {
-                                76..=104 => 1,
-                                105.. => 2,
-                                _ => 0,
-                            })
+                        "画质",
+                        Segmented::new(("cap-rec-q", rec_fmt_idx))
+                            .small()
+                            .options(["标准", "高清", "极清"])
+                            .selected(quality_idx(active_prof.quality))
                             .on_change(cx.listener(|this, idx, window, cx| {
-                                let fps = match *idx {
-                                    1 => 90,
-                                    2 => 120,
-                                    _ => 60,
-                                };
-                                this.draft.record_fps = fps;
-                                this.fps_select.update(cx, |s, cx| {
-                                    s.set_selected_value(&fps, window, cx);
-                                });
+                                let q = [55.0, 80.0, 100.0][*idx];
+                                match this.draft.record_format {
+                                    RecordOutputFormat::Mp4H264 => {
+                                        this.draft.record_mp4.quality = q
+                                    }
+                                    RecordOutputFormat::AnimatedWebp => {
+                                        this.draft.record_webp.quality = q
+                                    }
+                                    RecordOutputFormat::AnimatedGif => {
+                                        this.draft.record_gif.quality = q
+                                    }
+                                }
                                 this.schedule_autosave(window, cx);
                             })),
                     )
                     .item(
-                        "WebP 质量",
-                        div().when(!webp, |e| e.opacity(0.55)).child(
-                            NumberStepper::new(
-                                "cap-rec-quality",
-                                self.draft.record_quality.clamp(40.0, 100.0).round() as i32,
-                            )
-                            .range(40, 100)
-                            .step(5)
-                            .unit("%")
-                            .disabled(!webp)
-                            .width(px(124.0))
-                            .on_change(cx.listener(|this, val, window, cx| {
-                                this.draft.record_quality = (*val as f32).clamp(40.0, 100.0);
+                        "倒计时",
+                        Segmented::new(("cap-rec-cd", rec_fmt_idx))
+                            .small()
+                            .options(["关", "3s", "5s"])
+                            .selected(countdown_idx(active_prof.countdown_secs))
+                            .on_change(cx.listener(|this, idx, window, cx| {
+                                let cd = [0, 3, 5][*idx];
+                                match this.draft.record_format {
+                                    RecordOutputFormat::Mp4H264 => {
+                                        this.draft.record_mp4.countdown_secs = cd
+                                    }
+                                    RecordOutputFormat::AnimatedWebp => {
+                                        this.draft.record_webp.countdown_secs = cd
+                                    }
+                                    RecordOutputFormat::AnimatedGif => {
+                                        this.draft.record_gif.countdown_secs = cd
+                                    }
+                                }
                                 this.schedule_autosave(window, cx);
                             })),
-                        ),
                     ),
             )
             .child(
@@ -1565,32 +1542,7 @@ impl Render for CaptureSettingsPage {
                                 this.draft.capture_behavior.long_capture.horizontal = *idx == 1;
                                 this.schedule_autosave(window, cx);
                             })),
-                    )
-                    .item(
-                        "自动滚动间隔",
-                        NumberStepper::new("cap-lc-int", lc.scroll_interval_ms as i32)
-                            .range(60, 300)
-                            .step(20)
-                            .unit("ms")
-                            .width(px(116.0))
-                            .on_change(cx.listener(|this, val, window, cx| {
-                                this.draft.capture_behavior.long_capture.scroll_interval_ms =
-                                    *val as u32;
-                                this.schedule_autosave(window, cx);
-                            })),
                     ),
-            )
-            .child(
-                SettingFlexCard::new().child(
-                    Switch::new("cap-lc-auto-trim")
-                        .with_size(Size::Small)
-                        .checked(lc.auto_trim)
-                        .label("自动裁剪重复头尾")
-                        .on_change(cx.listener(|this, value, window, cx| {
-                            this.draft.capture_behavior.long_capture.auto_trim = *value;
-                            this.schedule_autosave(window, cx);
-                        })),
-                ),
             );
 
         let bf = &self.draft.capture_beautify;

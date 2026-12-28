@@ -6,9 +6,10 @@ pub mod element_detection;
 pub mod long_stitch;
 pub mod scheduled_capture;
 pub mod shortcut;
+pub mod visual_element;
 pub mod window_candidates;
 use crate::pin::Rect;
-use std::{io::Cursor, sync::Arc, thread, time::Instant};
+use std::{io::Cursor, sync::Arc, thread};
 
 #[derive(Clone)]
 pub struct CaptureData {

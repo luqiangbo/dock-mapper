@@ -947,8 +947,11 @@ impl LocalSettingsBridge {
             save_directory,
             file_naming_pattern: cfg.file_naming_pattern,
             record_format,
-            record_fps: cfg.recorder.fps.clamp(5, 60),
+            record_fps: cfg.recorder.fps.clamp(10, 120),
             record_quality: cfg.recorder.quality.clamp(40.0, 100.0),
+            record_mp4: cfg.recorder.mp4,
+            record_webp: cfg.recorder.webp,
+            record_gif: cfg.recorder.gif,
             record_include_cursor: cfg.recorder.include_cursor,
             record_exclude_toolbar: cfg.recorder.exclude_toolbar_from_capture,
             minimize_to_tray: cfg.minimize_to_tray,
@@ -1089,8 +1092,19 @@ impl SettingsBridge for LocalSettingsBridge {
             RecordOutputFormat::AnimatedWebp => "webp".into(),
             RecordOutputFormat::AnimatedGif => "gif".into(),
         };
-        next.recorder.fps = next_ui.record_fps.clamp(5, 60);
-        next.recorder.quality = next_ui.record_quality.clamp(40.0, 100.0);
+        next.recorder.mp4 = next_ui.record_mp4;
+        next.recorder.mp4.normalize(60, 120);
+        next.recorder.webp = next_ui.record_webp;
+        next.recorder.webp.normalize(15, 60);
+        next.recorder.gif = next_ui.record_gif;
+        next.recorder.gif.normalize(10, 24);
+        let active = match next_ui.record_format {
+            RecordOutputFormat::Mp4H264 => next.recorder.mp4,
+            RecordOutputFormat::AnimatedWebp => next.recorder.webp,
+            RecordOutputFormat::AnimatedGif => next.recorder.gif,
+        };
+        next.recorder.fps = active.fps;
+        next.recorder.quality = active.quality;
         next.recorder.include_cursor = next_ui.record_include_cursor;
         next.recorder.exclude_toolbar_from_capture = next_ui.record_exclude_toolbar;
         next.recorder.shortcut.clear();

@@ -7,7 +7,7 @@
 //!   并具备局部 GDI 选区兜底；
 //! - 静态页眉/页脚自动检测 + 行特征签名粗搜 + 局部 NCC/MAD 精校，匹配失败时不丢失已拼内容，
 //!   用户回滚至绿框重现即可无缝续拼；
-//! - 支持 `A` 键自适应自动滚动、`J`/`K` 头尾裁剪、回滚自动裁剪、实时带绿框侧边预览图，
+//! - 支持手动滚动、回滚续拼、实时带绿框侧边预览图，
 //!   以及 >29,000px 超长流式分块无副本落盘（PNG/JPG）。
 
 use crate::capture::dxgi_capture::{MonitorRect, shared_capture_manager};
@@ -15,7 +15,6 @@ use image::{ExtendedColorType, ImageEncoder, RgbaImage};
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
-use windows::Win32::Foundation::POINT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, ID3D11Device, ID3D11Texture2D,
@@ -25,11 +24,6 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, SendInput,
-};
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 /// 超长模式触发阈值（PixPin 同款 29,000px 保护线，超过后自动切换流式保存模式，避免 GDI/GPU 纹理越界）。
 pub const SUPER_LONG_THRESHOLD_PX: u32 = 29_000;
@@ -56,8 +50,9 @@ impl StitchDirection {
 pub enum MatchStatus {
     FirstFrame,
     Unchanged,
+    Refreshed,
     Advanced(i32),
-    RolledBack { delta: i32, trimmed: bool },
+    RolledBack { delta: i32 },
     Mismatch,
 }
 
@@ -537,7 +532,6 @@ pub struct LongCropRect {
 /// - 横向模式：`cross_len = height`，`axis_len = total_width`，每条扫描线为一列像素。
 pub struct IncrementalStitcher {
     direction: StitchDirection,
-    auto_trim_on_rollback: bool,
     cross_len: u32,
     frame_axis_len: u32,
     /// 按主轴逐行（或逐列）紧密存放的 RGBA8 像素：`axis_len * cross_len * 4` 字节。
@@ -555,10 +549,9 @@ pub struct IncrementalStitcher {
 }
 
 impl IncrementalStitcher {
-    pub fn new(direction: StitchDirection, auto_trim_on_rollback: bool) -> Self {
+    pub fn new(direction: StitchDirection) -> Self {
         Self {
             direction,
-            auto_trim_on_rollback,
             cross_len: 0,
             frame_axis_len: 0,
             lines: Vec::new(),
@@ -581,14 +574,6 @@ impl IncrementalStitcher {
             self.direction = direction;
             self.reset();
         }
-    }
-
-    pub fn auto_trim_on_rollback(&self) -> bool {
-        self.auto_trim_on_rollback
-    }
-
-    pub fn set_auto_trim_on_rollback(&mut self, enabled: bool) {
-        self.auto_trim_on_rollback = enabled;
     }
 
     pub fn reset(&mut self) {
@@ -712,6 +697,31 @@ impl IncrementalStitcher {
 
         // 1. 快速判重：与当前视口对应区间比对
         let vp_start = (self.viewport_start as usize).min(total_len.saturating_sub(flen));
+        // 评论区触底后，加载占位可能在原位置变成正文。仅在拼接末端、前两
+        // 段稳定且中段有足够纹理时更新末段，避免把固定顶栏或大片空白当作定位依据。
+        let tail = flen * 2 / 3;
+        if vp_start + flen == total_len
+            && frame_sigs[..tail]
+                .iter()
+                .zip(&self.last_frame_sigs)
+                .all(|(new, old)| new.luma == old.luma)
+            && frame_sigs[tail..]
+                .iter()
+                .zip(&self.last_frame_sigs[tail..])
+                .any(|(new, old)| new.luma != old.luma)
+            && frame_sigs[flen / 3..tail]
+                .iter()
+                .filter(|line| line.variance >= 50)
+                .take(8)
+                .count() == 8
+        {
+            self.lines[(vp_start + tail) * stride..].copy_from_slice(&frame_lines[tail * stride..]);
+            self.sigs[vp_start + tail..].clone_from_slice(&frame_sigs[tail..]);
+            self.last_frame_lines = frame_lines;
+            self.last_frame_sigs = frame_sigs;
+            self.last_status = MatchStatus::Refreshed;
+            return self.progress();
+        }
         if vp_start + flen <= total_len {
             let mad = self.region_mad(&frame_lines, 0, vp_start, flen);
             if mad < 1.8 {
@@ -957,18 +967,9 @@ impl IncrementalStitcher {
             self.viewport_start = matched_pos as u32;
             self.last_status = MatchStatus::Advanced(delta);
         } else {
-            // 向回滚动（L02 回滚恢复 / L03 自动裁剪）
+            // 回滚只移动视口，保留已经拼接的内容。
             self.viewport_start = matched_pos as u32;
-            let mut trimmed = false;
-            if self.auto_trim_on_rollback {
-                let keep = (matched_pos + flen).min(self.sigs.len());
-                if keep < self.sigs.len() {
-                    self.truncate_lines(keep);
-                    self.sticky_tail_len = sticky_tail as u32;
-                    trimmed = true;
-                }
-            }
-            self.last_status = MatchStatus::RolledBack { delta, trimmed };
+            self.last_status = MatchStatus::RolledBack { delta };
         }
 
         self.progress()
@@ -978,28 +979,6 @@ impl IncrementalStitcher {
         let keep = keep_lines.min(self.sigs.len());
         self.sigs.truncate(keep);
         self.lines.truncate(keep * self.line_stride());
-    }
-
-    /// `J` 键：裁掉当前画面之前（顶/左）的已拼内容（L03）。
-    pub fn trim_before_current(&mut self) -> StitchProgress {
-        let cut = (self.viewport_start as usize).min(self.sigs.len());
-        if cut > 0 && cut < self.sigs.len() {
-            let stride = self.line_stride();
-            self.lines.drain(0..cut * stride);
-            self.sigs.drain(0..cut);
-            self.viewport_start = 0;
-        }
-        self.progress()
-    }
-
-    /// `K` 键：裁掉当前画面之后（底/右）的已拼内容（L03）。
-    pub fn trim_after_current(&mut self) -> StitchProgress {
-        let keep = ((self.viewport_start + self.frame_axis_len) as usize).min(self.sigs.len());
-        if keep > 0 && keep < self.sigs.len() {
-            self.truncate_lines(keep);
-            self.sticky_tail_len = 0;
-        }
-        self.progress()
     }
 
     fn line_mad_raw(&self, a: &[u8], b: &[u8]) -> f64 {
@@ -1558,71 +1537,12 @@ pub fn capture_crop_gdi(monitor: MonitorRect, crop: LongCropRect) -> Result<Rgba
     }
 }
 
-/// 检查鼠标指针是否位于物理选区矩形内（L02 自动滚动前置校验）。
-pub fn is_cursor_inside_rect(left: i32, top: i32, width: u32, height: u32) -> bool {
-    let mut pt = POINT::default();
-    if unsafe { GetCursorPos(&mut pt) }.is_err() {
-        return false;
-    }
-    pt.x >= left
-        && pt.x < left.saturating_add(width as i32)
-        && pt.y >= top
-        && pt.y < top.saturating_add(height as i32)
-}
-
-/// 按选区尺寸计算自适应滚动步长并发送一次鼠标滚轮输入（L02：`A` 键自动滚动）。
-/// 返回 `false` 表示鼠标不在选区内，调用方应自动暂停滚动。
-pub fn inject_adaptive_scroll(
-    direction: StitchDirection,
-    screen_left: i32,
-    screen_top: i32,
-    crop_w: u32,
-    crop_h: u32,
-) -> bool {
-    if !is_cursor_inside_rect(screen_left, screen_top, crop_w, crop_h) {
-        return false;
-    }
-    let axis_len = match direction {
-        StitchDirection::Vertical => crop_h,
-        StitchDirection::Horizontal => crop_w,
-    };
-        // 自适应速率：温和步进（1–2 格滚轮），确保相邻帧始终保留充足重叠区，避免滚过头失配
-    let notches = ((axis_len as f32) / 520.0).clamp(1.0, 2.0).round() as i32;
-    let delta = match direction {
-        // 向下滚动为负值
-        StitchDirection::Vertical => -(notches * 120),
-        // 向右水平滚动为正值
-        StitchDirection::Horizontal => notches * 120,
-    };
-    let flags: MOUSE_EVENT_FLAGS = match direction {
-        StitchDirection::Vertical => MOUSEEVENTF_WHEEL,
-        StitchDirection::Horizontal => MOUSEEVENTF_HWHEEL,
-    };
-    let input = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: delta as u32,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    unsafe {
-        let _sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
-    }
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::Rgba;
 
-    /// 生成带丰富非重复纹理的合成长图，用于严格验证纵向/横向拼接、固定栏、回滚与裁剪。
+    /// 生成带丰富非重复纹理的合成长图，用于验证纵向/横向拼接、固定栏和回滚。
     fn make_synthetic_strip(w: u32, h: u32) -> RgbaImage {
         RgbaImage::from_fn(w, h, |x, y| {
             let band = (y / 23) as u32;
@@ -1641,9 +1561,9 @@ mod tests {
     }
 
     #[test]
-    fn vertical_incremental_stitch_rollback_recovery_and_jk_trim() {
+    fn vertical_rollback_preserves_all_pixels_and_can_resume() {
         let full = make_synthetic_strip(160, 460);
-        let mut stitcher = IncrementalStitcher::new(StitchDirection::Vertical, false);
+        let mut stitcher = IncrementalStitcher::new(StitchDirection::Vertical);
 
         // 帧 1：y = 0..160
         let p1 = stitcher.feed_frame(&slice_frame(&full, 0, 0, 160, 160));
@@ -1671,26 +1591,17 @@ mod tests {
         assert_eq!(stitched.dimensions(), (160, 300));
         assert_eq!(stitched.as_raw(), slice_frame(&full, 0, 0, 160, 300).as_raw());
 
-        // L03：J 裁掉当前画面之前（0..140），剩余 160px
-        let p_j = stitcher.trim_before_current();
-        assert_eq!(p_j.total_height, 160);
-        assert_eq!(p_j.viewport_start, 0);
-
-        // 继续拼一段再测试 K 裁掉当前画面之后 + 自动回滚裁剪
         let p5 = stitcher.feed_frame(&slice_frame(&full, 0, 220, 160, 160));
-        assert_eq!(p5.status, MatchStatus::Advanced(80));
-        assert_eq!(p5.total_height, 240);
+        assert_eq!(p5.total_height, 380);
+        let back = stitcher.feed_frame(&slice_frame(&full, 0, 170, 160, 160));
+        assert_eq!(back.status, MatchStatus::RolledBack { delta: -50 });
+        assert_eq!(back.viewport_start, 170);
+        assert_eq!(back.total_height, 380);
+        assert_eq!(stitcher.materialize_rgba().unwrap(), slice_frame(&full, 0, 0, 160, 380));
 
-        stitcher.set_auto_trim_on_rollback(true);
-        let p_rb = stitcher.feed_frame(&slice_frame(&full, 0, 170, 160, 160));
-        assert_eq!(
-            p_rb.status,
-            MatchStatus::RolledBack {
-                delta: -50,
-                trimmed: true
-            }
-        );
-        assert_eq!(p_rb.total_height, 190);
+        let resumed = stitcher.feed_frame(&slice_frame(&full, 0, 280, 160, 160));
+        assert_eq!(resumed.total_height, 440);
+        assert_eq!(stitcher.materialize_rgba().unwrap(), slice_frame(&full, 0, 0, 160, 440));
 
         // 实时预览缩略图生成（含绿框）
         let preview = stitcher
@@ -1706,7 +1617,7 @@ mod tests {
     #[test]
     fn horizontal_incremental_stitch_and_streaming_save() {
         let full = make_synthetic_strip(360, 120);
-        let mut stitcher = IncrementalStitcher::new(StitchDirection::Horizontal, false);
+        let mut stitcher = IncrementalStitcher::new(StitchDirection::Horizontal);
 
         let p1 = stitcher.feed_frame(&slice_frame(&full, 0, 0, 140, 120));
         assert_eq!(p1.status, MatchStatus::FirstFrame);
@@ -1732,6 +1643,28 @@ mod tests {
     }
 
     #[test]
+    fn loaded_comments_replace_placeholder_without_extra_scroll() {
+        let full = make_synthetic_strip(160, 320);
+        let mut stitcher = IncrementalStitcher::new(StitchDirection::Vertical);
+        stitcher.feed_frame(&slice_frame(&full, 0, 0, 160, 160));
+        let loaded = slice_frame(&full, 0, 80, 160, 160);
+        let mut loading = loaded.clone();
+        for y in 128..160 {
+            for x in 0..160 {
+                loading.put_pixel(x, y, Rgba([245, 245, 245, 255]));
+            }
+        }
+        assert_eq!(stitcher.feed_frame(&loading).total_height, 240);
+        let refreshed = stitcher.feed_frame(&loaded);
+        assert_eq!(refreshed.status, MatchStatus::Refreshed);
+        assert_eq!(refreshed.viewport_start, 80);
+        assert_eq!(refreshed.total_height, 240);
+        assert_eq!(stitcher.materialize_rgba().unwrap(), slice_frame(&full, 0, 0, 160, 240));
+        stitcher.feed_frame(&slice_frame(&full, 0, 160, 160, 160));
+        assert_eq!(stitcher.materialize_rgba().unwrap(), full);
+    }
+
+    #[test]
     fn sticky_header_and_footer_do_not_break_stitching() {
         let content = make_synthetic_strip(160, 420);
         let make_frame_with_sticky = |scroll_y: u32| -> RgbaImage {
@@ -1750,7 +1683,7 @@ mod tests {
             img
         };
 
-        let mut stitcher = IncrementalStitcher::new(StitchDirection::Vertical, false);
+        let mut stitcher = IncrementalStitcher::new(StitchDirection::Vertical);
         let _ = stitcher.feed_frame(&make_frame_with_sticky(0));
         let p2 = stitcher.feed_frame(&make_frame_with_sticky(60));
         assert_eq!(p2.status, MatchStatus::Advanced(60));
@@ -1764,7 +1697,7 @@ mod tests {
     fn multi_page_non_aligned_scroll_never_mismatches() {
         // 模拟 4,000px 长页面、非 4 的倍数步长（每步 97px）连续滚动 35 次，验证局部精确搜索零失配
         let full = make_synthetic_strip(180, 4000);
-        let mut stitcher = IncrementalStitcher::new(StitchDirection::Vertical, false);
+        let mut stitcher = IncrementalStitcher::new(StitchDirection::Vertical);
         let mut y = 0u32;
         let frame_h = 220u32;
         let p0 = stitcher.feed_frame(&slice_frame(&full, 0, y, 180, frame_h));
@@ -1784,7 +1717,7 @@ mod tests {
     fn comment_feed_with_scrollbar_and_lazy_overlay_stitches_robustly() {
         // 模拟真实评论区：右侧移动滚动条 + 局部懒加载头像突变 + 底部悬浮按钮
         let full = make_synthetic_strip(320, 2400);
-        let mut stitcher = IncrementalStitcher::new(StitchDirection::Vertical, false);
+        let mut stitcher = IncrementalStitcher::new(StitchDirection::Vertical);
         let frame_h = 260u32;
         let mut y = 0u32;
         for step in 0..20u32 {

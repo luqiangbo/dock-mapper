@@ -2,6 +2,58 @@
 use gpui_kit::component::button::ButtonCustomVariant;
 use gpui_kit::gpui::{App, Hsla, rgb};
 
+/// 统一 HUD 紧凑图标按钮尺寸（录屏 / 长截图 / 视频剪辑共用，避免同栏按钮大小不一）。
+pub const HUD_BTN_SIZE: f32 = 22.0;
+pub const HUD_ICON_SIZE: f32 = 13.0;
+pub const HUD_BTN_RADIUS: f32 = 5.0;
+
+/// 独立 HUD 浮窗统一外壳：铺满与面板同色的全尺寸底色，避免 `gpui_kit::Root` 浅色主题白底从四角透出。
+pub fn tool_window(bg: Hsla, inner: impl gpui_kit::gpui::IntoElement) -> gpui_kit::gpui::Div {
+    use gpui_kit::gpui::{ParentElement, Styled, div};
+    div().size_full().bg(bg).child(inner)
+}
+
+/// 录屏和长截图共享轻量深色面板，状态色仅用于当前操作。
+pub fn tool_panel() -> gpui_kit::gpui::Div {
+    use gpui_kit::gpui::{Styled, px};
+    gpui_kit::component::v_flex()
+        .size_full()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(rgb(0x465162))
+        .bg(rgb(0x161B24))
+        .text_color(text())
+        .text_size(px(11.0))
+}
+
+/// 紧凑 11px HUD 按钮文案，避免 `Button::label` 继承 12px/14px 导致浮窗拥挤或裁切。
+pub fn hud_label(label: impl Into<gpui_kit::gpui::SharedString>) -> gpui_kit::gpui::Div {
+    use gpui_kit::gpui::{ParentElement, Styled, div, px};
+    div()
+        .text_size(px(11.0))
+        .line_height(px(14.0))
+        .whitespace_nowrap()
+        .child(label.into())
+}
+
+pub fn tool_action(cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .color(rgb(0x76E4CE).into())
+        .foreground(rgb(0x0B2826).into())
+        .hover(rgb(0x99F4DF).into())
+        .hover_foreground(rgb(0x0B2826).into())
+        .active(rgb(0x54C7B1).into())
+}
+
+pub fn tool_selected(cx: &App) -> ButtonCustomVariant {
+    ButtonCustomVariant::new(cx)
+        .color(rgb(0x214540).into())
+        .foreground(rgb(0x99F4DF).into())
+        .hover(rgb(0x2D5753).into())
+        .hover_foreground(text())
+        .active(rgb(0x346760).into())
+}
+
 pub fn surface() -> Hsla {
     rgb(0x181B22).into()
 }

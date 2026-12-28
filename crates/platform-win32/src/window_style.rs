@@ -53,6 +53,21 @@ impl WorkArea {
     }
 }
 
+/// 与采集工具浮窗的内描边一致，旧系统不支持时保留应用内边框。
+pub fn round_capture_tool(hwnd_raw: isize) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
+    let Ok(hwnd) = hwnd_from_raw(hwnd_raw) else { return };
+    let pref = DWMWCP_ROUND;
+    if let Err(err) = unsafe {
+        DwmSetWindowAttribute(
+            hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&pref).cast(),
+            std::mem::size_of_val(&pref) as u32,
+        )
+    } {
+        tracing::debug!("系统未应用浮窗圆角：{err}");
+    }
+}
+
 fn hwnd_from_raw(hwnd_raw: isize) -> Result<HWND, String> {
     if hwnd_raw == 0 {
         return Err("无效的 Win32 窗口句柄".into());
@@ -197,6 +212,13 @@ pub fn apply_capture_overlay(
             SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         )
         .map_err(|e| format!("设置截图遮罩窗几何失败：{e}"))?;
+        // WM_DPICHANGED 可能同步应用 Windows 建议的缩放矩形，导致整张底图被拉伸。
+        let mut actual = RECT::default();
+        GetWindowRect(hwnd, &mut actual).map_err(|e| format!("读取截图遮罩窗位置失败：{e}"))?;
+        if (actual.left, actual.top, actual.right, actual.bottom) != (x, y, x + width, y + height) {
+            SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE)
+                .map_err(|e| format!("校正跨屏截图遮罩窗失败：{e}"))?;
+        }
         let _activated = SetForegroundWindow(hwnd);
     }
     Ok(())

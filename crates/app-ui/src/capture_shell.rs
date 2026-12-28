@@ -43,7 +43,10 @@ use platform_win32::capture::capture::{
 };
 use platform_win32::capture::cursor_capture::CursorCapture;
 use platform_win32::capture::dxgi_capture::shared_capture_manager;
-use platform_win32::capture::element_detection::{ElementDetectMeta, query_elements_meta_blocking};
+use platform_win32::capture::element_detection::{
+    ElementDetectMeta, clear_element_cache, query_elements_meta_blocking,
+    refine_candidates_with_visual, try_query_cached_elements,
+};
 use platform_win32::capture::window_candidates;
 use platform_win32::clipboard::quick_paste::QuickPaste;
 use storage::capture_presets::{
@@ -698,8 +701,52 @@ fn hit_test_crop_drag(crop: RectF, pos: [f32; 2]) -> Option<CropDragKind> {
     None
 }
 
+fn loupe_geometry(cursor: [f32; 2], screen: RectF, scale: f32) -> (f32, f32, f32) {
+    // 11 × 11 网格每格占整数个物理像素。小屏缩减镜头，保留文字字号。
+    let short = screen.w.min(screen.h) * scale;
+    let density = ((short - 1080.0) / 720.0).clamp(0.0, 1.0);
+    let cell = ((10.0 + 3.0 * density) * scale).round() / scale;
+    let grid = cell * 11.0;
+    let place = |p: f32, start: f32, len: f32, span: f32| {
+        let hi = (start + len - span - 8.0).max(start + 8.0);
+        let pos = if p + 16.0 <= hi { p + 16.0 } else { p - span - 16.0 };
+        (pos.clamp(start + 8.0, hi) * scale).round() / scale
+    };
+    (place(cursor[0], screen.x, screen.w, grid + 14.0),
+     place(cursor[1], screen.y, screen.h, grid + 64.0), grid)
+}
+
 fn valid_new_crop(rect: RectF) -> bool {
     rect.w >= 8.0 && rect.h >= 8.0
+}
+
+fn save_copied_capture(services: &AppServices, image: image::RgbaImage) -> Result<(), String> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut png, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    drop(image);
+    let png = png.into_inner();
+    let cfg = services.settings.load_settings();
+    // 连续复制可能使用相同的文件名，选名和落盘必须串行。
+    static FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    {
+        let _guard = FILE_LOCK.lock().map_err(|_| "截图文件锁损坏")?;
+        let target = storage::config::ensure_unique_output_path(
+            &cfg.save_directory,
+            cfg.file_naming_pattern,
+            "png",
+        )?;
+        storage::paths::write_atomic(&target, &png)?;
+    }
+    services.storage.history.create(&png)?;
+    services.live.bump_history();
+    Ok(())
+}
+
+// 按下鼠标时选区遮罩会清空悬停框。单击应使用按下时选中的元素层级。
+fn clicked_candidate(chain: &[RectF], index: usize, down: [f32; 2], up: [f32; 2]) -> Option<RectF> {
+    chain.get(index).copied().filter(|r| {
+        point_in_rect(down, *r) && (down[0] - up[0]).hypot(down[1] - up[1]) < 8.0
+    })
 }
 
 #[cfg(test)]
@@ -1048,7 +1095,7 @@ pub struct CaptureShell {
     prev_foreground: Option<Arc<QuickPaste>>,
     annotate_target_pin_id: Option<String>,
     capture_hwnd: Option<isize>,
-    clean_base_bgra: Option<(u32, u32, Vec<u8>)>,
+    clean_base: Option<Arc<gpui_kit::gpui::RenderImage>>,
     show_cursor: bool,
     refresh_busy: bool,
     scale_factor: f32,
@@ -1408,13 +1455,21 @@ impl CaptureShell {
                     elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0,
                     "首帧上屏后异步窗口候选扫描完成"
                 );
-                let _ = this.update(cx, |view, _| {
+                if let Err(err) = this.update(cx, |view, cx| {
+                    // 异步枚举期间覆盖窗可能已经切换 DPI。
+                    view.detect_meta.scale_factor = scale_f64;
                     view.detect_meta.window_candidates = candidates;
-                });
+                    view.detect_meta.set_overlay_scale(view.scale_factor as f64);
+                    view.reprobe_cursor(cx);
+                }) {
+                    tracing::debug!("窗口枚举结束时截图已关闭：{err}");
+                }
             })
             .detach();
         }
 
+        cx.on_release(|_: &mut CaptureShell, _| clear_element_cache())
+            .detach();
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         subs.push(cx.on_blur(&focus_handle, window, |this, _, cx| {
@@ -1492,7 +1547,7 @@ impl CaptureShell {
             prev_foreground,
             annotate_target_pin_id,
             capture_hwnd,
-            clean_base_bgra: None,
+            clean_base: None,
             show_cursor: false,
             refresh_busy: false,
             scale_factor: scale_factor.max(0.5),
@@ -1938,52 +1993,28 @@ impl CaptureShell {
             cx.notify();
             return;
         };
-        if self.clean_base_bgra.is_none() {
-            if let Ok(rgba) = self.session.capture_original_rgba(RectF {
-                x: 0.0,
-                y: 0.0,
-                w: self.screen.physical_width as f32 / self.scale_factor,
-                h: self.screen.physical_height as f32 / self.scale_factor,
-            }) {
-                let w = rgba.width();
-                let h = rgba.height();
-                let mut bgra = rgba.into_raw();
-                for px in bgra.chunks_exact_mut(4) {
-                    px.swap(0, 2);
-                    px[3] = 255;
-                }
-                self.clean_base_bgra = Some((w, h, bgra));
-            }
-        }
-        let Some((w, h, ref clean_bgra)) = self.clean_base_bgra else {
-            return;
-        };
         let next_show = !self.show_cursor;
-        let bytes = if next_show {
-            match blend_cursor_onto_bgra(clean_bgra, w, h, &cursor) {
-                Ok(blended) => blended,
-                Err(err) => {
-                    self.status_is_error = true;
-                    self.status_message = Some(format!("叠加鼠标指针失败：{err}"));
-                    cx.notify();
-                    return;
-                }
-            }
-        } else {
-            clean_bgra.clone()
-        };
-        let frame = platform_win32::capture::dxgi_capture::BgraFrame {
-            width: w,
-            height: h,
-            bytes,
-        };
-        match canvas_bridge::build_raw_capture_from_bgra(frame, self.scale_factor) {
-            Ok((img, src)) => {
-                if let Err(err) = self.session.set_capture_source(src) {
-                    tracing::warn!("切换光标底图源失败：{err}");
-                }
-                self.canvas
-                    .update(cx, |c, cx| c.replace_base_capture(img, window, cx));
+        let result = (|| {
+            let clean = if next_show {
+                self.canvas.read(cx).capture_image()
+            } else {
+                self.clean_base.clone()
+            }.ok_or("截图底图已释放")?;
+            let img = if next_show {
+                let size = clean.size(0);
+                let (w, h) = (size.width.0 as u32, size.height.0 as u32);
+                let bytes = blend_cursor_onto_bgra(clean.as_bytes(0).ok_or("无法读取底图")?, w, h, &cursor)?;
+                canvas_bridge::pixel::bgra_to_render_image(w, h, bytes)?
+            } else {
+                clean.clone()
+            };
+            self.session.set_capture_source(FigCanvasView::source_for_image(&img, self.scale_factor))?;
+            self.canvas.update(cx, |c, cx| c.replace_base_capture(img, window, cx));
+            self.clean_base = next_show.then_some(clean);
+            Ok::<(), String>(())
+        })();
+        match result {
+            Ok(()) => {
                 self.show_cursor = next_show;
                 self.status_is_error = false;
                 self.status_message = Some(if next_show {
@@ -2014,30 +2045,39 @@ impl CaptureShell {
         let monitors = self.monitors.clone();
         let hwnd = self.capture_hwnd;
         let show_cursor = self.show_cursor;
-        let scale = self.scale_factor;
+        let scan_scale = self.scale_factor as f64;
+        self.cancel_uia_probe();
 
         cx.spawn_in(window, async move |this, cx| {
             let refreshed = cx
                 .background_executor()
                 .spawn(async move {
+                    let not_before = platform_win32::capture::capture::refresh_timestamp();
                     if let Some(h) = hwnd {
-                        let _ = platform_win32::window_style::hide_window_instant(h);
+                        platform_win32::window_style::hide_window_instant(h)?;
                         platform_win32::window_style::flush_dwm_frames(2);
                     }
                     let res = (|| {
                         let mut guard = shared_capture_manager()
                             .lock()
                             .map_err(|_| "DXGI 管理器锁损坏".to_string())?;
-                        refresh_screen_bgra(&mut guard, screen, &monitors)
+                        let (frame, cursor) = refresh_screen_bgra(&mut guard, screen, &monitors, not_before)?;
+                        drop(guard);
+                        let windows = window_candidates::candidates_for_monitor(
+                            screen.physical_origin_x, screen.physical_origin_y,
+                            screen.physical_width, screen.physical_height, scan_scale,
+                        );
+                        Ok::<_, String>((frame, cursor, windows))
                     })();
                     if let Some(h) = hwnd {
-                        let _ = platform_win32::window_style::apply_capture_overlay(
+                        platform_win32::window_style::uncloak_window(h)?;
+                        platform_win32::window_style::apply_capture_overlay(
                             h,
                             screen.physical_origin_x,
                             screen.physical_origin_y,
                             screen.physical_width as i32,
                             screen.physical_height as i32,
-                        );
+                        )?;
                     }
                     res
                 })
@@ -2046,31 +2086,29 @@ impl CaptureShell {
             let _ = this.update_in(cx, |view, window, cx| {
                 view.refresh_busy = false;
                 match refreshed {
-                    Ok((frame, new_cursor)) => {
-                        let w = frame.width;
-                        let h = frame.height;
-                        view.clean_base_bgra = Some((w, h, frame.bytes.clone()));
-                        view.captured_cursor = new_cursor.clone();
-                        let display_bytes = if show_cursor {
-                            new_cursor
-                                .as_ref()
-                                .and_then(|c| blend_cursor_onto_bgra(&frame.bytes, w, h, c).ok())
-                                .unwrap_or(frame.bytes)
-                        } else {
-                            frame.bytes
-                        };
-                        let display_frame = platform_win32::capture::dxgi_capture::BgraFrame {
-                            width: w,
-                            height: h,
-                            bytes: display_bytes,
-                        };
-                        match canvas_bridge::build_raw_capture_from_bgra(display_frame, scale) {
+                    Ok((frame, new_cursor, windows)) => {
+                        match canvas_bridge::build_raw_capture_from_bgra(frame, view.scale_factor) {
                             Ok((img, src)) => {
-                                let _ = view.session.set_capture_source(src);
-                                view.canvas
-                                    .update(cx, |c, cx| c.replace_base_capture(img, window, cx));
+                                if let Err(err) = view.session.set_capture_source(src) {
+                                    view.status_is_error = true;
+                                    view.status_message = Some(err);
+                                    cx.notify();
+                                    return;
+                                }
+                                view.canvas.update(cx, |c, cx| c.replace_base_capture(img, window, cx));
+                                view.clean_base = None;
+                                view.captured_cursor = new_cursor;
+                                view.detect_meta.window_candidates = windows;
+                                view.detect_meta.scale_factor = scan_scale;
+                                view.detect_meta.set_overlay_scale(view.scale_factor as f64);
+                                view.cancel_uia_probe();
+                                view.reprobe_cursor(cx);
+                                view.show_cursor = false;
                                 view.status_is_error = false;
                                 view.status_message = Some("已刷新截图画面（选区与标注已保留）".into());
+                                if show_cursor && view.captured_cursor.is_some() {
+                                    view.toggle_cursor_overlay(window, cx);
+                                }
                                 if view.crop_confirmed {
                                     view.schedule_auto_ocr(cx);
                                 }
@@ -2199,10 +2237,17 @@ impl CaptureShell {
 
             let _ = this.update_in(cx, |view, window, cx| match loaded {
                 Ok((frame, crop)) => {
-                    view.clean_base_bgra = Some((frame.width, frame.height, frame.bytes.clone()));
-                    if let Ok((img, src)) = canvas_bridge::build_raw_capture_from_bgra(frame, scale)
+                    if let Ok((img, src)) = canvas_bridge::build_raw_capture_from_bgra(frame, view.scale_factor)
                     {
-                        let _ = view.session.set_capture_source(src);
+                        if let Err(err) = view.session.set_capture_source(src) {
+                            view.status_is_error = true;
+                            view.status_message = Some(err);
+                            cx.notify();
+                            return;
+                        }
+                        view.clean_base = None;
+                        view.show_cursor = false;
+                        view.captured_cursor = None;
                         view.canvas
                             .update(cx, |c, cx| c.replace_base_capture(img, window, cx));
                         view.invalidate_results();
@@ -3275,15 +3320,15 @@ impl CaptureShell {
                     self.execute_mouse_action(self.behavior.double_click_action, window, cx);
                     return;
                 }
-            } else if let Ok(overlay) = self.session.overlay_snapshot() {
-                if let Some(detected) = overlay.detected_window_rect {
-                    if self.behavior.double_click_action != CaptureMouseAction::None {
-                        self.crop_rect = Some(detected);
-                        self.confirm_crop(window, cx);
-                        self.execute_mouse_action(self.behavior.double_click_action, window, cx);
-                        return;
-                    }
-                }
+            } else if self.behavior.double_click_action != CaptureMouseAction::None
+                && let Some(detected) = clicked_candidate(
+                    &self.detected_chain, self.detected_chain_idx, *screen_pos, *screen_pos,
+                )
+            {
+                self.crop_rect = Some(detected);
+                self.confirm_crop(window, cx);
+                self.execute_mouse_action(self.behavior.double_click_action, window, cx);
+                return;
             }
         }
 
@@ -3509,14 +3554,17 @@ impl CaptureShell {
                 if valid_new_crop(next) {
                     self.crop_rect = Some(next);
                     self.confirm_crop(window, cx);
-                } else if let Ok(overlay) = self.session.overlay_snapshot() {
-                    if let Some(detected) = overlay.detected_window_rect {
-                        self.crop_rect = Some(detected);
-                        self.confirm_crop(window, cx);
-                    } else {
-                        self.crop_rect = None;
-                        self.sync_crop_overlay(cx);
-                    }
+                } else if let Some(detected) = clicked_candidate(
+                    &self.detected_chain,
+                    self.detected_chain_idx,
+                    inter.start_screen,
+                    screen_pos,
+                ) {
+                    self.crop_rect = Some(detected);
+                    self.confirm_crop(window, cx);
+                } else {
+                    self.crop_rect = None;
+                    self.sync_crop_overlay(cx);
                 }
             }
             _ => {}
@@ -3525,6 +3573,8 @@ impl CaptureShell {
 
     fn confirm_crop(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_uia_probe();
+        self.detected_chain.clear();
+        self.detected_chain_idx = 0;
         self.crop_confirmed = true;
         self.status_is_error = false;
         self.sync_crop_overlay(cx);
@@ -3540,7 +3590,16 @@ impl CaptureShell {
         cx.notify();
     }
 
+    fn reprobe_cursor(&mut self, cx: &mut Context<Self>) {
+        if should_probe_uia(self.active_tool, self.crop_confirmed, self.crop_interaction.is_some())
+            && let Some([x, y]) = self.cursor_screen
+        {
+            self.probe_element_under_cursor(x as f64, y as f64, cx);
+        }
+    }
+
     fn probe_element_under_cursor(&mut self, x: f64, y: f64, cx: &mut Context<Self>) {
+        self.cancel_uia_probe();
         if self.ui_detect_mode == UiDetectMode::Disabled {
             self.detected_chain.clear();
             self.detected_chain_idx = 0;
@@ -3563,21 +3622,65 @@ impl CaptureShell {
                 vh,
             )
         });
-        if let Some(immediate) = window_rect {
-            self.detected_chain = vec![immediate];
-            self.detected_chain_idx = 0;
-            if let Err(err) = self.session.update_overlay(|o| {
-                o.detected_window_rect = Some(immediate);
-            }) {
-                tracing::warn!("更新窗口吸附框失败：{err}");
+
+        // L2 + L3 零延迟热路径：当前窗口的 UIA 矩形表已缓存时，纯内存查表 + 视觉边缘补全（< 1.5ms，直接 120Hz 跟手）
+        if window_rect.is_some()
+            && self.ui_detect_mode == UiDetectMode::Element
+            && let Some(cached) = try_query_cached_elements(&self.detect_meta, x, y)
+        {
+            let refined = if let Some(img) = self.canvas.read(cx).capture_image()
+                && let Some(bgra) = img.as_bytes(0)
+            {
+                refine_candidates_with_visual(&self.detect_meta, cached, bgra, x, y)
+            } else {
+                cached
+            };
+            let mut chain: Vec<RectF> = refined
+                .into_iter()
+                .map(|item| {
+                    apply_element_margin(
+                        RectF {
+                            x: item.x as f32,
+                            y: item.y as f32,
+                            w: item.width as f32,
+                            h: item.height as f32,
+                        },
+                        margin_logical,
+                        vw,
+                        vh,
+                    )
+                })
+                .collect();
+            if let Some(win_r) = window_rect {
+                if chain
+                    .last()
+                    .is_none_or(|last| (last.w - win_r.w).abs() > 2.0 || (last.h - win_r.h).abs() > 2.0)
+                {
+                    chain.push(win_r);
+                }
             }
-            self.canvas.update(cx, |_, cx| cx.notify());
+            if let Some(&first) = chain.first() {
+                self.detected_chain = chain;
+                self.detected_chain_idx = 0;
+                if let Err(err) = self.session.update_overlay(|o| o.detected_window_rect = Some(first)) {
+                    tracing::warn!("更新元素吸附框失败：{err}");
+                }
+                self.canvas.update(cx, |_, cx| cx.notify());
+                return;
+            }
         }
-        if self.ui_detect_mode == UiDetectMode::WindowOnly {
+
+        self.detected_chain.clear();
+        self.detected_chain.extend(window_rect);
+        self.detected_chain_idx = 0;
+        if let Err(err) = self.session.update_overlay(|o| o.detected_window_rect = window_rect) {
+            tracing::warn!("更新窗口吸附框失败：{err}");
+        }
+        self.canvas.update(cx, |_, cx| cx.notify());
+        if window_rect.is_none() || self.ui_detect_mode == UiDetectMode::WindowOnly {
             return;
         }
 
-        self.uia_probe_seq = self.uia_probe_seq.wrapping_add(1);
         self.uia_pending = Some((x, y));
         if self.uia_busy {
             return;
@@ -3586,28 +3689,43 @@ impl CaptureShell {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(std::time::Duration::from_millis(60))
+                    .timer(std::time::Duration::from_millis(16))
                     .await;
-                let next = this.update(cx, |view, _| {
+                let next = this.update(cx, |view, cx| {
                     if view.crop_confirmed
                         || view.crop_interaction.is_some()
                         || view.ui_detect_mode != UiDetectMode::Element
                     {
                         view.uia_pending = None;
                     }
-                    view.uia_pending
-                        .take()
-                        .map(|(x, y)| (view.uia_probe_seq, view.detect_meta.clone(), x, y))
+                    view.uia_pending.take().map(|(x, y)| {
+                        (
+                            view.uia_probe_seq,
+                            view.detect_meta.clone(),
+                            view.canvas.read(cx).capture_image(),
+                            x,
+                            y,
+                        )
+                    })
                 });
-                let Ok(Some((seq, meta, x, y))) = next else {
+                let Ok(Some((seq, meta, base_img, x, y))) = next else {
                     if let Err(err) = this.update(cx, |view, _| view.uia_busy = false) {
                         tracing::debug!("探测窗口已关闭：{err}");
                     }
                     break;
                 };
-                let found = cx
+                let found: Result<Vec<window_candidates::WindowCandidate>, String> = cx
                     .background_executor()
-                    .spawn(async move { query_elements_meta_blocking(&meta, x, y) })
+                    .spawn(async move {
+                        let items = query_elements_meta_blocking(&meta, x, y)?;
+                        if let Some(img) = base_img
+                            && let Some(bgra) = img.as_bytes(0)
+                        {
+                            Ok(refine_candidates_with_visual(&meta, items, bgra, x, y))
+                        } else {
+                            Ok(items)
+                        }
+                    })
                     .await;
                 if this
                     .update(cx, |view, cx| {
@@ -4706,6 +4824,8 @@ impl CaptureShell {
             return;
         }
         self.record_crop_history_async(crop, cx);
+        let clipboard_owner = self.capture_hwnd;
+        let executor = cx.background_executor().clone();
         let scale = self.scale_factor;
         let session = self.session.clone();
         let services = self.services.clone();
@@ -4722,6 +4842,26 @@ impl CaptureShell {
                 .spawn(async move {
                     match action {
                         0 => {
+                            if !behavior.auto_save_on_copy
+                                && translation_overlays.is_empty()
+                                && !beautify.is_active()
+                                && let Some(owner) = clipboard_owner
+                                && let Some((w, h)) = session.try_copy_plain_capture(
+                                    crop,
+                                    |w, h, stride, bytes| {
+                                        platform_win32::capture::clipboard::write_capture_bgra(
+                                            owner, w, h, stride, bytes,
+                                        )
+                                    },
+                                )?
+                            {
+                                services.record_log(
+                                    storage::runtime_logs::LogLevel::Info,
+                                    storage::runtime_logs::LogSource::Screenshot,
+                                    format!("截图已复制到剪贴板（{w}×{h}）"),
+                                );
+                                return Ok(None);
+                            }
                             let img = session.export_crop_rgba_with_effects(
                                 crop,
                                 scale as f64,
@@ -4739,21 +4879,15 @@ impl CaptureShell {
                                 format!("截图已复制到剪贴板（{}×{}）", img.width(), img.height()),
                             );
                             if behavior.auto_save_on_copy {
-                                let mut png_buf = std::io::Cursor::new(Vec::new());
-                                if img.write_to(&mut png_buf, image::ImageFormat::Png).is_ok() {
-                                    let png = png_buf.into_inner();
-                                    let cfg = services.settings.load_settings();
-                                    if let Ok(target) = storage::config::ensure_unique_output_path(
-                                        &cfg.save_directory,
-                                        cfg.file_naming_pattern,
-                                        "png",
-                                    ) {
-                                        let _ = storage::paths::write_atomic(&target, &png);
-                                        if services.storage.history.create(&png).is_ok() {
-                                            services.live.bump_history();
-                                        }
+                                executor.spawn(async move {
+                                    if let Err(err) = save_copied_capture(&services, img) {
+                                        services.record_log(
+                                            storage::runtime_logs::LogLevel::Warn,
+                                            storage::runtime_logs::LogSource::Screenshot,
+                                            format!("截图已复制，自动保存或历史写入失败：{err}"),
+                                        );
                                     }
-                                }
+                                }).detach();
                             }
                         }
                         1 => {
@@ -4960,6 +5094,7 @@ impl CaptureShell {
             .clamp(2.0, (max_h - ry) as f32) as u32;
 
         let cfg = self.services.settings.load_settings();
+        let profile = cfg.active_record_profile();
         let req = RecordLaunchRequest {
             monitor: MonitorRect {
                 x: self.screen.physical_origin_x,
@@ -4975,8 +5110,9 @@ impl CaptureShell {
             }
             .aligned_even(),
             save_dir: cfg.save_directory,
-            fps: cfg.record_fps,
-            quality: cfg.record_quality,
+            fps: profile.fps,
+            quality: profile.quality,
+            countdown_secs: profile.countdown_secs,
             format: cfg.record_format,
             include_cursor: cfg.record_include_cursor,
         };
@@ -5623,11 +5759,11 @@ impl CaptureShell {
     fn current_loupe_pixel(&self) -> Option<([u8; 3], i32, i32)> {
         let pos = self.cursor_screen?;
         let phys_x = (pos[0] * self.scale_factor)
-            .floor()
+            .round()
             .clamp(0.0, self.screen.physical_width.saturating_sub(1) as f32)
             as i32;
         let phys_y = (pos[1] * self.scale_factor)
-            .floor()
+            .round()
             .clamp(0.0, self.screen.physical_height.saturating_sub(1) as f32)
             as i32;
         let rgb_px = self.session.sample_capture_pixel(phys_x, phys_y)?;
@@ -6518,7 +6654,30 @@ impl Render for CaptureShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let live_scale = window.scale_factor().max(0.5);
         if (self.scale_factor - live_scale).abs() > 0.01 {
-            self.scale_factor = live_scale;
+            let source = self.canvas.read(cx).capture_source_at_scale(live_scale);
+            if let Err(err) = source.and_then(|src| self.session.set_capture_source(src)) {
+                self.status_is_error = true;
+                self.status_message = Some(format!("同步截图 DPI 失败：{err}"));
+            } else {
+                let ratio = self.scale_factor / live_scale;
+                self.scale_factor = live_scale;
+                self.detect_meta.set_overlay_scale(live_scale as f64);
+                self.cancel_uia_probe();
+                self.detected_chain.clear();
+                self.detected_chain_idx = 0;
+                if let Some(crop) = &mut self.crop_rect {
+                    crop.x *= ratio;
+                    crop.y *= ratio;
+                    crop.w *= ratio;
+                    crop.h *= ratio;
+                    self.sync_crop_overlay(cx);
+                }
+                if let Some([x, y]) = &mut self.cursor_screen {
+                    *x *= ratio;
+                    *y *= ratio;
+                }
+                self.reprobe_cursor(cx);
+            }
         }
         let viewport_size = window.viewport_size();
         let win_w = f32::from(viewport_size.width).max(320.0);
@@ -6692,27 +6851,23 @@ impl Render for CaptureShell {
 
         root = self.render_capture_text(root, window, cx);
 
-        // 截图预选阶段（或选区确认后按住 Alt）：全出血高清镜头 + 深色玻璃信息底座（单 canvas GPU 批量绘制）
+        // 截图预选阶段或选区确认后按住 Alt 时显示取色镜。
         if (!self.crop_confirmed && self.crop_interaction.is_none()) || self.loupe_alt_held {
             if let (Some(cur), Some((rgb_px, phys_x, phys_y))) =
                 (self.cursor_screen, self.current_loupe_pixel())
             {
                 if let Some(patch) = self.session.sample_capture_patch(phys_x, phys_y, 5) {
-                    let cell_px = 14.0_f32;
-                    let grid_px = cell_px * 11.0; // 154px 全出血像素视窗
-                    let card_w = grid_px + 2.0; // 156px（左右各 1px 玻璃高光边）
-                    let card_h = grid_px + 68.0; // 222px
-                    let offset = 20.0_f32;
-                    let left = if cur[0] + offset + card_w + HUD_MARGIN <= win_w {
-                        cur[0] + offset
-                    } else {
-                        (cur[0] - offset - card_w).max(HUD_MARGIN)
-                    };
-                    let top = if cur[1] + offset + card_h + HUD_MARGIN <= win_h {
-                        cur[1] + offset
-                    } else {
-                        (cur[1] - offset - card_h).max(HUD_MARGIN)
-                    };
+                    let scale = self.scale_factor;
+                    let screen = self.monitors.iter().map(|m| RectF {
+                        x: (m.physical_origin_x - self.screen.physical_origin_x) as f32 / scale,
+                        y: (m.physical_origin_y - self.screen.physical_origin_y) as f32 / scale,
+                        w: m.physical_width as f32 / scale,
+                        h: m.physical_height as f32 / scale,
+                    }).find(|m| cur[0] >= m.x && cur[0] < m.x + m.w
+                        && cur[1] >= m.y && cur[1] < m.y + m.h)
+                        .unwrap_or(RectF { x: 0., y: 0., w: win_w, h: win_h });
+                    let (left, top, grid_px) = loupe_geometry(cur, screen, scale);
+                    let card_w = grid_px + 14.0;
                     let color_hex_u32 =
                         ((rgb_px[0] as u32) << 16) | ((rgb_px[1] as u32) << 8) | (rgb_px[2] as u32);
                     let (fmt_name, color_label) = format_loupe_with_entries(
@@ -6756,13 +6911,20 @@ impl Render for CaptureShell {
                                     let c = ((p[0] as u32) << 16)
                                         | ((p[1] as u32) << 8)
                                         | (p[2] as u32);
+                                    let r = px(5.0);
+                                    let radii = gpui_kit::gpui::Corners {
+                                        top_left: if row == 0 && col == 0 { r } else { px(0.) },
+                                        top_right: if row == 0 && col == 10 { r } else { px(0.) },
+                                        bottom_left: if row == 10 && col == 0 { r } else { px(0.) },
+                                        bottom_right: if row == 10 && col == 10 { r } else { px(0.) },
+                                    };
                                     window.paint_quad(fill(
                                         Bounds::new(
                                             point(px(ox + col as f32 * cw), px(oy + row as f32 * ch)),
-                                            size(px(cw + 0.5), px(ch + 0.5)),
+                                            size(px(cw), px(ch)),
                                         ),
                                         rgb(c),
-                                    ));
+                                    ).corner_radii(radii));
                                 }
                             }
 
@@ -6858,18 +7020,20 @@ impl Render for CaptureShell {
                         .left(px(left))
                         .top(px(top))
                         .w(px(card_w))
+                        .h(px(grid_px + 64.0))
+                        .p(px(6.0))
                         .rounded(px(11.0))
-                        .overflow_hidden()
-                        .shadow_2xl()
-                        .bg(rgba(0x1315_1AF2))
+                        .shadow_lg()
+                        .bg(hud_theme::surface())
                         .border_1()
-                        .border_color(rgba(0xFFFF_FF28))
-                        // 上半部：全出血 11×11 高清镜头 + 悬浮格式/坐标微标
+                        .border_color(rgb(0x69768B))
+                        // 独立内镜头，给圆角外描边留出完整的连续底色。
                         .child(
                             div()
                                 .relative()
                                 .w(px(grid_px))
                                 .h(px(grid_px))
+                                .flex_shrink_0()
                                 .overflow_hidden()
                                 .child(lens_canvas)
                                 // 右上角半透明格式徽标
@@ -6908,15 +7072,12 @@ impl Render for CaptureShell {
                                         .child(coord_text),
                                 ),
                         )
-                        // 极细玻璃分隔线
-                        .child(div().w_full().h(px(1.0)).bg(rgba(0xFFFF_FF18)))
-                        // 下半部：精致深色玻璃信息底座
                         .child(
                             v_flex()
-                                .px(px(9.0))
-                                .py(px(7.0))
-                                .gap(px(5.0))
-                                // 主行：圆角色块 + 粗体等宽色值
+                                .w_full()
+                                .pt(px(6.0))
+                                .gap(px(4.0))
+                                .line_height(px(16.0))
                                 .child(
                                     h_flex()
                                         .items_center()
@@ -6924,8 +7085,8 @@ impl Render for CaptureShell {
                                         .min_w_0()
                                         .child(
                                             div()
-                                                .w(px(17.0))
-                                                .h(px(17.0))
+                                                .w(px(15.0))
+                                                .h(px(15.0))
                                                 .flex_shrink_0()
                                                 .rounded(px(5.0))
                                                 .bg(rgb(color_hex_u32))
@@ -6938,7 +7099,9 @@ impl Render for CaptureShell {
                                                 .min_w_0()
                                                 .truncate()
                                                 .font_family("Consolas")
-                                                .text_size(px(12.0))
+                                                .text_size(px(((grid_px - 23.) /
+                                                    (color_label.chars().count().max(1) as f32 * 0.56))
+                                                    .clamp(9., 12.)))
                                                 .font_semibold()
                                                 .text_color(rgb(0xF8FAFC))
                                                 .child(color_label),
@@ -8394,6 +8557,20 @@ mod tests {
     use core_session::capture_doc::DEFAULT_ANNOTATION_COLOR;
 
     #[test]
+    fn click_uses_selected_element_and_rejects_stale_or_dragged_hits() {
+        let chain = [
+            RectF { x: 44., y: 32., w: 80., h: 30. },
+            RectF { x: 0., y: 0., w: 1920., h: 1080. },
+        ];
+        let down = [50., 40.];
+        assert_eq!(clicked_candidate(&chain, 0, down, down).unwrap().w, 80.);
+        assert_eq!(clicked_candidate(&chain, 1, down, down).unwrap().w, 1920.);
+        assert!(clicked_candidate(&chain, 0, [2000., 40.], [2000., 40.]).is_none());
+        assert!(clicked_candidate(&chain, 0, down, [500., 40.]).is_none());
+        assert!(clicked_candidate(&[], 0, down, down).is_none());
+    }
+
+    #[test]
     fn new_selection_or_request_rejects_old_results() {
         let mut requests = RequestGeneration::default();
         requests.advance();
@@ -8860,6 +9037,19 @@ mod tests {
         let w_multiline = compute_inline_text_width("短行\n第二行稍微长一点\n短", 20.0, 1200.0);
         let w_longest_single = compute_inline_text_width("第二行稍微长一点", 20.0, 1200.0);
         assert!((w_multiline - w_longest_single).abs() < 0.01);
+    }
+
+    #[test]
+    fn loupe_fits_active_monitor_at_seams_and_uses_physical_cells() {
+        for scale in [1.0, 1.25, 1.5] {
+            let monitor = RectF { x: 2048., y: 180., w: 1920. / scale, h: 1080. / scale };
+            let p = [monitor.x + monitor.w - 1., monitor.y + monitor.h - 1.];
+            let (x, y, grid) = loupe_geometry(p, monitor, scale);
+            assert!(x >= monitor.x && x + grid + 14. < p[0]);
+            assert!(y >= monitor.y && y + grid + 64. < p[1]);
+            assert!(grid + 14. < 132.);
+            assert!((grid * scale / 11.).fract().abs() < 0.001);
+        }
     }
 
     #[test]

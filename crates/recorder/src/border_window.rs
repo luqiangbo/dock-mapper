@@ -9,11 +9,15 @@ use windows::core::{PCWSTR, w};
 use crate::RecordError;
 
 pub const BORDER_THICKNESS_PX: i32 = 2;
-/// 边框颜色：亮红 RGB(239, 68, 68)，Win32 COLORREF 为 0x00BBGGRR。
-pub const BORDER_COLOR_REF: COLORREF = COLORREF(0x0044_44EF);
+/// 边框颜色：亮黄 RGB(250, 204, 21)，Win32 COLORREF 为 0x00BBGGRR。
+pub const BORDER_COLOR_REF: COLORREF = COLORREF(0x0015_CCFA);
+/// 暂停态边框颜色：中性浅灰 RGB(148, 163, 184)，与录制态亮黄清晰区分。
+pub const BORDER_PAUSED_COLOR_REF: COLORREF = COLORREF(0x00B8_A394);
 
 const BORDER_CLASS_NAME: PCWSTR = w!("DockMapperRecorderBorderWindow");
 
+// 每次录制独占采集线程，预览边框留在 UI 线程。
+thread_local! {static PAUSED:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
 static CLASS_REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
 
 /// 计算 4 条外扩细长边框窗口的物理屏幕矩形 `(x, y, width, height)`：上、下、左、右。
@@ -62,8 +66,7 @@ impl BorderOverlay {
             height,
             BORDER_THICKNESS_PX,
         );
-        let ex_style =
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
+        let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
 
         let mut overlay = Self {
             hwnds: Vec::with_capacity(4),
@@ -111,6 +114,17 @@ impl BorderOverlay {
         Ok(overlay)
     }
 
+    pub(crate) fn set_paused(&self, paused: bool) {
+        if PAUSED.replace(paused) != paused {
+            for &hwnd in &self.hwnds {
+                // SAFETY: 边框属于当前线程且仍由 self 持有。
+                if !unsafe { InvalidateRect(Some(hwnd), None, true) }.as_bool() {
+                    tracing::debug!("刷新录制边框失败");
+                }
+            }
+        }
+    }
+
     pub fn hwnd_count(&self) -> usize {
         self.hwnds.len()
     }
@@ -143,9 +157,7 @@ impl Drop for BorderOverlay {
 
 fn ensure_window_class() -> Result<(), RecordError> {
     let result = CLASS_REGISTERED.get_or_init(|| unsafe {
-        let hinstance: HINSTANCE = GetModuleHandleW(None)
-            .map_err(|e| e.to_string())?
-            .into();
+        let hinstance: HINSTANCE = GetModuleHandleW(None).map_err(|e| e.to_string())?.into();
         let brush = CreateSolidBrush(BORDER_COLOR_REF);
         if brush.0.is_null() {
             return Err("创建边框画刷失败".into());
@@ -190,7 +202,11 @@ unsafe extern "system" fn border_wnd_proc(
             let hdc = HDC(wparam.0 as *mut _);
             let mut rect = RECT::default();
             if GetClientRect(hwnd, &mut rect).is_ok() {
-                let brush: HBRUSH = CreateSolidBrush(BORDER_COLOR_REF);
+                let brush: HBRUSH = CreateSolidBrush(if PAUSED.get() {
+                    BORDER_PAUSED_COLOR_REF
+                } else {
+                    BORDER_COLOR_REF
+                });
                 if !brush.0.is_null() {
                     // FillRect 返回非零表示成功。
                     let _filled = FillRect(hdc, &rect, brush);

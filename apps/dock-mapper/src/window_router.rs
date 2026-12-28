@@ -17,9 +17,6 @@ use app_ui::record_capsule::{
     RECORD_CAPSULE_LOGICAL_HEIGHT, RECORD_CAPSULE_LOGICAL_WIDTH, RecordCapsuleView,
     compute_record_capsule_rect,
 };
-use app_ui::record_replay_window::{
-    REPLAY_WINDOW_HEIGHT, REPLAY_WINDOW_WIDTH, RecordReplayView,
-};
 use app_ui::services::{
     AppServices, HistoryPinCursor, HostRouter, LongCaptureLaunchRequest, RecordLaunchRequest,
     SmartQuickPinChoice, SmartQuickPinTracker, UserNoticeLevel, make_valid_pin_id,
@@ -81,7 +78,6 @@ pub enum RouterCommand {
     SwitchPinGroup(String),
     ToggleAllPinPassthrough,
     StartRegionRecording(RecordLaunchRequest),
-    OpenRecordReplay(PathBuf),
     StartLongCapture(LongCaptureLaunchRequest),
     OpenQuickPaste {
         use_tray_origin: bool,
@@ -144,10 +140,6 @@ impl HostRouter for ChannelHostRouter {
 
     fn start_region_recording(&self, req: RecordLaunchRequest) {
         self.send(RouterCommand::StartRegionRecording(req));
-    }
-
-    fn open_record_replay(&self, session_dir: PathBuf) {
-        self.send(RouterCommand::OpenRecordReplay(session_dir));
     }
 
     fn start_long_capture(&self, req: LongCaptureLaunchRequest) {
@@ -256,7 +248,6 @@ pub struct WindowRouter {
     pin_group_window: Option<AnyWindowHandle>,
     countdown_cancel: Option<Arc<AtomicBool>>,
     capsule_window: Option<(AnyWindowHandle, Entity<RecordCapsuleView>)>,
-    replay_window: Option<AnyWindowHandle>,
     long_capture_window: Option<AnyWindowHandle>,
     quick_paste_window: Option<AnyWindowHandle>,
     tray_menu_window: Option<AnyWindowHandle>,
@@ -289,7 +280,6 @@ impl WindowRouter {
             pin_group_window: None,
             countdown_cancel: None,
             capsule_window: None,
-            replay_window: None,
             long_capture_window: None,
             quick_paste_window: None,
             tray_menu_window: None,
@@ -404,9 +394,6 @@ impl WindowRouter {
                     self.set_taskbar_widget_capture_suspended(false);
                     self.open_record_capsule(req, cx).await;
                 }
-                RouterCommand::OpenRecordReplay(session_dir) => {
-                    self.open_record_replay_window(session_dir, cx).await;
-                }
                 RouterCommand::StartLongCapture(req) => {
                     self.main_hidden_for_capture = false;
                     self.set_taskbar_widget_capture_suspended(false);
@@ -469,7 +456,7 @@ impl WindowRouter {
             self.custom_capture_window.take(),
             self.pin_group_window.take(),
             self.capsule_window.take().map(|(handle, _)| handle),
-            self.replay_window.take(),
+
             self.long_capture_window.take(),
             self.quick_paste_window.take(),
             self.tray_menu_window.take(),
@@ -1655,62 +1642,6 @@ impl WindowRouter {
             }
             Err(err) => {
                 tracing::debug!("打开右下角保存提示条失败：{err}");
-            }
-        }
-    }
-
-    async fn open_record_replay_window(&mut self, session_dir: PathBuf, cx: &mut AsyncApp) {
-        if let Some(prev) = self.replay_window.take() {
-            cx.update(|cx| {
-                let _ = prev.update(cx, |_, window, _| window.remove_window());
-            });
-        }
-        let (cur_x, cur_y) = cursor_screen_pos();
-        let area = monitor_work_area_at(cur_x, cur_y);
-        let phys_w = (REPLAY_WINDOW_WIDTH * area.scale_factor).round() as i32;
-        let phys_h = (REPLAY_WINDOW_HEIGHT * area.scale_factor).round() as i32;
-        let desired_x = area.left + (area.width() - phys_w) / 2;
-        let desired_y = area.top + (area.height() - phys_h) / 2;
-        let (pos_x, pos_y, phys_w, phys_h) =
-            clamp_popup_rect(desired_x, desired_y, phys_w, phys_h, area);
-        let services = self.services.clone();
-        let opened_hwnd = Arc::new(Mutex::new(None::<isize>));
-        let opened_hwnd_slot = opened_hwnd.clone();
-
-        let open_task = cx.update(|cx| {
-            let bounds = Bounds::centered(
-                None,
-                size(px(REPLAY_WINDOW_WIDTH), px(REPLAY_WINDOW_HEIGHT)),
-                cx,
-            );
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: None,
-                focus: true,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: true,
-                is_resizable: false,
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                if let Some(hwnd) = extract_hwnd(window) {
-                    if let Ok(mut guard) = opened_hwnd_slot.lock() {
-                        *guard = Some(hwnd);
-                    }
-                }
-                cx.new(|cx| RecordReplayView::new(session_dir, services, window, cx))
-            })
-        });
-        match open_task.await {
-            Ok((handle, _)) => {
-                if let Some(hwnd) = opened_hwnd.lock().ok().and_then(|g| *g) {
-                    let _ = position_tool_window(hwnd, pos_x, pos_y, phys_w, phys_h, true, false);
-                }
-                self.replay_window = Some(handle);
-            }
-            Err(err) => {
-                tracing::error!("打开录屏回放剪辑窗失败：{err}");
             }
         }
     }

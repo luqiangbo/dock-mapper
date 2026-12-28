@@ -99,34 +99,42 @@ pub fn paint_translation_overlays_onto_rgba(
     let mut pix = figcraft_render::render_view(&doc, page, &view, &opts)
         .ok_or("译文导出渲染失败，请缩小选区后重试")?;
     figcraft_render::to_srgb(&mut pix, doc.color_profile);
-    let src = pix.data();
-    let bw = base.width() as usize;
-    let bh = base.height() as usize;
-    let raw = base.as_mut();
-    for y in 0..bh {
-        for x in 0..bw {
-            let idx = (y * bw + x) * 4;
-            let src_px = &src[idx..idx + 4];
-            let a = src_px[3] as u32;
-            if a == 0 {
-                continue;
-            }
-            let dst = &mut raw[idx..idx + 4];
-            if a == 255 {
-                dst[0] = src_px[0];
-                dst[1] = src_px[1];
-                dst[2] = src_px[2];
-                dst[3] = 255;
-            } else {
-                let inv_a = 255 - a;
-                dst[0] = (src_px[0] as u32 + (dst[0] as u32 * inv_a + 127) / 255).min(255) as u8;
-                dst[1] = (src_px[1] as u32 + (dst[1] as u32 * inv_a + 127) / 255).min(255) as u8;
-                dst[2] = (src_px[2] as u32 + (dst[2] as u32 * inv_a + 127) / 255).min(255) as u8;
-                dst[3] = 255;
+    composite_capture_layer(base.as_mut(), pix.data());
+    Ok(())
+}
+
+// 按块跳过空白覆盖层。标注与译文均由 FigCraft 输出预乘 RGBA。
+fn composite_capture_layer(base: &mut [u8], layer: &[u8]) {
+    debug_assert_eq!(base.len(), layer.len());
+    for (dst, src) in base.chunks_mut(128).zip(layer.chunks(128)) {
+        if src == &[0u8; 128][..src.len()] {
+            continue;
+        }
+        for (pixel, ink) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+            match ink[3] {
+                0 => continue,
+                255 => pixel.copy_from_slice(ink),
+                alpha => {
+                    let inv = 255 - u32::from(alpha);
+                    for ch in 0..3 {
+                        pixel[ch] = (ink[ch] as u32 + (pixel[ch] as u32 * inv + 127) / 255)
+                            .min(255) as u8;
+                    }
+                    pixel[3] = 255;
+                }
             }
         }
     }
-    Ok(())
+}
+
+#[test]
+fn sparse_capture_layer_keeps_empty_blocks_and_blends_tail() {
+    let mut base = vec![255; 136];
+    let mut layer = vec![0; 136];
+    layer[128..].copy_from_slice(&[128, 0, 0, 128, 5, 6, 7, 255]);
+    composite_capture_layer(&mut base, &layer);
+    assert_eq!(base[..128], [255; 128]);
+    assert_eq!(base[128..], [255, 127, 127, 255, 5, 6, 7, 255]);
 }
 
 pub type RenderInput = (u64, Arc<Document>, NodeId);
@@ -677,6 +685,31 @@ impl CoreSession {
         .ok_or_else(|| "读取截图原始选区失败，请重新截图".into())
     }
 
+    /// 空白标注页可直接输出冻结底图的 BGRA 行，避免整块选区两次通道转换。
+    pub fn try_copy_plain_capture(
+        &self,
+        crop: RectF,
+        write: impl FnOnce(u32, u32, usize, &[u8]) -> Result<(), String>,
+    ) -> Result<Option<(u32, u32)>, String> {
+        let (_, doc, page) = self.current_render_input()?;
+        if !doc.node(page).is_some_and(|node| node.children.is_empty()) {
+            return Ok(None);
+        }
+        let Some(src) = self.capture_source() else {
+            return Ok(None);
+        };
+        let (w, h, stride, bytes) = capture_doc::bgra_crop(
+            src.as_ref(),
+            crop.x.into(),
+            crop.y.into(),
+            crop.w.into(),
+            crop.h.into(),
+        )
+        .ok_or("读取截图原始选区失败")?;
+        write(w, h, stride, bytes)?;
+        Ok(Some((w, h)))
+    }
+
     /// 按世界坐标矩形导出当前页面内容为 straight sRGB RGBA（用于极速截图选区复制/保存/贴图）。
     pub fn export_crop_rgba(
         &self,
@@ -722,34 +755,10 @@ impl CoreSession {
                         lod: false,
                         ..Default::default()
                     };
-                    if let Some(mut pix) = figcraft_render::render_view(&doc, page, &view, &opts) {
-                        figcraft_render::to_srgb(&mut pix, doc.color_profile);
-                        let overlay = pix.data(); // premultiplied RGBA8
-                        let base_raw = base.as_mut();
-                        for (dst, src_px) in
-                            base_raw.chunks_exact_mut(4).zip(overlay.chunks_exact(4))
-                        {
-                            let a = src_px[3] as u32;
-                            if a == 0 {
-                                continue;
-                            }
-                            if a == 255 {
-                                dst[0] = src_px[0];
-                                dst[1] = src_px[1];
-                                dst[2] = src_px[2];
-                                dst[3] = 255;
-                            } else {
-                                let inv_a = 255 - a;
-                                dst[0] = (src_px[0] as u32 + (dst[0] as u32 * inv_a + 127) / 255)
-                                    .min(255) as u8;
-                                dst[1] = (src_px[1] as u32 + (dst[1] as u32 * inv_a + 127) / 255)
-                                    .min(255) as u8;
-                                dst[2] = (src_px[2] as u32 + (dst[2] as u32 * inv_a + 127) / 255)
-                                    .min(255) as u8;
-                                dst[3] = 255;
-                            }
-                        }
-                    }
+                    let mut pix = figcraft_render::render_view(&doc, page, &view, &opts)
+                        .ok_or("标注渲染失败，请缩小选区后重试")?;
+                    figcraft_render::to_srgb(&mut pix, doc.color_profile);
+                    composite_capture_layer(base.as_mut(), pix.data());
                     return Ok(base);
                 }
             }

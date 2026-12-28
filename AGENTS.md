@@ -10,7 +10,7 @@
 ### 当前核心模块
 1. **极速截图与截图中心**：DXGI 抓屏、UI 元素探测吸附、选区框选、FigCraft 矢量标注（含聚光灯、水印）与美化、自定义/延时截图、增强取色放大镜、OCR 划词与一键原位翻译图层、二维码解码、贴图联动、一键转入画板；支持截屏时可选隐藏主窗口/桌面宠物。
 2. **轻量 Figma 工作台（Studio）**：多标签 `.figcraft` 存取、无限画布、图层树、属性检查器、SVG 可编辑导入、PNG/WebP/SVG/PDF 导出。
-3. **无 FFmpeg 区域录屏（`crates/recorder`）**：动态 WebP（`webp-animation`）+ 纯 Rust GIF + Windows Media Foundation GPU 硬件编码 MP4（H.264）+ WASAPI 双轨音频 + 回放剪辑 + 4 条 2px 外扩 Win32 镂空边框窗。
+3. **无 FFmpeg 区域录屏（`crates/recorder`）**：动态 WebP（`webp-animation`）+ 纯 Rust GIF + Windows Media Foundation GPU 硬件编码 MP4（H.264）+ WASAPI 双轨音频 + 4 条 2px 外扩 Win32 镂空边框窗（亮黄）。
 4. **纯 Rust 增量长截图**：局部 DXGI 采样、纵横向滚动拼接、实时预览、自动滚动、头尾裁剪与超长流式保存。
 5. **桌面效率与系统模块**：
    - 多形态原生贴图（图片/划词/文本/文件/颜色/动图/窗口画中画 + 分组归档 + 外部悬浮工具栏）；
@@ -91,7 +91,8 @@
    - 导航页签用 `TabBar::pill()`（多文档画板用 `TabBar::folder()`）；卡片内 2~5 项参数互斥切换用 `Segmented`。
    - `Tag` 统一用 `Tag::color(ColorName::...)` 柔和色，禁旧实心变体；`StatusBadge` 语义色固定（绿/蓝/红/灰），不随主题 `primary` 漂移。
 4. **交互约定**：
-   - 截图工具栏保持纯图标紧凑交互；贴图工具栏独立置于窗体外部；历史与剪贴板共用全窗 `ImagePreviewModal`（`absolute().inset_0().size_full()`，禁在 `cx.listener` 内重入 `entity.update`）；默认全局快捷键采用 `Ctrl+1..5` 体系。
+   - 截图工具栏、录屏浮窗与剪辑工具栏保持纯图标紧凑交互；贴图工具栏独立置于窗体外部；历史与剪贴板共用全窗 `ImagePreviewModal`（`absolute().inset_0().size_full()`，禁在 `cx.listener` 内重入 `entity.update`）；默认全局快捷键采用 `Ctrl+1..5` 体系。
+   - **浮窗固定尺寸、禁止动态撑开**：轻量工具浮窗（录屏胶囊、长截图等）禁止在点击按钮时通过 `SetWindowPos` / `window.resize` 动态增高撑开抽屉（会触发 Win32 重绘白闪与布局跳动），亦禁止在矮浮窗内放会溢出裁切的 `Select` 下拉框；低频参数统一收口至主窗口设置页（优先用 `TabBar::pill()` 图标页签切换，不堆叠多余下拉框），浮窗内仅保留固定高度的紧凑图标按钮或同行原位确认态。
    - 翻译引擎「翻译 API」与「AI 大模型」一级分栏不混排，国内签名纯 Rust 零新增依赖；密钥采用只读圆点态 + 点击解锁 + 非空保存；术语表独立即时落盘。
 
 ---

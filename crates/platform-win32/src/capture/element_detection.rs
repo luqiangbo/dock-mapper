@@ -1,5 +1,6 @@
 use super::*;
-use std::sync::{OnceLock, mpsc};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock, mpsc};
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -7,10 +8,121 @@ use windows::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
             CoUninitialize,
         },
-        UI::Accessibility::{CUIAutomation8, IUIAutomation, IUIAutomation2},
+        UI::Accessibility::{
+            CUIAutomation8, IUIAutomation, IUIAutomation2, TreeScope_Subtree,
+            UIA_BoundingRectanglePropertyId, UIA_IsOffscreenPropertyId,
+        },
     },
     core::Interface,
 };
+
+const MAX_CACHED_WINDOWS: usize = 12;
+const MAX_ELEMENTS_PER_WINDOW: usize = 1500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PhysRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl PhysRect {
+    #[inline]
+    fn area(self) -> i64 {
+        (self.right - self.left) as i64 * (self.bottom - self.top) as i64
+    }
+
+    #[inline]
+    fn contains(self, px: i32, py: i32) -> bool {
+        px >= self.left && py >= self.top && px < self.right && py < self.bottom
+    }
+}
+
+#[derive(Default)]
+struct SessionElementCache {
+    generation: u64,
+    by_hwnd: HashMap<usize, Vec<PhysRect>>,
+}
+
+fn element_cache() -> &'static Mutex<SessionElementCache> {
+    static CACHE: OnceLock<Mutex<SessionElementCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(SessionElementCache::default()))
+}
+
+/// 退出截图会话时释放已缓存的 UIA 矩形表，遵守常驻内存预算。
+pub fn clear_element_cache() {
+    if let Ok(mut guard) = element_cache().lock() {
+        guard.by_hwnd.clear();
+        guard.generation = 0;
+    }
+}
+
+fn lookup_cached_rects(generation: u64, hwnd: usize) -> Option<Vec<PhysRect>> {
+    let guard = element_cache().lock().ok()?;
+    if guard.generation != generation {
+        return None;
+    }
+    guard.by_hwnd.get(&hwnd).cloned()
+}
+
+fn store_cached_rects(generation: u64, hwnd: usize, rects: Vec<PhysRect>) {
+    if let Ok(mut guard) = element_cache().lock() {
+        if guard.generation != generation {
+            guard.by_hwnd.clear();
+            guard.generation = generation;
+        }
+        if guard.by_hwnd.len() >= MAX_CACHED_WINDOWS && !guard.by_hwnd.contains_key(&hwnd) {
+            if let Some(&evict_key) = guard.by_hwnd.keys().next() {
+                guard.by_hwnd.remove(&evict_key);
+            }
+        }
+        guard.by_hwnd.insert(hwnd, rects);
+    }
+}
+
+fn build_hit_candidates(
+    rects: &[PhysRect],
+    candidate: &window_candidates::WindowCandidate,
+    generation: u64,
+    physical_origin_x: i32,
+    physical_origin_y: i32,
+    scale_factor: f64,
+    px: i32,
+    py: i32,
+) -> Vec<window_candidates::WindowCandidate> {
+    let mut hits: Vec<PhysRect> = rects
+        .iter()
+        .copied()
+        .filter(|r| r.contains(px, py))
+        .collect();
+    // 已按面积从小到大排序；去掉高度重合的嵌套容器，保证滚轮每次切换层级都有明显变化
+    hits.dedup_by(|a, b| {
+        (a.left - b.left).abs() <= 2
+            && (a.top - b.top).abs() <= 2
+            && (a.right - b.right).abs() <= 2
+            && (a.bottom - b.bottom).abs() <= 2
+    });
+    let mut out: Vec<window_candidates::WindowCandidate> = hits
+        .into_iter()
+        .enumerate()
+        .map(|(idx, r)| window_candidates::WindowCandidate {
+            id: format!("element-{generation}-{idx}"),
+            x: (r.left - physical_origin_x) as f64 / scale_factor,
+            y: (r.top - physical_origin_y) as f64 / scale_factor,
+            width: (r.right - r.left) as f64 / scale_factor,
+            height: (r.bottom - r.top) as f64 / scale_factor,
+            z_index: 0,
+            native_handle: 0,
+        })
+        .collect();
+    if out.last().is_none_or(|last| {
+        (last.width - candidate.width).abs() > 2.0 || (last.height - candidate.height).abs() > 2.0
+    }) {
+        out.push(candidate.clone());
+    }
+    out
+}
 
 struct ElementQuery {
     generation: u64,
@@ -49,72 +161,98 @@ fn create_automation() -> Result<IUIAutomation, String> {
     }
 }
 
+fn collect_window_rects_batch(
+    automation: &IUIAutomation,
+    query: &ElementQuery,
+) -> Result<Vec<PhysRect>, String> {
+    unsafe {
+        let root = automation
+            .ElementFromHandle(HWND(query.candidate.native_handle as *mut _))
+            .map_err(|e| e.to_string())?;
+        let cond = automation
+            .CreateTrueCondition()
+            .map_err(|e| e.to_string())?;
+        let cache = automation
+            .CreateCacheRequest()
+            .map_err(|e| e.to_string())?;
+        cache
+            .AddProperty(UIA_BoundingRectanglePropertyId)
+            .map_err(|e| e.to_string())?;
+        cache
+            .AddProperty(UIA_IsOffscreenPropertyId)
+            .map_err(|e| e.to_string())?;
+
+        // 单次跨进程 COM 调用批量拉取整窗可见子元素矩形（比逐节点 NextSibling RPC 快 10-50 倍）
+        let elements = root
+            .FindAllBuildCache(TreeScope_Subtree, &cond, &cache)
+            .map_err(|e| e.to_string())?;
+        let count = elements.Length().unwrap_or(0).max(0) as usize;
+        let limit = count.min(MAX_ELEMENTS_PER_WINDOW);
+
+        let scale = query.scale_factor;
+        let win_l = query.physical_origin_x + (query.candidate.x * scale).round() as i32;
+        let win_t = query.physical_origin_y + (query.candidate.y * scale).round() as i32;
+        let win_r = (query.physical_origin_x
+            + ((query.candidate.x + query.candidate.width) * scale).round() as i32)
+            .min(query.physical_origin_x + query.image_width as i32);
+        let win_b = (query.physical_origin_y
+            + ((query.candidate.y + query.candidate.height) * scale).round() as i32)
+            .min(query.physical_origin_y + query.image_height as i32);
+
+        let mut rects = Vec::with_capacity(limit.min(256));
+        for i in 0..limit {
+            let Ok(el) = elements.GetElement(i as i32) else {
+                continue;
+            };
+            if el.CachedIsOffscreen().is_ok_and(|flag| flag.as_bool()) {
+                continue;
+            }
+            let Ok(r) = el.CachedBoundingRectangle() else {
+                continue;
+            };
+            let left = r.left.max(win_l);
+            let top = r.top.max(win_t);
+            let right = r.right.min(win_r);
+            let bottom = r.bottom.min(win_b);
+            if right - left >= 8 && bottom - top >= 8 {
+                rects.push(PhysRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                });
+            }
+        }
+        rects.sort_unstable_by_key(|r| (r.area(), r.left, r.top));
+        rects.dedup();
+        Ok(rects)
+    }
+}
+
 fn run_query(
     automation: &IUIAutomation,
     query: &ElementQuery,
 ) -> Result<Vec<window_candidates::WindowCandidate>, String> {
-    unsafe {
-        let mut parent = automation
-            .ElementFromHandle(HWND(query.candidate.native_handle as *mut _))
-            .map_err(|e| e.to_string())?;
-        let walker = automation.ControlViewWalker().map_err(|e| e.to_string())?;
-        let px = query.physical_origin_x + (query.x * query.scale_factor).round() as i32;
-        let py = query.physical_origin_y + (query.y * query.scale_factor).round() as i32;
-        let mut result = vec![query.candidate.clone()];
-        let started = Instant::now();
-        let mut visited = 0;
-        for depth in 0..16 {
-            if started.elapsed().as_millis() > 180 {
-                break;
-            }
-            let Ok(mut child) = walker.GetFirstChildElement(&parent) else {
-                break;
-            };
-            let mut found = None;
-            loop {
-                visited += 1;
-                if visited > 128 || started.elapsed().as_millis() > 180 {
-                    break;
-                }
-                if let Ok(rect) = child.CurrentBoundingRectangle() {
-                    if px >= rect.left && py >= rect.top && px < rect.right && py < rect.bottom {
-                        let scale = query.scale_factor;
-                        let left = rect.left.max(query.physical_origin_x);
-                        let top = rect.top.max(query.physical_origin_y);
-                        let right = rect
-                            .right
-                            .min(query.physical_origin_x + query.image_width as i32);
-                        let bottom = rect
-                            .bottom
-                            .min(query.physical_origin_y + query.image_height as i32);
-                        if right - left >= 8 && bottom - top >= 8 {
-                            result.push(window_candidates::WindowCandidate {
-                                id: format!("element-{}-{depth}", query.generation),
-                                x: (left - query.physical_origin_x) as f64 / scale,
-                                y: (top - query.physical_origin_y) as f64 / scale,
-                                width: (right - left) as f64 / scale,
-                                height: (bottom - top) as f64 / scale,
-                                z_index: 0,
-                                native_handle: 0,
-                            });
-                            found = Some(child);
-                            break;
-                        }
-                    }
-                }
-                let Ok(next) = walker.GetNextSiblingElement(&child) else {
-                    break;
-                };
-                child = next;
-            }
-            let Some(next) = found else {
-                break;
-            };
-            parent = next;
-        }
-        result.reverse();
-        Ok(result)
-    }
+    let px = query.physical_origin_x + (query.x * query.scale_factor).round() as i32;
+    let py = query.physical_origin_y + (query.y * query.scale_factor).round() as i32;
+    let hwnd = query.candidate.native_handle;
+    let rects = if let Some(cached) = lookup_cached_rects(query.generation, hwnd) {
+        cached
+    } else {
+        let fetched = collect_window_rects_batch(automation, query)?;
+        store_cached_rects(query.generation, hwnd, fetched.clone());
+        fetched
+    };
+    Ok(build_hit_candidates(
+        &rects,
+        &query.candidate,
+        query.generation,
+        query.physical_origin_x,
+        query.physical_origin_y,
+        query.scale_factor,
+        px,
+        py,
+    ))
 }
 
 fn worker_sender() -> &'static mpsc::SyncSender<ElementQuery> {
@@ -235,6 +373,18 @@ pub struct ElementDetectMeta {
 }
 
 impl ElementDetectMeta {
+    /// 覆盖窗可能落在另一块屏幕上。候选框保留物理位置，只换算逻辑坐标。
+    pub fn set_overlay_scale(&mut self, scale: f64) {
+        let ratio = self.scale_factor / scale;
+        for rect in &mut self.window_candidates {
+            rect.x *= ratio;
+            rect.y *= ratio;
+            rect.width *= ratio;
+            rect.height *= ratio;
+        }
+        self.scale_factor = scale;
+    }
+
     pub fn from_raw(raw: &capture::RawScreenCapture) -> Self {
         Self {
             generation: raw.generation,
@@ -253,6 +403,33 @@ impl ElementDetectMeta {
             .iter()
             .filter(|c| x >= c.x && y >= c.y && x < c.x + c.width && y < c.y + c.height)
             .min_by_key(|c| c.z_index)
+    }
+}
+
+#[test]
+fn mixed_dpi_window_hit_preserves_negative_desktop_origin() {
+    let mut meta = ElementDetectMeta {
+        generation: 1,
+        physical_origin_x: -1920,
+        physical_origin_y: -80,
+        image_width: 4480,
+        image_height: 1600,
+        scale_factor: 1.0,
+        window_candidates: vec![window_candidates::WindowCandidate {
+            id: "external".into(),
+            native_handle: 1,
+            z_index: 0,
+            x: 1700.,
+            y: 100.,
+            width: 220.,
+            height: 300.,
+        }],
+    };
+    for scale in [1.25, 1., 1.25] {
+        meta.set_overlay_scale(scale);
+        let hit = meta.hit_window_candidate(1800. / scale, 150. / scale).unwrap();
+        assert_eq!(meta.physical_origin_x + (hit.x * meta.scale_factor).round() as i32, -220);
+        assert!(meta.hit_window_candidate(1920. / scale, 150. / scale).is_none());
     }
 }
 
@@ -303,7 +480,75 @@ pub async fn query_elements_meta(
     })
 }
 
-/// 供后台线程直接调用的同步 UIA 元素探测（复用同一 UIA 工作线程，无需调用方持有 tokio 运行时）。
+/// 纯内存同步命中已缓存窗口的 UIA 子元素（命中时 < 0.05ms，零 COM 调用）。
+pub fn try_query_cached_elements(
+    meta: &ElementDetectMeta,
+    x: f64,
+    y: f64,
+) -> Option<Vec<window_candidates::WindowCandidate>> {
+    if !x.is_finite() || !y.is_finite() {
+        return Some(Vec::new());
+    }
+    let candidate = meta.hit_window_candidate(x, y)?;
+    let rects = lookup_cached_rects(meta.generation, candidate.native_handle)?;
+    let px = meta.physical_origin_x + (x * meta.scale_factor).round() as i32;
+    let py = meta.physical_origin_y + (y * meta.scale_factor).round() as i32;
+    Some(build_hit_candidates(
+        &rects,
+        candidate,
+        meta.generation,
+        meta.physical_origin_x,
+        meta.physical_origin_y,
+        meta.scale_factor,
+        px,
+        py,
+    ))
+}
+
+/// 结合 L3 视觉边缘检测，对 UIA 结果链（或单窗口）做局部视觉矩形补全：
+/// 当 UIA 返回的最细元素仍较大（或无子元素）时，在静态 BGRA 底图上识别按钮/卡片/图片并插至链首。
+pub fn refine_candidates_with_visual(
+    meta: &ElementDetectMeta,
+    mut items: Vec<window_candidates::WindowCandidate>,
+    bgra: &[u8],
+    x: f64,
+    y: f64,
+) -> Vec<window_candidates::WindowCandidate> {
+    let Some(smallest) = items.first() else {
+        return items;
+    };
+    let scale = meta.scale_factor;
+    let img_px = (x * scale).round() as i32;
+    let img_py = (y * scale).round() as i32;
+    let bl = (smallest.x * scale).round() as i32;
+    let bt = (smallest.y * scale).round() as i32;
+    let br = ((smallest.x + smallest.width) * scale).round() as i32;
+    let bb = ((smallest.y + smallest.height) * scale).round() as i32;
+    if let Some((vl, vt, vr, vb)) = visual_element::detect_visual_box_bgra(
+        bgra,
+        meta.image_width,
+        meta.image_height,
+        img_px,
+        img_py,
+        (bl, bt, br, bb),
+    ) {
+        items.insert(
+            0,
+            window_candidates::WindowCandidate {
+                id: format!("visual-{}", meta.generation),
+                x: vl as f64 / scale,
+                y: vt as f64 / scale,
+                width: (vr - vl) as f64 / scale,
+                height: (vb - vt) as f64 / scale,
+                z_index: 0,
+                native_handle: 0,
+            },
+        );
+    }
+    items
+}
+
+/// 供后台线程直接调用的同步 UIA 元素探测（优先命中内存缓存，未命中时单次批量拉取并缓存）。
 pub fn query_elements_meta_blocking(
     meta: &ElementDetectMeta,
     x: f64,
@@ -311,6 +556,9 @@ pub fn query_elements_meta_blocking(
 ) -> Result<Vec<window_candidates::WindowCandidate>, String> {
     if !x.is_finite() || !y.is_finite() {
         return Err("元素查询坐标无效".into());
+    }
+    if let Some(cached) = try_query_cached_elements(meta, x, y) {
+        return Ok(cached);
     }
     let Some(candidate) = meta.hit_window_candidate(x, y).cloned() else {
         return Ok(Vec::new());

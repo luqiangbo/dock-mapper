@@ -16,7 +16,6 @@ use crate::border_window::BorderOverlay;
 use crate::d3d_crop::D3dCropPipeline;
 use crate::gif_sink::GifSink;
 use crate::mp4_sink::{Mp4HardwareSink, Mp4InputFormat};
-use crate::replay_editor::NormalBundleSink;
 use crate::wasapi_audio::{WasapiTrackHandle, mix_dual_tracks_pcm};
 use crate::webp_sink::{CursorRgbaOverlay, WebpSink};
 use crate::{CropRect, RecordConfig, RecordError, RecordFormat, RecorderHandle};
@@ -152,6 +151,8 @@ pub(crate) fn start_recording_on_monitor(
 
     let paused = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
+    let audio=Arc::new(crate::AudioMeters::default());
+    let audio_bg=audio.clone();
     let paused_bg = Arc::clone(&paused);
     let stop_bg = Arc::clone(&stop);
 
@@ -160,12 +161,12 @@ pub(crate) fn start_recording_on_monitor(
     let join = thread::Builder::new()
         .name("dock-mapper-recorder".into())
         .spawn(move || {
-            run_recording_thread(config, monitor, rect, paused_bg, stop_bg, ready_tx)
+            run_recording_thread(config, monitor, rect, paused_bg, stop_bg, audio_bg, ready_tx)
         })
         .map_err(RecordError::Io)?;
 
     match ready_rx.recv() {
-        Ok(Ok(())) => Ok(RecorderHandle::new(paused, stop, join)),
+        Ok(Ok(())) => Ok(RecorderHandle::new(audio,paused, stop, join)),
         Ok(Err(err_msg)) => {
             // 等待后台线程彻底退出并返回真实 RecordError
             match join.join() {
@@ -188,6 +189,7 @@ fn run_recording_thread(
     rect: CropRect,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    audio:Arc<crate::AudioMeters>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> Result<PathBuf, RecordError> {
     let need_mf = matches!(config.format, RecordFormat::Mp4H264 { .. });
@@ -201,7 +203,7 @@ fn run_recording_thread(
         }
     };
 
-    let result = run_recording_inner(config, monitor, rect, paused, stop, ready_tx);
+    let result = run_recording_inner(config, monitor, rect, paused, stop, audio, ready_tx);
     // 显式保持 _com_mf 存活直到内层所有资源全部 drop。
     drop(_com_mf);
     result
@@ -210,7 +212,6 @@ fn run_recording_thread(
 enum ActiveSink {
     Webp(WebpSink),
     Gif(GifSink),
-    Normal(NormalBundleSink),
     Mp4 {
         sink: Mp4HardwareSink,
         use_nv12: bool,
@@ -223,6 +224,7 @@ fn run_recording_inner(
     rect: CropRect,
     paused: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
+    audio:Arc<crate::AudioMeters>,
     ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
 ) -> Result<PathBuf, RecordError> {
     // 释放同进程内截图预热缓存持有的全部 IDXGIOutputDuplication，
@@ -261,12 +263,9 @@ fn run_recording_inner(
         }
     };
 
-    // R03：仅在 MP4 或普通录制模式按配置启动 WASAPI 系统内录与麦克风双轨采集；
+    // 仅在 MP4 模式按配置启动 WASAPI 系统内录与麦克风双轨采集；
     // 无音频设备时记录友好警告，不阻断画面录制。
-    let supports_audio = matches!(
-        config.format,
-        RecordFormat::Mp4H264 { .. } | RecordFormat::NormalBundle
-    );
+    let supports_audio = matches!(config.format, RecordFormat::Mp4H264 { .. });
     let mut sys_audio_track = if supports_audio && config.audio.capture_system {
         match WasapiTrackHandle::start(true, Arc::clone(&paused)) {
             Ok(h) => Some(h),
@@ -289,6 +288,8 @@ fn run_recording_inner(
     } else {
         None
     };
+    audio.live[0].store(sys_audio_track.is_some(),Ordering::Relaxed);
+    audio.live[1].store(mic_audio_track.is_some(),Ordering::Relaxed);
     let any_audio_live = sys_audio_track.is_some() || mic_audio_track.is_some();
 
     let mut sink = match config.format {
@@ -304,22 +305,6 @@ fn run_recording_inner(
         RecordFormat::AnimatedGif { quality } => {
             match GifSink::new(rect.width, rect.height, quality, &config.output_path) {
                 Ok(s) => ActiveSink::Gif(s),
-                Err(err) => {
-                    let _ = ready_tx.send(Err(err.to_string()));
-                    return Err(err);
-                }
-            }
-        }
-        RecordFormat::NormalBundle => {
-            match NormalBundleSink::new(
-                &config.output_path,
-                rect.width,
-                rect.height,
-                config.fps,
-                sys_audio_track.is_some(),
-                mic_audio_track.is_some(),
-            ) {
-                Ok(s) => ActiveSink::Normal(s),
                 Err(err) => {
                     let _ = ready_tx.send(Err(err.to_string()));
                     return Err(err);
@@ -400,6 +385,7 @@ fn run_recording_inner(
         }
 
         let is_paused = paused.load(Ordering::Acquire);
+        border.set_paused(is_paused);
         if is_paused {
             let _ = clock.advance(true);
             thread::sleep(Duration::from_millis(12));
@@ -458,24 +444,6 @@ fn run_recording_inner(
                     pipeline
                         .crop_and_read_bgra(ctx, tex, |slice, row_pitch| {
                             let _pushed = gif.push_bgra_pitched(
-                                slice,
-                                row_pitch,
-                                active_ms,
-                                cursor_overlay.as_ref(),
-                            )?;
-                            Ok(())
-                        })
-                        .map_err(|e| e.to_string())
-                }
-                ActiveSink::Normal(bundle) => {
-                    let cursor_overlay = if config.include_cursor {
-                        capture_cursor_rgba(crop_screen_x, crop_screen_y, rect.width, rect.height)
-                    } else {
-                        None
-                    };
-                    pipeline
-                        .crop_and_read_bgra(ctx, tex, |slice, row_pitch| {
-                            let _pushed = bundle.push_bgra_pitched(
                                 slice,
                                 row_pitch,
                                 active_ms,
@@ -608,33 +576,6 @@ fn run_recording_inner(
                             }
                         }
                     }
-                    ActiveSink::Normal(bundle) => {
-                        if bundle.encoded_frames() == 0 {
-                            if let Some(seed) = capture_crop_region_bgra(
-                                crop_screen_x,
-                                crop_screen_y,
-                                rect.width,
-                                rect.height,
-                            ) {
-                                let cursor_overlay = if config.include_cursor {
-                                    capture_cursor_rgba(
-                                        crop_screen_x,
-                                        crop_screen_y,
-                                        rect.width,
-                                        rect.height,
-                                    )
-                                } else {
-                                    None
-                                };
-                                let _pushed = bundle.push_bgra_pitched(
-                                    &seed,
-                                    (rect.width as usize) * 4,
-                                    active_ms,
-                                    cursor_overlay.as_ref(),
-                                )?;
-                            }
-                        }
-                    }
                 }
             }
             Err(err_msg) => {
@@ -652,14 +593,16 @@ fn run_recording_inner(
         }
 
         // 每帧循环排空 WASAPI 双轨 PCM 并写入 MP4 AAC 音轨或普通录制独立分轨文件（R03/R04）
-        let sys_chunk = sys_audio_track
+        let mut sys_chunk = sys_audio_track
             .as_ref()
             .map(WasapiTrackHandle::drain_samples)
             .unwrap_or_default();
-        let mic_chunk = mic_audio_track
+        let mut mic_chunk = mic_audio_track
             .as_ref()
             .map(WasapiTrackHandle::drain_samples)
             .unwrap_or_default();
+        audio.process(0,&mut sys_chunk);
+        audio.process(1,&mut mic_chunk);
         if !sys_chunk.is_empty() || !mic_chunk.is_empty() {
             match &mut sink {
                 ActiveSink::Mp4 { sink: mp4, .. } => {
@@ -668,41 +611,27 @@ fn run_recording_inner(
                         tracing::debug!(%err, "写入 MP4 AAC 音频采样失败");
                     }
                 }
-                ActiveSink::Normal(bundle) => {
-                    if !sys_chunk.is_empty() {
-                        let _ = bundle.push_system_pcm(&sys_chunk);
-                    }
-                    if !mic_chunk.is_empty() {
-                        let _ = bundle.push_mic_pcm(&mic_chunk);
-                    }
-                }
                 _ => {}
             }
         }
     }
 
     // 停止双轨音频采集并刷出尾包
-    let sys_tail = sys_audio_track
+    let mut sys_tail = sys_audio_track
         .take()
         .map(WasapiTrackHandle::stop_and_drain)
         .unwrap_or_default();
-    let mic_tail = mic_audio_track
+    let mut mic_tail = mic_audio_track
         .take()
         .map(WasapiTrackHandle::stop_and_drain)
         .unwrap_or_default();
+    audio.process(0,&mut sys_tail);
+    audio.process(1,&mut mic_tail);
     if !sys_tail.is_empty() || !mic_tail.is_empty() {
         match &mut sink {
             ActiveSink::Mp4 { sink: mp4, .. } => {
                 let mixed = mix_dual_tracks_pcm(&sys_tail, 1.0, &mic_tail, 1.0);
                 let _ = mp4.push_audio_pcm_i16(&mixed);
-            }
-            ActiveSink::Normal(bundle) => {
-                if !sys_tail.is_empty() {
-                    let _ = bundle.push_system_pcm(&sys_tail);
-                }
-                if !mic_tail.is_empty() {
-                    let _ = bundle.push_mic_pcm(&mic_tail);
-                }
             }
             _ => {}
         }
@@ -718,9 +647,6 @@ fn run_recording_inner(
         }
         ActiveSink::Gif(gif) => {
             gif.finalize(final_ms)?;
-        }
-        ActiveSink::Normal(bundle) => {
-            let _ = bundle.finalize(final_ms)?;
         }
         ActiveSink::Mp4 { sink: mp4, .. } => {
             if mp4.written_samples() == 0 {

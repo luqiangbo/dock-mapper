@@ -18,12 +18,69 @@ fn default_recorder_exclude_toolbar() -> bool {
     true
 }
 
+/// 单种录屏输出格式的专属参数（帧率 / 画质 / 倒计时）。
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecorderFormatProfile {
+    pub fps: u32,
+    pub quality: f32,
+    pub countdown_secs: u8,
+}
+
+impl Default for RecorderFormatProfile {
+    fn default() -> Self {
+        Self::default_mp4()
+    }
+}
+
+impl RecorderFormatProfile {
+    pub fn default_mp4() -> Self {
+        Self {
+            fps: 60,
+            quality: 80.0,
+            countdown_secs: 0,
+        }
+    }
+
+    pub fn default_webp() -> Self {
+        Self {
+            fps: 30,
+            quality: 80.0,
+            countdown_secs: 0,
+        }
+    }
+
+    pub fn default_gif() -> Self {
+        Self {
+            fps: 15,
+            quality: 80.0,
+            countdown_secs: 0,
+        }
+    }
+
+    pub fn normalize(&mut self, min_fps: u32, max_fps: u32) {
+        self.fps = self.fps.clamp(min_fps, max_fps);
+        self.quality = self.quality.clamp(40.0, 100.0);
+        self.countdown_secs = match self.countdown_secs {
+            3 => 3,
+            5 => 5,
+            _ => 0,
+        };
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RecorderConfig {
     pub fps: u32,
     pub format: String,
     pub quality: f32,
+    #[serde(default = "RecorderFormatProfile::default_mp4")]
+    pub mp4: RecorderFormatProfile,
+    #[serde(default = "RecorderFormatProfile::default_webp")]
+    pub webp: RecorderFormatProfile,
+    #[serde(default = "RecorderFormatProfile::default_gif")]
+    pub gif: RecorderFormatProfile,
     pub include_cursor: bool,
     /// 录屏时是否排除悬浮控制胶囊（默认开启，不出现在录制画面中）。
     #[serde(default = "default_recorder_exclude_toolbar")]
@@ -35,7 +92,10 @@ impl Default for RecorderConfig {
         Self {
             fps: 60,
             format: "mp4".into(),
-            quality: 85.0,
+            quality: 80.0,
+            mp4: RecorderFormatProfile::default_mp4(),
+            webp: RecorderFormatProfile::default_webp(),
+            gif: RecorderFormatProfile::default_gif(),
             include_cursor: true,
             exclude_toolbar_from_capture: true,
             shortcut: String::new(),

@@ -1577,6 +1577,44 @@ pub fn add_mosaic_or_blur(
     .map_err(|e| e.to_string())
 }
 
+/// 返回物理宽高、行距和从首个选区像素开始的借用切片。
+pub(crate) fn bgra_crop(
+    src: &dyn CaptureBgraSource,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> Option<(u32, u32, usize, &[u8])> {
+    let bgra = src.bgra_bytes()?;
+    let src_w = src.width();
+    let src_h = src.height();
+    let scale = src.scale_factor().max(0.5) as f64;
+    let stride = (src_w as usize).checked_mul(4)?;
+    if src_w == 0
+        || src_h == 0
+        || bgra.len() < stride.checked_mul(src_h as usize)?
+        || ![x, y, width, height].iter().all(|n| n.is_finite())
+        || width <= 0.0
+        || height <= 0.0
+    {
+        return None;
+    }
+    // GPUI 逻辑坐标经过 f32 往返后可能略偏离整数像素，向外取整会多截相邻像素。
+    let px_x0 = (x * scale).round().clamp(0.0, (src_w - 1) as f64) as u32;
+    let px_y0 = (y * scale).round().clamp(0.0, (src_h - 1) as f64) as u32;
+    let px_x1 = ((x + width) * scale)
+        .round()
+        .clamp((px_x0 + 1) as f64, src_w as f64) as u32;
+    let px_y1 = ((y + height) * scale)
+        .round()
+        .clamp((px_y0 + 1) as f64, src_h as f64) as u32;
+    let out_w = px_x1.saturating_sub(px_x0).max(1);
+    let out_h = px_y1.saturating_sub(px_y0).max(1);
+    let start = px_y0 as usize * stride + px_x0 as usize * 4;
+    let end = (px_y1 - 1) as usize * stride + px_x1 as usize * 4;
+    Some((out_w, out_h, stride, &bgra[start..end]))
+}
+
 /// 从内存 BGRA 截屏源局部裁剪为 straight RGBA8（零整屏解码、零整屏克隆）。
 pub fn crop_rgba_from_bgra_source(
     src: &dyn CaptureBgraSource,
@@ -1585,28 +1623,11 @@ pub fn crop_rgba_from_bgra_source(
     width: f64,
     height: f64,
 ) -> Option<RgbaImage> {
-    let bgra = src.bgra_bytes()?;
-    let src_w = src.width();
-    let src_h = src.height();
-    let scale = src.scale_factor().max(0.5) as f64;
-    if src_w == 0 || src_h == 0 || bgra.len() < (src_w as usize * src_h as usize * 4) {
-        return None;
-    }
-    let px_x0 = (x * scale).floor().clamp(0.0, (src_w - 1) as f64) as u32;
-    let px_y0 = (y * scale).floor().clamp(0.0, (src_h - 1) as f64) as u32;
-    let px_x1 = ((x + width) * scale)
-        .ceil()
-        .clamp((px_x0 + 1) as f64, src_w as f64) as u32;
-    let px_y1 = ((y + height) * scale)
-        .ceil()
-        .clamp((px_y0 + 1) as f64, src_h as f64) as u32;
-    let out_w = px_x1.saturating_sub(px_x0).max(1);
-    let out_h = px_y1.saturating_sub(px_y0).max(1);
+    let (out_w, out_h, src_stride, bgra) = bgra_crop(src, x, y, width, height)?;
     let mut out = vec![0u8; out_w as usize * out_h as usize * 4];
-    let src_stride = src_w as usize * 4;
     let dst_stride = out_w as usize * 4;
     for row in 0..out_h as usize {
-        let src_row_start = (px_y0 as usize + row) * src_stride + px_x0 as usize * 4;
+        let src_row_start = row * src_stride;
         let dst_row_start = row * dst_stride;
         let src_slice = &bgra[src_row_start..src_row_start + dst_stride];
         let dst_slice = &mut out[dst_row_start..dst_row_start + dst_stride];
@@ -2082,7 +2103,8 @@ pub fn apply_capture_beautify_rgba(
     if radius > 0.5 {
         let wf = w as f64;
         let hf = h as f64;
-        for y in 0..h {
+        let edge = radius.ceil() as u32;
+        for y in (0..edge).chain((h - edge).max(edge)..h) {
             let py = y as f64 + 0.5;
             let dy = if py < radius {
                 radius - py
@@ -2094,7 +2116,7 @@ pub fn apply_capture_beautify_rgba(
             if dy == 0.0 {
                 continue;
             }
-            for x in 0..w {
+            for x in (0..edge).chain((w - edge).max(edge)..w) {
                 let px = x as f64 + 0.5;
                 let dx = if px < radius {
                     radius - px
@@ -2145,10 +2167,13 @@ pub fn apply_capture_beautify_rgba(
             } else {
                 0.0
             };
-            let mut out = RgbaImage::from_pixel(out_w, out_h, image::Rgba([0, 0, 0, 0]));
+            let mut out = RgbaImage::from_pixel(
+                out_w, out_h, image::Rgba([border_rgb[0], border_rgb[1], border_rgb[2], 255]),
+            );
+            let edge = outer_r.ceil() as u32;
             let owf = out_w as f64;
             let ohf = out_h as f64;
-            for y in 0..out_h {
+            for y in (0..edge).chain((out_h - edge).max(edge)..out_h) {
                 let py = y as f64 + 0.5;
                 let dy = if outer_r > 0.5 {
                     if py < outer_r {
@@ -2161,7 +2186,7 @@ pub fn apply_capture_beautify_rgba(
                 } else {
                     0.0
                 };
-                for x in 0..out_w {
+                for x in (0..edge).chain((out_w - edge).max(edge)..out_w) {
                     let px = x as f64 + 0.5;
                     let dx = if outer_r > 0.5 {
                         if px < outer_r {
@@ -2180,13 +2205,7 @@ pub fn apply_capture_beautify_rgba(
                     } else {
                         255
                     };
-                    if alpha > 0 {
-                        out.put_pixel(
-                            x,
-                            y,
-                            image::Rgba([border_rgb[0], border_rgb[1], border_rgb[2], alpha]),
-                        );
-                    }
+                    out.get_pixel_mut(x, y).0[3] = alpha;
                 }
             }
             for y in 0..h {
@@ -2637,6 +2656,21 @@ mod tests {
         }
         fn bgra_bytes(&self) -> Option<&[u8]> {
             Some(&self.bytes)
+        }
+    }
+
+    #[test]
+    fn fractional_dpi_crop_preserves_exact_pixel_edges() {
+        for scale in [1.0_f32, 1.25, 1.5] {
+            let source = MosaicTestSource {
+                bytes: (0..80).flat_map(|y| (0..120).flat_map(move |x| [0, y, x, 255])).collect(),
+                scale,
+            };
+            let dp = |px: f32| (px / scale) as f64;
+            let image = crop_rgba_from_bgra_source(&source, dp(61.), dp(13.), dp(39.), dp(27.)).unwrap();
+            assert_eq!(image.dimensions(), (39, 27));
+            assert_eq!(image.get_pixel(0, 0).0, [61, 13, 0, 255]);
+            assert_eq!(image.get_pixel(38, 26).0, [99, 39, 0, 255]);
         }
     }
 
