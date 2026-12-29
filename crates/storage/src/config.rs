@@ -1258,8 +1258,8 @@ impl<T: Default> Default for AppConfig<T> {
             ui_font: "Microsoft YaHei UI".into(),
             theme: "system".into(),
             theme_name: "Default".into(),
-            light_theme_name: "GitHub Light".into(),
-            dark_theme_name: "GitHub Dark".into(),
+            light_theme_name: "Default Light".into(),
+            dark_theme_name: "Default Dark".into(),
             autostart: false,
             color_palette: Default::default(),
             minimize_to_tray: true,
@@ -1450,8 +1450,8 @@ mod tests {
         assert!(cfg.clipboard.enabled);
         assert!(cfg.clipboard.record_images);
         assert_eq!(cfg.theme, "system");
-        assert_eq!(cfg.light_theme_name, "GitHub Light");
-        assert_eq!(cfg.dark_theme_name, "GitHub Dark");
+        assert_eq!(cfg.light_theme_name, "Default Light");
+        assert_eq!(cfg.dark_theme_name, "Default Dark");
         assert_eq!(cfg.ui_font, "Microsoft YaHei UI");
         assert!(cfg.minimize_to_tray);
         assert!(!cfg.autostart);

@@ -587,7 +587,7 @@ impl SettingsAndLogsPage {
             alert
                 .confirm()
                 .title("一键重置全应用默认设置")
-                .description("将把全局快捷键（Ctrl+1..5 / Ctrl+Shift+U）、截图与标注/录屏/贴图参数、剪贴板规则、桌面宠物配置、任务栏挂件布局、翻译引擎（含 API 密钥与术语表）、监控记录保留期限（14 天）、按键映射本地规则及外观主题（GitHub Light / GitHub Dark）与字体全部恢复默认；仅保留截图与剪贴板历史记录。确认继续吗？")
+                .description("将把全局快捷键（Ctrl+1..5 / Ctrl+Shift+U）、截图与标注/录屏/贴图参数、剪贴板规则、桌面宠物配置、任务栏挂件布局、翻译引擎（含 API 密钥与术语表）、监控记录保留期限（14 天）、按键映射本地规则及外观主题（Default Light / Default Dark）与字体全部恢复默认；仅保留截图与剪贴板历史记录。确认继续吗？")
                 .show_cancel(true)
                 .cancel_text("取消")
                 .ok_text("确认重置")
