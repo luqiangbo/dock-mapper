@@ -1115,6 +1115,7 @@ pub struct CaptureShell {
     crop_h_input: Entity<InputState>,
     toolbar_hidden: bool,
     shortcut_help_open: bool,
+    reset_epoch: u64,
     crop_history: Vec<SavedCropRegion>,
     crop_history_idx: Option<usize>,
     image_history_ids: Vec<String>,
@@ -1567,6 +1568,7 @@ impl CaptureShell {
             crop_h_input,
             toolbar_hidden: false,
             shortcut_help_open: false,
+            reset_epoch: initial_settings.reset_epoch,
             crop_history,
             crop_history_idx: None,
             image_history_ids,
@@ -1707,12 +1709,13 @@ impl CaptureShell {
 
     fn persist_watermark_config_async(&self, cx: &mut Context<Self>) {
         let settings = self.services.settings.clone();
+        let epoch = self.reset_epoch;
         let wm = self.watermark_cfg.clone();
         cx.background_executor()
             .spawn(async move {
-                let mut snap = settings.load_settings();
-                snap.watermark = wm;
-                if let Err(err) = settings.save_settings(snap) {
+                if let Err(err) =
+                    settings.patch_capture(epoch, crate::services::CapturePatch::Watermark(wm))
+                {
                     tracing::warn!("持久化水印配置失败：{err}");
                 }
             })
@@ -1902,12 +1905,12 @@ impl CaptureShell {
         };
         push_crop_region_history(&mut self.crop_history, region, limit);
         let settings = self.services.settings.clone();
-        let history_clone = self.crop_history.clone();
+        let epoch = self.reset_epoch;
         cx.background_executor()
             .spawn(async move {
-                let mut snap = settings.load_settings();
-                snap.crop_region_history = history_clone;
-                if let Err(err) = settings.save_settings(snap) {
+                if let Err(err) =
+                    settings.patch_capture(epoch, crate::services::CapturePatch::Region(region))
+                {
                     tracing::warn!("持久化选区历史失败：{err}");
                 }
             })
@@ -4930,17 +4933,19 @@ impl CaptureShell {
                                 &translation_overlays,
                                 Some(&beautify),
                             )?;
-                            if behavior.pin_also_copies {
-                                let _ = platform_win32::capture::clipboard::write_rgba(
+                            if behavior.pin_also_copies
+                                && let Err(err) = platform_win32::capture::clipboard::write_rgba(
                                     img.width(),
                                     img.height(),
                                     img.as_raw(),
+                                )
+                            {
+                                services.record_log(
+                                    storage::runtime_logs::LogLevel::Warn,
+                                    storage::runtime_logs::LogSource::Screenshot,
+                                    format!("贴图时同步复制失败：{err}"),
                                 );
                             }
-                            let mut png_buf = std::io::Cursor::new(Vec::new());
-                            img.write_to(&mut png_buf, image::ImageFormat::Png)
-                                .map_err(|e| format!("编码贴图 PNG 失败：{e}"))?;
-                            let png = png_buf.into_inner();
                             let seq = PIN_SEQUENCE.fetch_add(1, Ordering::Relaxed);
                             let id = make_valid_pin_id("capture", seq);
                             let geometry = PinWindowGeometry {
@@ -4951,11 +4956,11 @@ impl CaptureShell {
                                 scale: 1.0,
                                 sequence: seq,
                             };
-                            services.pins.create(
+                            services.pins.create_rgba(
                                 id.clone(),
-                                Arc::from(png),
+                                img,
                                 geometry,
-                                PinOptions::default(),
+                                PinOptions::for_new_pin(),
                             )?;
                             services.record_log(
                                 storage::runtime_logs::LogLevel::Info,

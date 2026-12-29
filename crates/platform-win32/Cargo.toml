@@ -45,6 +45,7 @@ windows = { workspace = true, features = [
     "Win32_Graphics_Dxgi_Common",
     "Foundation",
     "Foundation_Collections",
+    "Foundation_Numerics",
     "Globalization",
     "Graphics_Imaging"
 ] }

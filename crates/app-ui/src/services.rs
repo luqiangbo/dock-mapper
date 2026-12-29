@@ -288,6 +288,7 @@ pub trait KeyMapperBridge: Send + Sync {
 /// 常规设置快照（持久化在 SQLite 并热同步到各后台服务）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneralSettingsSnapshot {
+    pub reset_epoch: u64,
     pub auto_translate_after_ocr: bool,
     pub screenshot_shortcut: String,
     pub custom_capture_shortcut: String,
@@ -325,8 +326,15 @@ pub struct GeneralSettingsSnapshot {
     pub pin_prefs: storage::config::PinPreferences,
 }
 
+pub enum CapturePatch {
+    Region(storage::capture_presets::SavedCropRegion),
+    Watermark(storage::config::WatermarkConfig),
+    Presets(Vec<storage::capture_presets::CapturePreset>),
+}
+
 /// 由 `apps/dock-mapper` 注入的常规设置、剪贴板回写与遥测采样控制接口。
 pub trait SettingsBridge: Send + Sync {
+    fn patch_capture(&self, epoch: u64, patch: CapturePatch) -> Result<(), String>;
     fn load_settings(&self) -> GeneralSettingsSnapshot;
     fn save_settings(
         &self,

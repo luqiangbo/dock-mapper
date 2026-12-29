@@ -1,5 +1,5 @@
 use app_ui::services::{
-    CaptureBridge, GeneralSettingsSnapshot, KeyMapperBridge, LiveStateHub, OcrOutput,
+    CaptureBridge, CapturePatch, GeneralSettingsSnapshot, KeyMapperBridge, LiveStateHub, OcrOutput,
     OcrRecognizedBlock, OpenAiProfileSnapshot, QrDecodedItem, RecordOutputFormat,
     ScancodeMapStatusInfo, SettingsBridge, TranslatedBlockItem, TranslationBridge,
     TranslationLangKind, TranslationProviderKind, TranslationSettingsSnapshot,
@@ -28,7 +28,7 @@ use platform_win32::taskbar_widget::layout::{
 use platform_win32::telemetry::sys_monitor::SysMonitorControl;
 use platform_win32::window_style::{autostart_enabled, parse_hotkey_spec, set_autostart};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use storage::clipboard::config::ClipboardConfig as StorageClipboardConfig;
 use storage::clipboard::store as clipboard_store;
@@ -42,8 +42,11 @@ pub const AUTOSTART_APP_NAME: &str = "DockMapper";
 pub fn sync_pin_runtime_globals(cfg: &storage::config::ScreenshotConfig) {
     let mut prefs = cfg.pin_prefs.clone();
     prefs.normalize();
+    platform_win32::pin::native_pin::set_pin_toolbar_position(prefs.toolbar_position.as_u8());
     platform_win32::pin::native_pin::set_pin_runtime_prefs(
         platform_win32::pin::native_pin::PinRuntimePrefs {
+            default_opacity: prefs.default_opacity,
+            default_always_on_top: prefs.default_always_on_top,
             default_copy_original: prefs.default_copy_original,
             default_save_original: prefs.default_save_original,
             window_shadow: prefs.window_shadow,
@@ -238,6 +241,20 @@ pub fn build_and_start_hotkeys(
     cfg: &ocr_translate::config::AppConfig,
     events: EventBus,
 ) -> (Option<HotkeyService>, Vec<String>) {
+    let (bindings, mut warnings) = hotkey_bindings(cfg);
+    match HotkeyService::start_lenient(bindings, events) {
+        Ok((service, failed)) => {
+            warnings.extend(failed.into_iter().map(|(_, msg)| msg));
+            (Some(service), warnings)
+        }
+        Err(err) => {
+            warnings.push(err);
+            (None, warnings)
+        }
+    }
+}
+
+fn hotkey_bindings(cfg: &ocr_translate::config::AppConfig) -> (Vec<HotkeyBinding>, Vec<String>) {
     let mut bindings = Vec::new();
     let mut warnings = Vec::new();
 
@@ -313,22 +330,7 @@ pub fn build_and_start_hotkeys(
         AppEvent::HotkeyTogglePinPassthrough,
     );
 
-    if bindings.is_empty() {
-        return (None, warnings);
-    }
-
-    match HotkeyService::start_lenient(bindings, events) {
-        Ok((svc, failed)) => {
-            for (_id, msg) in failed {
-                warnings.push(msg);
-            }
-            (Some(svc), warnings)
-        }
-        Err(err) => {
-            warnings.push(err);
-            (None, warnings)
-        }
-    }
+    (bindings, warnings)
 }
 
 /// 将 `ocr-translate` 封装为 `app-ui` 的 `CaptureBridge` 窄接口。
@@ -857,6 +859,11 @@ impl KeyMapperBridge for LocalKeyMapperBridge {
 
 /// 常规设置持久化、热键热重载、剪贴板防自环回写与遥测采样周期控制桥接。
 pub struct LocalSettingsBridge {
+    reset_epoch: AtomicU64,
+    // 将进程外副作用隔离，测试可使用内存设置而不触碰用户注册表或快捷键。
+    read_autostart: fn(&str) -> bool,
+    write_autostart: fn(&str, bool) -> Result<(), String>,
+    sync_hotkeys: fn(&Self, &ocr_translate::config::AppConfig, &mut Vec<String>),
     translation: Arc<TranslationService>,
     storage: Arc<LocalStorage>,
     storage_clip_cfg: Arc<Mutex<StorageClipboardConfig>>,
@@ -896,9 +903,90 @@ impl LocalSettingsBridge {
             hotkey_slot,
             taskbar_widget,
             sys_monitor,
+            reset_epoch: AtomicU64::new(0),
+            read_autostart: autostart_enabled,
+            write_autostart: set_autostart,
+            sync_hotkeys: Self::sync_hotkeys,
             telemetry_interval: AtomicU8::new(1),
             events,
             live,
+        }
+    }
+
+    // 调用方持有 mutation。持久化失败时补偿先前的注册表修改。
+    fn commit_settings(
+        &self,
+        next: &ocr_translate::config::AppConfig,
+        reset: bool,
+    ) -> Result<Vec<String>, String> {
+        let mut current = self.translation.config.lock().map_err(|_| "配置锁损坏")?;
+        let old_start = (self.read_autostart)(AUTOSTART_APP_NAME);
+        if old_start != next.autostart {
+            (self.write_autostart)(AUTOSTART_APP_NAME, next.autostart)?;
+        }
+        if let Err(err) = self.translation.persist(next) {
+            if old_start != next.autostart
+                && let Err(rollback) = (self.write_autostart)(AUTOSTART_APP_NAME, old_start)
+            {
+                return Err(format!("{err}，恢复开机自启失败：{rollback}"));
+            }
+            return Err(err);
+        }
+        *current = next.clone();
+        if reset {
+            self.reset_epoch.fetch_add(1, Ordering::Release);
+        }
+        drop(current);
+        let mut warnings = Vec::new();
+
+        sync_pin_runtime_globals(&next.screenshot_config);
+        self.minimize_to_tray
+            .store(next.minimize_to_tray, Ordering::Release);
+        self.storage.monitor.set_days(next.monitor_retention_days);
+        self.sync_taskbar_widget(&next.taskbar_widget);
+        if let Ok(mut guard) = self.storage_clip_cfg.lock() {
+            *guard = next.clipboard.clone();
+        } else {
+            warnings.push("剪贴板存储配置锁损坏".into());
+        }
+        if let Ok(mut guard) = self.platform_clip_cfg.lock() {
+            guard.enabled = next.clipboard.enabled;
+            guard.record_images = next.clipboard.record_images;
+            guard.max_items = next.clipboard.max_items;
+            guard.max_age_days = next.clipboard.max_age_days;
+            guard.shortcut = next.clipboard.shortcut.clone();
+        } else {
+            warnings.push("剪贴板监听配置锁损坏".into());
+        }
+        (self.sync_hotkeys)(self, next, &mut warnings);
+        for warning in &warnings {
+            record_log(
+                &self.storage,
+                &self.live,
+                LogLevel::Warn,
+                LogSource::Settings,
+                warning,
+            );
+        }
+        Ok(warnings)
+    }
+
+    fn sync_hotkeys(&self, next: &ocr_translate::config::AppConfig, warnings: &mut Vec<String>) {
+        if let Ok(mut slot) = self.hotkey_slot.lock() {
+            if let Some(service) = slot.as_mut() {
+                let (bindings, invalid) = hotkey_bindings(next);
+                warnings.extend(invalid);
+                match service.reconfigure(bindings) {
+                    Ok(failed) => warnings.extend(failed.into_iter().map(|(_, msg)| msg)),
+                    Err(err) => warnings.push(err),
+                }
+            } else {
+                let (service, failed) = build_and_start_hotkeys(next, self.events.clone());
+                *slot = service;
+                warnings.extend(failed);
+            }
+        } else {
+            warnings.push("热键服务锁损坏，未能更新快捷键".into());
         }
     }
 
@@ -927,6 +1015,7 @@ impl LocalSettingsBridge {
             RecordOutputFormat::Mp4H264
         };
         GeneralSettingsSnapshot {
+            reset_epoch: self.reset_epoch.load(Ordering::Acquire),
             auto_translate_after_ocr: cfg.screenshot_config.auto_translate_after_ocr,
             screenshot_shortcut: if cfg.screenshot_config.shortcut.trim().is_empty() {
                 "Control+1".into()
@@ -955,7 +1044,7 @@ impl LocalSettingsBridge {
             record_include_cursor: cfg.recorder.include_cursor,
             record_exclude_toolbar: cfg.recorder.exclude_toolbar_from_capture,
             minimize_to_tray: cfg.minimize_to_tray,
-            autostart: autostart_enabled(AUTOSTART_APP_NAME),
+            autostart: (self.read_autostart)(AUTOSTART_APP_NAME),
             theme_mode: if cfg.theme.trim().is_empty() {
                 "system".into()
             } else {
@@ -1038,6 +1127,36 @@ impl LocalSettingsBridge {
 }
 
 impl SettingsBridge for LocalSettingsBridge {
+    fn patch_capture(&self, epoch: u64, patch: CapturePatch) -> Result<(), String> {
+        let _guard = self.translation.lock_mutation()?;
+        if epoch != self.reset_epoch.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut current = self.translation.config.lock().map_err(|_| "配置锁损坏")?;
+        let mut capture = current.screenshot_config.clone();
+        match patch {
+            CapturePatch::Region(region) => {
+                let limit = capture.behavior.crop_history_limit;
+                storage::capture_presets::push_crop_region_history(
+                    &mut capture.crop_region_history,
+                    region,
+                    limit,
+                );
+            }
+            CapturePatch::Watermark(mut watermark) => {
+                watermark.normalize();
+                capture.watermark = watermark;
+            }
+            CapturePatch::Presets(mut presets) => {
+                storage::capture_presets::normalize_capture_presets(&mut presets);
+                capture.presets = presets;
+            }
+        }
+        self.storage.database.write_module_config("settings.screenshot_config", &capture)?;
+        current.screenshot_config = capture;
+        Ok(())
+    }
+
     fn load_settings(&self) -> GeneralSettingsSnapshot {
         match self.translation.config.lock() {
             Ok(cfg) => self.snapshot_from_config(&cfg),
@@ -1054,8 +1173,11 @@ impl SettingsBridge for LocalSettingsBridge {
             .translation
             .config
             .lock()
-            .map_err(|_| "配置锁损坏".to_string())?
+            .map_err(|_| "配置锁损坏")?
             .clone();
+        if next_ui.reset_epoch != self.reset_epoch.load(Ordering::Acquire) {
+            return Err("设置已重置，请重新编辑".into());
+        }
 
         next.screenshot_config.auto_translate_after_ocr = next_ui.auto_translate_after_ocr;
         next.screenshot_config.shortcut = next_ui.screenshot_shortcut.trim().to_string();
@@ -1073,7 +1195,6 @@ impl SettingsBridge for LocalSettingsBridge {
         next.screenshot_config.behavior.normalize();
         next.screenshot_config.presets = next_ui.capture_presets.clone();
         storage::capture_presets::normalize_capture_presets(&mut next.screenshot_config.presets);
-        next.screenshot_config.crop_region_history = next_ui.crop_region_history.clone();
         next.screenshot_config.pin_prefs = next_ui.pin_prefs.clone();
         next.screenshot_config.pin_prefs.normalize();
         if next.screenshot_config.behavior.crop_history_limit == 0 {
@@ -1134,44 +1255,7 @@ impl SettingsBridge for LocalSettingsBridge {
         };
         next.taskbar_widget = next_ui.taskbar_widget.clone().normalized();
 
-        // 更新开机自启注册表项（仅当与现状不一致时写入）
-        if autostart_enabled(AUTOSTART_APP_NAME) != next.autostart {
-            set_autostart(AUTOSTART_APP_NAME, next.autostart)?;
-        }
-
-        self.translation.persist(&next)?;
-        *self
-            .translation
-            .config
-            .lock()
-            .map_err(|_| "配置锁损坏".to_string())? = next.clone();
-
-        // 热同步各后台服务
-        sync_pin_runtime_globals(&next.screenshot_config);
-        self.minimize_to_tray
-            .store(next.minimize_to_tray, Ordering::Release);
-        self.storage.monitor.set_days(next.monitor_retention_days);
-        self.sync_taskbar_widget(&next.taskbar_widget);
-        if let Ok(mut guard) = self.storage_clip_cfg.lock() {
-            *guard = next.clipboard.clone();
-        }
-        if let Ok(mut guard) = self.platform_clip_cfg.lock() {
-            guard.enabled = next.clipboard.enabled;
-            guard.record_images = next.clipboard.record_images;
-            guard.max_items = next.clipboard.max_items;
-            guard.max_age_days = next.clipboard.max_age_days;
-            guard.shortcut = next.clipboard.shortcut.clone();
-        }
-
-        // 先停止旧热键线程释放快捷键，再按新配置重新注册
-        let warnings = if let Ok(mut slot) = self.hotkey_slot.lock() {
-            let _old = slot.take();
-            let (svc, warns) = build_and_start_hotkeys(&next, self.events.clone());
-            *slot = svc;
-            warns
-        } else {
-            vec!["热键服务锁损坏，未能热重载快捷键".into()]
-        };
+        let warnings = self.commit_settings(&next, false)?;
 
         record_log(
             &self.storage,
@@ -1251,7 +1335,8 @@ impl SettingsBridge for LocalSettingsBridge {
         let _guard = self.translation.lock_mutation()?;
         let mut defaults = ocr_translate::config::AppConfig::default();
         // 保留用户已填写的第三方翻译 API 密钥、预设档案与自定义术语表，仅将默认引擎切回「必应免密」。
-        if let Ok(cur) = self.translation.config.lock() {
+        {
+            let cur = self.translation.config.lock().map_err(|_| "配置锁损坏")?;
             // 猫猫光标有独立「恢复默认」入口，常规重置保留其运行配置。
             defaults.desktop_pet = cur.desktop_pet.clone();
             defaults.translation_config = cur
@@ -1262,48 +1347,16 @@ impl SettingsBridge for LocalSettingsBridge {
         defaults.file_naming_pattern = storage::config::FileNamingPattern::default();
         defaults.clipboard.normalize();
 
-        if autostart_enabled(AUTOSTART_APP_NAME) != defaults.autostart {
-            set_autostart(AUTOSTART_APP_NAME, defaults.autostart)?;
-        }
-
-        self.translation.persist(&defaults)?;
-        *self
-            .translation
-            .config
-            .lock()
-            .map_err(|_| "配置锁损坏".to_string())? = defaults.clone();
-
-        self.minimize_to_tray
-            .store(defaults.minimize_to_tray, Ordering::Release);
-        self.storage.monitor.set_days(defaults.monitor_retention_days);
-        self.sync_taskbar_widget(&defaults.taskbar_widget);
+        let warnings = self.commit_settings(&defaults, true)?;
+        self.set_telemetry_interval(1);
         self.live.bump_translation();
-        if let Ok(mut guard) = self.storage_clip_cfg.lock() {
-            *guard = defaults.clipboard.clone();
-        }
-        if let Ok(mut guard) = self.platform_clip_cfg.lock() {
-            guard.enabled = defaults.clipboard.enabled;
-            guard.record_images = defaults.clipboard.record_images;
-            guard.max_items = defaults.clipboard.max_items;
-            guard.max_age_days = defaults.clipboard.max_age_days;
-            guard.shortcut = defaults.clipboard.shortcut.clone();
-        }
-
-        let warnings = if let Ok(mut slot) = self.hotkey_slot.lock() {
-            let _old = slot.take();
-            let (svc, warns) = build_and_start_hotkeys(&defaults, self.events.clone());
-            *slot = svc;
-            warns
-        } else {
-            vec!["热键服务锁损坏，未能热重载快捷键".into()]
-        };
 
         record_log(
             &self.storage,
             &self.live,
             LogLevel::Info,
             LogSource::Settings,
-            "已执行全局一键重置：热键、截图/录屏、剪贴板、任务栏挂件、默认翻译引擎（必应免密）与外观主题已恢复默认（已保留历史记录与翻译密钥/术语表）",
+            "已保存全局默认设置，保留历史记录、桌面宠物配置、翻译密钥与术语表",
         );
 
         Ok((self.snapshot_from_config(&defaults), warnings))
@@ -1339,5 +1392,81 @@ pub fn record_log(
         tracing::debug!("写入运行日志表失败：{err}");
     } else {
         live.bump_logs();
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    fn settings() -> LocalSettingsBridge {
+        let db = storage::db::Database::open(std::path::Path::new(":memory:")).unwrap();
+        let storage = LocalStorage {
+            database: db.clone(),
+            history: storage::history::HistoryStore::with_database(PathBuf::new(), db.clone()),
+            pins: storage::pin_archive::PinArchive::new(db.clone(), PathBuf::new()).unwrap(),
+            logs: storage::runtime_logs::LogStore::new(db.clone()).unwrap(),
+            monitor: storage::monitor::MonitorStore::new(db.clone()).unwrap(),
+            root: PathBuf::new(),
+        };
+        let mut bridge = LocalSettingsBridge::new(
+            Arc::new(TranslationService::open(db).unwrap()),
+            Arc::new(storage),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Arc::new(SysMonitorControl::new(1)),
+            EventBus::default(),
+            Arc::new(LiveStateHub::new(90)),
+        );
+        bridge.read_autostart = |_| false;
+        bridge.write_autostart = |_, _| Err("禁止修改系统启动项".into());
+        bridge.sync_hotkeys = |_, _, _| {};
+        bridge
+    }
+
+    #[test]
+    fn stress_reset_and_inflight_capture_writes() {
+        let bridge = settings();
+        for i in 0..50 {
+            let mut old = bridge.load_settings();
+            old.pin_prefs.window_shadow = false;
+            bridge.save_settings(old.clone()).unwrap();
+            assert!(!platform_win32::pin::native_pin::pin_runtime_prefs().window_shadow);
+            let region = storage::capture_presets::SavedCropRegion {
+                x: i,
+                y: 0,
+                width: 128,
+                height: 96,
+            };
+            bridge
+                .patch_capture(old.reset_epoch, CapturePatch::Region(region))
+                .unwrap();
+            assert_eq!(bridge.load_settings().crop_region_history, vec![region]);
+            let before = ocr_translate::config::load(&bridge.storage.database).unwrap();
+            assert_eq!(before.screenshot_config.crop_region_history, vec![region]);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    bridge
+                        .patch_capture(old.reset_epoch, CapturePatch::Region(region))
+                        .unwrap()
+                });
+                let (new, warnings) = bridge.reset_defaults().unwrap();
+                assert!(warnings.is_empty());
+                assert_eq!(new.reset_epoch, old.reset_epoch + 1);
+            });
+            bridge
+                .patch_capture(old.reset_epoch, CapturePatch::Region(region))
+                .unwrap();
+            assert!(bridge.save_settings(old).is_err());
+            assert!(platform_win32::pin::native_pin::pin_runtime_prefs().window_shadow);
+            assert!(bridge.load_settings().crop_region_history.is_empty());
+            let disk = ocr_translate::config::load(&bridge.storage.database).unwrap();
+            assert!(disk.screenshot_config.crop_region_history.is_empty());
+            assert!(disk.screenshot_config.pin_prefs.window_shadow);
+        }
     }
 }

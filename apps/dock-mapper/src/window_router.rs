@@ -257,6 +257,7 @@ pub struct WindowRouter {
     capture_generation: AtomicU64,
     history_pin_cursor: HistoryPinCursor,
     smart_pin_tracker: SmartQuickPinTracker,
+    pinned_sequence: u32,
     quick_pin_seq: AtomicU64,
 }
 
@@ -289,6 +290,7 @@ impl WindowRouter {
             capture_generation: AtomicU64::new(1),
             history_pin_cursor: HistoryPinCursor::default(),
             smart_pin_tracker: SmartQuickPinTracker::default(),
+            pinned_sequence: 0,
             quick_pin_seq: AtomicU64::new(1),
         }
     }
@@ -492,6 +494,7 @@ impl WindowRouter {
                     if let Err(err) = hide_window(hwnd) {
                         tracing::warn!("托盘左键隐藏主窗口失败：{err}");
                     } else {
+                        platform_win32::capture::clipboard::invalidate_recent(0);
                         self.services.storage.database.shrink_memory();
                         trim_process_working_set();
                         return;
@@ -597,6 +600,7 @@ impl WindowRouter {
                                     if let Err(err) = hide_window(hwnd) {
                                         tracing::warn!("最小化主窗口到托盘失败：{err}");
                                     } else {
+                                        platform_win32::capture::clipboard::invalidate_recent(0);
                                         storage_trim.database.shrink_memory();
                                         trim_process_working_set();
                                         tracing::info!("主窗口已隐藏到系统托盘，后台服务继续运行");
@@ -955,20 +959,42 @@ impl WindowRouter {
         let is_dark = cx.update(|cx| cx.theme().mode.is_dark());
         let (cur_x, cur_y) = cursor_screen_pos();
         let area = monitor_work_area_at(cur_x, cur_y);
-        let clip_probe = cx
-            .background_executor()
-            .spawn(async move {
-                platform_win32::capture::clipboard::read_current_clipboard().map(|payload| {
-                    let hash = platform_win32::capture::clipboard::compute_clipboard_payload_hash(
-                        &payload,
-                    );
-                    (payload, hash)
+        let sequence = platform_win32::clipboard::listener::current_clipboard_sequence();
+        let clip_probe = if sequence != 0 && sequence == self.pinned_sequence {
+            None
+        } else {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    platform_win32::capture::clipboard::read_clipboard_snapshot().map(
+                        |(sequence, payload, cached)| {
+                            payload.map(|payload| {
+                                // 本进程刚复制的选区按写入序列去重，避免再次遍历整张图。
+                                let hash = (!cached).then(|| {
+                                    platform_win32::capture::clipboard::compute_clipboard_payload_hash(&payload)
+                                });
+                                (payload, hash, sequence)
+                            })
+                        },
+                    )
                 })
-            })
-            .await;
+                .await;
+            match result {
+                Ok(probe) => probe,
+                Err(err) => {
+                    self.deliver_user_notice(UserNoticeLevel::Error, err, cx);
+                    return;
+                }
+            }
+        };
 
-        if let Some((payload, hash)) = clip_probe {
-            if let SmartQuickPinChoice::PinClipboard(_) = self.smart_pin_tracker.decide(Some(hash)) {
+        if let Some((payload, hash, sequence)) = clip_probe {
+            if hash.is_none()
+                || matches!(
+                    self.smart_pin_tracker.decide(hash),
+                    SmartQuickPinChoice::PinClipboard(_)
+                )
+            {
                 let seq = self.quick_pin_seq.fetch_add(1, Ordering::Relaxed);
                 let pin_id = make_valid_pin_id("clip", seq);
                 let services = self.services.clone();
@@ -994,6 +1020,7 @@ impl WindowRouter {
                         let max_w = (area.width().max(64) as u32).min(1280);
                         let max_h = (area.height().max(64) as u32).min(960);
                         let mut extra_notice: Option<String> = None;
+                        let mut source_image = None;
 
                         let (png_bytes, w, h, kind_data, detail_label): (
                             Vec<u8>,
@@ -1093,13 +1120,11 @@ impl WindowRouter {
                             } => {
                                 let img = image::RgbaImage::from_raw(width, height, rgba)
                                     .ok_or_else(|| "剪贴板图片像素长度无效".to_string())?;
-                                let mut buf = std::io::Cursor::new(Vec::new());
-                                img.write_to(&mut buf, image::ImageFormat::Png)
-                                    .map_err(|e| format!("编码剪贴板图片失败：{e}"))?;
+                                source_image = Some(img);
                                 let w = width.clamp(32, max_w);
                                 let h = height.clamp(32, max_h);
                                 (
-                                    buf.into_inner(),
+                                    Vec::new(),
                                     w,
                                     h,
                                     native_pin::PinKindData::Image,
@@ -1191,20 +1216,14 @@ impl WindowRouter {
                             scale: 1.0,
                             sequence: seq,
                         };
-                        let pin_prefs = services.settings.load_settings().pin_prefs;
-                        native_pin::set_pin_toolbar_position(pin_prefs.toolbar_position.as_u8());
-                        let default_opts = platform_win32::pin::pin_runtime::PinOptions {
-                            opacity: (pin_prefs.default_opacity.clamp(30, 100) as f64) / 100.0,
-                            always_on_top: pin_prefs.default_always_on_top,
-                            ..Default::default()
-                        };
-                        services.pins.create_with_kind(
-                            pin_id.clone(),
-                            Arc::from(png_bytes),
-                            geom,
-                            default_opts,
-                            kind_data,
-                        )?;
+                        let default_opts = platform_win32::pin::pin_runtime::PinOptions::for_new_pin();
+                        if let Some(image) = source_image {
+                            services.pins.create_rgba(pin_id.clone(), image, geom, default_opts)?;
+                        } else {
+                            services.pins.create_with_kind(
+                                pin_id.clone(), Arc::from(png_bytes), geom, default_opts, kind_data,
+                            )?;
+                        }
                         Ok::<(String, u32, u32, &'static str, Option<String>), String>((
                             pin_id,
                             w,
@@ -1217,14 +1236,19 @@ impl WindowRouter {
 
                 match pin_res {
                     Ok((pin_id, w, h, detail_label, extra_notice)) => {
-                        self.smart_pin_tracker.mark_clipboard_pinned(hash);
+                        if let Some(hash) = hash {
+                            self.smart_pin_tracker.mark_clipboard_pinned(hash);
+                        } else {
+                            self.smart_pin_tracker = SmartQuickPinTracker::default();
+                        }
+                        self.pinned_sequence = sequence;
                         record_log(
                             &self.services.storage,
                             &self.services.live,
                             LogLevel::Info,
                             LogSource::Screenshot,
                             &format!(
-                                "Ctrl+2 智能贴图成功（{detail_label}）：pin_id={pin_id}，hash={hash:#x}，尺寸={w}×{h}"
+                                "Ctrl+2 智能贴图成功（{detail_label}）：pin_id={pin_id}，剪贴板序列={sequence}，尺寸={w}×{h}"
                             ),
                         );
                         if let Some(msg) = extra_notice {
@@ -1238,8 +1262,10 @@ impl WindowRouter {
                             &self.services.live,
                             LogLevel::Warn,
                             LogSource::Screenshot,
-                            &format!("Ctrl+2 贴出{kind_label}失败，将回退截图历史：{err}"),
+                            &format!("Ctrl+2 贴出{kind_label}失败：{err}"),
                         );
+                        self.deliver_user_notice(UserNoticeLevel::Error, err, cx);
+                        return;
                     }
                 }
             }
@@ -1326,7 +1352,7 @@ impl WindowRouter {
                         pin_id.clone(),
                         Arc::from(bytes),
                         geom,
-                        platform_win32::pin::pin_runtime::PinOptions::default(),
+                        platform_win32::pin::pin_runtime::PinOptions::for_new_pin(),
                     )?;
                     Ok::<(String, u32, u32), String>((pin_id, w, h))
                 })

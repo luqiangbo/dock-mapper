@@ -130,7 +130,7 @@ fn run_message_loop(
         };
         if RegisterClassW(&wc) == 0
             && windows::core::Error::from_thread().code()
-                != windows::core::HRESULT::from_win32(1410)
+                != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS.to_hresult()
         {
             if ready.send(Err("注册剪贴板消息窗口失败".into())).is_err() {
                 tracing::debug!("剪贴板启动方已退出");
@@ -220,6 +220,7 @@ unsafe extern "system" fn wnd_proc(
         WM_CLIPBOARDUPDATE => {
             if let Some(ctx) = ACTIVE_CTX.lock().unwrap_or_else(|e| e.into_inner()).clone() {
                 let seq = GetClipboardSequenceNumber();
+                crate::capture::clipboard::invalidate_recent(seq);
                 if seq != ctx.self_seq.load(Ordering::Acquire)
                     && ctx.last_seen_seq.swap(seq, Ordering::AcqRel) != seq
                 {
@@ -259,8 +260,7 @@ fn capture_clipboard_snapshot(ctx: &ListenerContext) {
         }
         Some(ClipboardContent::Text(text))
     } else if config.record_images {
-        clipboard
-            .get_image()
+        crate::capture::clipboard::read_clipboard_image(&mut clipboard)
             .ok()
             .map(|img| ClipboardContent::Image {
                 width: img.width as u32,

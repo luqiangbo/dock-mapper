@@ -1035,6 +1035,7 @@ impl TranslationSettingsPage {
     }
 
     pub fn reload_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.autosave.reset_saved();
         match self.services.translation.get_settings() {
             Ok(snap) => self.sync_from_snapshot(snap, window, cx),
             Err(err) => window

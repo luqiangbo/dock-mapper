@@ -7,7 +7,7 @@ use windows::{
         System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::{Shell::*, WindowsAndMessaging::*},
     },
-    core::{HRESULT, w},
+    core::w,
 };
 const TRAY_MESSAGE: u32 = WM_APP + 72;
 static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -97,7 +97,7 @@ impl TrayService {
                     };
                     if RegisterClassW(&class) == 0
                         && windows::core::Error::from_thread().code()
-                            != HRESULT::from_win32(ERROR_CLASS_ALREADY_EXISTS.0)
+                            != ERROR_CLASS_ALREADY_EXISTS.to_hresult()
                     {
                         return Err("注册托盘消息窗口失败".into());
                     }

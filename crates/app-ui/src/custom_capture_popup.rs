@@ -32,6 +32,7 @@ pub const COUNTDOWN_HUD_HEIGHT: f32 = 56.0;
 
 pub struct CustomCapturePopup {
     services: AppServices,
+    reset_epoch: u64,
     presets: Vec<CapturePreset>,
     selected_preset_id: Option<String>,
     last_crop: Option<SavedCropRegion>,
@@ -141,6 +142,7 @@ impl CustomCapturePopup {
 
         Self {
             services,
+            reset_epoch: cfg.reset_epoch,
             presets,
             selected_preset_id: None,
             last_crop,
@@ -261,12 +263,13 @@ impl CustomCapturePopup {
 
     fn persist_presets(&self, cx: &mut Context<Self>) {
         let settings = self.services.settings.clone();
+        let epoch = self.reset_epoch;
         let presets = self.presets.clone();
         cx.background_executor()
             .spawn(async move {
-                let mut snap = settings.load_settings();
-                snap.capture_presets = presets;
-                if let Err(err) = settings.save_settings(snap) {
+                if let Err(err) =
+                    settings.patch_capture(epoch, crate::services::CapturePatch::Presets(presets))
+                {
                     tracing::warn!("保存截图预设失败：{err}");
                 }
             })

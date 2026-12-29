@@ -19,7 +19,7 @@ use windows::{
             WindowsAndMessaging::SW_HIDE,
         },
     },
-    core::{HRESULT, PCWSTR},
+    core::PCWSTR,
 };
 
 const REQUEST_DIRECTORY: &str = "admin-requests";
@@ -257,7 +257,7 @@ fn launch_elevated_helper(id: &str) -> Result<u32, String> {
     };
     unsafe {
         if let Err(error) = ShellExecuteExW(&mut execute) {
-            if error.code() == HRESULT::from_win32(ERROR_CANCELLED.0) {
+            if error.code() == ERROR_CANCELLED.to_hresult() {
                 return Err("用户取消了管理员授权".into());
             }
             return Err(format!("启动管理员助手失败：{error}"));

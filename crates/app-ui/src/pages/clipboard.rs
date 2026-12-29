@@ -366,6 +366,7 @@ impl ClipboardPage {
     }
 
     pub fn reload_settings_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_autosave.reset_saved();
         let saved = self.services.settings.load_settings();
         self.sync_settings_from_snapshot(saved, window, cx);
     }

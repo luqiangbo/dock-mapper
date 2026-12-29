@@ -594,18 +594,23 @@ impl SettingsAndLogsPage {
                 .on_ok(move |_, window, cx| {
                     entity.update(cx, |this, cx| match this.services.settings.reset_defaults() {
                         Ok((saved, warnings)) => {
-                            if !warnings.is_empty() {
-                                window.push_notification(Notification::warning(warnings.join("；")), cx);
-                            }
+                            this.autosave.reset_saved();
                             this.services.router.apply_theme_and_font(
                                 saved.theme_mode.clone(),
                                 saved.light_theme_name.clone(),
                                 saved.dark_theme_name.clone(),
                                 saved.ui_font.clone(),
                             );
+                            this.syncing_from_store = true;
                             this.sync_inputs_from_draft(saved, window, cx);
+                            this.syncing_from_store = false;
                             cx.emit(SettingsPageEvent::GlobalReset);
-                            window.push_notification(Notification::success("已重置全部模块为默认设置"), cx);
+                            let notice = if warnings.is_empty() {
+                                Notification::success("已恢复默认设置")
+                            } else {
+                                Notification::warning(format!("默认设置已保存，部分操作未生效：{}", warnings.join("；")))
+                            };
+                            window.push_notification(notice, cx);
                         }
                         Err(err) => {
                             window.push_notification(

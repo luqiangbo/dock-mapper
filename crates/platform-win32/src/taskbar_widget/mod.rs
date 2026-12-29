@@ -59,7 +59,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_CHILD, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
-use windows::core::{BOOL, HRESULT, PCWSTR, w};
+use windows::core::{BOOL, PCWSTR, w};
 
 const WM_WIDGET_REFRESH: u32 = WM_APP + 101;
 const WM_WIDGET_TELEMETRY: u32 = WM_APP + 102;
@@ -383,7 +383,7 @@ unsafe fn run_widget_thread(
         };
         if RegisterClassW(&wnd_class) == 0
             && windows::core::Error::from_thread().code()
-                != HRESULT::from_win32(ERROR_CLASS_ALREADY_EXISTS.0)
+                != ERROR_CLASS_ALREADY_EXISTS.to_hresult()
         {
             return Err("注册任务栏挂件窗口类失败".into());
         }

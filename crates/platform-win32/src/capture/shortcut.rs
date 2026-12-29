@@ -1,9 +1,11 @@
 use crate::events::{AppEvent, EventBus};
-use std::cell::RefCell;
-use std::collections::HashSet;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::mpsc,
+    time::Duration,
+};
 use windows::Win32::{
-    Foundation::{LPARAM, LRESULT, WPARAM},
-    System::Threading::GetCurrentThreadId,
+    Foundation::{HWND, LPARAM, WPARAM},
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
@@ -13,30 +15,6 @@ pub struct HotkeyBinding {
     pub modifiers: HOT_KEY_MODIFIERS,
     pub key: u32,
     pub event: AppEvent,
-}
-
-struct FallbackHookState {
-    bindings: Vec<HotkeyBinding>,
-    events: EventBus,
-    pressed_ids: HashSet<i32>,
-}
-
-thread_local! {
-    static FALLBACK_HOOK_STATE: RefCell<Option<FallbackHookState>> = const { RefCell::new(None) };
-}
-
-fn is_vk_down(vk: VIRTUAL_KEY) -> bool {
-    unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
-}
-
-/// 综合左右虚拟键读取当前系统修饰键掩码：
-/// 兼容 Windows 注册表 `Scancode Map`（如 `左Alt → 左Ctrl` 触发 `VK_LCONTROL`）而不错误区分左右键。
-fn current_modifier_mask() -> HOT_KEY_MODIFIERS {
-    let ctrl = is_vk_down(VK_CONTROL) || is_vk_down(VK_LCONTROL) || is_vk_down(VK_RCONTROL);
-    let alt = is_vk_down(VK_MENU) || is_vk_down(VK_LMENU) || is_vk_down(VK_RMENU);
-    let shift = is_vk_down(VK_SHIFT) || is_vk_down(VK_LSHIFT) || is_vk_down(VK_RSHIFT);
-    let win = is_vk_down(VK_LWIN) || is_vk_down(VK_RWIN);
-    build_modifier_mask(ctrl, alt, shift, win)
 }
 
 pub fn build_modifier_mask(ctrl: bool, alt: bool, shift: bool, win: bool) -> HOT_KEY_MODIFIERS {
@@ -56,305 +34,211 @@ pub fn build_modifier_mask(ctrl: bool, alt: bool, shift: bool, win: bool) -> HOT
     mask
 }
 
-unsafe extern "system" fn fallback_ll_keyboard_proc(
-    code: i32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if code == HC_ACTION as i32 && lparam.0 != 0 {
-        let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let vk = kb.vkCode;
-        let msg = wparam.0 as u32;
-        let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-        let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+const APPLY: u32 = WM_APP + 1;
+const STOP: u32 = WM_APP + 2;
+const WAIT: Duration = Duration::from_secs(3);
+type Warnings = Vec<(i32, String)>;
+type Update = (Vec<HotkeyBinding>, mpsc::Sender<Warnings>);
 
-        if is_down || is_up {
-            let consumed = FALLBACK_HOOK_STATE.with(|slot| {
-                let mut borrow = slot.borrow_mut();
-                let Some(state) = borrow.as_mut() else {
-                    return false;
-                };
-                if is_up {
-                    let matching_ids: Vec<i32> = state
-                        .bindings
-                        .iter()
-                        .filter(|b| b.key == vk)
-                        .map(|b| b.id)
-                        .collect();
-                    for id in matching_ids {
-                        state.pressed_ids.remove(&id);
-                    }
-                    return false;
-                }
-                let mods = current_modifier_mask();
-                if let Some(binding) = state
-                    .bindings
-                    .iter()
-                    .find(|b| b.key == vk && b.modifiers == mods)
-                {
-                    if state.pressed_ids.insert(binding.id) {
-                        tracing::info!(
-                            hotkey_id = binding.id,
-                            vk,
-                            mods = mods.0,
-                            "低级键盘钩子兜底触发全局热键"
-                        );
-                        state.events.send(binding.event.clone());
-                    }
-                    return true;
-                }
-                false
-            });
-            if consumed {
-                return LRESULT(1);
-            }
-        }
-    }
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
+// Windows 注册 ID 绑定物理组合键，交换动作不需要释放再抢占。
+fn combo(b: &HotkeyBinding) -> i32 {
+    ((b.modifiers.0 & 15) * 256 + b.key) as i32
 }
 
-fn try_register_hotkey(binding: &HotkeyBinding) -> Result<bool, windows::core::Error> {
-    unsafe {
-        match RegisterHotKey(
-            None,
-            binding.id,
-            binding.modifiers | MOD_NOREPEAT,
-            binding.key,
-        ) {
-            Ok(()) => Ok(true),
-            Err(first_err) => {
-                // 部分虚拟键盘/远控环境可能拒绝 MOD_NOREPEAT，尝试去掉 MOD_NOREPEAT 重试一次。
-                match RegisterHotKey(None, binding.id, binding.modifiers, binding.key) {
-                    Ok(()) => Ok(false),
-                    Err(_) => Err(first_err),
-                }
+fn apply(
+    hwnd: HWND,
+    active: &mut HashMap<i32, HotkeyBinding>,
+    bindings: Vec<HotkeyBinding>,
+) -> Warnings {
+    let mut warnings = Vec::new();
+    let mut next = HashMap::new();
+    let mut failed = HashSet::new();
+    for b in bindings {
+        let key = combo(&b);
+        if next.contains_key(&key) {
+            warnings.push((b.id, format!("热键 {} 与其他操作重复", b.id)));
+            failed.insert(b.id);
+            continue;
+        }
+        if !active.contains_key(&key) {
+            if let Err(e) =
+                unsafe { RegisterHotKey(Some(hwnd), key, b.modifiers | MOD_NOREPEAT, b.key) }
+            {
+                warnings.push((b.id, format!("热键 {} 注册失败（VK={}）：{e}", b.id, b.key)));
+                failed.insert(b.id);
+                continue;
             }
         }
+        next.insert(key, b);
     }
+    // 若旧键同时被另一动作申请，单项回退会导致原动作丢失，整批保留旧映射。
+    if active
+        .iter()
+        .any(|(key, old)| failed.contains(&old.id) && next.contains_key(key))
+    {
+        for key in next.keys().filter(|key| !active.contains_key(key)) {
+            if let Err(e) = unsafe { UnregisterHotKey(Some(hwnd), *key) } {
+                warnings.push((0, format!("撤销热键注册失败：{e}")));
+            }
+        }
+        warnings.push((0, "组合键交换冲突，保留原有快捷键".into()));
+        return warnings;
+    }
+    for (&key, old) in active.iter() {
+        if next.contains_key(&key) {
+            continue;
+        }
+        if failed.contains(&old.id) {
+            next.insert(key, old.clone());
+        } else if let Err(e) = unsafe { UnregisterHotKey(Some(hwnd), key) } {
+            warnings.push((old.id, format!("旧热键 {} 注销失败：{e}", old.id)));
+        }
+    }
+    *active = next;
+    warnings
 }
 
 pub struct HotkeyService {
     thread: Option<std::thread::JoinHandle<()>>,
-    tid: u32,
+    hwnd: isize,
+    tx: mpsc::SyncSender<Update>,
+    applied: Vec<(i32, i32)>,
 }
 
 impl HotkeyService {
     pub fn start(bindings: Vec<HotkeyBinding>, events: EventBus) -> Result<Self, String> {
-        let mut ids = HashSet::new();
-        if bindings.iter().any(|b| b.id < 1 || !ids.insert(b.id)) {
-            return Err("热键 ID 必须为不重复的正数".into());
+        let (service, warnings) = Self::start_lenient(bindings, events)?;
+        if let Some((_, err)) = warnings.into_iter().next() {
+            return Err(err);
         }
-        let (ready, wait) = std::sync::mpsc::sync_channel(1);
-        let thread = std::thread::Builder::new()
-            .name("dockmapper-hotkeys".into())
-            .spawn(move || unsafe {
-                let mut msg = MSG::default();
-                let _queue_state = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                let mut registered = Vec::new();
-                for binding in &bindings {
-                    if let Err(error) = try_register_hotkey(binding) {
-                        for id in registered {
-                            if let Err(e) = UnregisterHotKey(None, id) {
-                                events.report("hotkey", e.to_string());
-                            }
-                        }
-                        // 启动方退出时允许回复通道断开。
-                        let _ = ready.send(Err(format!("热键 {} 注册失败：{error}", binding.id)));
-                        return;
-                    }
-                    registered.push(binding.id);
-                }
-                // 启动方退出时允许回复通道断开。
-                let _ = ready.send(Ok(GetCurrentThreadId()));
-                loop {
-                    let result = GetMessageW(&mut msg, None, 0, 0).0;
-                    if result <= 0 {
-                        if result < 0 {
-                            events.report("hotkey", "读取热键消息失败");
-                        }
-                        break;
-                    }
-                    if msg.message == WM_HOTKEY {
-                        if let Some(binding) = bindings.iter().find(|b| b.id == msg.wParam.0 as i32)
-                        {
-                            events.send(binding.event.clone());
-                        }
-                    }
-                }
-                for id in registered {
-                    if let Err(e) = UnregisterHotKey(None, id) {
-                        events.report("hotkey", e.to_string());
-                    }
-                }
-            })
-            .map_err(|e| e.to_string())?;
-        match wait.recv().map_err(|_| "热键线程启动失败")? {
-            Ok(tid) => Ok(Self {
-                thread: Some(thread),
-                tid,
-            }),
-            Err(error) => {
-                if thread.join().is_err() {
-                    tracing::error!("热键线程异常退出");
-                }
-                Err(error)
-            }
-        }
+        Ok(service)
     }
 
-    /// 宽容模式启动全局热键：
-    /// 1. 优先通过 Win32 `RegisterHotKey`（含 `MOD_NOREPEAT` 及无 `MOD_NOREPEAT` 重试）注册；
-    /// 2. 单个热键被其他软件占用时，自动在同线程启用 `WH_KEYBOARD_LL` 兜底监听（兼容 `左Alt → 左Ctrl` 映射），
-    ///    同时返回冲突告警日志，确保 `Ctrl+1` 等核心热键不会因外部占用而完全失灵。
     pub fn start_lenient(
         bindings: Vec<HotkeyBinding>,
         events: EventBus,
-    ) -> Result<(Self, Vec<(i32, String)>), String> {
-        let mut ids = HashSet::new();
-        if bindings.iter().any(|b| b.id < 1 || !ids.insert(b.id)) {
-            return Err("热键 ID 必须为不重复的正数".into());
-        }
-        let (ready, wait) = std::sync::mpsc::sync_channel(1);
+    ) -> Result<(Self, Warnings), String> {
+        let (ready, wait) = mpsc::sync_channel(0);
+        let (tx, rx) = mpsc::sync_channel::<Update>(1);
         let thread = std::thread::Builder::new()
             .name("dockmapper-hotkeys".into())
             .spawn(move || unsafe {
+                let hwnd = match CreateWindowExW(
+                    Default::default(),
+                    windows::core::w!("STATIC"),
+                    None,
+                    Default::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                ) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        events.report("hotkey", e.to_string());
+                        return;
+                    }
+                };
+                let mut active = HashMap::new();
                 let mut msg = MSG::default();
-                let _queue_state = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
-                let mut registered = Vec::new();
-                let mut fallback_bindings = Vec::new();
-                let mut warnings = Vec::new();
-
-                for binding in &bindings {
-                    match try_register_hotkey(binding) {
-                        Ok(with_norepeat) => {
-                            tracing::info!(
-                                hotkey_id = binding.id,
-                                mods = binding.modifiers.0,
-                                vk = binding.key,
-                                with_norepeat,
-                                "RegisterHotKey 注册成功"
-                            );
-                            registered.push(binding.id);
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                hotkey_id = binding.id,
-                                mods = binding.modifiers.0,
-                                vk = binding.key,
-                                %error,
-                                "RegisterHotKey 注册冲突，将尝试低级键盘钩子兜底"
-                            );
-                            fallback_bindings.push((binding.clone(), error.to_string()));
-                        }
-                    }
-                }
-
-                let mut fallback_hook = None;
-                if !fallback_bindings.is_empty() {
-                    let fb_list: Vec<HotkeyBinding> =
-                        fallback_bindings.iter().map(|(b, _)| b.clone()).collect();
-                    FALLBACK_HOOK_STATE.with(|slot| {
-                        *slot.borrow_mut() = Some(FallbackHookState {
-                            bindings: fb_list,
-                            events: events.clone(),
-                            pressed_ids: HashSet::new(),
-                        });
-                    });
-                    match SetWindowsHookExW(
-                        WH_KEYBOARD_LL,
-                        Some(fallback_ll_keyboard_proc),
-                        None,
-                        0,
-                    ) {
-                        Ok(hook) => {
-                            fallback_hook = Some(hook);
-                            for (b, err_str) in &fallback_bindings {
-                                warnings.push((
-                                    b.id,
-                                    format!(
-                                        "热键 {} 被其他程序占用（{err_str}），已自动启用低级键盘钩子兜底",
-                                        b.id
-                                    ),
-                                ));
+                if ready.send(hwnd.0 as isize).is_ok() {
+                    loop {
+                        let status = GetMessageW(&mut msg, None, 0, 0).0;
+                        if status <= 0 {
+                            if status < 0 {
+                                events.report("hotkey", "热键消息循环异常");
                             }
+                            break;
                         }
-                        Err(hook_err) => {
-                            FALLBACK_HOOK_STATE.with(|slot| {
-                                *slot.borrow_mut() = None;
-                            });
-                            for (b, err_str) in &fallback_bindings {
-                                warnings.push((
-                                    b.id,
-                                    format!(
-                                        "热键 {} 注册失败（{err_str}），兜底钩子也不可用（{hook_err}）",
-                                        b.id
-                                    ),
-                                ));
+                        match msg.message {
+                            STOP => break,
+                            APPLY => {
+                                if let Ok((bindings, reply)) = rx.try_recv() {
+                                    let warnings = apply(hwnd, &mut active, bindings);
+                                    if reply.send(warnings).is_err() {
+                                        events.report("hotkey", "热键更新响应超时");
+                                    }
+                                }
+                            }
+                            WM_HOTKEY => {
+                                if let Some(b) = active.get(&(msg.wParam.0 as i32)) {
+                                    events.send(b.event.clone());
+                                }
+                            }
+                            _ => {
+                                DispatchMessageW(&msg);
                             }
                         }
                     }
                 }
-
-                // 启动方退出时允许回复通道断开。
-                let _ = ready.send(Ok((GetCurrentThreadId(), warnings)));
-                loop {
-                    let result = GetMessageW(&mut msg, None, 0, 0).0;
-                    if result <= 0 {
-                        if result < 0 {
-                            events.report("hotkey", "读取热键消息失败");
-                        }
-                        break;
-                    }
-                    if msg.message == WM_HOTKEY {
-                        if let Some(binding) = bindings.iter().find(|b| b.id == msg.wParam.0 as i32)
-                        {
-                            tracing::info!(
-                                hotkey_id = binding.id,
-                                vk = binding.key,
-                                mods = binding.modifiers.0,
-                                "WM_HOTKEY 触发全局热键"
-                            );
-                            events.send(binding.event.clone());
-                        }
-                    }
-                }
-                if let Some(hook) = fallback_hook {
-                    if let Err(e) = UnhookWindowsHookEx(hook) {
-                        events.report("hotkey", format!("卸载热键兜底钩子失败：{e}"));
-                    }
-                    FALLBACK_HOOK_STATE.with(|slot| {
-                        *slot.borrow_mut() = None;
-                    });
-                }
-                for id in registered {
-                    if let Err(e) = UnregisterHotKey(None, id) {
+                for key in active.keys() {
+                    if let Err(e) = UnregisterHotKey(Some(hwnd), *key) {
                         events.report("hotkey", e.to_string());
                     }
                 }
+                if let Err(e) = DestroyWindow(hwnd) {
+                    events.report("hotkey", e.to_string());
+                }
             })
             .map_err(|e| e.to_string())?;
-        match wait.recv().map_err(|_| "热键线程启动失败")? {
-            Ok((tid, warnings)) => Ok((
-                Self {
-                    thread: Some(thread),
-                    tid,
-                },
-                warnings,
-            )),
-            Err(error) => {
-                if thread.join().is_err() {
-                    tracing::error!("热键线程异常退出");
-                }
-                Err(error)
-            }
+        let hwnd = wait
+            .recv_timeout(WAIT)
+            .map_err(|e| format!("热键窗口启动失败：{e}"))?;
+        let mut service = Self {
+            thread: Some(thread),
+            hwnd,
+            tx,
+            applied: Vec::new(),
+        };
+        let warnings = service.reconfigure(bindings)?;
+        Ok((service, warnings))
+    }
+
+    fn post(&self, msg: u32) -> Result<(), String> {
+        unsafe { PostMessageW(Some(HWND(self.hwnd as _)), msg, WPARAM(0), LPARAM(0)) }
+            .map_err(|e| e.to_string())
+    }
+    pub fn reconfigure(&mut self, bindings: Vec<HotkeyBinding>) -> Result<Warnings, String> {
+        let mut ids = HashSet::new();
+        if bindings
+            .iter()
+            .any(|b| b.id < 1 || !ids.insert(b.id) || b.key > 255)
+        {
+            return Err("热键 ID 或键值无效".into());
         }
+        let signature = bindings
+            .iter()
+            .map(|b| (b.id, combo(b)))
+            .collect::<Vec<_>>();
+        if self.applied == signature
+            && !signature.is_empty()
+            && self.thread.as_ref().is_some_and(|t| !t.is_finished())
+        {
+            return Ok(vec![]);
+        }
+        self.applied.clear();
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .try_send((bindings, reply))
+            .map_err(|e| e.to_string())?;
+        self.post(APPLY)?;
+        let warnings = rx
+            .recv_timeout(WAIT)
+            .map_err(|e| format!("热键更新失败：{e}"))?;
+        if warnings.is_empty() {
+            self.applied = signature;
+        }
+        Ok(warnings)
     }
 }
-
 impl Drop for HotkeyService {
     fn drop(&mut self) {
-        if let Err(error) = unsafe { PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0)) } {
-            tracing::error!(%error, "停止热键线程失败");
+        if let Err(error) = self.post(STOP) {
+            tracing::error!(%error,"停止热键线程失败");
             return;
         }
         if self.thread.take().is_some_and(|t| t.join().is_err()) {
@@ -376,6 +260,78 @@ mod tests {
             MOD_CONTROL | MOD_SHIFT
         );
         assert_eq!(build_modifier_mask(false, true, false, false), MOD_ALT);
-        assert_eq!(build_modifier_mask(false, false, false, false), HOT_KEY_MODIFIERS(0));
+        assert_eq!(
+            build_modifier_mask(false, false, false, false),
+            HOT_KEY_MODIFIERS(0)
+        );
+    }
+
+    #[test]
+    #[ignore = "需要独占测试用 Ctrl+Alt+Shift+F22..F24"]
+    fn stress_rebind_swaps_and_external_conflict() {
+        let key = |id, key| HotkeyBinding {
+            id,
+            key,
+            modifiers: MOD_CONTROL | MOD_ALT | MOD_SHIFT,
+            event: if id == 1 {
+                AppEvent::HotkeyScreenshot
+            } else {
+                AppEvent::HotkeyQuickPin
+            },
+        };
+        let a = key(1, VK_F22.0 as u32);
+        let b = key(2, VK_F23.0 as u32);
+        let blocked = key(1, VK_F24.0 as u32);
+        let owner = HotkeyService::start(vec![blocked.clone()], EventBus::default()).unwrap();
+        let events = EventBus::default();
+        let mut receiver = events.subscribe();
+        let mut service = HotkeyService::start(vec![a.clone(), b.clone()], events).unwrap();
+        let hwnd = service.hwnd;
+        for i in 0..1000 {
+            let mut pair = vec![a.clone(), b.clone()];
+            if i % 2 == 1 {
+                pair.swap(0, 1);
+                pair[0].id = 1;
+                pair[1].id = 2;
+            }
+            pair[0].event = AppEvent::HotkeyScreenshot;
+            pair[1].event = AppEvent::HotkeyQuickPin;
+            assert!(service.reconfigure(pair).unwrap().is_empty());
+            assert_eq!(service.hwnd, hwnd);
+        }
+        assert_eq!(
+            service
+                .reconfigure(vec![blocked.clone(), key(2, a.key)])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(HotkeyService::start(vec![b.clone()], EventBus::default()).is_err());
+        assert!(
+            !service
+                .reconfigure(vec![blocked.clone(), key(2, b.key)])
+                .unwrap()
+                .is_empty()
+        );
+        // 向测试消息窗投递，不模拟用户键盘输入。下一次配置回执作为消息处理屏障。
+        for binding in [&b, &a] {
+            unsafe {
+                PostMessageW(
+                    Some(HWND(hwnd as _)),
+                    WM_HOTKEY,
+                    WPARAM(combo(binding) as _),
+                    LPARAM(0),
+                )
+            }
+            .unwrap();
+        }
+        assert!(service.reconfigure(vec![a, b]).unwrap().is_empty());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(AppEvent::HotkeyScreenshot)
+        ));
+        assert!(matches!(receiver.try_recv(), Ok(AppEvent::HotkeyQuickPin)));
+        drop(owner);
+        assert!(service.reconfigure(vec![blocked]).unwrap().is_empty());
     }
 }

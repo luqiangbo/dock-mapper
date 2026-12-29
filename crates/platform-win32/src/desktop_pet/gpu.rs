@@ -246,8 +246,8 @@ impl Gpu {
         let center = [center[0], center[1] - 8.0 * scale];
         let point = |x, y| {
             let mut p = D2D1_ELLIPSE::default().point;
-            p.X = x;
-            p.Y = y;
+            p.x = x;
+            p.y = y;
             p
         };
 
@@ -347,8 +347,8 @@ impl Gpu {
         self.begin_2d(s, true)?;
         let point = |x, y| {
             let mut p = D2D1_ELLIPSE::default().point;
-            p.X = x;
-            p.Y = y;
+            p.x = x;
+            p.y = y;
             p
         };
         let draw = (|| -> Result<()> {

@@ -25,6 +25,8 @@ pub struct PinPlacement {
 #[derive(Default)]
 pub struct PinRuntimeState {
     pub data: HashMap<String, Arc<[u8]>>,
+    pub(super) pending: HashSet<String>,
+    pub(super) closing: HashSet<String>,
     pub ready: HashSet<String>,
     pub initialized: HashSet<String>,
     pub options: HashMap<String, PinOptions>,
@@ -52,6 +54,8 @@ impl PinRuntimeState {
 
     pub fn remove(&mut self, id: &str) {
         self.data.remove(id);
+        self.pending.remove(id);
+        self.closing.remove(id);
         self.ready.remove(id);
         self.initialized.remove(id);
         self.options.remove(id);
@@ -148,6 +152,17 @@ pub fn logical_pin_to_physical(
         (layout.width * scale).round().max(1.0) as u32,
         (layout.height * scale).round().max(1.0) as u32,
     )
+}
+
+impl PinOptions {
+    pub fn for_new_pin() -> Self {
+        let prefs = native_pin::pin_runtime_prefs();
+        Self {
+            opacity: f64::from(prefs.default_opacity.clamp(30, 100)) / 100.0,
+            always_on_top: prefs.default_always_on_top,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for PinOptions {

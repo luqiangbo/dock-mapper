@@ -404,6 +404,7 @@ impl CaptureSettingsPage {
     }
 
     pub fn reload_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.autosave.reset_saved();
         let saved = self.services.settings.load_settings();
         self.sync_inputs_from_draft(saved, window, cx);
     }

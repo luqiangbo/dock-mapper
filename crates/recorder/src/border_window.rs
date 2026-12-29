@@ -174,7 +174,7 @@ fn ensure_window_class() -> Result<(), RecordError> {
         let atom = RegisterClassExW(&wc);
         if atom == 0
             && windows::core::Error::from_thread().code()
-                != windows::core::HRESULT::from_win32(1410)
+                != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS.to_hresult()
         {
             return Err(format!(
                 "RegisterClassExW 注册录屏边框窗口类失败: {}",

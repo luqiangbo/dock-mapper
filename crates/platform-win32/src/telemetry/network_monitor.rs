@@ -271,7 +271,7 @@ impl NetworkMonitor {
                     let best = rows
                         .iter()
                         .filter(|r| {
-                            !r.Loopback
+                            r.Loopback == 0
                                 && r.DestinationPrefix.PrefixLength == 0
                                 && interfaces
                                     .iter()

@@ -1,4 +1,4 @@
-//! Native Rust Win32 frameless layered pin windows (zero WebView2 overhead).
+//! Native Rust Win32 DirectComposition pin windows (zero WebView2 overhead).
 //!
 //! All pin windows share a single dedicated Win32 message-loop thread, keeping
 //! memory usage strictly proportional to decoded display bitmaps instead of
@@ -13,13 +13,12 @@ use super::pin_drag_out::{
     ensure_ole_initialized, start_file_path_drag_out, start_png_file_drag_out, start_text_drag_out,
 };
 use super::pin_effects::{
-    PinImageEffects, TransparentBgMode, apply_image_effects, composite_transparent_background,
-    image_has_transparency, is_pixel_transparent_at,
+    PinImageEffects, TransparentBgMode, apply_image_effects, image_has_transparency,
 };
 use super::pin_geometry::{
     PinGeometryRuntime, PinWindowGeometryRequest, fit_pin_geometry, work_area_for,
 };
-use super::pin_loupe::{format_pin_loupe_color, sample_pin_patch_11x11};
+use super::pin_loupe::format_pin_loupe_color;
 use super::pin_runtime::{PinOptions, normalized_pin_options_ex};
 use super::pin_text_overlay::{
     PinOcrBlock, PinTextMark, PinTextMarkKind, client_to_image_px, point_over_ocr_block,
@@ -54,6 +53,8 @@ pub enum PinKindData {
 /// 贴图全局运行时偏好（由宿主同步自持久化配置）。
 #[derive(Clone, Copy, Debug)]
 pub struct PinRuntimePrefs {
+    pub default_opacity: u8,
+    pub default_always_on_top: bool,
     pub default_copy_original: bool,
     pub default_save_original: bool,
     pub window_shadow: bool,
@@ -65,6 +66,8 @@ pub struct PinRuntimePrefs {
 impl Default for PinRuntimePrefs {
     fn default() -> Self {
         Self {
+            default_opacity: 100,
+            default_always_on_top: true,
             default_copy_original: false,
             default_save_original: false,
             window_shadow: true,
@@ -76,6 +79,8 @@ impl Default for PinRuntimePrefs {
 }
 
 static PIN_RUNTIME_PREFS: RwLock<PinRuntimePrefs> = RwLock::new(PinRuntimePrefs {
+    default_opacity: 100,
+    default_always_on_top: true,
     default_copy_original: false,
     default_save_original: false,
     window_shadow: true,
@@ -102,7 +107,6 @@ const MAX_DISPLAY_EDGE: u32 = 4096;
 const MAX_DECODED_BUDGET_BYTES: usize = 160 * 1024 * 1024;
 const TOAST_TIMER_ID: usize = 1;
 const ZOOM_TIMER_ID: usize = 3;
-const DETAIL_TIMER_ID: usize = 17;
 const DPI_TIMER_ID: usize = 18;
 const ANIM_TIMER_ID: usize = 4;
 const PIP_POLL_TIMER_ID: usize = 5;
@@ -310,6 +314,127 @@ impl PinTransform {
     pub fn toggle_flip_v(&mut self) {
         self.flip_v = !self.flip_v;
     }
+
+    /// 变换后的逻辑图像尺寸（奇数次 90° 旋转时交换宽高）。
+    pub fn transformed_size(self, raw_w: u32, raw_h: u32) -> (u32, u32) {
+        if self.quarter_turns % 2 == 1 {
+            (raw_h.max(1), raw_w.max(1))
+        } else {
+            (raw_w.max(1), raw_h.max(1))
+        }
+    }
+
+    /// 源图归一化坐标 `[0, 1]^2` -> 变换后显示归一化坐标 `[0, 1]^2`。
+    /// 顺序与 `image::imageops` 一致：先顺时针旋转，再水平翻转，再垂直翻转。
+    pub fn forward_uv(self, u: f32, v: f32) -> (f32, f32) {
+        let (mut tu, mut tv) = match self.quarter_turns % 4 {
+            1 => (1.0 - v, u),
+            2 => (1.0 - u, 1.0 - v),
+            3 => (v, 1.0 - u),
+            _ => (u, v),
+        };
+        if self.flip_h {
+            tu = 1.0 - tu;
+        }
+        if self.flip_v {
+            tv = 1.0 - tv;
+        }
+        (tu, tv)
+    }
+
+    /// 变换后显示归一化坐标 `[0, 1]^2` -> 源图归一化坐标 `[0, 1]^2`。
+    pub fn inverse_uv(self, tu: f32, tv: f32) -> (f32, f32) {
+        let u1 = if self.flip_h { 1.0 - tu } else { tu };
+        let v1 = if self.flip_v { 1.0 - tv } else { tv };
+        match self.quarter_turns % 4 {
+            1 => (v1, 1.0 - u1),
+            2 => (1.0 - u1, 1.0 - v1),
+            3 => (1.0 - v1, u1),
+            _ => (u1, v1),
+        }
+    }
+
+    /// 将源图归一化轴对齐矩形 `[u0, v0, u1, v1]` 映射为变换后归一化轴对齐矩形。
+    pub fn forward_rect_uv(self, rect: [f32; 4]) -> [f32; 4] {
+        let (ax, ay) = self.forward_uv(rect[0], rect[1]);
+        let (bx, by) = self.forward_uv(rect[2], rect[3]);
+        [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)]
+    }
+
+    /// 将变换后归一化轴对齐矩形 `[tu0, tv0, tu1, tv1]` 逆映射为源图归一化轴对齐矩形。
+    pub fn inverse_rect_uv(self, rect: [f32; 4]) -> [f32; 4] {
+        let (ax, ay) = self.inverse_uv(rect[0], rect[1]);
+        let (bx, by) = self.inverse_uv(rect[2], rect[3]);
+        [ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)]
+    }
+
+    /// 将变换后离散像素坐标 `(tx, ty)` 精确逆映射为源图像素坐标 `(sx, sy)`。
+    pub fn inverse_pixel(self, tx: i32, ty: i32, raw_w: u32, raw_h: u32) -> (i32, i32) {
+        let rw = raw_w.max(1) as i32;
+        let rh = raw_h.max(1) as i32;
+        let (tw, th) = self.transformed_size(raw_w, raw_h);
+        let tw_i = tw as i32;
+        let th_i = th as i32;
+        let tx_c = tx.clamp(0, tw_i - 1);
+        let ty_c = ty.clamp(0, th_i - 1);
+        let tx1 = if self.flip_h { tw_i - 1 - tx_c } else { tx_c };
+        let ty1 = if self.flip_v { th_i - 1 - ty_c } else { ty_c };
+        match self.quarter_turns % 4 {
+            1 => (ty1, rh - 1 - tx1),
+            2 => (rw - 1 - tx1, rh - 1 - ty1),
+            3 => (rw - 1 - ty1, tx1),
+            _ => (tx1, ty1),
+        }
+    }
+
+    /// 将窗口客户区像素 `(cx, cy)` 经视口与逆变换映射回原始源图像素坐标。
+    pub fn client_to_source_px(
+        self,
+        cx: i32,
+        cy: i32,
+        client_w: i32,
+        client_h: i32,
+        raw_w: u32,
+        raw_h: u32,
+        vp: NormalizedViewport,
+    ) -> [f32; 2] {
+        let fx = (cx as f64 / client_w.max(1) as f64).clamp(0.0, 1.0);
+        let fy = (cy as f64 / client_h.max(1) as f64).clamp(0.0, 1.0);
+        let tu = (vp.x + fx * vp.w).clamp(0.0, 1.0) as f32;
+        let tv = (vp.y + fy * vp.h).clamp(0.0, 1.0) as f32;
+        let (su, sv) = self.inverse_uv(tu, tv);
+        [su * raw_w.max(1) as f32, sv * raw_h.max(1) as f32]
+    }
+
+    /// 将源图像素矩形 `[x, y, w, h]` 经正向变换与视口裁剪映射到窗口客户区矩形 `[l, t, r, b]`。
+    pub fn source_rect_to_client(
+        self,
+        rect_img: [f32; 4],
+        raw_w: u32,
+        raw_h: u32,
+        vp: NormalizedViewport,
+        client_w: f32,
+        client_h: f32,
+    ) -> [f32; 4] {
+        let rw = raw_w.max(1) as f32;
+        let rh = raw_h.max(1) as f32;
+        let [tu0, tv0, tu1, tv1] = self.forward_rect_uv([
+            rect_img[0] / rw,
+            rect_img[1] / rh,
+            (rect_img[0] + rect_img[2]) / rw,
+            (rect_img[1] + rect_img[3]) / rh,
+        ]);
+        let vx = vp.x as f32;
+        let vy = vp.y as f32;
+        let vw = (vp.w as f32).max(1e-4);
+        let vh = (vp.h as f32).max(1e-4);
+        [
+            (((tu0 - vx) / vw) * client_w).clamp(0.0, client_w),
+            (((tv0 - vy) / vh) * client_h).clamp(0.0, client_h),
+            (((tu1 - vx) / vw) * client_w).clamp(0.0, client_w),
+            (((tv1 - vy) / vh) * client_h).clamp(0.0, client_h),
+        ]
+    }
 }
 
 /// Compute the new (x, y) after an arrow-key nudge, clamped within the monitor work area.
@@ -338,16 +463,22 @@ pub fn clamp_opacity(current: f64, delta: f64) -> f64 {
     (((current + delta) * 100.0).round() / 100.0).clamp(0.2, 1.0)
 }
 
-// 大图按可见像素需求选取分辨率档，限制总像素而非一律截断长边。
-fn detail_dimensions(w: u32, h: u32, demand: u32) -> (u32, u32) {
-    let longest = w.max(h).max(1);
-    if longest <= MAX_DISPLAY_EDGE {
-        return (w.max(1), h.max(1));
+/// D3D11 Feature Level 11.0 硬件纹理最大边长（大图预览直接由 GPU 纹理采样缩放，不再做 CPU 降采样）。
+const MAX_GPU_TEXTURE_EDGE: u32 = 16384;
+
+/// 仅在超过 D3D11 硬件纹理极限（16384px）时才按比例约束，常规 4K/8K 图像零 CPU 重采样直传 GPU。
+fn gpu_texture_dimensions(w: u32, h: u32) -> (u32, u32) {
+    let w = w.max(1);
+    let h = h.max(1);
+    let longest = w.max(h);
+    if longest <= MAX_GPU_TEXTURE_EDGE {
+        return (w, h);
     }
-    let tier = demand.clamp(1024, 16384).next_power_of_two();
-    let budget = (8_388_608.0 / (w.max(1) as f64 * h.max(1) as f64)).sqrt();
-    let scale = (tier as f64 / longest as f64).min(budget).min(1.0);
-    ((w as f64 * scale).round().max(1.) as u32, (h as f64 * scale).round().max(1.) as u32)
+    let scale = MAX_GPU_TEXTURE_EDGE as f64 / longest as f64;
+    (
+        (w as f64 * scale).round().max(1.0) as u32,
+        (h as f64 * scale).round().max(1.0) as u32,
+    )
 }
 
 /// Compute downscaled display dimensions if a decoded image exceeds `MAX_DISPLAY_EDGE`.
@@ -363,30 +494,25 @@ pub fn capped_display_dimensions(width: u32, height: u32) -> (u32, u32) {
     )
 }
 
-#[cfg(all(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 pub(crate) fn rgba_to_bgra_fast(src: &[u8], dst: &mut [u8]) {
+    assert_eq!(src.len(), dst.len());
+    assert_eq!(src.len() % 4, 0);
     win::rgba_to_bgra_fast(src, dst);
 }
 
 #[cfg(target_os = "windows")]
 mod win {
     use super::*;
+    use crate::pin::dcomp_presenter::{DCompPinPresenter, Decoration, PinOverlayFrame};
     use std::cell::RefCell;
-    use std::ffi::c_void;
     use std::mem::size_of;
     use std::os::windows::ffi::OsStrExt;
-    use std::ptr::null_mut;
-    use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, BeginPaint,
-        CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DIB_RGB_COLORS,
-        DT_CENTER, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-        FONT_CHARSET, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FONT_QUALITY, FrameRect,
-        GdiAlphaBlend, HALFTONE, HBITMAP, HDC, HFONT, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
-        SRCCOPY, SelectObject, SetBkMode, SetStretchBltMode, SetTextColor, StretchBlt, TRANSPARENT,
+        BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         EnableWindow, GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
         TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ADD, VK_CONTROL, VK_DELETE, VK_DOWN,
@@ -399,15 +525,15 @@ mod win {
         CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow, DispatchMessageW,
         GWL_EXSTYLE, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HMENU,
         HTCLIENT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, IDC_IBEAM,
-        IsWindowVisible, KillTimer, LWA_ALPHA, LoadCursorW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
-        MF_STRING, MF_UNCHECKED, MSG, PostThreadMessageW, RegisterClassExW, SW_HIDE, SW_SHOW,
+        IsWindowVisible, KillTimer, LoadCursorW, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+        MF_STRING, MF_UNCHECKED, MSG, HWND_MESSAGE, PostMessageW, RegisterClassExW, SW_HIDE,
         SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-        SetLayeredWindowAttributes, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
         TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP,
         WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
         WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
         WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETFOCUS,
-        WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WM_TIMER, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
         WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::PCWSTR;
@@ -488,28 +614,21 @@ mod win {
     const CMD_TXT_STRIKEOUT: u32 = 2005;
     const CMD_TXT_CLEAR_MARKS: u32 = 2006;
 
-    // 多张大贴图共用一个解码名额。正在缩放的窗口通过定时器合并到最后一次请求。
-    static DETAIL_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     type DisplayPixels = (image::RgbaImage, bool, Vec<u8>);
 
     enum ManagerCommand {
-        DetailReady {
-            id: String,
-            previous: std::sync::Weak<image::RgbaImage>,
-            pixels: Result<DisplayPixels, String>,
-        },
         Create {
             app: PinContext,
             id: String,
             png: Arc<[u8]>,
-            rgba: Option<image::RgbaImage>,
+            rgba: Option<Arc<image::RgbaImage>>,
             x: i32,
             y: i32,
             width: u32,
             height: u32,
             options: PinOptions,
             kind: PinKindData,
-            reply: mpsc::Sender<Result<(u32, u32), String>>,
+            reply: mpsc::SyncSender<Result<(u32, u32), String>>,
         },
         UpdatePng {
             id: String,
@@ -579,22 +698,15 @@ mod win {
         },
     }
 
-    struct DecodedBitmap {
-        hbitmap: HBITMAP,
+    struct DisplaySize {
         width: u32,
         height: u32,
         bytes: usize,
     }
 
-    impl Drop for DecodedBitmap {
-        fn drop(&mut self) {
-            if !self.hbitmap.is_invalid() {
-                unsafe {
-                    if !(DeleteObject(HGDIOBJ(self.hbitmap.0))).as_bool() {
-                        tracing::warn!("DeleteObject failed");
-                    }
-                }
-            }
+    impl DisplaySize {
+        fn from_image(img: &image::RgbaImage) -> Self {
+            Self { width: img.width(), height: img.height(), bytes: img.as_raw().len() }
         }
     }
 
@@ -658,7 +770,9 @@ mod win {
         /// 原位翻译结果图（P10）
         translated_png: Option<Arc<[u8]>>,
         show_translated: bool,
-        bitmap: Option<DecodedBitmap>,
+        bitmap: Option<DisplaySize>,
+        presenter: Option<DCompPinPresenter>,
+        upload_pending: bool,
         /// 缓存的当前显示 RGBA（供 P05 取色放大镜、P09 透明命中测试与 P06 当前图导出）
         display_rgba: Option<Arc<image::RgbaImage>>,
         source_size: (u32, u32),
@@ -709,8 +823,7 @@ mod win {
         id_by_hwnd: HashMap<isize, String>,
         selected_ids: HashSet<String>,
         hidden_by_b: Vec<String>,
-        font: HFONT,
-        icon_font: HFONT,
+        toolbar_presenter: Option<DCompPinPresenter>,
         toolbar_hwnd: Option<HWND>,
         toolbar_owner_id: Option<String>,
         toolbar_hovered: bool,
@@ -724,9 +837,13 @@ mod win {
     }
 
     struct ManagerHandle {
-        thread_id: u32,
-        tx: mpsc::Sender<ManagerCommand>,
+        hwnd: isize,
+        queue: CommandQueue,
     }
+
+    const COMMAND_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    type CommandQueue =
+        Arc<std::sync::Mutex<std::collections::VecDeque<(Instant, ManagerCommand)>>>;
 
     static MANAGER: OnceLock<Result<ManagerHandle, String>> = OnceLock::new();
 
@@ -751,96 +868,24 @@ mod win {
         Arc::clone(&entry.png)
     }
 
-    fn prepare_display_pixels(
-        src_rgba: image::RgbaImage,
-        transform: PinTransform,
-        effects: PinImageEffects,
-        transparent_mode: TransparentBgMode,
-        text_marks: &[PinTextMark],
-        demand: u32,
-    ) -> DisplayPixels {
-        let mut img = src_rgba;
-        if !text_marks.is_empty() {
-            render_text_marks_onto_rgba(&mut img, text_marks);
-        }
-        img = match transform.quarter_turns % 4 {
-            1 => image::imageops::rotate90(&img),
-            2 => image::imageops::rotate180(&img),
-            3 => image::imageops::rotate270(&img),
-            _ => img,
+    /// 准备上传到 GPU 的原始源纹理像素：
+    /// - 不做 CPU 旋转、不做 CPU 翻转、不做 CPU 文字标记混合、不做常规大图 CPU 重采样；
+    /// - 仅检测透明通道（生成 IgnoreMouse 命中掩码）并在超过 D3D11 16384 硬件纹理上限时保护性约束。
+    fn prepare_source_texture_pixels(src_rgba: image::RgbaImage) -> DisplayPixels {
+        let (orig_w, orig_h) = src_rgba.dimensions();
+        let (tex_w, tex_h) = gpu_texture_dimensions(orig_w, orig_h);
+        let img = if tex_w != orig_w || tex_h != orig_h {
+            image::imageops::resize(&src_rgba, tex_w, tex_h, image::imageops::FilterType::Triangle)
+        } else {
+            src_rgba
         };
-        if transform.flip_h {
-            img = image::imageops::flip_horizontal(&img);
-        }
-        if transform.flip_v {
-            img = image::imageops::flip_vertical(&img);
-        }
         let has_trans = image_has_transparency(&img);
-        let effected = if effects.is_identity() { img } else { apply_image_effects(&img, effects) };
-        let (orig_w, orig_h) = effected.dimensions();
-        let (disp_w, disp_h) = detail_dimensions(orig_w, orig_h, demand);
-        let resized = if disp_w != orig_w || disp_h != orig_h {
-            image::imageops::resize(&effected, disp_w, disp_h, image::imageops::FilterType::Triangle)
+        let alpha_mask = if has_trans {
+            img.pixels().map(|p| p.0[3]).collect()
         } else {
-            effected
+            Vec::new()
         };
-        let alpha_mask: Vec<u8> = resized.pixels().map(|p| p.0[3]).collect();
-        let composited = if has_trans {
-            composite_transparent_background(&resized, true, transparent_mode)
-        } else {
-            resized
-        };
-        (composited, has_trans, alpha_mask)
-    }
-
-    fn build_display_bundle(
-        src: image::RgbaImage,
-        transform: PinTransform,
-        effects: PinImageEffects,
-        mode: TransparentBgMode,
-        marks: &[PinTextMark],
-        demand: u32,
-    ) -> Result<(DecodedBitmap, image::RgbaImage, bool, Vec<u8>), String> {
-        let (image, transparent, mask) = prepare_display_pixels(src, transform, effects, mode, marks, demand);
-        let bitmap = rgba_to_hbitmap_direct(&image)?;
-        Ok((bitmap, image, transparent, mask))
-    }
-
-    fn rgba_to_hbitmap_direct(rgba: &image::RgbaImage) -> Result<DecodedBitmap, String> {
-        let (disp_w, disp_h) = rgba.dimensions();
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: disp_w as i32,
-                biHeight: -(disp_h as i32), // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = null_mut();
-        let hbitmap = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
-            .map_err(|e| format!("创建原生贴图位图失败：{e}"))?;
-        if bits.is_null() {
-            unsafe {
-                if !(DeleteObject(HGDIOBJ(hbitmap.0))).as_bool() {
-                    tracing::warn!("DeleteObject failed");
-                }
-            }
-            return Err("原生贴图位图缓冲区为空".into());
-        }
-        let raw = rgba.as_raw();
-        let pixel_count = (disp_w as usize) * (disp_h as usize);
-        let dst = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, pixel_count * 4) };
-        rgba_to_bgra_fast(raw, dst);
-        Ok(DecodedBitmap {
-            hbitmap,
-            width: disp_w,
-            height: disp_h,
-            bytes: pixel_count * 4,
-        })
+        (img, has_trans, alpha_mask)
     }
 
     #[inline]
@@ -919,6 +964,13 @@ mod win {
     }
 
     fn rebuild_pin_bitmap(entry: &mut PinEntry) -> Result<(), String> {
+        if entry.png.is_empty()
+            && let Some(pixels) = &entry.display_rgba
+        {
+            entry.bitmap = Some(DisplaySize::from_image(pixels));
+            entry.upload_pending = true;
+            return Ok(());
+        }
         let rgba = match &entry.kind {
             PinKindState::Animated { seq, frame_idx, .. } => seq
                 .frames
@@ -933,21 +985,11 @@ mod win {
                     .to_rgba8()
             }
         };
-        let source_size = if entry.transform.quarter_turns % 2 == 1 {
-            (rgba.height(), rgba.width())
-        } else {
-            rgba.dimensions()
-        };
-        let (bmp, disp_rgba, has_trans, mask) = build_display_bundle(
-            rgba,
-            entry.transform,
-            entry.effects,
-            entry.transparent_mode,
-            &entry.text_marks,
-            detail_demand(entry),
-        )?;
+        let source_size = rgba.dimensions();
+        let (disp_rgba, has_trans, mask) = prepare_source_texture_pixels(rgba);
         entry.source_size = source_size;
-        entry.bitmap = Some(bmp);
+        entry.bitmap = Some(DisplaySize::from_image(&disp_rgba));
+        entry.upload_pending = true;
         entry.display_rgba = Some(Arc::new(disp_rgba));
         entry.has_transparency = has_trans;
         entry.alpha_mask = mask;
@@ -1087,16 +1129,14 @@ mod win {
         set_pin_toast(entry, "已固化为普通静态图片贴图");
     }
 
-    fn export_pixels(
-        src_png: &[u8],
+    fn export_pixels_from_rgba(
+        base: &image::RgbaImage,
         transform: PinTransform,
         effects: PinImageEffects,
         marks: &[PinTextMark],
         viewport: NormalizedViewport,
-    ) -> Result<image::RgbaImage, String> {
-        let mut rgba = image::load_from_memory(src_png)
-            .map_err(|e| format!("解码贴图失败：{e}"))?
-            .into_rgba8();
+    ) -> image::RgbaImage {
+        let mut rgba = base.clone();
         if !marks.is_empty() {
             render_text_marks_onto_rgba(&mut rgba, marks);
         }
@@ -1112,11 +1152,34 @@ mod win {
         if transform.flip_v {
             rgba = image::imageops::flip_vertical(&rgba);
         }
-        if !effects.is_identity() { rgba = apply_image_effects(&rgba, effects); }
+        if !effects.is_identity() {
+            rgba = apply_image_effects(&rgba, effects);
+        }
         if !viewport.is_full() {
             rgba = crop_rgba_to_viewport(&rgba, viewport);
         }
-        Ok(rgba)
+        rgba
+    }
+
+    fn export_pixels(
+        src_png: &[u8],
+        cached_source: Option<&image::RgbaImage>,
+        transform: PinTransform,
+        effects: PinImageEffects,
+        marks: &[PinTextMark],
+        viewport: NormalizedViewport,
+    ) -> Result<image::RgbaImage, String> {
+        if let Some(base) = cached_source {
+            return Ok(export_pixels_from_rgba(
+                base, transform, effects, marks, viewport,
+            ));
+        }
+        let rgba = image::load_from_memory(src_png)
+            .map_err(|e| format!("解码贴图失败：{e}"))?
+            .into_rgba8();
+        Ok(export_pixels_from_rgba(
+            &rgba, transform, effects, marks, viewport,
+        ))
     }
 
     fn current_export_png(entry: &PinEntry, force_original: bool) -> Result<Vec<u8>, String> {
@@ -1128,23 +1191,28 @@ mod win {
             && entry.effects.is_identity()
             && entry.text_marks.is_empty()
             && entry.viewport.is_full()
+            && !src_png.is_empty()
         {
             return Ok(src_png.to_vec());
         }
-        let rgba = export_pixels(&src_png, entry.transform, entry.effects, &entry.text_marks, entry.viewport)?;
-        let mut buf = std::io::Cursor::new(Vec::new());
-        rgba.write_to(&mut buf, image::ImageFormat::Png)
-            .map_err(|e| format!("编码贴图 PNG 失败：{e}"))?;
-        Ok(buf.into_inner())
+        let cached_src = entry
+            .display_rgba
+            .as_deref()
+            .filter(|img| img.dimensions() == entry.source_size);
+        let rgba = export_pixels(
+            &src_png,
+            cached_src,
+            entry.transform,
+            entry.effects,
+            &entry.text_marks,
+            entry.viewport,
+        )?;
+        crate::pin::pin_encode::encode_rgba_to_png_fast(&rgba)
     }
 
     fn apply_native_options_ex(hwnd: HWND, options: PinOptions, input_override: bool) {
-        let alpha = (options.opacity.clamp(0.2, 1.0) * 255.0).round() as u8;
         let effective_passthrough = options.passthrough && !input_override;
         unsafe {
-            if let Err(error) = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA) {
-                tracing::warn!(?error, "SetLayeredWindowAttributes failed");
-            }
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             let mut next_ex = if effective_passthrough {
                 ex_style | (WS_EX_TRANSPARENT.0 as isize)
@@ -1278,7 +1346,6 @@ mod win {
         if !entry.viewport_mode {
             entry.viewport = NormalizedViewport::default();
             entry.pixel_exact = false;
-            schedule_detail(entry);
             set_pin_toast(entry, "已退出视口缩略图模式");
         } else {
             set_pin_toast(
@@ -1424,18 +1491,7 @@ mod win {
             return;
         }
         entry.peeking = active;
-        unsafe {
-            let alpha = if active {
-                PEEK_OPACITY_ALPHA
-            } else {
-                (entry.options.opacity.clamp(0.2, 1.0) * 255.0).round() as u8
-            };
-            if let Err(error) =
-                SetLayeredWindowAttributes(entry.hwnd, COLORREF(0), alpha, LWA_ALPHA)
-            {
-                tracing::warn!(?error, "SetLayeredWindowAttributes failed");
-            }
-        }
+        unsafe { let _invalidated = InvalidateRect(Some(entry.hwnd), None, false); }
     }
 
     fn toggle_thumbnail(entry: &mut PinEntry) {
@@ -1506,13 +1562,8 @@ mod win {
         if entry.thumbnail_saved.is_some() {
             toggle_thumbnail(entry);
         }
-        let prev = entry.transform;
+        // 纯 GPU 变换：仅更新变换参数，复用已上传原始纹理，零 CPU 像素重建与显存重传。
         entry.transform = next_transform;
-        if rebuild_pin_bitmap(entry).is_err() {
-            entry.transform = prev;
-            set_pin_toast(entry, "图像变换失败");
-            return;
-        }
         if swap_axes {
             if let Ok((x, y, w, h)) = get_rect_tuple(entry.hwnd) {
                 let next_w = h.max(1);
@@ -1565,41 +1616,18 @@ mod win {
     }
 
     fn apply_effects_update(entry: &mut PinEntry, next_fx: PinImageEffects, label: String) {
-        let prev = entry.effects;
         entry.effects = next_fx;
-        if rebuild_pin_bitmap(entry).is_err() {
-            entry.effects = prev;
-            set_pin_toast(entry, "应用图像滤镜失败");
-            return;
-        }
         set_pin_toast(entry, label);
-    }
-
-    fn detail_demand(entry: &PinEntry) -> u32 {
-        let Ok((_, _, w, h)) = get_rect_tuple(entry.hwnd) else { return MAX_DISPLAY_EDGE };
-        (w as f64 / entry.viewport.w.max(0.001))
-            .max(h as f64 / entry.viewport.h.max(0.001)).ceil() as u32
-    }
-
-    fn schedule_detail(entry: &PinEntry) {
-        if entry.source_size.0.max(entry.source_size.1) > MAX_DISPLAY_EDGE
-            && matches!(entry.kind, PinKindState::Image)
-        {
-            // 仅在交互停稳后重新取样，滚轮动画期间复用当前位图。
-            unsafe { SetTimer(Some(entry.hwnd), DETAIL_TIMER_ID, 180, None); }
-        }
     }
 
     fn actual_pixels(entry: &mut PinEntry) {
         if entry.thumbnail_saved.is_some() {
             toggle_thumbnail(entry);
         }
-        let (sw, sh) = entry.source_size;
+        let (sw, sh) = entry
+            .transform
+            .transformed_size(entry.source_size.0, entry.source_size.1);
         let (_, _, w, h) = entry.viewport.to_pixel_rect(sw, sh);
-        if detail_dimensions(sw, sh, sw.max(sh)) != (sw, sh) {
-            set_pin_toast(entry, "图像超出高清预览预算，复制仍保留原图");
-            return;
-        }
         let Ok((x, y, old_w, old_h)) = get_rect_tuple(entry.hwnd) else { return };
         entry.wheel_zoom = None;
         let left = x + (old_w as i32 - w as i32) / 2;
@@ -1611,7 +1639,6 @@ mod win {
             return;
         }
         entry.pixel_exact = true;
-        schedule_detail(entry);
         set_pin_toast(entry, format!("原始像素 1:1 · {w} × {h}"));
         pin_archive::schedule(entry.app.clone());
     }
@@ -1625,7 +1652,9 @@ mod win {
         entry.effects = PinImageEffects::default();
         entry.viewport = NormalizedViewport::default();
         entry.viewport_mode = false;
-        let _ = rebuild_pin_bitmap(entry);
+        unsafe {
+            let _ = InvalidateRect(Some(entry.hwnd), None, false);
+        }
         if swap_axes {
             if let Ok((x, y, w, h)) = get_rect_tuple(entry.hwnd) {
                 let mut runtime = entry
@@ -1738,7 +1767,6 @@ mod win {
                 geom.sequence = applied.sequence;
             }
         }
-        schedule_detail(entry);
         set_pin_toast(
             entry,
             format!("{}%", (applied.scale * 100.0).round() as u32),
@@ -1801,24 +1829,53 @@ mod win {
                 return;
             }
         }
-        // 原图、透明内容和降采样预览都从源数据导出。普通贴图直接复用当前完整分辨率。
-        let cached = entry.display_rgba.clone().filter(|img| {
-            !force_original && !entry.has_transparency && img.dimensions() == entry.source_size
+        // 原图与经过旋转/翻转/滤镜/文字标记编辑的图像按需合成；无编辑的普通贴图直接复用当前完整分辨率。
+        let full_res_rgba = entry
+            .display_rgba
+            .clone()
+            .filter(|img| !force_original && img.dimensions() == entry.source_size);
+        let direct_reuse = full_res_rgba.clone().filter(|_| {
+            entry.transform.is_identity()
+                && entry.effects.is_identity()
+                && entry.text_marks.is_empty()
+                && !entry.has_transparency
         });
         let (source, transform, effects, marks, viewport) = if force_original {
-            (entry.original_png.clone(), PinTransform::default(), PinImageEffects::default(),
-                Vec::new(), NormalizedViewport::default())
+            (
+                entry.original_png.clone(),
+                PinTransform::default(),
+                PinImageEffects::default(),
+                Vec::new(),
+                NormalizedViewport::default(),
+            )
         } else {
-            (active_source_png(entry), entry.transform, entry.effects, entry.text_marks.clone(), entry.viewport)
+            (
+                active_source_png(entry),
+                entry.transform,
+                entry.effects,
+                entry.text_marks.clone(),
+                entry.viewport,
+            )
         };
         let owner = entry.hwnd.0 as isize;
         let label = if force_original { "已复制原始图像" } else { "已复制图片" };
         crate::spawn(async move {
             let result = (|| {
-                let rgba = if let Some(img) = cached {
-                    if viewport.is_full() { img } else { Arc::new(crop_rgba_to_viewport(&img, viewport)) }
+                let rgba = if let Some(img) = direct_reuse {
+                    if viewport.is_full() {
+                        img
+                    } else {
+                        Arc::new(crop_rgba_to_viewport(&img, viewport))
+                    }
                 } else {
-                    Arc::new(export_pixels(&source, transform, effects, &marks, viewport)?)
+                    Arc::new(export_pixels(
+                        &source,
+                        full_res_rgba.as_deref(),
+                        transform,
+                        effects,
+                        &marks,
+                        viewport,
+                    )?)
                 };
                 let (w, h) = rgba.dimensions();
                 if image_has_transparency(&rgba) {
@@ -1841,24 +1898,75 @@ mod win {
     }
 
     fn run_pin_save_ex(entry: &mut PinEntry, force_original: bool) {
-        let Ok(png) = current_export_png(entry, force_original) else {
-            set_pin_toast(entry, "准备保存贴图失败");
-            return;
+        let id = entry.id.clone();
+        let app = entry.app.clone();
+        let label = if force_original {
+            "已请求保存原始图像"
+        } else {
+            "已请求保存图片"
         };
-        entry.app.events.send(crate::events::AppEvent::PinAction(
-            crate::events::PinEvent::SaveRequested {
-                pin_id: entry.id.clone(),
-                png: Arc::from(png.into_boxed_slice()),
-            },
-        ));
-        set_pin_toast(
-            entry,
-            if force_original {
-                "已请求保存原始图像"
-            } else {
-                "已请求保存图片"
-            },
+        if force_original && !entry.original_png.is_empty() {
+            app.events.send(crate::events::AppEvent::PinAction(
+                crate::events::PinEvent::SaveRequested {
+                    pin_id: id,
+                    png: Arc::clone(&entry.original_png),
+                },
+            ));
+            set_pin_toast(entry, label);
+            return;
+        }
+        let src_png = active_source_png(entry);
+        let unedited = entry.transform.is_identity()
+            && entry.effects.is_identity()
+            && entry.text_marks.is_empty()
+            && entry.viewport.is_full();
+        if unedited && !src_png.is_empty() {
+            app.events.send(crate::events::AppEvent::PinAction(
+                crate::events::PinEvent::SaveRequested {
+                    pin_id: id,
+                    png: src_png,
+                },
+            ));
+            set_pin_toast(entry, label);
+            return;
+        }
+        let cached_src = entry
+            .display_rgba
+            .clone()
+            .filter(|img| img.dimensions() == entry.source_size);
+        let (transform, effects, marks, viewport) = (
+            entry.transform,
+            entry.effects,
+            entry.text_marks.clone(),
+            entry.viewport,
         );
+        if let Err(err) = crate::pin::pin_encode::try_submit_encode(move || {
+            let res = export_pixels(
+                &src_png,
+                cached_src.as_deref(),
+                transform,
+                effects,
+                &marks,
+                viewport,
+            )
+            .and_then(|rgba| crate::pin::pin_encode::encode_rgba_to_png_fast(&rgba));
+            match res {
+                Ok(png) => {
+                    app.events.send(crate::events::AppEvent::PinAction(
+                        crate::events::PinEvent::SaveRequested {
+                            pin_id: id.clone(),
+                            png: Arc::from(png.into_boxed_slice()),
+                        },
+                    ));
+                    show_toast(&id, label);
+                }
+                Err(e) => show_toast(&id, format!("准备保存贴图失败：{e}")),
+            }
+        }) {
+            set_pin_toast(entry, err);
+        } else {
+            set_pin_toast(entry, "正在后台导出图片…");
+        }
     }
 
     fn run_pin_save(entry: &mut PinEntry) {
@@ -1868,16 +1976,49 @@ mod win {
 
     fn run_pin_print(entry: &mut PinEntry) {
         let id = entry.id.clone();
-        let Ok(png) = current_export_png(entry, false) else {
-            set_pin_toast(entry, "准备打印贴图失败");
+        let src_png = active_source_png(entry);
+        let unedited = entry.transform.is_identity()
+            && entry.effects.is_identity()
+            && entry.text_marks.is_empty()
+            && entry.viewport.is_full();
+        if unedited && !src_png.is_empty() {
+            set_pin_toast(entry, "正在唤起系统打印预览…");
+            crate::spawn(async move {
+                if let Err(err) = crate::capture::capture::print_png_via_windows_shell(&src_png) {
+                    show_toast(&id, format!("打印失败：{err}"));
+                }
+            });
             return;
-        };
-        set_pin_toast(entry, "正在唤起系统打印预览…");
-        crate::spawn(async move {
-            if let Err(err) = crate::capture::capture::print_png_via_windows_shell(&png) {
-                show_toast(&id, format!("打印失败：{err}"));
+        }
+        let cached_src = entry
+            .display_rgba
+            .clone()
+            .filter(|img| img.dimensions() == entry.source_size);
+        let (transform, effects, marks, viewport) = (
+            entry.transform,
+            entry.effects,
+            entry.text_marks.clone(),
+            entry.viewport,
+        );
+        if let Err(err) = crate::pin::pin_encode::try_submit_encode(move || {
+            let res = export_pixels(
+                &src_png,
+                cached_src.as_deref(),
+                transform,
+                effects,
+                &marks,
+                viewport,
+            )
+            .and_then(|rgba| crate::pin::pin_encode::encode_rgba_to_png_fast(&rgba))
+            .and_then(|png| crate::capture::capture::print_png_via_windows_shell(&png));
+            if let Err(e) = res {
+                show_toast(&id, format!("打印失败：{e}"));
             }
-        });
+        }) {
+            set_pin_toast(entry, err);
+        } else {
+            set_pin_toast(entry, "正在唤起系统打印预览…");
+        }
     }
 
     fn run_pin_ocr(entry: &mut PinEntry) {
@@ -2025,7 +2166,7 @@ mod win {
                 WS_EX_TOPMOST
                     | WS_EX_TOOLWINDOW
                     | windows::Win32::UI::WindowsAndMessaging::WS_EX_NOACTIVATE
-                    | WS_EX_LAYERED,
+                    | WS_EX_NOREDIRECTIONBITMAP,
                 PCWSTR(class_w.as_ptr()),
                 PCWSTR::null(),
                 WS_POPUP,
@@ -2039,7 +2180,6 @@ mod win {
                 None,
             )
             .ok()?;
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 238, LWA_ALPHA);
             let corner_pref: u32 = 2; // DWMWCP_ROUND
             let _ = windows::Win32::Graphics::Dwm::DwmSetWindowAttribute(
                 hwnd,
@@ -2053,6 +2193,7 @@ mod win {
     }
 
     fn hide_external_toolbar(st: &mut ThreadState) {
+        st.toolbar_presenter = None;
         st.toolbar_hovered = false;
         st.toolbar_hovered_btn = None;
         st.toolbar_pressed_btn = None;
@@ -2313,76 +2454,16 @@ mod win {
             }
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
-                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-                let mut client = RECT::default();
-                let _ = unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut client)
-                };
+                let _paint_dc = unsafe { BeginPaint(hwnd, &mut ps) };
                 THREAD_STATE.with(|cell| {
-                    if let Ok(state) = cell.try_borrow() {
-                        if let Some(st) = state.as_ref() {
-                            let bg_brush = unsafe { CreateSolidBrush(COLORREF(0x001B1818)) };
-                            let _ = unsafe {
-                                windows::Win32::Graphics::Gdi::FillRect(hdc, &client, bg_brush)
-                            };
-                            let _ = unsafe { DeleteObject(HGDIOBJ(bg_brush.0)) };
-
-                            let opts = st
-                                .toolbar_owner_id
-                                .as_ref()
-                                .and_then(|id| st.pins_by_id.get(id))
-                                .map(|e| e.options)
-                                .unwrap_or_default();
-                            let prev_icon_font = if !st.icon_font.is_invalid() {
-                                Some(unsafe { SelectObject(hdc, HGDIOBJ(st.icon_font.0)) })
-                            } else {
-                                None
-                            };
-                            unsafe { SetBkMode(hdc, TRANSPARENT) };
-                            for (btn, mut rc) in external_toolbar_btn_rects(st.toolbar_vertical) {
-                                let is_hovered = st.toolbar_hovered_btn == Some(btn);
-                                let is_active = match btn {
-                                    ToolbarBtn::Passthrough => opts.passthrough,
-                                    ToolbarBtn::Opacity => (opts.opacity * 100.0).round() < 99.0,
-                                    _ => false,
-                                };
-                                let btn_bg = if btn == ToolbarBtn::Close && is_hovered {
-                                    Some((225, 59, 59, 230))
-                                } else if btn == ToolbarBtn::Passthrough && is_active {
-                                    Some((6, 182, 212, 230))
-                                } else if is_hovered {
-                                    Some((255, 255, 255, 48))
-                                } else if is_active {
-                                    Some((255, 255, 255, 30))
-                                } else {
-                                    None
-                                };
-                                if let Some(rgba) = btn_bg {
-                                    blend_rounded_rect(hdc, rc, 6.0, rgba, None);
-                                }
-                                if let Some(mask) = pin_toolbar_icon_mask(btn, opts) {
-                                    blend_glyph_mask(hdc, rc, mask, (255, 255, 255));
-                                } else {
-                                    unsafe {
-                                        SetTextColor(hdc, COLORREF(0x00FFFFFF));
-                                        let mut wg = wide_null(btn.fluent_glyph(opts));
-                                        let glen = wg.len().saturating_sub(1);
-                                        DrawTextW(
-                                            hdc,
-                                            &mut wg[..glen],
-                                            &mut rc,
-                                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                                        );
-                                    }
-                                }
-                            }
-                            if let Some(prev) = prev_icon_font {
-                                unsafe { SelectObject(hdc, prev) };
-                            }
-                        }
+                    let Ok(mut state) = cell.try_borrow_mut() else { return };
+                    let Some(st) = state.as_mut() else { return };
+                    if st.toolbar_owner_id.is_some() && let Err(err) = paint_toolbar(st, hwnd) {
+                        st.toolbar_presenter = None;
+                        tracing::warn!(%err, "贴图工具栏渲染失败");
                     }
                 });
-                let _ = unsafe { EndPaint(hwnd, &ps) };
+                let _ended = unsafe { EndPaint(hwnd, &ps) };
                 return LRESULT(0);
             }
             _ => {}
@@ -2513,14 +2594,18 @@ mod win {
                     }
                     entry.selected_text.clear();
                     entry.selected_rects.clear();
-                    let _ = rebuild_pin_bitmap(entry);
+                    unsafe {
+                        let _ = InvalidateRect(Some(entry.hwnd), None, false);
+                    }
                     set_pin_toast(entry, format!("已添加{}", kind.label()));
                 }
                 CMD_TXT_CLEAR_MARKS => {
                     entry.text_marks.clear();
                     entry.selected_text.clear();
                     entry.selected_rects.clear();
-                    let _ = rebuild_pin_bitmap(entry);
+                    unsafe {
+                        let _ = InvalidateRect(Some(entry.hwnd), None, false);
+                    }
                     set_pin_toast(entry, "已清除全部文字标记");
                 }
                 _ => {}
@@ -3175,7 +3260,9 @@ mod win {
                 }
                 CMD_CLEAR_TEXT_MARKS => {
                     entry.text_marks.clear();
-                    let _ = rebuild_pin_bitmap(entry);
+                    unsafe {
+                        let _ = InvalidateRect(Some(entry.hwnd), None, false);
+                    }
                     set_pin_toast(entry, "已清除文字高亮标记");
                 }
                 CMD_ROTATE_CCW => {
@@ -3229,7 +3316,6 @@ mod win {
                         _ => TransparentBgMode::Checkerboard,
                     };
                     entry.transparent_mode = mode;
-                    let _ = rebuild_pin_bitmap(entry);
                     set_pin_toast(entry, format!("透明背景：{}", mode.label()));
                 }
                 CMD_PIXEL_SIZE => actual_pixels(entry),
@@ -3314,447 +3400,263 @@ mod win {
         });
     }
 
-    /// Alpha-blend a smooth anti-aliased translucent rounded rectangle onto `hdc`.
-    unsafe fn blend_rounded_rect(
-        hdc: HDC,
-        rc: RECT,
-        radius: f32,
-        fill_rgba: (u8, u8, u8, u8),
-        border_rgba: Option<(u8, u8, u8, u8)>,
-    ) {
-        let w = (rc.right - rc.left).max(0);
-        let h = (rc.bottom - rc.top).max(0);
-        if w <= 0 || h <= 0 {
-            return;
+    fn sample_display(entry: &PinEntry, img: &image::RgbaImage, x: i32, y: i32) -> [u8; 3] {
+        let x = x.clamp(0, img.width() as i32 - 1) as u32;
+        let y = y.clamp(0, img.height() as i32 - 1) as u32;
+        let [r, g, b, a] = img.get_pixel(x, y).0;
+        let mut rgb = [r, g, b];
+        if entry.effects.grayscale {
+            let gray = (77 * r as u32 + 150 * g as u32 + 29 * b as u32 + 128) >> 8;
+            rgb = [gray as u8; 3];
         }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut c_void = null_mut();
-        let Ok(dib) = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) else {
-            return;
-        };
-        if bits.is_null() {
-            if !(DeleteObject(HGDIOBJ(dib.0))).as_bool() {
-                tracing::warn!("DeleteObject failed");
+        let gain = (1.0 + f32::from(entry.effects.brightness_step) * 0.1).clamp(0.4, 1.8);
+        for c in &mut rgb {
+            if entry.effects.invert {
+                *c = 255 - *c;
             }
-            return;
-        }
-        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w as usize) * (h as usize) * 4);
-        let hw = w as f32 * 0.5;
-        let hh = h as f32 * 0.5;
-        let r = radius.min(hw).min(hh);
-        let (fr, fg, fb, fa) = (
-            fill_rgba.0 as f32,
-            fill_rgba.1 as f32,
-            fill_rgba.2 as f32,
-            fill_rgba.3 as f32 / 255.0,
-        );
-
-        for py in 0..h {
-            let dy = (py as f32 + 0.5 - hh).abs() - (hh - r);
-            for px in 0..w {
-                let dx = (px as f32 + 0.5 - hw).abs() - (hw - r);
-                let dist = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - r;
-                let cov = (0.5 - dist).clamp(0.0, 1.0);
-                let offset = ((py * w + px) as usize) * 4;
-                if cov <= 0.0 {
-                    dst[offset] = 0;
-                    dst[offset + 1] = 0;
-                    dst[offset + 2] = 0;
-                    dst[offset + 3] = 0;
-                    continue;
-                }
-                let mut r_out = fr;
-                let mut g_out = fg;
-                let mut b_out = fb;
-                let mut a_out = fa * cov;
-                if let Some((br, bg, bb, ba)) = border_rgba {
-                    // Subtle 1px inner hairline border
-                    let border_cov = ((dist + 1.25).clamp(0.0, 1.0)) * cov;
-                    if border_cov > 0.0 {
-                        let ba_f = (ba as f32 / 255.0) * border_cov;
-                        let inv = 1.0 - ba_f;
-                        r_out = br as f32 * ba_f + r_out * inv;
-                        g_out = bg as f32 * ba_f + g_out * inv;
-                        b_out = bb as f32 * ba_f + b_out * inv;
-                        a_out = (ba_f + a_out * inv).min(1.0);
-                    }
-                }
-                dst[offset] = (b_out * a_out).round().clamp(0.0, 255.0) as u8;
-                dst[offset + 1] = (g_out * a_out).round().clamp(0.0, 255.0) as u8;
-                dst[offset + 2] = (r_out * a_out).round().clamp(0.0, 255.0) as u8;
-                dst[offset + 3] = (a_out * 255.0).round().clamp(0.0, 255.0) as u8;
+            *c = (f32::from(*c) * gain).round().clamp(0.0, 255.0) as u8;
+            if a < 255 && entry.transparent_mode == TransparentBgMode::Checkerboard {
+                let bg = if ((x / 8 + y / 8) & 1) == 0 { 242 } else { 208 };
+                *c = ((u32::from(*c) * a as u32 + bg * (255 - a as u32) + 127) / 255) as u8;
             }
         }
-
-        let mem_dc = CreateCompatibleDC(Some(hdc));
-        if !mem_dc.is_invalid() {
-            let prev = SelectObject(mem_dc, HGDIOBJ(dib.0));
-            let blend = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            if !(GdiAlphaBlend(hdc, rc.left, rc.top, w, h, mem_dc, 0, 0, w, h, blend)).as_bool() {
-                tracing::warn!("GdiAlphaBlend failed");
-            }
-            SelectObject(mem_dc, prev);
-            if !(DeleteDC(mem_dc)).as_bool() {
-                tracing::warn!("DeleteDC failed");
-            }
-        }
-        if !(DeleteObject(HGDIOBJ(dib.0))).as_bool() {
-            tracing::warn!("DeleteObject failed");
-        }
+        rgb
     }
 
-    fn paint_pin(entry: &PinEntry, is_selected: bool, font: HFONT, _icon_font: HFONT) {
-        unsafe {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(entry.hwnd, &mut ps);
-            let mut client = RECT::default();
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(entry.hwnd, &mut client);
-            let dst_w = (client.right - client.left).max(1);
-            let dst_h = (client.bottom - client.top).max(1);
-
-            if let Some(bmp) = &entry.bitmap {
-                let (sx, sy, sw, sh) = entry.viewport.to_pixel_rect(bmp.width, bmp.height);
-                let mem_dc = CreateCompatibleDC(Some(hdc));
-                if !mem_dc.is_invalid() {
-                    let prev = SelectObject(mem_dc, HGDIOBJ(bmp.hbitmap.0));
-                    SetStretchBltMode(hdc, HALFTONE);
-                    let _ = StretchBlt(
-                        hdc,
-                        0,
-                        0,
-                        dst_w,
-                        dst_h,
-                        Some(mem_dc),
-                        sx as i32,
-                        sy as i32,
-                        sw as i32,
-                        sh as i32,
-                        SRCCOPY,
-                    );
-                    SelectObject(mem_dc, prev);
-                    let _ = DeleteDC(mem_dc);
-                }
-
-                // P07：绘制 OCR 划选蓝色半透明高亮块
-                if !entry.selected_rects.is_empty() && entry.thumbnail_saved.is_none() {
-                    let img_w = entry.source_size.0.max(1) as f64;
-                    let img_h = entry.source_size.1.max(1) as f64;
-                    for r in &entry.selected_rects {
-                        let nx0 = (r[0] as f64 / img_w - entry.viewport.x) / entry.viewport.w.max(1e-4);
-                        let ny0 = (r[1] as f64 / img_h - entry.viewport.y) / entry.viewport.h.max(1e-4);
-                        let nx1 = ((r[0] + r[2]) as f64 / img_w - entry.viewport.x) / entry.viewport.w.max(1e-4);
-                        let ny1 = ((r[1] + r[3]) as f64 / img_h - entry.viewport.y) / entry.viewport.h.max(1e-4);
-                        let rc = RECT {
-                            left: (nx0 * dst_w as f64).round().clamp(0.0, dst_w as f64) as i32,
-                            top: (ny0 * dst_h as f64).round().clamp(0.0, dst_h as f64) as i32,
-                            right: (nx1 * dst_w as f64).round().clamp(0.0, dst_w as f64) as i32,
-                            bottom: (ny1 * dst_h as f64).round().clamp(0.0, dst_h as f64) as i32,
-                        };
-                        if rc.right > rc.left && rc.bottom > rc.top {
-                            blend_rounded_rect(hdc, rc, 2.0, (59, 130, 246, 92), Some((59, 130, 246, 180)));
-                        }
-                    }
-                }
-            }
-
-            // P02：视口右键拖选实时绿框预览
-            if let Some((s, e)) = entry.viewport_select_drag {
-                let sel_rc = RECT {
-                    left: s.0.min(e.0).clamp(0, dst_w),
-                    top: s.1.min(e.1).clamp(0, dst_h),
-                    right: s.0.max(e.0).clamp(0, dst_w),
-                    bottom: s.1.max(e.1).clamp(0, dst_h),
-                };
-                if sel_rc.right - sel_rc.left >= 4 && sel_rc.bottom - sel_rc.top >= 4 {
-                    blend_rounded_rect(hdc, sel_rc, 2.0, (16, 185, 129, 36), Some((16, 185, 129, 235)));
-                }
-            }
-
-            let border_color = if is_selected {
-                COLORREF(0x00F6823B) // RGB(59, 130, 246) vivid blue multi-select ring (P03)
-            } else if entry.options.locked {
-                COLORREF(0x000B9EF5) // RGB(245, 158, 11) amber lock border (P01)
-            } else if entry.options.passthrough {
-                COLORREF(0x00D4B606) // RGB(6, 182, 212) cyan
-            } else if entry.viewport_mode {
-                COLORREF(0x0081B910) // RGB(16, 185, 129) emerald viewport mode (P02)
-            } else if entry.focused || entry.hovered || entry.thumbnail_saved.is_some() {
-                COLORREF(0x00FF7716) // RGB(22, 119, 255) accent
+    fn pin_overlay(entry: &PinEntry, selected: bool, w: f32, h: f32) -> PinOverlayFrame {
+        let v = entry.viewport;
+        let mut frame = PinOverlayFrame {
+            viewport: [v.x as f32, v.y as f32, v.w as f32, v.h as f32],
+            transform: entry.transform,
+            source_size: Some(entry.source_size),
+            text_marks: if entry.thumbnail_saved.is_none() {
+                entry.text_marks.clone()
             } else {
-                COLORREF(0x0052525B)
-            };
-            let brush = CreateSolidBrush(border_color);
-            if !brush.is_invalid() {
-                FrameRect(hdc, &client, brush);
-                if is_selected
-                    || entry.options.locked
-                    || entry.options.passthrough
-                    || entry.viewport_mode
-                    || entry.focused
-                    || entry.thumbnail_saved.is_some()
-                {
-                    let inner = RECT {
-                        left: client.left + 1,
-                        top: client.top + 1,
-                        right: (client.right - 1).max(client.left + 1),
-                        bottom: (client.bottom - 1).max(client.top + 1),
-                    };
-                    FrameRect(hdc, &inner, brush);
-                }
-                let _ = DeleteObject(HGDIOBJ(brush.0));
-            }
-
-            // P05：按住 Alt 在贴图上实时绘制高对比取色放大镜与相对坐标
-            if entry.loupe_alt_active && entry.thumbnail_saved.is_none() {
-                if let (Some((lx, ly)), Some(rgba)) = (entry.loupe_client_pos, &entry.display_rgba) {
-                    let pt_img = client_to_image_px(
-                        lx,
-                        ly,
-                        dst_w,
-                        dst_h,
-                        rgba.width(),
-                        rgba.height(),
-                        entry.viewport,
-                    );
-                    let px_x = pt_img[0].floor() as i32;
-                    let px_y = pt_img[1].floor() as i32;
-                    let patch = sample_pin_patch_11x11(rgba, px_x, px_y);
-                    let center_rgb = patch[5 * 11 + 5];
-                    let (fmt_name, color_str, _) =
-                        format_pin_loupe_color(center_rgb, entry.loupe_format_idx);
-
-                    let cell = 8i32;
-                    let grid_px = cell * 11; // 88px
-                    let card_w = 148i32.min((dst_w - 8).max(88));
-                    let card_h = grid_px + 48;
-                    let card_x = if lx + 16 + card_w <= dst_w - 4 {
-                        lx + 16
-                    } else {
-                        (lx - 16 - card_w).max(4)
-                    };
-                    let card_y = if ly + 16 + card_h <= dst_h - 4 {
-                        ly + 16
-                    } else {
-                        (ly - 16 - card_h).max(4)
-                    };
-                    if card_w >= 88 && dst_h >= card_h + 8 {
-                        let card_rc = RECT {
-                            left: card_x,
-                            top: card_y,
-                            right: card_x + card_w,
-                            bottom: card_y + card_h,
-                        };
-                        blend_rounded_rect(hdc, card_rc, 8.0, (24, 26, 31, 240), Some((255, 255, 255, 42)));
-                        let gx0 = card_x + (card_w - grid_px) / 2;
-                        let gy0 = card_y + 6;
-                        for row in 0..11i32 {
-                            for col in 0..11i32 {
-                                let c = patch[(row * 11 + col) as usize];
-                                let cell_rc = RECT {
-                                    left: gx0 + col * cell,
-                                    top: gy0 + row * cell,
-                                    right: gx0 + (col + 1) * cell,
-                                    bottom: gy0 + (row + 1) * cell,
-                                };
-                                let border = if row == 5 && col == 5 {
-                                    Some((239, 68, 68, 255))
-                                } else {
-                                    None
-                                };
-                                blend_rounded_rect(hdc, cell_rc, 0.0, (c[0], c[1], c[2], 255), border);
-                            }
-                        }
-                        let prev_font = if !font.is_invalid() {
-                            Some(SelectObject(hdc, HGDIOBJ(font.0)))
-                        } else {
-                            None
-                        };
-                        SetBkMode(hdc, TRANSPARENT);
-                        SetTextColor(hdc, COLORREF(0x00F4F4F5));
-                        let mut line1_rc = RECT {
-                            left: card_x + 4,
-                            top: gy0 + grid_px + 3,
-                            right: card_x + card_w - 4,
-                            bottom: gy0 + grid_px + 21,
-                        };
-                        let mut w1 = wide_null(&format!("{fmt_name} {color_str}"));
-                        let l1 = w1.len().saturating_sub(1);
-                        DrawTextW(hdc, &mut w1[..l1], &mut line1_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                        SetTextColor(hdc, COLORREF(0x00A1A1AA));
-                        let mut line2_rc = RECT {
-                            left: card_x + 4,
-                            top: gy0 + grid_px + 21,
-                            right: card_x + card_w - 4,
-                            bottom: card_y + card_h - 2,
-                        };
-                        let mut w2 = wide_null(&format!("({lx}, {ly}) · C色/Alt+C坐标"));
-                        let l2 = w2.len().saturating_sub(1);
-                        DrawTextW(hdc, &mut w2[..l2], &mut line2_rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                        if let Some(prev) = prev_font {
-                            SelectObject(hdc, prev);
-                        }
-                    }
-                }
-            }
-
-            // 工具栏已移至贴图外部独立悬浮窗（PIN_TOOLBAR_CLASS_NAME），不再遮挡贴图本体内容
-
-            // Optional floating toast pill at top center (never overlaps bottom toolbar)
-            if let Some(text) = &entry.toast {
-                let pill_w =
-                    ((text.chars().count() as i32) * 11 + 28).clamp(80, (dst_w - 16).max(80));
-                let pill_h = 28;
-                let left = ((dst_w - pill_w) / 2).max(4);
-                let top = 10.min((dst_h - pill_h).max(2));
-                let mut pill_rect = RECT {
-                    left,
-                    top,
-                    right: (left + pill_w).min(dst_w - 4),
-                    bottom: (top + pill_h).min(dst_h - 4),
-                };
-                blend_rounded_rect(
-                    hdc,
-                    pill_rect,
-                    8.0,
-                    (24, 24, 27, 226),
-                    Some((255, 255, 255, 34)),
-                );
-                let prev_font = if !font.is_invalid() {
-                    Some(SelectObject(hdc, HGDIOBJ(font.0)))
-                } else {
-                    None
-                };
-                SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, COLORREF(0x00FFFFFF));
-                let mut wtext = wide_null(text);
-                let len = wtext.len().saturating_sub(1);
-                DrawTextW(
-                    hdc,
-                    &mut wtext[..len],
-                    &mut pill_rect,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
-                if let Some(prev) = prev_font {
-                    SelectObject(hdc, prev);
-                }
-            }
-
-            // P15：窗口画中画最小化 / 已关闭提示卡
-            if let PinKindState::WindowPip {
-                ref spec,
-                status,
-                ..
-            } = entry.kind
+                Vec::new()
+            },
+            opacity: if entry.peeking {
+                f32::from(PEEK_OPACITY_ALPHA) / 255.0
+            } else {
+                entry.options.opacity.clamp(0.2, 1.0) as f32
+            },
+            toast: entry.toast.clone(),
+            border_rgba: if selected {
+                [0.23, 0.51, 0.96, 1.0]
+            } else if entry.options.locked {
+                [0.96, 0.62, 0.04, 1.0]
+            } else if entry.options.passthrough {
+                [0.02, 0.71, 0.83, 1.0]
+            } else if entry.viewport_mode {
+                [0.06, 0.73, 0.51, 1.0]
+            } else if entry.focused || entry.hovered || entry.thumbnail_saved.is_some() {
+                [0.09, 0.47, 1.0, 1.0]
+            } else {
+                [0.36, 0.32, 0.32, 1.0]
+            },
+            border_width: if selected
+                || entry.options.locked
+                || entry.options.passthrough
+                || entry.viewport_mode
+                || entry.focused
+                || entry.thumbnail_saved.is_some()
             {
-                if status != PipStatus::Live {
-                    blend_rounded_rect(
-                        hdc,
-                        client,
-                        6.0,
-                        (24, 24, 27, 235),
-                        Some((255, 255, 255, 36)),
-                    );
-                    let prev_font = if !font.is_invalid() {
-                        Some(SelectObject(hdc, HGDIOBJ(font.0)))
-                    } else {
-                        None
-                    };
-                    SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, COLORREF(0x00F4F4F5));
-                    let notice = match status {
-                        PipStatus::Minimized => {
-                            format!("源窗口已最小化（{}）· 恢复后自动续播", spec.source_title)
-                        }
-                        PipStatus::Closed => {
-                            format!("源窗口已关闭（{}）", spec.source_title)
-                        }
-                        PipStatus::Live => String::new(),
-                    };
-                    let mut wn = wide_null(&notice);
-                    let ln = wn.len().saturating_sub(1);
-                    let mut nrc = client;
-                    DrawTextW(hdc, &mut wn[..ln], &mut nrc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                    if let Some(prev) = prev_font {
-                        SelectObject(hdc, prev);
-                    }
-                }
-            }
-
-            if !(EndPaint(entry.hwnd, &ps)).as_bool() {
-                tracing::warn!("EndPaint failed");
-            }
-        }
-    }
-
-    unsafe fn blend_glyph_mask(hdc: HDC, rc: RECT, mask: &MonochromeGlyphMask, rgb: (u8, u8, u8)) {
-        let w = mask.width as i32;
-        let h = mask.height as i32;
-        if w <= 0 || h <= 0 || mask.alpha.len() < (w * h) as usize {
-            return;
-        }
-        let dst_x = rc.left + ((rc.right - rc.left) - w) / 2;
-        let dst_y = rc.top + ((rc.bottom - rc.top) - h) / 2;
-        let mem_dc = CreateCompatibleDC(Some(hdc));
-        if mem_dc.is_invalid() {
-            return;
-        }
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
+                2.0
+            } else {
+                1.0
             },
             ..Default::default()
         };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let Ok(dib) = CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-        else {
-            let _ = DeleteDC(mem_dc);
-            return;
-        };
-        if !bits.is_null() {
-            let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
-            let (r, g, b) = (rgb.0 as u32, rgb.1 as u32, rgb.2 as u32);
-            for i in 0..(w * h) as usize {
-                let a = mask.alpha[i] as u32;
-                let off = i * 4;
-                dst[off] = ((b * a + 127) / 255) as u8;
-                dst[off + 1] = ((g * a + 127) / 255) as u8;
-                dst[off + 2] = ((r * a + 127) / 255) as u8;
-                dst[off + 3] = a as u8;
+        if entry.thumbnail_saved.is_none() {
+            for r in &entry.selected_rects {
+                frame.highlight_rects.push(entry.transform.source_rect_to_client(
+                    *r,
+                    entry.source_size.0,
+                    entry.source_size.1,
+                    v,
+                    w,
+                    h,
+                ));
             }
-            let prev = SelectObject(mem_dc, HGDIOBJ(dib.0));
-            let bf = BLENDFUNCTION {
-                BlendOp: AC_SRC_OVER as u8,
-                BlendFlags: 0,
-                SourceConstantAlpha: 255,
-                AlphaFormat: AC_SRC_ALPHA as u8,
-            };
-            let _ = GdiAlphaBlend(hdc, dst_x, dst_y, w, h, mem_dc, 0, 0, w, h, bf);
-            SelectObject(mem_dc, prev);
         }
-        let _ = DeleteObject(HGDIOBJ(dib.0));
-        let _ = DeleteDC(mem_dc);
+        if let Some((a, b)) = entry.viewport_select_drag {
+            let left = (a.0.min(b.0) as f32).clamp(0.0, w);
+            let right = (a.0.max(b.0) as f32).clamp(0.0, w);
+            let top = (a.1.min(b.1) as f32).clamp(0.0, h);
+            let bottom = (a.1.max(b.1) as f32).clamp(0.0, h);
+            if right - left >= 4.0 && bottom - top >= 4.0 {
+                frame.drag_select_rect = Some([left, top, right, bottom]);
+            }
+        }
+        if entry.loupe_alt_active
+            && entry.thumbnail_saved.is_none()
+            && w >= 96.0
+            && h >= 144.0
+            && let (Some((lx, ly)), Some(img)) = (entry.loupe_client_pos, &entry.display_rgba)
+        {
+            let (tw, th) = entry.transform.transformed_size(img.width(), img.height());
+            let pt = client_to_image_px(lx, ly, w as i32, h as i32, tw, th, v);
+            let (tx, ty) = (pt[0].floor() as i32, pt[1].floor() as i32);
+            let width = (w - 8.0).min(148.0);
+            let left = if lx as f32 + width + 20.0 <= w {
+                lx as f32 + 16.0
+            } else {
+                (lx as f32 - width - 16.0).max(4.0)
+            };
+            let top = if ly as f32 + 156.0 <= h {
+                ly as f32 + 16.0
+            } else {
+                (ly as f32 - 152.0).max(4.0)
+            };
+            frame.decorations.push(Decoration::Panel(
+                [left, top, left + width, top + 136.0],
+                8.0,
+                [0.09, 0.10, 0.12, 0.95],
+            ));
+            for j in -5..=5 {
+                for i in -5..=5 {
+                    let (sx, sy) =
+                        entry
+                            .transform
+                            .inverse_pixel(tx + i, ty + j, img.width(), img.height());
+                    let [r, g, b] =
+                        sample_display(entry, img, sx, sy).map(|v| f32::from(v) / 255.0);
+                    let x = left + (width - 88.0) * 0.5 + (i + 5) as f32 * 8.0;
+                    let y = top + 5.0 + (j + 5) as f32 * 8.0;
+                    let d = if i == 0 && j == 0 {
+                        frame.decorations.push(Decoration::Panel(
+                            [x, y, x + 8.0, y + 8.0],
+                            0.0,
+                            [1.0, 0.2, 0.2, 1.0],
+                        ));
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    frame.decorations.push(Decoration::Panel(
+                        [x + d, y + d, x + 8.0 - d, y + 8.0 - d],
+                        0.0,
+                        [r, g, b, 1.0],
+                    ));
+                }
+            }
+            let (csx, csy) = entry
+                .transform
+                .inverse_pixel(tx, ty, img.width(), img.height());
+            let (name, val, _) =
+                format_pin_loupe_color(sample_display(entry, img, csx, csy), entry.loupe_format_idx);
+            frame.decorations.push(Decoration::Label(
+                [left, top + 94.0, left + width, top + 114.0],
+                format!("{name} {val}"),
+            ));
+            frame.decorations.push(Decoration::Label(
+                [left, top + 114.0, left + width, top + 135.0],
+                format!("({lx}, {ly}) · C色/Alt+C坐标"),
+            ));
+        }
+        if let PinKindState::WindowPip { spec, status, .. } = &entry.kind {
+            let msg = match status {
+                PipStatus::Live => return frame,
+                PipStatus::Closed => format!("源窗口已关闭（{}）", spec.source_title),
+                PipStatus::Minimized => {
+                    format!("源窗口已最小化（{}）· 恢复后自动续播", spec.source_title)
+                }
+            };
+            frame.decorations.push(Decoration::Panel(
+                [0.0, 0.0, w, h],
+                6.0,
+                [0.09, 0.09, 0.11, 0.92],
+            ));
+            frame
+                .decorations
+                .push(Decoration::Label([0.0, 0.0, w, h], msg));
+        }
+        frame
+    }
+
+    fn paint_pin(entry: &mut PinEntry, selected: bool) -> Result<(), String> {
+        let (_, _, w, h) = get_rect_tuple(entry.hwnd)?;
+        let frame = pin_overlay(entry, selected, w as f32, h as f32);
+        let img = entry.display_rgba.as_ref().ok_or("贴图像素尚未就绪")?;
+        if entry.presenter.is_none() {
+            entry.presenter = Some(DCompPinPresenter::try_new(entry.hwnd, w, h)?);
+            entry.upload_pending = true;
+        }
+        let presenter = entry.presenter.as_mut().ok_or("贴图渲染器尚未就绪")?;
+        presenter.resize(w, h)?;
+        if entry.upload_pending {
+            presenter.upload_pixels(img.as_raw(), img.width(), img.height(), !entry.has_transparency)?;
+            entry.upload_pending = false;
+        }
+        presenter.present_frame(
+            entry.effects,
+            entry.has_transparency && entry.transparent_mode == TransparentBgMode::Checkerboard,
+            &frame,
+            false,
+        )
+    }
+
+    fn paint_toolbar(st: &mut ThreadState, hwnd: HWND) -> Result<(), String> {
+        let (_, _, w, h) = get_rect_tuple(hwnd)?;
+        let opts = st
+            .toolbar_owner_id
+            .as_ref()
+            .and_then(|id| st.pins_by_id.get(id))
+            .map(|e| e.options)
+            .unwrap_or_default();
+        let mut frame = PinOverlayFrame {
+            opacity: 238.0 / 255.0,
+            border_rgba: [0.0; 4],
+            ..Default::default()
+        };
+        for (btn, rc) in external_toolbar_btn_rects(st.toolbar_vertical) {
+            let hovered = st.toolbar_hovered_btn == Some(btn);
+            let color = match btn {
+                ToolbarBtn::Close if hovered => Some([0.88, 0.23, 0.23, 0.90]),
+                ToolbarBtn::Passthrough if opts.passthrough => Some([0.02, 0.71, 0.83, 0.90]),
+                _ if hovered => Some([1.0, 1.0, 1.0, 0.19]),
+                ToolbarBtn::Opacity if opts.opacity < 0.99 => Some([1.0, 1.0, 1.0, 0.12]),
+                _ => None,
+            };
+            let bounds = [
+                rc.left as f32,
+                rc.top as f32,
+                rc.right as f32,
+                rc.bottom as f32,
+            ];
+            if let Some(color) = color {
+                frame
+                    .decorations
+                    .push(Decoration::Panel(bounds, 6.0, color));
+            }
+            if let Some(mask) = pin_toolbar_icon_mask(btn, opts) {
+                let left = (rc.left + rc.right - mask.width as i32) as f32 * 0.5;
+                let top = (rc.top + rc.bottom - mask.height as i32) as f32 * 0.5;
+                frame.decorations.push(Decoration::Icon(
+                    [
+                        left,
+                        top,
+                        left + mask.width as f32,
+                        top + mask.height as f32,
+                    ],
+                    mask,
+                ));
+            } else {
+                frame
+                    .decorations
+                    .push(Decoration::Label(bounds, btn.fluent_glyph(opts).into()));
+            }
+        }
+        if st.toolbar_presenter.is_none() {
+            let mut presenter = DCompPinPresenter::try_new(hwnd, w, h)?;
+            presenter.upload_pixels(&[24, 24, 27, 255], 1, 1, true)?;
+            st.toolbar_presenter = Some(presenter);
+        }
+        let presenter = st
+            .toolbar_presenter
+            .as_mut()
+            .ok_or("工具栏渲染器尚未就绪")?;
+        presenter.resize(w, h)?;
+        presenter.present_frame(PinImageEffects::default(), false, &frame, false)
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -3791,6 +3693,7 @@ mod win {
                     let Some(entry) = st.pins_by_id.get(id) else {
                         return false;
                     };
+                    if entry.options.passthrough && !entry.input_override { return true; }
                     if !entry.has_transparency
                         || entry.transparent_mode != TransparentBgMode::IgnoreMouse
                         || entry.thumbnail_saved.is_some()
@@ -3808,15 +3711,23 @@ mod win {
                     let Some(bmp) = &entry.bitmap else {
                         return false;
                     };
-                    is_pixel_transparent_at(
-                        &entry.alpha_mask,
-                        bmp.width,
-                        bmp.height,
-                        w as i32,
-                        h as i32,
+                    let src_pt = entry.transform.client_to_source_px(
                         cx,
                         cy,
-                    )
+                        w as i32,
+                        h as i32,
+                        bmp.width,
+                        bmp.height,
+                        entry.viewport,
+                    );
+                    let ix = (src_pt[0].floor() as u32).min(bmp.width.saturating_sub(1)) as usize;
+                    let iy = (src_pt[1].floor() as u32).min(bmp.height.saturating_sub(1)) as usize;
+                    entry
+                        .alpha_mask
+                        .get(iy * bmp.width as usize + ix)
+                        .copied()
+                        .unwrap_or(255)
+                        < 16
                 });
                 if transparent_hit {
                     return LRESULT(HTTRANSPARENT as isize);
@@ -3824,19 +3735,25 @@ mod win {
                 return LRESULT(HTCLIENT as isize);
             }
             WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                let _paint_dc = unsafe { BeginPaint(hwnd, &mut ps) };
                 THREAD_STATE.with(|cell| {
-                    let Ok(state) = cell.try_borrow() else {
-                        return;
-                    };
-                    if let Some(st) = state.as_ref() {
-                        if let Some(id) = st.id_by_hwnd.get(&key) {
-                            if let Some(entry) = st.pins_by_id.get(id) {
-                                let is_selected = st.selected_ids.contains(id);
-                                paint_pin(entry, is_selected, st.font, st.icon_font);
-                            }
+                    let Ok(mut state) = cell.try_borrow_mut() else { return };
+                    let Some(st) = state.as_mut() else { return };
+                    let Some(id) = st.id_by_hwnd.get(&key) else { return };
+                    let Some(entry) = st.pins_by_id.get_mut(id) else { return };
+                    if !unsafe { IsWindowVisible(hwnd) }.as_bool() { return }
+                    let selected = st.selected_ids.contains(id);
+                    if let Err(first) = paint_pin(entry, selected) {
+                        entry.presenter = None;
+                        if let Err(err) = paint_pin(entry, selected) {
+                            entry.presenter = None;
+                            tracing::error!(%first, %err, "贴图渲染失败");
+                            entry.app.events.report("pin", format!("贴图渲染失败：{err}"));
                         }
                     }
                 });
+                let _ended = unsafe { EndPaint(hwnd, &ps) };
                 return LRESULT(0);
             }
             WM_SETFOCUS => {
@@ -3967,53 +3884,6 @@ mod win {
                     {
                         apply_zoom(entry, dpi as f64 / old as f64, None, None);
                     }
-                });
-                return LRESULT(0);
-            }
-            WM_TIMER if wparam.0 == DETAIL_TIMER_ID => {
-                if let Err(err) = KillTimer(Some(hwnd), DETAIL_TIMER_ID) {
-                    tracing::debug!("停止贴图细节定时器失败：{err}");
-                }
-                THREAD_STATE.with(|cell| {
-                    let Ok(mut state) = cell.try_borrow_mut() else { return };
-                    let Some(st) = state.as_mut() else { return };
-                    let Some(id) = st.id_by_hwnd.get(&key) else { return };
-                    let others: usize = st.pins_by_id.iter().filter(|(k, _)| *k != id)
-                        .filter_map(|(_, e)| e.bitmap.as_ref().map(|b| b.bytes)).sum();
-                    let Some(entry) = st.pins_by_id.get_mut(id) else { return };
-                    let (w, h) = entry.source_size;
-                    let size = detail_dimensions(w, h, detail_demand(entry));
-                    if entry.bitmap.as_ref().is_some_and(|b| (b.width, b.height) == size) {
-                        return;
-                    }
-                    if others + size.0 as usize * size.1 as usize * 4 > MAX_DECODED_BUDGET_BYTES {
-                        set_pin_toast(entry, "贴图内存已达上限，保留当前预览");
-                        return;
-                    }
-                    let Some(current) = &entry.display_rgba else { return };
-                    if DETAIL_BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) {
-                        schedule_detail(entry);
-                        return;
-                    }
-                    let previous = Arc::downgrade(current);
-                    let id = id.clone();
-                    let source = active_source_png(entry);
-                    let transform = entry.transform;
-                    let effects = entry.effects;
-                    let mode = entry.transparent_mode;
-                    let marks = entry.text_marks.clone();
-                    let demand = detail_demand(entry);
-                    crate::spawn(async move {
-                        let pixels = image::load_from_memory(&source)
-                            .map_err(|err| err.to_string())
-                            .map(|img| prepare_display_pixels(
-                                img.into_rgba8(), transform, effects, mode, &marks, demand,
-                            ));
-                        if let Err(err) = send(ManagerCommand::DetailReady { id, previous, pixels }) {
-                            DETAIL_BUSY.store(false, std::sync::atomic::Ordering::Release);
-                            tracing::warn!("高清贴图回传失败：{err}");
-                        }
-                    });
                 });
                 return LRESULT(0);
             }
@@ -4220,7 +4090,7 @@ mod win {
                                         && !entry.ocr_blocks.is_empty()
                                     {
                                         if entry.bitmap.is_some() {
-                                            let img_pt = client_to_image_px(
+                                            let img_pt = entry.transform.client_to_source_px(
                                                 cx,
                                                 cy,
                                                 client_w,
@@ -4420,7 +4290,7 @@ mod win {
                                     // P07：OCR 文本划选拖动更新
                                     if let Some((start_img, _)) = entry.ocr_drag {
                                         if entry.bitmap.is_some() {
-                                            let cur_img = client_to_image_px(
+                                            let cur_img = entry.transform.client_to_source_px(
                                                 cx,
                                                 cy,
                                                 client_w,
@@ -4452,7 +4322,7 @@ mod win {
                                         && !entry.ocr_blocks.is_empty()
                                     {
                                         if entry.bitmap.is_some() {
-                                            let img_pt = client_to_image_px(
+                                            let img_pt = entry.transform.client_to_source_px(
                                                 cx,
                                                 cy,
                                                 client_w,
@@ -4758,7 +4628,7 @@ mod win {
                                         if entry.bitmap.is_some() {
                                             let cw = (client.right - client.left).max(1);
                                             let ch = (client.bottom - client.top).max(1);
-                                            let pt_img = client_to_image_px(
+                                            let pt_img = entry.transform.client_to_source_px(
                                                 cx,
                                                 cy,
                                                 cw,
@@ -4850,7 +4720,6 @@ mod win {
                                         };
                                         entry.viewport = entry.viewport.zoom_content_around(factor, rx, ry);
                                         entry.pixel_exact = false;
-                                        schedule_detail(entry);
                                         let _ = InvalidateRect(Some(hwnd), None, false);
                                     } else if alt {
                                         // P01：Alt+滚轮 1% 精细缩放
@@ -4922,9 +4791,13 @@ mod win {
                                                 .collect()
                                         };
                                         for pid in &targets {
-                                            if let Some(e) = st.pins_by_id.get(pid) {
-                                                let _ = ShowWindow(e.hwnd, SW_HIDE);
+                                            if let Some(e) = st.pins_by_id.get_mut(pid) {
+                                                let _hidden = ShowWindow(e.hwnd, SW_HIDE);
+                                                e.presenter = None;
                                             }
+                                        }
+                                        if st.toolbar_owner_id.as_ref().is_some_and(|id| targets.contains(id)) {
+                                            hide_external_toolbar(st);
                                         }
                                         st.hidden_by_b = targets;
                                     }
@@ -4990,7 +4863,7 @@ mod win {
                                             &entry.display_rgba,
                                             get_rect_tuple(hwnd),
                                         ) {
-                                            let pt_img = client_to_image_px(
+                                            let pt_img = entry.transform.client_to_source_px(
                                                 lx,
                                                 ly,
                                                 w as i32,
@@ -5001,7 +4874,7 @@ mod win {
                                             );
                                             let px_x = (pt_img[0].floor() as u32).min(rgba.width().saturating_sub(1));
                                             let px_y = (pt_img[1].floor() as u32).min(rgba.height().saturating_sub(1));
-                                            let p = rgba.get_pixel(px_x, px_y).0;
+                                            let p = sample_display(entry, rgba, px_x as i32, px_y as i32);
                                             let (name, val, _) =
                                                 format_pin_loupe_color([p[0], p[1], p[2]], entry.loupe_format_idx);
                                             let pid = entry.id.clone();
@@ -5470,7 +5343,6 @@ mod win {
                                             {
                                                 entry.viewport = sub;
                                                 entry.pixel_exact = false;
-                                                schedule_detail(entry);
                                                 consumed_viewport_drag = true;
                                                 set_pin_toast(
                                                     entry,
@@ -5539,49 +5411,6 @@ mod win {
 
     fn process_command(cmd: ManagerCommand) {
         match cmd {
-            ManagerCommand::DetailReady { id, previous, pixels } => {
-                DETAIL_BUSY.store(false, std::sync::atomic::Ordering::Release);
-                THREAD_STATE.with(|cell| {
-                    let mut state = cell.borrow_mut();
-                    let Some(st) = state.as_mut() else { return };
-                    let others: usize = st.pins_by_id.iter().filter(|(k, _)| *k != &id)
-                        .filter_map(|(_, e)| e.bitmap.as_ref().map(|b| b.bytes)).sum();
-                    let Some(entry) = st.pins_by_id.get_mut(&id) else { return };
-                    // 关闭、换图、切换滤镜或缩放到另一档后，禁止旧任务覆盖新图。
-                    if !entry.display_rgba.as_ref().is_some_and(|current|
-                        previous.ptr_eq(&Arc::downgrade(current))) {
-                        return;
-                    }
-                    let (rgba, transparent, mask) = match pixels {
-                        Ok(data) => data,
-                        Err(err) => {
-                            set_pin_toast(entry, format!("加载高清预览失败：{err}"));
-                            return;
-                        }
-                    };
-                    let (w, h) = entry.source_size;
-                    if rgba.dimensions() != detail_dimensions(w, h, detail_demand(entry)) {
-                        schedule_detail(entry);
-                        return;
-                    }
-                    if others.saturating_add(rgba.as_raw().len()) > MAX_DECODED_BUDGET_BYTES {
-                        set_pin_toast(entry, "贴图内存已达上限，保留当前预览");
-                        return;
-                    }
-                    match rgba_to_hbitmap_direct(&rgba) {
-                        Ok(bitmap) => {
-                            entry.bitmap = Some(bitmap);
-                            entry.display_rgba = Some(Arc::new(rgba));
-                            entry.has_transparency = transparent;
-                            entry.alpha_mask = mask;
-                            if !unsafe { InvalidateRect(Some(entry.hwnd), None, false) }.as_bool() {
-                                tracing::debug!("贴图细节重绘请求失败");
-                            }
-                        }
-                        Err(err) => set_pin_toast(entry, format!("刷新高清预览失败：{err}")),
-                    }
-                });
-            }
             ManagerCommand::Create {
                 app,
                 id,
@@ -5613,22 +5442,25 @@ mod win {
                             "当前活跃贴图已达上限（{MAX_ACTIVE_PINS} 张），请先关闭部分贴图"
                         ));
                     }
-                    let src_rgba = if let Some(img) = rgba {
-                        img
-                    } else {
-                        image::load_from_memory(png.as_ref())
+                    let source = match rgba {
+                        Some(img) => img,
+                        None => Arc::new(image::load_from_memory(png.as_ref())
                             .map_err(|e| format!("解码贴图 PNG 失败：{e}"))?
-                            .to_rgba8()
+                            .into_rgba8()),
                     };
-                    let source_size = src_rgba.dimensions();
-                    let (bmp, disp_rgba, has_transparency, alpha_mask) = build_display_bundle(
-                        src_rgba,
-                        PinTransform::default(),
-                        PinImageEffects::default(),
-                        TransparentBgMode::Checkerboard,
-                        &[],
-                        width.max(height),
-                    )?;
+                    let source_size = source.dimensions();
+                    let tex_size = gpu_texture_dimensions(source_size.0, source_size.1);
+                    // 原始纹理只上传一次，常规 4K/8K 大图零 CPU 降采样，预览缩放完全由 GPU 纹理采样完成。
+                    let (disp_rgba, has_transparency, alpha_mask) = if tex_size == source_size {
+                        let alpha = image_has_transparency(&source);
+                        let mask = if alpha { source.pixels().map(|p| p.0[3]).collect() } else { Vec::new() };
+                        (source, alpha, mask)
+                    } else {
+                        let (pixels, alpha, mask) =
+                            prepare_source_texture_pixels(Arc::unwrap_or_clone(source));
+                        (Arc::new(pixels), alpha, mask)
+                    };
+                    let bmp = DisplaySize::from_image(&disp_rgba);
                     if decoded_total.saturating_add(bmp.bytes) > MAX_DECODED_BUDGET_BYTES {
                         return Err("贴图内存占用已达安全上限，请先关闭部分贴图".into());
                     }
@@ -5649,7 +5481,7 @@ mod win {
                     let title_w = wide_null("DockMapper 贴图");
                     let hinstance = unsafe { GetModuleHandleW(None) }
                         .map_err(|e| format!("获取模块句柄失败：{e}"))?;
-                    let mut ex_style = WS_EX_LAYERED;
+                    let mut ex_style = WS_EX_NOREDIRECTIONBITMAP;
                     if options.always_on_top {
                         ex_style |= WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
                     } else {
@@ -5743,7 +5575,9 @@ mod win {
                         translated_png: None,
                         show_translated: false,
                         bitmap: Some(bmp),
-                        display_rgba: Some(Arc::new(disp_rgba)),
+                        presenter: None,
+                        upload_pending: true,
+                        display_rgba: Some(disp_rgba),
                         source_size,
                         pixel_exact: false,
                         display_dpi: unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) },
@@ -5782,6 +5616,15 @@ mod win {
                         drag: None,
                         toast: None,
                     };
+                    // 首帧实际呈现成功后才确认创建，避免把空窗报告成贴图成功。
+                    if let Err(err) = paint_pin(&mut entry, false) {
+                        if let PinKindState::WindowPip { spec, thumb_id, source_hidden, .. } = &entry.kind {
+                            unregister_dwm_pip(*thumb_id);
+                            if *source_hidden { set_source_window_hidden(spec.source_hwnd,false); }
+                        }
+                        if let Err(e) = unsafe { DestroyWindow(hwnd) } { tracing::warn!(%e, "释放失败贴图窗口"); }
+                        return Err(err);
+                    }
                     if start_anim_timer {
                         schedule_anim_timer(&entry);
                     }
@@ -5797,6 +5640,17 @@ mod win {
                             st.pins_by_id.insert(id, entry);
                         }
                     });
+                    // 零容量握手，过期的创建请求绝不显示。销毁时不能持有 THREAD_STATE 借用。
+                    if reply.send(Ok((actual_w, actual_h))).is_err() {
+                        if let Err(e) = unsafe { DestroyWindow(hwnd) } {
+                            tracing::warn!(%e, "取消贴图时销毁窗口失败");
+                        }
+                        return Ok(());
+                    }
+                    // PNG 就绪前不接受依赖原图的编辑，仍立即显示像素。
+                    if ocr_png.is_empty() {
+                        let _previous = unsafe { EnableWindow(hwnd, false) };
+                    }
                     // Show and paint AFTER releasing THREAD_STATE borrow!
                     unsafe {
                         let _previous_state = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -5811,16 +5665,20 @@ mod win {
                             },
                         ));
                     }
-                    Ok((actual_w, actual_h))
+                    Ok::<(), String>(())
                 })();
-                // 接收方已取消或退出时，允许丢弃通道通知。
-                let _ = reply.send(res);
+                if let Err(err) = res {
+                    // 超时后接收方可能已退出。
+                    let _ = reply.send(Err(err));
+                }
             }
             ManagerCommand::UpdatePng { id, png } => {
+                let mut enable = None;
                 THREAD_STATE.with(|cell| {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         if let Some(entry) = st.pins_by_id.get_mut(&id) {
                             if entry.original_png.is_empty() {
+                                enable = Some(entry.hwnd);
                                 entry.original_png = Arc::clone(&png);
                             }
                             entry.png = Arc::clone(&png);
@@ -5835,6 +5693,9 @@ mod win {
                         }
                     }
                 });
+                if let Some(hwnd) = enable {
+                    let _previous = unsafe { EnableWindow(hwnd, true) };
+                }
             }
             ManagerCommand::SetOcrBlocks { id, blocks } => {
                 THREAD_STATE.with(|cell| {
@@ -5889,11 +5750,12 @@ mod win {
                     if let Some(st) = cell.borrow_mut().as_mut() {
                         st.selected_ids.clear();
                         st.hidden_by_b.clear();
+                        if st.toolbar_owner_id.as_ref().is_some_and(|id| !visible_ids.contains(id)) {
+                            hide_external_toolbar(st);
+                        }
                         for (pid, entry) in st.pins_by_id.iter_mut() {
                             let show = visible_ids.contains(pid);
-                            if show && entry.bitmap.is_none() {
-                                let _ = rebuild_pin_bitmap(entry);
-                            }
+                            if !show { entry.presenter = None; }
                             actions.push((entry.hwnd, show));
                         }
                     }
@@ -5919,10 +5781,8 @@ mod win {
             ManagerCommand::Destroy { id, reply } => {
                 let hwnd = THREAD_STATE.with(|cell| {
                     let mut state = cell.borrow_mut();
-                    let st = state.as_mut()?;
-                    let entry = st.pins_by_id.remove(&id)?;
-                    st.id_by_hwnd.remove(&(entry.hwnd.0 as isize));
-                    Some(entry.hwnd)
+                    // 由 WM_DESTROY 统一移除条目、工具栏与画中画资源。
+                    state.as_mut()?.pins_by_id.get(&id).map(|entry| entry.hwnd)
                 });
                 let res = if let Some(hwnd) = hwnd {
                     unsafe { DestroyWindow(hwnd) }.map_err(|e| e.to_string())
@@ -5956,20 +5816,20 @@ mod win {
             ManagerCommand::SetVisible { id, visible, reply } => {
                 let res = (|| -> Result<(), String> {
                     if visible {
-                        let hwnd = THREAD_STATE.with(|cell| {
+                        let hwnd = THREAD_STATE.with(|cell| -> Result<HWND, String> {
                             let mut state = cell.borrow_mut();
-                            let st = state.as_mut()?;
-                            let entry = st.pins_by_id.get_mut(&id)?;
+                            let st = state.as_mut().ok_or("贴图管理器已退出")?;
+                            let entry = st.pins_by_id.get_mut(&id).ok_or("贴图窗口不存在")?;
                             if entry.bitmap.is_none() {
-                                let _ = rebuild_pin_bitmap(entry);
+                                rebuild_pin_bitmap(entry)?;
                             }
-                            Some(entry.hwnd)
-                        });
-                        let Some(hwnd) = hwnd else {
-                            return Err("贴图窗口不存在".into());
-                        };
+                            if entry.presenter.is_none() {
+                                paint_pin(entry, st.selected_ids.contains(&id))?;
+                            }
+                            Ok(entry.hwnd)
+                        })?;
                         unsafe {
-                            let _previous_state = ShowWindow(hwnd, SW_SHOW);
+                            let _previous_state = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     } else {
@@ -5977,9 +5837,13 @@ mod win {
                             let mut state = cell.borrow_mut();
                             let st = state.as_mut()?;
                             let entry = st.pins_by_id.get_mut(&id)?;
-                            // Release decoded BGRA bitmap while hidden to keep RAM minimal.
-                            entry.bitmap = None;
-                            Some(entry.hwnd)
+                            // 隐藏时释放交换链和纹理，恢复时从已有像素重新上传。
+                            entry.presenter = None;
+                            let hwnd = entry.hwnd;
+                            if st.toolbar_owner_id.as_ref() == Some(&id) {
+                                hide_external_toolbar(st);
+                            }
+                            Some(hwnd)
                         });
                         let Some(hwnd) = hwnd else {
                             return Err("贴图窗口不存在".into());
@@ -6103,8 +5967,9 @@ mod win {
     fn manager() -> Result<&'static ManagerHandle, String> {
         MANAGER
             .get_or_init(|| {
-                let (tx, rx) = mpsc::channel::<ManagerCommand>();
-                let (ready_tx, ready_rx) = mpsc::channel::<u32>();
+                let queue = CommandQueue::default();
+                let pending = queue.clone();
+                let (ready_tx, ready_rx) = mpsc::sync_channel::<isize>(0);
                 std::thread::Builder::new()
                     .name("dockmapper-native-pins".into())
                     .spawn(move || {
@@ -6123,7 +5988,7 @@ mod win {
                             };
                             if RegisterClassExW(&wc) == 0
                                 && windows::core::Error::from_thread().code()
-                                    != windows::core::HRESULT::from_win32(1410)
+                                    != windows::Win32::Foundation::ERROR_CLASS_ALREADY_EXISTS.to_hresult()
                             {
                                 tracing::error!("注册原生贴图窗口类失败");
                                 return;
@@ -6141,50 +6006,13 @@ mod win {
                             };
                             let _ = RegisterClassExW(&tb_wc);
 
-                            let face = wide_null("Microsoft YaHei UI");
-                            let font = CreateFontW(
-                                -13,
-                                0,
-                                0,
-                                0,
-                                500,
-                                0,
-                                0,
-                                0,
-                                FONT_CHARSET(1),
-                                FONT_OUTPUT_PRECISION(0),
-                                FONT_CLIP_PRECISION(0),
-                                FONT_QUALITY(5),
-                                0,
-                                PCWSTR(face.as_ptr()),
-                            );
-
-                            let icon_face = wide_null("Segoe Fluent Icons");
-                            let icon_font = CreateFontW(
-                                -15,
-                                0,
-                                0,
-                                0,
-                                400,
-                                0,
-                                0,
-                                0,
-                                FONT_CHARSET(1),
-                                FONT_OUTPUT_PRECISION(0),
-                                FONT_CLIP_PRECISION(0),
-                                FONT_QUALITY(4), // ANTIALIASED_QUALITY
-                                0,
-                                PCWSTR(icon_face.as_ptr()),
-                            );
-
                             THREAD_STATE.with(|cell| {
                                 *cell.borrow_mut() = Some(ThreadState {
                                     pins_by_id: HashMap::new(),
                                     id_by_hwnd: HashMap::new(),
                                     selected_ids: HashSet::new(),
                                     hidden_by_b: Vec::new(),
-                                    font,
-                                    icon_font,
+                                    toolbar_presenter: None,
                                     toolbar_hwnd: None,
                                     toolbar_owner_id: None,
                                     toolbar_hovered: false,
@@ -6194,21 +6022,26 @@ mod win {
                                 });
                             });
 
-                            let tid = GetCurrentThreadId();
+                            let Ok(wake) = CreateWindowExW(
+                                Default::default(),
+                                windows::core::w!("STATIC"),
+                                None,
+                                Default::default(),
+                                0,
+                                0,
+                                0,
+                                0,
+                                Some(HWND_MESSAGE),
+                                None,
+                                None,
+                                None,
+                            ) else {
+                                return;
+                            };
+                            if ready_tx.send(wake.0 as isize).is_err() {
+                                return;
+                            }
                             let mut msg = MSG::default();
-                            // Force message queue creation before signaling ready.
-                            // 返回值是先前状态、消息可用性或释放计数，不表示操作错误。
-                            let _previous_state =
-                                windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
-                                    &mut msg,
-                                    None,
-                                    0,
-                                    0,
-                                    windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE,
-                                );
-                            // 接收方已取消或退出时，允许丢弃通道通知。
-                            let _ = ready_tx.send(tid);
-
                             loop {
                                 let result = GetMessageW(&mut msg, None, 0, 0).0;
                                 if result <= 0 {
@@ -6217,21 +6050,35 @@ mod win {
                                     }
                                     break;
                                 }
-                                if msg.message == WM_PIN_CMD {
-                                    while let Ok(cmd) = rx.try_recv() {
+                                if msg.hwnd != wake || msg.message != WM_PIN_CMD {
+                                    // TranslateMessage 返回是否转换了字符消息。
+                                    let _translated = TranslateMessage(&msg);
+                                    DispatchMessageW(&msg);
+                                }
+                                // 菜单或 OLE 的嵌套循环可能已消费唤醒消息。仅在外层处理，避免重入。
+                                for _ in 0..64 {
+                                    let Some((deadline, cmd)) =
+                                        pending.lock().ok().and_then(|mut q| q.pop_front())
+                                    else {
+                                        break;
+                                    };
+                                    if Instant::now() < deadline
+                                        || matches!(
+                                            cmd,
+                                            ManagerCommand::UpdatePng { .. }
+                                        )
+                                    {
                                         process_command(cmd);
                                     }
-                                    continue;
                                 }
-                                // 返回值是先前状态、消息可用性或释放计数，不表示操作错误。
-                                let _previous_state = TranslateMessage(&msg);
-                                DispatchMessageW(&msg);
                             }
                         }
                     })
                     .map_err(|error| format!("启动原生贴图线程失败：{error}"))?;
-                let thread_id = ready_rx.recv().map_err(|_| "原生贴图线程初始化失败")?;
-                Ok(ManagerHandle { thread_id, tx })
+                let hwnd = ready_rx
+                    .recv_timeout(COMMAND_WAIT)
+                    .map_err(|e| format!("原生贴图线程初始化失败：{e}"))?;
+                Ok(ManagerHandle { hwnd, queue })
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -6239,13 +6086,16 @@ mod win {
 
     fn send(cmd: ManagerCommand) -> Result<(), String> {
         let mgr = manager()?;
-        mgr.tx
-            .send(cmd)
-            .map_err(|_| "原生贴图线程不可用".to_string())?;
-        unsafe {
-            PostThreadMessageW(mgr.thread_id, WM_PIN_CMD, WPARAM(0), LPARAM(0))
-                .map_err(|error| format!("投递贴图消息失败：{error}"))?;
+        let mut pending = mgr.queue.lock().map_err(|_| "贴图队列锁损坏")?;
+        if pending.len() >= 64 {
+            return Err("贴图请求过多，请稍后重试".into());
         }
+        // 同一把锁保证接收线程在入队后才能取到命令，投递失败不会留下孤立请求。
+        unsafe {
+            PostMessageW(Some(HWND(mgr.hwnd as _)), WM_PIN_CMD, WPARAM(0), LPARAM(0))
+                .map_err(|e| format!("投递贴图消息失败：{e}"))?;
+        }
+        pending.push_back((Instant::now() + COMMAND_WAIT, cmd));
         Ok(())
     }
 
@@ -6291,7 +6141,7 @@ mod win {
     pub fn create_with_rgba(
         app: PinContext,
         id: String,
-        rgba: image::RgbaImage,
+        rgba: Arc<image::RgbaImage>,
         x: i32,
         y: i32,
         width: u32,
@@ -6312,10 +6162,28 @@ mod win {
         )
     }
 
-    pub fn update_png(id: String, png: Arc<[u8]>) {
-        if let Err(error) = send(ManagerCommand::UpdatePng { id, png }) {
-            tracing::warn!(?error, "send failed");
-        }
+    #[cfg(test)]
+    pub(crate) fn cancelled_create(app: PinContext, id: String) {
+        let (reply, receiver) = mpsc::sync_channel(0);
+        drop(receiver);
+        send(ManagerCommand::Create {
+            app,
+            id,
+            png: Arc::from([]),
+            rgba: Some(Arc::new(image::RgbaImage::new(20, 20))),
+            x: -22000,
+            y: -22000,
+            width: 20,
+            height: 20,
+            options: PinOptions::default(),
+            kind: PinKindData::Image,
+            reply,
+        })
+        .unwrap();
+    }
+
+    pub fn update_png(id: String, png: Arc<[u8]>) -> Result<(), String> {
+        send(ManagerCommand::UpdatePng { id, png })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6323,7 +6191,7 @@ mod win {
         app: PinContext,
         id: String,
         png: Arc<[u8]>,
-        rgba: Option<image::RgbaImage>,
+        rgba: Option<Arc<image::RgbaImage>>,
         x: i32,
         y: i32,
         width: u32,
@@ -6331,7 +6199,7 @@ mod win {
         options: PinOptions,
         kind: PinKindData,
     ) -> Result<(u32, u32), String> {
-        let (reply, rx) = mpsc::channel();
+        let (reply, rx) = mpsc::sync_channel(0);
         send(ManagerCommand::Create {
             app,
             id,
@@ -6345,7 +6213,8 @@ mod win {
             kind,
             reply,
         })?;
-        rx.recv().map_err(|_| "创建原生贴图超时".to_string())?
+        rx.recv_timeout(COMMAND_WAIT)
+            .map_err(|e| format!("创建原生贴图失败：{e}"))?
     }
 
     pub fn destroy(id: &str) -> Result<(), String> {
@@ -6354,7 +6223,8 @@ mod win {
             id: id.to_owned(),
             reply,
         })?;
-        rx.recv().map_err(|_| "关闭贴图超时".to_string())?
+        rx.recv_timeout(COMMAND_WAIT)
+            .map_err(|e| format!("关闭贴图失败：{e}"))?
     }
 
     pub fn exists(id: &str) -> bool {
@@ -6367,7 +6237,7 @@ mod win {
         {
             return false;
         }
-        rx.recv().unwrap_or(false)
+        rx.recv_timeout(COMMAND_WAIT).unwrap_or(false)
     }
 
     pub fn is_visible(id: &str) -> Result<bool, String> {
@@ -6376,7 +6246,8 @@ mod win {
             id: id.to_owned(),
             reply,
         })?;
-        rx.recv().map_err(|_| "读取贴图可见状态超时".to_string())?
+        rx.recv_timeout(COMMAND_WAIT)
+            .map_err(|e| format!("读取贴图可见状态失败：{e}"))?
     }
 
     pub fn set_visible(id: &str, visible: bool) -> Result<(), String> {
@@ -6386,7 +6257,8 @@ mod win {
             visible,
             reply,
         })?;
-        rx.recv().map_err(|_| "切换贴图可见状态超时".to_string())?
+        rx.recv_timeout(COMMAND_WAIT)
+            .map_err(|e| format!("切换贴图可见状态失败：{e}"))?
     }
 
     pub fn set_enabled(id: &str, enabled: bool) -> Result<(), String> {
@@ -6396,7 +6268,8 @@ mod win {
             enabled,
             reply,
         })?;
-        rx.recv().map_err(|_| "切换贴图交互状态超时".to_string())?
+        rx.recv_timeout(COMMAND_WAIT)
+            .map_err(|e| format!("切换贴图交互状态失败：{e}"))?
     }
 
     pub fn apply_options(id: &str, options: PinOptions) -> Result<(), String> {
@@ -6406,7 +6279,8 @@ mod win {
             options,
             reply,
         })?;
-        rx.recv().map_err(|_| "更新贴图选项超时".to_string())?
+        rx.recv_timeout(COMMAND_WAIT)
+            .map_err(|e| format!("更新贴图选项失败：{e}"))?
     }
 
     pub fn get_geometry(id: &str) -> Result<(i32, i32, u32, u32), String> {
@@ -6415,7 +6289,8 @@ mod win {
             id: id.to_owned(),
             reply,
         })?;
-        rx.recv().map_err(|_| "读取贴图几何信息超时".to_string())?
+        rx.recv_timeout(COMMAND_WAIT)
+            .map_err(|e| format!("读取贴图几何信息失败：{e}"))?
     }
 
     pub fn set_geometry(id: &str, x: i32, y: i32, width: u32, height: u32) -> Result<(), String> {
@@ -6428,7 +6303,8 @@ mod win {
             height,
             reply,
         })?;
-        rx.recv().map_err(|_| "设置贴图几何信息超时".to_string())?
+        rx.recv_timeout(COMMAND_WAIT)
+            .map_err(|e| format!("设置贴图几何信息失败：{e}"))?
     }
 
     pub fn show_toast(id: &str, text: impl Into<String>) {
@@ -6484,7 +6360,7 @@ mod win {
         if send(ManagerCommand::ActivePinIds { reply }).is_err() {
             return Vec::new();
         }
-        rx.recv().unwrap_or_default()
+        rx.recv_timeout(COMMAND_WAIT).unwrap_or_default()
     }
 }
 
@@ -6495,6 +6371,9 @@ pub use win::{
     set_ocr_blocks, set_translated_png, set_visible, show_toast, toggle_all_passthrough,
     update_png,
 };
+
+#[cfg(test)]
+pub(super) use win::cancelled_create;
 
 #[cfg(test)]
 mod tests {
@@ -6530,12 +6409,65 @@ mod tests {
     }
 
     #[test]
-    fn pin_detail_tracks_zoom_without_exceeding_source_or_pixel_budget() {
-        assert_eq!(detail_dimensions(6000, 1000, 1600), (2048, 341));
-        assert_eq!(detail_dimensions(6000, 1000, 6000), (6000, 1000));
-        let (w, h) = detail_dimensions(16000, 8000, 16000);
-        assert!(w * h <= 8_388_608);
-        assert_eq!(compute_arrow_nudge(-1000, 5, 400, 200, 1_000_000, 0, -1920, 0, 0, 1080), (-400, 5));
+    fn gpu_texture_dimensions_preserve_4k_8k_and_clamp_only_above_hardware_limit() {
+        assert_eq!(gpu_texture_dimensions(3840, 2160), (3840, 2160));
+        assert_eq!(gpu_texture_dimensions(7680, 4320), (7680, 4320));
+        assert_eq!(gpu_texture_dimensions(16384, 8192), (16384, 8192));
+        assert_eq!(gpu_texture_dimensions(32768, 16384), (16384, 8192));
+        assert_eq!(
+            compute_arrow_nudge(-1000, 5, 400, 200, 1_000_000, 0, -1920, 0, 0, 1080),
+            (-400, 5)
+        );
+    }
+
+    #[test]
+    fn pin_transform_uv_and_pixel_mapping_matches_imageops_exactly() {
+        let mut src = image::RgbaImage::new(5, 3);
+        for y in 0..3 {
+            for x in 0..5 {
+                src.put_pixel(x, y, image::Rgba([x as u8 * 40, y as u8 * 70, 123, 255]));
+            }
+        }
+        for q in 0..4u8 {
+            for flip_h in [false, true] {
+                for flip_v in [false, true] {
+                    let t = PinTransform {
+                        quarter_turns: q,
+                        flip_h,
+                        flip_v,
+                    };
+                    let mut expected = match q {
+                        1 => image::imageops::rotate90(&src),
+                        2 => image::imageops::rotate180(&src),
+                        3 => image::imageops::rotate270(&src),
+                        _ => src.clone(),
+                    };
+                    if flip_h {
+                        expected = image::imageops::flip_horizontal(&expected);
+                    }
+                    if flip_v {
+                        expected = image::imageops::flip_vertical(&expected);
+                    }
+                    assert_eq!(t.transformed_size(5, 3), expected.dimensions());
+                    let (tw, th) = expected.dimensions();
+                    for ty in 0..th {
+                        for tx in 0..tw {
+                            let (sx, sy) = t.inverse_pixel(tx as i32, ty as i32, 5, 3);
+                            assert_eq!(
+                                src.get_pixel(sx as u32, sy as u32),
+                                expected.get_pixel(tx, ty),
+                                "mismatch for q={q} fh={flip_h} fv={flip_v} at ({tx},{ty})"
+                            );
+                            // UV round-trip at pixel center
+                            let (tu, tv) = ((tx as f32 + 0.5) / tw as f32, (ty as f32 + 0.5) / th as f32);
+                            let (su, sv) = t.inverse_uv(tu, tv);
+                            let (rtu, rtv) = t.forward_uv(su, sv);
+                            assert!((rtu - tu).abs() < 1e-5 && (rtv - tv).abs() < 1e-5);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
