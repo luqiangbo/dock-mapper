@@ -587,7 +587,7 @@ impl SettingsAndLogsPage {
             alert
                 .confirm()
                 .title("一键重置全应用默认设置")
-                .description("将把全局快捷键（Ctrl+1..5 / Ctrl+Shift+U）、截图与标注/录屏参数、剪贴板规则、任务栏挂件布局、默认翻译引擎（必应免密）、监控记录保留期限（14 天）、按键映射本地规则及外观主题（GitHub Light / GitHub Dark）与字体一次性恢复默认；保留截图与剪贴板历史、已保存的翻译 API 密钥及自定义术语表。确认继续吗？")
+                .description("将把全局快捷键（Ctrl+1..5 / Ctrl+Shift+U）、截图与标注/录屏/贴图参数、剪贴板规则、桌面宠物配置、任务栏挂件布局、翻译引擎（含 API 密钥与术语表）、监控记录保留期限（14 天）、按键映射本地规则及外观主题（GitHub Light / GitHub Dark）与字体全部恢复默认；仅保留截图与剪贴板历史记录。确认继续吗？")
                 .show_cancel(true)
                 .cancel_text("取消")
                 .ok_text("确认重置")
@@ -724,7 +724,7 @@ impl SettingsAndLogsPage {
             .child(
                 SettingFlexCard::new()
                     .child(
-                        Switch::new(("settings-behavior", 0usize))
+                        Switch::new(("settings-behavior", 0usize)).cursor_pointer()
                             .accessibility_label("开机自动启动")
                             .tooltip("登录 Windows 后自动后台启动")
                             .with_size(Size::Small)
@@ -736,7 +736,7 @@ impl SettingsAndLogsPage {
                             })),
                     )
                     .child(
-                        Switch::new(("settings-behavior", 1usize))
+                        Switch::new(("settings-behavior", 1usize)).cursor_pointer()
                             .accessibility_label("关闭到托盘")
                             .tooltip("关闭主窗口时隐藏至系统托盘")
                             .with_size(Size::Small)
@@ -753,7 +753,7 @@ impl SettingsAndLogsPage {
                     "监控记录保留时长",
                     div()
                         .w(px(150.0))
-                        .child(Select::new(&self.monitor_retention_select).with_size(Size::Small)),
+                        .child(Select::new(&self.monitor_retention_select).cursor_pointer().with_size(Size::Small)),
                 ),
             );
 
@@ -775,7 +775,7 @@ impl SettingsAndLogsPage {
             .item(
                 "亮色主题",
                 div().w(px(155.0)).child(
-                    Select::new(&self.light_theme_select)
+                    Select::new(&self.light_theme_select).cursor_pointer()
                         .with_size(Size::Small)
                         .placeholder("选择亮色主题"),
                 ),
@@ -783,7 +783,7 @@ impl SettingsAndLogsPage {
             .item(
                 "暗色主题",
                 div().w(px(155.0)).child(
-                    Select::new(&self.dark_theme_select)
+                    Select::new(&self.dark_theme_select).cursor_pointer()
                         .with_size(Size::Small)
                         .placeholder("选择暗色主题"),
                 ),
@@ -818,7 +818,7 @@ impl SettingsAndLogsPage {
                 SettingPairCard::new().item(
                     "界面字体",
                     div().w(px(210.0)).child(
-                        Select::new(&self.font_select)
+                        Select::new(&self.font_select).cursor_pointer()
                             .with_size(Size::Small)
                             .placeholder("选择界面字体"),
                     ),
@@ -898,29 +898,25 @@ impl SettingsAndLogsPage {
             )
             .child(Tag::color(ColorName::Gray).child(format!("{} 条", self.filtered_logs.len())))
             .child(
-                Button::new("log-refresh")
+                Button::new("log-refresh").cursor_pointer()
                     .with_size(Size::Small)
-                    .ghost()
-                    .icon(icon(ActionIcon::Refresh))
+                    .warning()
                     .label("刷新")
                     .tooltip("重新读取运行日志")
                     .on_click(cx.listener(|this, _, _, cx| this.reload_logs(cx))),
             )
             .child(
-                Button::new("log-export")
+                Button::new("log-export").cursor_pointer()
                     .with_size(Size::Small)
-                    .ghost()
-                    .icon(icon(ActionIcon::Export))
+                    .warning()
                     .label("导出")
                     .tooltip("导出完整运行日志")
                     .on_click(cx.listener(|this, _, window, cx| this.export_logs(window, cx))),
             )
             .child(
-                Button::new("log-clear")
+                Button::new("log-clear").cursor_pointer()
                     .with_size(Size::Small)
-                    .ghost()
                     .danger()
-                    .icon(icon(ActionIcon::ClearAll))
                     .label("清空")
                     .tooltip("确认后清空运行日志")
                     .on_click(
@@ -950,9 +946,9 @@ impl SettingsAndLogsPage {
             );
             if !self.log_lines.is_empty() {
                 empty = empty.action(
-                    Button::new("log-reset-filter")
+                    Button::new("log-reset-filter").cursor_pointer()
                         .with_size(Size::Small)
-                        .secondary()
+                        .warning()
                         .label("重置筛选")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.log_level_filter = LogLevelFilter::All;
@@ -1122,11 +1118,9 @@ impl Render for SettingsAndLogsPage {
                 .items_center()
                 .child(Separator::vertical().h(px(18.0)))
                 .child(
-                    Button::new("set-reset-all")
+                    Button::new("set-reset-all").cursor_pointer()
                         .with_size(Size::Small)
-                        .ghost()
                         .danger()
-                        .icon(icon(ActionIcon::Reset))
                         .label("一键重置")
                         .tooltip("确认后将全应用各模块设置恢复默认值（保留历史数据）")
                         .on_click(cx.listener(|this, _, window, cx| {

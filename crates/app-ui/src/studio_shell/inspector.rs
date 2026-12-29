@@ -85,8 +85,9 @@ impl StudioShell {
                     .border_b_1()
                     .border_color(border)
                     .child(
-                        Button::new("insp-frame-from-sel")
+                        Button::new("insp-frame-from-sel").cursor_pointer()
                             .small()
+                            .warning()
                             .w_full()
                             .disabled(!can_frame_sel)
                             .label("从选区创建画框")
@@ -111,7 +112,7 @@ impl StudioShell {
                     .border_b_1()
                     .border_color(border)
                     .child(
-                        Button::new(("insp-preset-cat", cat_idx))
+                        Button::new(("insp-preset-cat", cat_idx)).cursor_pointer()
                             .ghost()
                             .small()
                             .w_full()
@@ -137,7 +138,7 @@ impl StudioShell {
                         let pname = preset.name;
                         let dim = format!("{:.0}×{:.0}", preset.width, preset.height);
                         list = list.child(
-                            Button::new(("insp-preset", cat_idx * 100 + item_idx))
+                            Button::new(("insp-preset", cat_idx * 100 + item_idx)).cursor_pointer()
                                 .ghost()
                                 .small()
                                 .w_full()
@@ -184,7 +185,7 @@ impl StudioShell {
                             .child("点击或拖动重叠区域以合并 · Alt 点击删除区域"),
                     )
                     .child(
-                        Button::new("insp-shapebuilder-done")
+                        Button::new("insp-shapebuilder-done").cursor_pointer()
                             .with_size(Size::Small)
                             .primary()
                             .w_full()
@@ -212,8 +213,8 @@ impl StudioShell {
                         h_flex()
                             .gap_1()
                             .child(
-                                Button::new("insp-scale-05")
-                                    .secondary()
+                                Button::new("insp-scale-05").cursor_pointer()
+                                    .warning()
                                     .xsmall()
                                     .flex_1()
                                     .label("0.5x")
@@ -222,8 +223,8 @@ impl StudioShell {
                                     })),
                             )
                             .child(
-                                Button::new("insp-scale-15")
-                                    .secondary()
+                                Button::new("insp-scale-15").cursor_pointer()
+                                    .warning()
                                     .xsmall()
                                     .flex_1()
                                     .label("1.5x")
@@ -232,8 +233,8 @@ impl StudioShell {
                                     })),
                             )
                             .child(
-                                Button::new("insp-scale-2")
-                                    .secondary()
+                                Button::new("insp-scale-2").cursor_pointer()
+                                    .warning()
                                     .xsmall()
                                     .flex_1()
                                     .label("2x")
@@ -243,8 +244,8 @@ impl StudioShell {
                             ),
                     )
                     .child(
-                        Button::new("insp-scale-done")
-                            .ghost()
+                        Button::new("insp-scale-done").cursor_pointer()
+                            .warning()
                             .xsmall()
                             .w_full()
                             .label("返回选择 (V)")
@@ -297,7 +298,7 @@ impl StudioShell {
                 .flex_shrink_0();
             if sel_count >= 2 {
                 header_actions = header_actions.child(
-                    Button::new("insp-hdr-group")
+                    Button::new("insp-hdr-group").cursor_pointer()
                         .with_size(Size::XSmall)
                         .ghost()
                         .compact()
@@ -311,7 +312,7 @@ impl StudioShell {
             }
             if overview.can_ungroup {
                 header_actions = header_actions.child(
-                    Button::new("insp-hdr-ungroup")
+                    Button::new("insp-hdr-ungroup").cursor_pointer()
                         .with_size(Size::XSmall)
                         .ghost()
                         .compact()
@@ -326,7 +327,7 @@ impl StudioShell {
             if overview.can_boolean_ops {
                 let shell_for_bool = shell_entity.clone();
                 header_actions = header_actions.content(
-                    Button::new("insp-hdr-bool")
+                    Button::new("insp-hdr-bool").cursor_pointer()
                         .with_size(Size::XSmall)
                         .ghost()
                         .compact()
@@ -415,7 +416,7 @@ impl StudioShell {
             if is_frame && sel_count == 1 && !insp.has_children {
                 header_actions = header_actions
                     .child(
-                        Button::new("insp-hdr-swap-orient")
+                        Button::new("insp-hdr-swap-orient").cursor_pointer()
                             .with_size(Size::XSmall)
                             .ghost()
                             .compact()
@@ -432,7 +433,7 @@ impl StudioShell {
                             })),
                     )
                     .child(
-                        Button::new("insp-hdr-resize-fit")
+                        Button::new("insp-hdr-resize-fit").cursor_pointer()
                             .with_size(Size::XSmall)
                             .ghost()
                             .compact()
@@ -445,7 +446,7 @@ impl StudioShell {
                     );
             }
             header_actions = header_actions.child(
-                Button::new("insp-node-lock")
+                Button::new("insp-node-lock").cursor_pointer()
                     .with_size(Size::XSmall)
                     .ghost()
                     .compact()
@@ -509,7 +510,7 @@ impl StudioShell {
                 .compact()
                 .with_size(Size::XSmall)
                 .child(
-                    Button::new("studio-align-l")
+                    Button::new("studio-align-l").cursor_pointer()
                         .secondary()
                         .compact()
                         .disabled(!can_align)
@@ -521,7 +522,7 @@ impl StudioShell {
                         })),
                 )
                 .child(
-                    Button::new("studio-align-hc")
+                    Button::new("studio-align-hc").cursor_pointer()
                         .secondary()
                         .compact()
                         .disabled(!can_align)
@@ -533,7 +534,7 @@ impl StudioShell {
                         })),
                 )
                 .child(
-                    Button::new("studio-align-r")
+                    Button::new("studio-align-r").cursor_pointer()
                         .secondary()
                         .compact()
                         .disabled(!can_align)
@@ -549,7 +550,7 @@ impl StudioShell {
                 .compact()
                 .with_size(Size::XSmall)
                 .child(
-                    Button::new("studio-align-t")
+                    Button::new("studio-align-t").cursor_pointer()
                         .secondary()
                         .compact()
                         .disabled(!can_align)
@@ -561,7 +562,7 @@ impl StudioShell {
                         })),
                 )
                 .child(
-                    Button::new("studio-align-vc")
+                    Button::new("studio-align-vc").cursor_pointer()
                         .secondary()
                         .compact()
                         .disabled(!can_align)
@@ -573,7 +574,7 @@ impl StudioShell {
                         })),
                 )
                 .child(
-                    Button::new("studio-align-b")
+                    Button::new("studio-align-b").cursor_pointer()
                         .secondary()
                         .compact()
                         .disabled(!can_align)
@@ -598,7 +599,7 @@ impl StudioShell {
                             .child(align_h_grp)
                             .child(align_v_grp)
                             .child(
-                                Button::new("studio-dist-menu")
+                                Button::new("studio-dist-menu").cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .ghost()
                                     .compact()
@@ -666,7 +667,7 @@ impl StudioShell {
                         .child(fields::number_input("Y", &self.inputs.y, false, muted, danger, self.field_errors.get("y").cloned()))
                         .when(insp.parent_has_auto_layout, |row| {
                             row.child(
-                                Button::new("insp-abs-pos")
+                                Button::new("insp-abs-pos").cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .ghost()
                                     .compact()
@@ -702,7 +703,7 @@ impl StudioShell {
                                 .compact()
                                 .with_size(Size::XSmall)
                                 .child(
-                                    Button::new("insp-rot-90")
+                                    Button::new("insp-rot-90").cursor_pointer()
                                         .secondary()
                                         .compact()
                                         .icon(icon(ActionIcon::RotateCw))
@@ -718,7 +719,7 @@ impl StudioShell {
                                         })),
                                 )
                                 .child(
-                                    Button::new("insp-flip-h")
+                                    Button::new("insp-flip-h").cursor_pointer()
                                         .secondary()
                                         .compact()
                                         .icon(icon(ActionIcon::FlipH))
@@ -728,7 +729,7 @@ impl StudioShell {
                                         })),
                                 )
                                 .child(
-                                    Button::new("insp-flip-v")
+                                    Button::new("insp-flip-v").cursor_pointer()
                                         .secondary()
                                         .compact()
                                         .icon(icon(ActionIcon::FlipV))
@@ -748,7 +749,7 @@ impl StudioShell {
                                 div().flex_1().min_w_0().child(fields::choice_input(
                                     "水平约束",
                                     muted,
-                                    Select::new(&self.inputs.constraint_h_select)
+                                    Select::new(&self.inputs.constraint_h_select).cursor_pointer()
                                         .with_size(Size::Small)
                                         .placeholder("不同"),
                                 )),
@@ -757,7 +758,7 @@ impl StudioShell {
                                 div().flex_1().min_w_0().child(fields::choice_input(
                                     "垂直约束",
                                     muted,
-                                    Select::new(&self.inputs.constraint_v_select)
+                                    Select::new(&self.inputs.constraint_v_select).cursor_pointer()
                                         .with_size(Size::Small)
                                         .placeholder("不同"),
                                 )),
@@ -797,7 +798,7 @@ impl StudioShell {
                                 self.field_errors.get("height").cloned(),
                             ))
                             .child(
-                                Button::new("insp-aspect-lock")
+                                Button::new("insp-aspect-lock").cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .ghost()
                                     .compact()
@@ -833,7 +834,7 @@ impl StudioShell {
                                 div().flex_1().min_w_0().child(fields::choice_input(
                                     "宽度行为",
                                     muted,
-                                    Select::new(&self.inputs.sizing_h_select)
+                                    Select::new(&self.inputs.sizing_h_select).cursor_pointer()
                                         .disabled(
                                             insp.unsupported_fields.contains(&"sizingH".into()),
                                         )
@@ -845,7 +846,7 @@ impl StudioShell {
                                 div().flex_1().min_w_0().child(fields::choice_input(
                                     "高度行为",
                                     muted,
-                                    Select::new(&self.inputs.sizing_v_select)
+                                    Select::new(&self.inputs.sizing_v_select).cursor_pointer()
                                         .disabled(
                                             insp.unsupported_fields.contains(&"sizingV".into()),
                                         )
@@ -873,7 +874,7 @@ impl StudioShell {
                                     .child("裁剪超出内容"),
                             )
                             .child(
-                                Switch::new("insp-clip-switch")
+                                Switch::new("insp-clip-switch").cursor_pointer()
                                     .with_size(Size::Small)
                                     .checked(clip_on && !insp.mixed_fields.contains(&"clip".into()))
                                     .on_change(cx.listener(move |this, on, window, cx| {
@@ -900,7 +901,7 @@ impl StudioShell {
                                     .child("自动布局"),
                             )
                             .child(
-                                Switch::new("insp-autolayout-switch")
+                                Switch::new("insp-autolayout-switch").cursor_pointer()
                                     .with_size(Size::Small)
                                     .checked(enabled)
                                     .on_change(cx.listener(move |this, on, window, cx| {
@@ -953,9 +954,9 @@ impl StudioShell {
                                         .segmented()
                                         .with_size(Size::XSmall)
                                         .selected_index(dir_idx)
-                                        .child(Tab::new().icon(icon(ActionIcon::ArrowRight)))
-                                        .child(Tab::new().icon(icon(ActionIcon::ArrowDown)))
-                                        .child(Tab::new().icon(icon(ActionIcon::Grid)))
+                                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::ArrowRight)))
+                                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::ArrowDown)))
+                                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::Grid)))
                                         .on_click(cx.listener(move |this, idx: &usize, window, cx| {
                                             let val = match *idx {
                                                 1 => "vertical",
@@ -973,7 +974,7 @@ impl StudioShell {
                                 )
                                 .when(is_h, |row| {
                                     row.child(
-                                        Button::new("insp-al-wrap")
+                                        Button::new("insp-al-wrap").cursor_pointer()
                                             .with_size(Size::XSmall)
                                             .ghost()
                                             .compact()
@@ -1000,7 +1001,7 @@ impl StudioShell {
                         .child(fields::number_input("间距", &self.inputs.al_gap, false, muted, danger, self.field_errors.get("alGap").cloned()))
                         .child(h_flex().justify_between().items_center()
                             .child(div().text_xs().text_color(muted).child("内边距"))
-                            .child(Button::new("padding-link").xsmall().ghost().compact().toggled(self.padding_linked)
+                            .child(Button::new("padding-link").cursor_pointer().xsmall().ghost().compact().toggled(self.padding_linked)
                                 .icon(icon(ActionIcon::CornerIndependent))
                                 .accessibility_label("统一或独立内边距")
                                 .tooltip("切换统一内边距与独立四边")
@@ -1027,10 +1028,10 @@ impl StudioShell {
                                         .segmented()
                                         .with_size(Size::XSmall)
                                         .selected_index(main_idx)
-                                        .child(Tab::new().icon(icon(ActionIcon::AlignLeft)))
-                                        .child(Tab::new().icon(icon(ActionIcon::AlignHCenter)))
-                                        .child(Tab::new().icon(icon(ActionIcon::AlignRight)))
-                                        .child(Tab::new().icon(icon(ActionIcon::DistributeH)))
+                                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::AlignLeft)))
+                                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::AlignHCenter)))
+                                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::AlignRight)))
+                                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::DistributeH)))
                                         .on_click(cx.listener(move |this, idx: &usize, window, cx| {
                                             let val = match *idx {
                                                 1 => "center",
@@ -1052,9 +1053,9 @@ impl StudioShell {
                                         .segmented()
                                         .with_size(Size::XSmall)
                                         .selected_index(cross_idx)
-                                        .child(Tab::new().icon(icon(ActionIcon::AlignTop)))
-                                        .child(Tab::new().icon(icon(ActionIcon::AlignVCenter)))
-                                        .child(Tab::new().icon(icon(ActionIcon::AlignBottom)))
+                                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::AlignTop)))
+                                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::AlignVCenter)))
+                                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::AlignBottom)))
                                         .on_click(cx.listener(move |this, idx: &usize, window, cx| {
                                             let val = match *idx {
                                                 1 => "center",
@@ -1089,7 +1090,7 @@ impl StudioShell {
                         .gap_1p5()
                         .min_w_0()
                         .child(
-                            Button::new("insp-node-vis")
+                            Button::new("insp-node-vis").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .ghost()
                                 .compact()
@@ -1112,7 +1113,7 @@ impl StudioShell {
                                 })),
                         )
                         .child(
-                            Button::new("insp-blend-toggle")
+                            Button::new("insp-blend-toggle").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .ghost()
                                 .compact()
@@ -1138,7 +1139,7 @@ impl StudioShell {
                     el.child(fields::choice_input(
                         "混合模式",
                         muted,
-                        Select::new(&self.inputs.blend_mode_select)
+                        Select::new(&self.inputs.blend_mode_select).cursor_pointer()
                             .disabled(insp.unsupported_fields.contains(&"blend".into()))
                             .small()
                             .placeholder("混合模式"),
@@ -1176,7 +1177,7 @@ impl StudioShell {
                             ))
                             .when(indep_ok, |row| {
                                 row.child(
-                                    Button::new("insp-corners-expand")
+                                    Button::new("insp-corners-expand").cursor_pointer()
                                         .with_size(Size::XSmall)
                                         .ghost()
                                         .compact()
@@ -1251,9 +1252,9 @@ impl StudioShell {
                     .segmented()
                     .with_size(Size::XSmall)
                     .selected_index(resize_idx)
-                    .child(Tab::new().icon(icon(ActionIcon::TextAutoWidth)))
-                    .child(Tab::new().icon(icon(ActionIcon::TextAutoHeight)))
-                    .child(Tab::new().icon(icon(ActionIcon::TextFixed)))
+                    .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::TextAutoWidth)))
+                    .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::TextAutoHeight)))
+                    .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::TextFixed)))
                     .on_click(cx.listener(move |this, idx: &usize, window, cx| {
                         let val = match *idx {
                             1 => "height",
@@ -1277,10 +1278,10 @@ impl StudioShell {
                     .segmented()
                     .with_size(Size::XSmall)
                     .selected_index(align_h_idx)
-                    .child(Tab::new().icon(icon(ActionIcon::AlignLeft)))
-                    .child(Tab::new().icon(icon(ActionIcon::AlignHCenter)))
-                    .child(Tab::new().icon(icon(ActionIcon::AlignRight)))
-                    .child(Tab::new().icon(icon(ActionIcon::DistributeH)))
+                    .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::AlignLeft)))
+                    .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::AlignHCenter)))
+                    .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::AlignRight)))
+                    .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::DistributeH)))
                     .on_click(cx.listener(move |this, idx: &usize, window, cx| {
                         let val = match *idx {
                             1 => "center",
@@ -1304,9 +1305,9 @@ impl StudioShell {
                     .segmented()
                     .with_size(Size::XSmall)
                     .selected_index(align_v_idx)
-                    .child(Tab::new().icon(icon(ActionIcon::AlignTop)))
-                    .child(Tab::new().icon(icon(ActionIcon::AlignVCenter)))
-                    .child(Tab::new().icon(icon(ActionIcon::AlignBottom)))
+                    .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::AlignTop)))
+                    .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::AlignVCenter)))
+                    .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::AlignBottom)))
                     .on_click(cx.listener(move |this, idx: &usize, window, cx| {
                         let val = match *idx {
                             1 => "middle",
@@ -1359,7 +1360,7 @@ impl StudioShell {
                                 div().flex_1().min_w_0().child(fields::choice_input(
                                     "",
                                     muted,
-                                    Select::new(&self.inputs.font_weight_select)
+                                    Select::new(&self.inputs.font_weight_select).cursor_pointer()
                                         .disabled(
                                             insp.unsupported_fields.contains(&"fontStyle".into()),
                                         )
@@ -1385,7 +1386,7 @@ impl StudioShell {
                                 div().w(px(76.0)).flex_shrink_0().child(fields::choice_input(
                                     "行高",
                                     muted,
-                                    Select::new(&self.inputs.line_height_mode)
+                                    Select::new(&self.inputs.line_height_mode).cursor_pointer()
                                         .with_size(Size::Small)
                                         .placeholder("模式"),
                                 )),
@@ -1516,7 +1517,7 @@ impl StudioShell {
                     insp.fill_hex.is_some() || insp.mixed_fields.contains(&"fill".into());
                 let fill_vis = insp.fill_visible;
                 let fill_action = (!has_fill).then(|| {
-                    Button::new("insp-fill-add")
+                    Button::new("insp-fill-add").cursor_pointer()
                         .with_size(Size::XSmall)
                         .ghost()
                         .compact()
@@ -1539,7 +1540,7 @@ impl StudioShell {
                         .min_w_0()
                         .items_center()
                         .child(
-                            ColorPicker::new(&self.inputs.fill_picker)
+                            ColorPicker::new(&self.inputs.fill_picker).cursor_pointer()
                                 .with_size(Size::Small)
                                 .anchor(Anchor::TopRight)
                                 .accessibility_label("选择填充色")
@@ -1553,7 +1554,7 @@ impl StudioShell {
                             self.field_errors.get("fill").cloned(),
                         )))
                         .child(
-                            Button::new("insp-fill-vis")
+                            Button::new("insp-fill-vis").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .ghost()
                                 .compact()
@@ -1574,7 +1575,7 @@ impl StudioShell {
                                 })),
                         )
                         .child(
-                            Button::new("insp-fill-clear")
+                            Button::new("insp-fill-clear").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .ghost()
                                 .compact()
@@ -1610,7 +1611,7 @@ impl StudioShell {
             let cur_sw = insp.stroke_weight;
 
             let stroke_action = (!show_stroke_controls).then(|| {
-                Button::new("insp-stroke-add")
+                Button::new("insp-stroke-add").cursor_pointer()
                     .with_size(Size::XSmall)
                     .ghost()
                     .compact()
@@ -1640,7 +1641,7 @@ impl StudioShell {
                             .min_w_0()
                             .items_center()
                             .child(
-                                ColorPicker::new(&self.inputs.stroke_picker)
+                                ColorPicker::new(&self.inputs.stroke_picker).cursor_pointer()
                                     .with_size(Size::Small)
                                     .anchor(Anchor::TopRight)
                                     .accessibility_label("选择描边色")
@@ -1652,7 +1653,7 @@ impl StudioShell {
                                 ),
                             )
                             .child(
-                                Button::new("insp-stroke-vis")
+                                Button::new("insp-stroke-vis").cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .ghost()
                                     .compact()
@@ -1686,7 +1687,7 @@ impl StudioShell {
                                 Popover::new("insp-stroke-adv-popover")
                                     .anchor(Anchor::TopRight)
                                     .trigger(
-                                        Button::new("insp-stroke-adv-btn")
+                                        Button::new("insp-stroke-adv-btn").cursor_pointer()
                                             .with_size(Size::XSmall)
                                             .ghost()
                                             .compact()
@@ -1706,9 +1707,9 @@ impl StudioShell {
                                             .segmented()
                                             .with_size(Size::XSmall)
                                             .selected_index(join_idx)
-                                            .child(Tab::new().label("尖角").disabled(join_disabled))
-                                            .child(Tab::new().label("斜角").disabled(join_disabled))
-                                            .child(Tab::new().label("圆角").disabled(join_disabled))
+                                            .child(Tab::new().cursor_pointer().label("尖角").disabled(join_disabled))
+                                            .child(Tab::new().cursor_pointer().label("斜角").disabled(join_disabled))
+                                            .child(Tab::new().cursor_pointer().label("圆角").disabled(join_disabled))
                                             .on_click(move |idx: &usize, window, cx| {
                                                 let val = match *idx {
                                                     1 => "bevel",
@@ -1743,7 +1744,7 @@ impl StudioShell {
                                                         fields::choice_input(
                                                             "起点",
                                                             muted,
-                                                            Select::new(&cap_start_sel)
+                                                            Select::new(&cap_start_sel).cursor_pointer()
                                                                 .disabled(start_cap_disabled)
                                                                 .small()
                                                                 .placeholder("起点"),
@@ -1753,7 +1754,7 @@ impl StudioShell {
                                                         fields::choice_input(
                                                             "终点",
                                                             muted,
-                                                            Select::new(&cap_end_sel)
+                                                            Select::new(&cap_end_sel).cursor_pointer()
                                                                 .disabled(end_cap_disabled)
                                                                 .small()
                                                                 .placeholder("终点"),
@@ -1794,7 +1795,7 @@ impl StudioShell {
                             })
                             .when(!is_arrow, |row| {
                                 row.child(
-                                    Button::new("insp-stroke-clear")
+                                    Button::new("insp-stroke-clear").cursor_pointer()
                                         .with_size(Size::XSmall)
                                         .ghost()
                                         .compact()
@@ -1825,8 +1826,8 @@ impl StudioShell {
                                         .segmented()
                                         .with_size(Size::XSmall)
                                         .selected_index(usize::from(stroke_dashed))
-                                        .child(Tab::new().icon(icon(ActionIcon::ToolLine)))
-                                        .child(Tab::new().icon(icon(ActionIcon::More)))
+                                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::ToolLine)))
+                                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::More)))
                                         .on_click(cx.listener(move |this, idx: &usize, window, cx| {
                                             if *idx == 0 {
                                                 this.run_inspector_command(
@@ -1855,7 +1856,7 @@ impl StudioShell {
                         fields::choice_input(
                             "线条端点",
                             muted,
-                            Select::new(&self.inputs.stroke_cap_select)
+                            Select::new(&self.inputs.stroke_cap_select).cursor_pointer()
                                 .disabled(insp.unsupported_fields.contains(&"endCap".into()))
                                 .small()
                                 .placeholder("端点"),
@@ -1864,7 +1865,7 @@ impl StudioShell {
                         fields::choice_input(
                             "描边位置",
                             muted,
-                            Select::new(&self.inputs.stroke_align_select)
+                            Select::new(&self.inputs.stroke_align_select).cursor_pointer()
                                 .disabled(insp.unsupported_fields.contains(&"strokeAlign".into()))
                                 .small()
                                 .placeholder("位置"),
@@ -1885,7 +1886,7 @@ impl StudioShell {
             // 8. 效果（克制主流风格：标题行右侧轻量 `+` 下拉菜单；已有效果单行紧凑列表 + Popover 调参）
             let shell_for_eff_menu = shell_entity.clone();
             let effects_action = Some(
-                Button::new("insp-effect-add")
+                Button::new("insp-effect-add").cursor_pointer()
                     .with_size(Size::XSmall)
                     .ghost()
                     .compact()
@@ -1967,7 +1968,7 @@ impl StudioShell {
                         .gap_1()
                         .items_center()
                         .child(
-                            Button::new(("insp-eff-vis", eff_idx))
+                            Button::new(("insp-eff-vis", eff_idx)).cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .ghost()
                                 .compact()
@@ -2007,7 +2008,7 @@ impl StudioShell {
                                         }
                                     })
                                     .trigger(
-                                        Button::new(("insp-eff-tune", eff_idx))
+                                        Button::new(("insp-eff-tune", eff_idx)).cursor_pointer()
                                             .with_size(Size::XSmall)
                                             .ghost()
                                             .compact()
@@ -2063,7 +2064,7 @@ impl StudioShell {
                                                         .min_w_0()
                                                         .items_center()
                                                         .child(
-                                                            ColorPicker::new(&eff_picker)
+                                                            ColorPicker::new(&eff_picker).cursor_pointer()
                                                                 .with_size(Size::Small)
                                                                 .anchor(Anchor::TopRight)
                                                                 .accessibility_label("选择阴影颜色")
@@ -2093,7 +2094,7 @@ impl StudioShell {
                             ),
                         )
                         .child(
-                            Button::new(("insp-eff-del", eff_idx))
+                            Button::new(("insp-eff-del", eff_idx)).cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .ghost()
                                 .compact()
@@ -2248,7 +2249,7 @@ impl StudioShell {
                                                 fields::choice_input(
                                                     "",
                                                     muted,
-                                                    Select::new(&self.inputs.font_weight_select)
+                                                    Select::new(&self.inputs.font_weight_select).cursor_pointer()
                                                         .with_size(Size::Small)
                                                         .placeholder("字重"),
                                                 ),
@@ -2276,7 +2277,7 @@ impl StudioShell {
                                             .min_w_0()
                                             .items_center()
                                             .child(
-                                                ColorPicker::new(&self.inputs.fill_picker)
+                                                ColorPicker::new(&self.inputs.fill_picker).cursor_pointer()
                                                     .with_size(Size::Small)
                                                     .anchor(Anchor::TopRight)
                                                     .accessibility_label("选择文字颜色")
@@ -2355,7 +2356,7 @@ impl StudioShell {
                         }
                         let has_fill = defs.shape_fill_hex.is_some();
                         let fill_action = (!has_fill).then(|| {
-                            Button::new("tool-fill-add")
+                            Button::new("tool-fill-add").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .ghost()
                                 .compact()
@@ -2378,7 +2379,7 @@ impl StudioShell {
                                 .min_w_0()
                                 .items_center()
                                 .child(
-                                    ColorPicker::new(&self.inputs.fill_picker)
+                                    ColorPicker::new(&self.inputs.fill_picker).cursor_pointer()
                                         .with_size(Size::Small)
                                         .anchor(Anchor::TopRight)
                                         .accessibility_label("选择默认填充色")
@@ -2392,7 +2393,7 @@ impl StudioShell {
                                     self.field_errors.get("fill").cloned(),
                                 )))
                                 .child(
-                                    Button::new("tool-fill-clear")
+                                    Button::new("tool-fill-clear").cursor_pointer()
                                         .with_size(Size::XSmall)
                                         .ghost()
                                         .compact()
@@ -2419,7 +2420,7 @@ impl StudioShell {
 
                         let has_stroke = defs.shape_stroke_hex.is_some();
                         let stroke_action = (!has_stroke).then(|| {
-                            Button::new("tool-stroke-add")
+                            Button::new("tool-stroke-add").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .ghost()
                                 .compact()
@@ -2446,7 +2447,7 @@ impl StudioShell {
                                         .min_w_0()
                                         .items_center()
                                         .child(
-                                            ColorPicker::new(&self.inputs.stroke_picker)
+                                            ColorPicker::new(&self.inputs.stroke_picker).cursor_pointer()
                                                 .with_size(Size::Small)
                                                 .anchor(Anchor::TopRight)
                                                 .accessibility_label("选择默认描边色")
@@ -2462,7 +2463,7 @@ impl StudioShell {
                                             ),
                                         ))
                                         .child(
-                                            Button::new("tool-stroke-clear")
+                                            Button::new("tool-stroke-clear").cursor_pointer()
                                                 .with_size(Size::XSmall)
                                                 .ghost()
                                                 .compact()
@@ -2509,7 +2510,7 @@ impl StudioShell {
                                         .min_w_0()
                                         .items_center()
                                         .child(
-                                            ColorPicker::new(&self.inputs.stroke_picker)
+                                            ColorPicker::new(&self.inputs.stroke_picker).cursor_pointer()
                                                 .with_size(Size::Small)
                                                 .anchor(Anchor::TopRight)
                                                 .accessibility_label("选择线条颜色")
@@ -2558,7 +2559,7 @@ impl StudioShell {
                             .min_w_0()
                             .items_center()
                             .child(
-                                ColorPicker::new(&self.inputs.page_bg_picker)
+                                ColorPicker::new(&self.inputs.page_bg_picker).cursor_pointer()
                                     .with_size(Size::Small)
                                     .anchor(Anchor::TopRight)
                                     .accessibility_label("选择画布背景色")
@@ -2601,10 +2602,10 @@ impl StudioShell {
                     .border_t_1()
                     .border_color(cx.theme().sidebar_border)
                     .child(
-                        Button::new("insp-export-open")
+                        Button::new("insp-export-open").cursor_pointer()
                             .small()
+                            .primary()
                             .w_full()
-                            .icon(icon(ActionIcon::Export))
                             .label(if overview.selection.is_empty() {
                                 "导出当前页面…"
                             } else {

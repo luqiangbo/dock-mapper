@@ -35,7 +35,7 @@ use gpui_kit::gpui::{
 use std::path::PathBuf;
 use std::time::Duration;
 use storage::capture_presets::{
-    CaptureBehaviorConfig, CaptureBorderMode, CaptureMouseAction, GuidesMode, UiDetectMode,
+    CaptureBorderMode, CaptureMouseAction, GuidesMode, UiDetectMode,
 };
 use storage::color_format::{
     ColorFormatEntry, default_color_formats, format_color_template, normalize_color_formats,
@@ -579,37 +579,6 @@ impl CaptureSettingsPage {
         }
     }
 
-    fn reset_capture_defaults(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut next = self.services.settings.load_settings();
-        next.screenshot_shortcut = "Control+1".into();
-        next.quick_pin_shortcut = "Control+2".into();
-        next.custom_capture_shortcut = "Control+3".into();
-        next.save_directory = storage::config::default_save_dir();
-        next.file_naming_pattern = FileNamingPattern::default();
-        next.record_format = RecordOutputFormat::Mp4H264;
-        next.record_mp4 = storage::config::RecorderFormatProfile::default_mp4();
-        next.record_webp = storage::config::RecorderFormatProfile::default_webp();
-        next.record_gif = storage::config::RecorderFormatProfile::default_gif();
-        next.record_fps = next.record_mp4.fps;
-        next.record_quality = next.record_mp4.quality;
-        next.record_include_cursor = true;
-        next.record_exclude_toolbar = true;
-        next.auto_translate_after_ocr = false;
-        next.capture_behavior = CaptureBehaviorConfig::default();
-        next.pin_prefs = storage::config::PinPreferences::default();
-        match self.services.settings.save_settings(next) {
-            Ok((saved, warnings)) => {
-                self.hotkey_warnings = warnings;
-                self.autosave.reset_saved();
-                self.sync_inputs_from_draft(saved, window, cx);
-                window.push_notification(Notification::success("已恢复截图与录屏默认设置"), cx);
-            }
-            Err(err) => {
-                window.push_notification(Notification::error(format!("恢复默认失败：{err}")), cx);
-            }
-        }
-    }
-
     fn open_save_directory(&self, window: &mut Window, cx: &mut Context<Self>) {
         let dir_text = self.save_dir_input.read(cx).value().trim().to_string();
         let dir = if dir_text.is_empty() {
@@ -700,55 +669,39 @@ impl Render for CaptureSettingsPage {
                     .flex_wrap()
                     .items_center()
                     .child(
-                        Button::new("cap-start-shot")
+                        Button::new("cap-start-shot").cursor_pointer()
                             .with_size(Size::Small)
-                            .secondary()
-                            .icon(icon(ActionIcon::Capture))
+                            .primary()
                             .label("快速截图")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.services.router.trigger_screenshot();
                             })),
                     )
                     .child(
-                        Button::new("cap-start-custom")
+                        Button::new("cap-start-custom").cursor_pointer()
                             .with_size(Size::Small)
-                            .secondary()
-                            .icon(icon(ActionIcon::CaptureSettings))
+                            .warning()
                             .label("自定义/延时")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.services.router.open_custom_capture();
                             })),
                     )
                     .child(
-                        Button::new("cap-start-pin")
+                        Button::new("cap-start-pin").cursor_pointer()
                             .with_size(Size::Small)
-                            .secondary()
-                            .icon(icon(ActionIcon::Pin))
+                            .warning()
                             .label("快速贴图")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.services.router.trigger_quick_pin();
                             })),
                     )
                     .child(
-                        Button::new("cap-open-pin-groups")
+                        Button::new("cap-open-pin-groups").cursor_pointer()
                             .with_size(Size::Small)
-                            .secondary()
-                            .icon(icon(ActionIcon::Group))
+                            .warning()
                             .label("贴图分组")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.services.router.open_pin_groups();
-                            })),
-                    )
-                    .child(Separator::vertical().h(px(18.0)))
-                    .child(
-                        Button::new("cap-set-reset")
-                            .with_size(Size::Small)
-                            .ghost()
-                            .icon(icon(ActionIcon::Reset))
-                            .label("恢复默认")
-                            .tooltip("恢复截图与录屏默认设置")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reset_capture_defaults(window, cx);
                             })),
                     )
                     .into_any_element(),
@@ -763,7 +716,7 @@ impl Render for CaptureSettingsPage {
             .title("全局快捷键")
             .child(
                 SettingFlexCard::new().child(
-                    Switch::new("cap-auto-translate")
+                    Switch::new("cap-auto-translate").cursor_pointer()
                         .with_size(Size::Small)
                         .checked(self.draft.auto_translate_after_ocr)
                         .label("OCR 识别后自动翻译")
@@ -813,7 +766,7 @@ impl Render for CaptureSettingsPage {
                     .items_end()
                     .child(field("保存路径", &self.save_dir_input))
                     .child(
-                        Button::new("cap-pick-dir")
+                        Button::new("cap-pick-dir").cursor_pointer()
                             .with_size(Size::Small)
                             .icon(icon(ActionIcon::Folder))
                             .tooltip("选择目录")
@@ -822,7 +775,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Button::new("cap-open-dir")
+                        Button::new("cap-open-dir").cursor_pointer()
                             .with_size(Size::Small)
                             .icon(icon(ActionIcon::FolderOpen))
                             .tooltip("在资源管理器中打开目录")
@@ -836,7 +789,7 @@ impl Render for CaptureSettingsPage {
                     "文件命名格式",
                     div()
                         .w(px(260.0))
-                        .child(Select::new(&self.naming_select).with_size(Size::Small)),
+                        .child(Select::new(&self.naming_select).cursor_pointer().with_size(Size::Small)),
                 ),
             );
 
@@ -904,9 +857,9 @@ impl Render for CaptureSettingsPage {
                         .pill()
                         .with_size(Size::Small)
                         .selected_index(rec_fmt_idx)
-                        .child(Tab::new().icon(icon(ActionIcon::Record)).label("MP4"))
-                        .child(Tab::new().icon(icon(ActionIcon::Film)).label("WebP"))
-                        .child(Tab::new().icon(icon(ActionIcon::History)).label("GIF"))
+                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::Record)).label("MP4"))
+                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::Film)).label("WebP"))
+                        .child(Tab::new().cursor_pointer().icon(icon(ActionIcon::History)).label("GIF"))
                         .on_click(cx.listener(|this, idx: &usize, window, cx| {
                             this.draft.record_format = match *idx {
                                 1 => RecordOutputFormat::AnimatedWebp,
@@ -987,7 +940,7 @@ impl Render for CaptureSettingsPage {
             .child(
                 SettingFlexCard::new()
                     .child(
-                        Switch::new("cap-rec-cursor")
+                        Switch::new("cap-rec-cursor").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(self.draft.record_include_cursor)
                             .label("录制鼠标指针")
@@ -997,7 +950,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-rec-exclude-tb")
+                        Switch::new("cap-rec-exclude-tb").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(self.draft.record_exclude_toolbar)
                             .label("录屏工具栏防捕获")
@@ -1019,7 +972,7 @@ impl Render for CaptureSettingsPage {
                 .items_center()
                 .gap_1p5()
                 .child(
-                    Switch::new(("cap-cfmt-en", idx))
+                    Switch::new(("cap-cfmt-en", idx)).cursor_pointer()
                         .with_size(Size::Small)
                         .checked(entry.enabled)
                         .label(entry.name.clone())
@@ -1040,7 +993,7 @@ impl Render for CaptureSettingsPage {
                 )
                 .when(!is_builtin, |r| {
                     r.child(
-                        Button::new(("cap-cfmt-del", idx))
+                        Button::new(("cap-cfmt-del", idx)).cursor_pointer()
                             .with_size(Size::XSmall)
                             .ghost()
                             .icon(icon(ActionIcon::Clear))
@@ -1085,10 +1038,9 @@ impl Render for CaptureSettingsPage {
                             .child(Input::new(&self.custom_fmt_tpl).with_size(Size::Small)),
                     )
                     .child(
-                        Button::new("cap-cfmt-add")
+                        Button::new("cap-cfmt-add").cursor_pointer()
                             .with_size(Size::Small)
-                            .secondary()
-                            .icon(icon(ActionIcon::Add))
+                            .primary()
                             .label("添加")
                             .tooltip("占位符：%Re %Gr %Bl %Al %Hu %Sb %Va %Sl %Li %Cy %Ma %Ye %Ke %Na")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1120,9 +1072,9 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Button::new("cap-cfmt-reset")
+                        Button::new("cap-cfmt-reset").cursor_pointer()
                             .with_size(Size::Small)
-                            .ghost()
+                            .warning()
                             .label("恢复内置")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.draft.color_formats = default_color_formats();
@@ -1145,11 +1097,11 @@ impl Render for CaptureSettingsPage {
                 "位置",
                 div()
                     .w(px(136.0))
-                    .child(Select::new(&self.wm_pos_select).with_size(Size::Small)),
+                    .child(Select::new(&self.wm_pos_select).cursor_pointer().with_size(Size::Small)),
             )
             .item(
                 "颜色",
-                ColorPicker::new(&self.wm_color_picker).with_size(Size::Small),
+                ColorPicker::new(&self.wm_color_picker).cursor_pointer().with_size(Size::Small),
             )
             .item(
                 "不透明度",
@@ -1194,7 +1146,7 @@ impl Render for CaptureSettingsPage {
             .child(
                 SettingFlexCard::new()
                     .child(
-                        Switch::new("cap-wm-auto-apply")
+                        Switch::new("cap-wm-auto-apply").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(self.draft.watermark.auto_apply)
                             .label("自动添加")
@@ -1204,7 +1156,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-wm-stroke-enabled")
+                        Switch::new("cap-wm-stroke-enabled").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(self.draft.watermark.stroke_enabled)
                             .label("自动描边")
@@ -1223,9 +1175,9 @@ impl Render for CaptureSettingsPage {
                             .child(Input::new(&self.wm_text_input).with_size(Size::Small)),
                     )
                     .child(
-                        Button::new("cap-wm-ins-date")
+                        Button::new("cap-wm-ins-date").cursor_pointer()
                             .with_size(Size::XSmall)
-                            .secondary()
+                            .warning()
                             .label("日期")
                             .tooltip("插入 $yyyy-MM-dd$")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1242,9 +1194,9 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Button::new("cap-wm-ins-time")
+                        Button::new("cap-wm-ins-time").cursor_pointer()
                             .with_size(Size::XSmall)
-                            .secondary()
+                            .warning()
                             .label("时间")
                             .tooltip("插入 $HH:mm$")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1322,7 +1274,7 @@ impl Render for CaptureSettingsPage {
             .child(
                 SettingFlexCard::new()
                     .child(
-                        Switch::new("cap-beh-thirds")
+                        Switch::new("cap-beh-thirds").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(behavior.show_rule_of_thirds)
                             .label("三分法九宫格")
@@ -1332,7 +1284,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-beh-cursor")
+                        Switch::new("cap-beh-cursor").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(behavior.show_cursor_default)
                             .label("包含鼠标指针")
@@ -1342,7 +1294,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-beh-unit-dp")
+                        Switch::new("cap-beh-unit-dp").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(behavior.default_unit_dp)
                             .label("尺寸使用 dp 单位")
@@ -1352,7 +1304,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-beh-hide-main")
+                        Switch::new("cap-beh-hide-main").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(behavior.hide_main_window_on_capture)
                             .label("截图时隐藏主窗口")
@@ -1362,7 +1314,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-beh-pin-copy")
+                        Switch::new("cap-beh-pin-copy").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(behavior.pin_also_copies)
                             .label("贴图同时复制")
@@ -1372,7 +1324,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-beh-copy-paste")
+                        Switch::new("cap-beh-copy-paste").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(behavior.copy_auto_pastes)
                             .label("复制后自动粘贴")
@@ -1382,7 +1334,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-beh-copy-save")
+                        Switch::new("cap-beh-copy-save").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(behavior.auto_save_on_copy)
                             .label("复制时自动保存")
@@ -1398,13 +1350,13 @@ impl Render for CaptureSettingsPage {
                         "左键双击",
                         div()
                             .w(px(150.0))
-                            .child(Select::new(&self.dbl_click_select).with_size(Size::Small)),
+                            .child(Select::new(&self.dbl_click_select).cursor_pointer().with_size(Size::Small)),
                     )
                     .item(
                         "中键单击",
                         div()
                             .w(px(150.0))
-                            .child(Select::new(&self.mid_click_select).with_size(Size::Small)),
+                            .child(Select::new(&self.mid_click_select).cursor_pointer().with_size(Size::Small)),
                     ),
             );
 
@@ -1417,7 +1369,7 @@ impl Render for CaptureSettingsPage {
             .child(
                 SettingFlexCard::new()
                     .child(
-                        Switch::new("cap-pin-copy-orig")
+                        Switch::new("cap-pin-copy-orig").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(pin_prefs.default_copy_original)
                             .label("默认复制原图")
@@ -1427,7 +1379,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-pin-save-orig")
+                        Switch::new("cap-pin-save-orig").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(pin_prefs.default_save_original)
                             .label("默认保存原图")
@@ -1437,7 +1389,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-pin-vp-zoom")
+                        Switch::new("cap-pin-vp-zoom").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(pin_prefs.wheel_viewport_zoom_content_only)
                             .label("视口仅缩放内容")
@@ -1447,7 +1399,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-pin-lock-drag")
+                        Switch::new("cap-pin-lock-drag").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(pin_prefs.lock_blocks_drag)
                             .label("锁定时禁拖放")
@@ -1457,7 +1409,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-pin-lock-close")
+                        Switch::new("cap-pin-lock-close").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(pin_prefs.lock_blocks_close)
                             .label("锁定时防误关")
@@ -1467,7 +1419,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-pin-shadow")
+                        Switch::new("cap-pin-shadow").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(pin_prefs.window_shadow)
                             .label("默认窗口阴影")
@@ -1477,7 +1429,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-pin-topmost")
+                        Switch::new("cap-pin-topmost").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(pin_prefs.default_always_on_top)
                             .label("默认置顶显示")
@@ -1514,7 +1466,7 @@ impl Render for CaptureSettingsPage {
                             .children(
                                 PinToolbarPosition::ALL
                                     .iter()
-                                    .map(|p| Tab::new().label(p.label())),
+                                    .map(|p| Tab::new().cursor_pointer().label(p.label())),
                             )
                             .on_click(cx.listener(|this, idx: &usize, window, cx| {
                                 if let Some(&pos) = PinToolbarPosition::ALL.get(*idx) {
@@ -1554,7 +1506,7 @@ impl Render for CaptureSettingsPage {
             .title("默认截图美化")
             .child(
                 SettingFlexCard::new().child(
-                    Switch::new("cap-bf-set-rounded")
+                    Switch::new("cap-bf-set-rounded").cursor_pointer()
                         .with_size(Size::Small)
                         .checked(bf.rounded_enabled)
                         .label("启用圆角")
@@ -1608,7 +1560,7 @@ impl Render for CaptureSettingsPage {
                     )
                     .item(
                         "颜色",
-                        ColorPicker::new(&self.bf_color_picker).with_size(Size::Small),
+                        ColorPicker::new(&self.bf_color_picker).cursor_pointer().with_size(Size::Small),
                     ),
             );
 
@@ -1623,7 +1575,7 @@ impl Render for CaptureSettingsPage {
                     .title("画笔与文字")
                     .item(
                         "默认颜色",
-                        ColorPicker::new(&self.ann_color_picker).with_size(Size::Small),
+                        ColorPicker::new(&self.ann_color_picker).cursor_pointer().with_size(Size::Small),
                     )
                     .item(
                         "线宽",
@@ -1745,7 +1697,7 @@ impl Render for CaptureSettingsPage {
             )
             .child(
                 SettingFlexCard::new().child(
-                    Switch::new("cap-ann-spot-stroke")
+                    Switch::new("cap-ann-spot-stroke").cursor_pointer()
                         .with_size(Size::Small)
                         .checked(ann.spotlight_stroke_enabled)
                         .label("聚光灯启用描边")
@@ -1768,7 +1720,7 @@ impl Render for CaptureSettingsPage {
             .child(
                 SettingFlexCard::new()
                     .child(
-                        Switch::new("cap-vis-spotlight")
+                        Switch::new("cap-vis-spotlight").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(vis.spotlight)
                             .label("聚光灯")
@@ -1778,7 +1730,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-vis-qr")
+                        Switch::new("cap-vis-qr").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(vis.qr)
                             .label("二维码")
@@ -1788,7 +1740,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-vis-long")
+                        Switch::new("cap-vis-long").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(vis.long_capture)
                             .label("长截图")
@@ -1799,7 +1751,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-vis-record")
+                        Switch::new("cap-vis-record").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(vis.record)
                             .label("区域录屏")
@@ -1809,7 +1761,7 @@ impl Render for CaptureSettingsPage {
                             })),
                     )
                     .child(
-                        Switch::new("cap-vis-studio")
+                        Switch::new("cap-vis-studio").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(vis.studio)
                             .label("转入画板")
@@ -1830,10 +1782,10 @@ impl Render for CaptureSettingsPage {
                     .pill()
                     .with_size(Size::Small)
                     .selected_index(self.active_tab)
-                    .child(Tab::new().label("常规与快捷键"))
-                    .child(Tab::new().label("截屏与标注"))
-                    .child(Tab::new().label("贴图与长截图"))
-                    .child(Tab::new().label("水印与取色"))
+                    .child(Tab::new().cursor_pointer().label("常规与快捷键"))
+                    .child(Tab::new().cursor_pointer().label("截屏与标注"))
+                    .child(Tab::new().cursor_pointer().label("贴图与长截图"))
+                    .child(Tab::new().cursor_pointer().label("水印与取色"))
                     .on_click(cx.listener(|this, idx: &usize, _, cx| {
                         this.active_tab = *idx;
                         cx.notify();

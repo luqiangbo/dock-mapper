@@ -35,6 +35,16 @@ impl LocalDesktopPetBridge {
         }
         Ok(())
     }
+
+    pub fn sync_runtime(&self, config: &DesktopPetConfig) -> Result<(), String> {
+        let mut normalized = config.clone();
+        normalized.normalize();
+        match &self.runtime {
+            Ok(runtime) => runtime.apply(spec(&normalized)),
+            Err(e) if normalized.enabled => Err(e.clone()),
+            Err(_) => Ok(()),
+        }
+    }
 }
 impl DesktopPetBridge for LocalDesktopPetBridge {
     fn snapshot(&self) -> Result<DesktopPetSnapshot, String> {

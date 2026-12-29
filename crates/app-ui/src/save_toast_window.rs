@@ -105,7 +105,6 @@ impl Render for SaveToastView {
             .and_then(|n| n.to_str())
             .unwrap_or("已保存文件")
             .to_string();
-        let btn_active = hud_theme::active_button_variant(cx);
 
         h_flex()
             .id("save-toast-root")
@@ -149,11 +148,10 @@ impl Render for SaveToastView {
                     ),
             )
             .child(
-                Button::new("save-toast-reveal")
+                Button::new("save-toast-reveal").cursor_pointer()
                     .with_size(Size::XSmall)
                     .compact()
-                    .custom(btn_active)
-                    .icon(Icon::new(icon(ActionIcon::FolderOpen)).size(px(12.0)))
+                    .warning()
                     .label("打开位置")
                     .on_click(cx.listener(|this, _, window, _| {
                         this.open_location(window);

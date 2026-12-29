@@ -447,19 +447,19 @@ impl Render for HotkeyPicker {
                 div()
                     .w(px(82.0))
                     .flex_shrink_0()
-                    .child(Select::new(&self.mod1_select).with_size(Size::Small)),
+                    .child(Select::new(&self.mod1_select).cursor_pointer().with_size(Size::Small)),
             )
             .child(div().text_xs().text_color(muted).child("+"))
             .child(
                 div()
                     .w(px(82.0))
                     .flex_shrink_0()
-                    .child(Select::new(&self.mod2_select).with_size(Size::Small)),
+                    .child(Select::new(&self.mod2_select).cursor_pointer().with_size(Size::Small)),
             )
             .child(div().text_xs().text_color(muted).child("+"))
             .child(
                 div().flex_1().min_w(px(96.0)).max_w(px(176.0)).child(
-                    Select::new(&self.key_select)
+                    Select::new(&self.key_select).cursor_pointer()
                         .with_size(Size::Small)
                         .placeholder("选择主键"),
                 ),

@@ -929,7 +929,7 @@ impl Render for RecordCapsuleView {
                                     .child(format!("{} 秒后开始录制", self.remaining)),
                             )
                             .child(
-                                Button::new("cancel-timer")
+                                Button::new("cancel-timer").cursor_pointer()
                                     .xsmall()
                                     .compact()
                                     .w(btn_sz)
@@ -962,7 +962,7 @@ impl Render for RecordCapsuleView {
                             .border_1()
                             .border_color(hud_theme::subtle_border())
                             .child(
-                                Button::new("rec-fmt-mp4")
+                                Button::new("rec-fmt-mp4").cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .compact()
                                     .w(btn_sz)
@@ -978,7 +978,7 @@ impl Render for RecordCapsuleView {
                                     })),
                             )
                             .child(
-                                Button::new("rec-fmt-webp")
+                                Button::new("rec-fmt-webp").cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .compact()
                                     .w(btn_sz)
@@ -994,7 +994,7 @@ impl Render for RecordCapsuleView {
                                     })),
                             )
                             .child(
-                                Button::new("rec-fmt-gif")
+                                Button::new("rec-fmt-gif").cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .compact()
                                     .w(btn_sz)
@@ -1012,7 +1012,7 @@ impl Render for RecordCapsuleView {
                     )
                     .child(make_sep())
                     .child(
-                        Button::new("rec-sys-audio")
+                        Button::new("rec-sys-audio").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(btn_sz)
@@ -1049,7 +1049,7 @@ impl Render for RecordCapsuleView {
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_system_audio(cx))),
                     )
                     .child(
-                        Button::new("rec-mic-audio")
+                        Button::new("rec-mic-audio").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(btn_sz)
@@ -1090,7 +1090,7 @@ impl Render for RecordCapsuleView {
                             .window_control_area(WindowControlArea::Drag),
                     )
                     .child(
-                        Button::new("rec-start")
+                        Button::new("rec-start").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(btn_sz)
@@ -1106,7 +1106,7 @@ impl Render for RecordCapsuleView {
                             })),
                     )
                     .child(
-                        Button::new("rec-cancel")
+                        Button::new("rec-cancel").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(btn_sz)
@@ -1162,7 +1162,7 @@ impl Render for RecordCapsuleView {
                                     .child("丢弃本次录制并重录？"),
                             )
                             .child(
-                                Button::new("restart-ok")
+                                Button::new("restart-ok").cursor_pointer()
                                     .xsmall()
                                     .compact()
                                     .w(btn_sz)
@@ -1175,7 +1175,7 @@ impl Render for RecordCapsuleView {
                                     .on_click(cx.listener(|v, _, _, cx| v.restart_recording(cx))),
                             )
                             .child(
-                                Button::new("restart-cancel")
+                                Button::new("restart-cancel").cursor_pointer()
                                     .xsmall()
                                     .compact()
                                     .w(btn_sz)
@@ -1244,7 +1244,7 @@ impl Render for RecordCapsuleView {
                     };
                     row = row
                         .child(
-                            Button::new(if mic { "live-mic" } else { "live-system" })
+                            Button::new(if mic { "live-mic" } else { "live-system" }).cursor_pointer()
                                 .xsmall()
                                 .compact()
                                 .w(btn_sz)
@@ -1295,7 +1295,7 @@ impl Render for RecordCapsuleView {
                 row = row
                     .child(div().flex_1().window_control_area(WindowControlArea::Drag))
                     .child(
-                        Button::new("pause")
+                        Button::new("pause").cursor_pointer()
                             .xsmall()
                             .compact()
                             .w(btn_sz)
@@ -1322,7 +1322,7 @@ impl Render for RecordCapsuleView {
                             .on_click(cx.listener(|v, _, _, cx| v.toggle_pause(cx))),
                     )
                     .child(
-                        Button::new("finish")
+                        Button::new("finish").cursor_pointer()
                             .xsmall()
                             .compact()
                             .w(btn_sz)
@@ -1335,7 +1335,7 @@ impl Render for RecordCapsuleView {
                             .on_click(cx.listener(|v, _, w, cx| v.stop_and_save(w, cx))),
                     )
                     .child(
-                        Button::new("restart-req")
+                        Button::new("restart-req").cursor_pointer()
                             .xsmall()
                             .compact()
                             .w(btn_sz)
@@ -1401,7 +1401,7 @@ impl Render for RecordCapsuleView {
 
                 if is_err {
                     row = row.child(
-                        Button::new("rec-retry")
+                        Button::new("rec-retry").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(btn_sz)
@@ -1420,7 +1420,7 @@ impl Render for RecordCapsuleView {
                         let copy = path.clone();
                         row = row
                             .child(
-                                Button::new("play")
+                                Button::new("play").cursor_pointer()
                                     .xsmall()
                                     .compact()
                                     .w(btn_sz)
@@ -1433,7 +1433,7 @@ impl Render for RecordCapsuleView {
                                     .on_click(move |_, _, cx| cx.open_with_system(&play)),
                             )
                             .child(
-                                Button::new("copy")
+                                Button::new("copy").cursor_pointer()
                                     .xsmall()
                                     .compact()
                                     .w(btn_sz)
@@ -1458,7 +1458,7 @@ impl Render for RecordCapsuleView {
                                     })),
                             )
                             .child(
-                                Button::new("rec-open-folder")
+                                Button::new("rec-open-folder").cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .compact()
                                     .w(btn_sz)
@@ -1477,7 +1477,7 @@ impl Render for RecordCapsuleView {
                             );
                     }
                     row = row.child(
-                        Button::new("rec-again")
+                        Button::new("rec-again").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(btn_sz)
@@ -1492,7 +1492,7 @@ impl Render for RecordCapsuleView {
                 }
 
                 row = row.child(
-                    Button::new("rec-close")
+                    Button::new("rec-close").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
                         .w(btn_sz)

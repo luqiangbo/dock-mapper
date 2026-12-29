@@ -99,9 +99,9 @@ impl RenderOnce for InlinePopconfirm {
         if !self.confirming {
             let on_req = self.on_request;
             let mut btn = Button::new(SharedString::from(format!("{id_str}-trigger")))
+                .cursor_pointer()
                 .with_size(Size::XSmall)
                 .compact()
-                .icon(icon(self.trigger_icon))
                 .tooltip(self.trigger_tooltip);
             if self.dark_hud {
                 btn = btn
@@ -113,11 +113,12 @@ impl RenderOnce for InlinePopconfirm {
                         .px(px(6.0))
                         .child(crate::hud_theme::hud_label(lbl));
                 } else {
-                    btn = btn.w(px(24.0)).p_0();
+                    btn = btn.w(px(24.0)).p_0().icon(icon(self.trigger_icon));
                 }
             } else if let Some(lbl) = self.trigger_label {
-                btn = btn.ghost().danger().label(lbl);
+                btn = btn.danger().label(lbl);
             } else {
+                btn = btn.icon(icon(self.trigger_icon));
                 btn = btn.ghost().danger().w(px(26.0)).h(px(26.0)).p_0();
             }
             return btn
@@ -162,6 +163,7 @@ impl RenderOnce for InlinePopconfirm {
             )
             .child(
                 Button::new(SharedString::from(format!("{id_str}-ok")))
+                    .cursor_pointer()
                     .with_size(Size::XSmall)
                     .compact()
                     .w(px(if self.dark_hud { 20.0 } else { 22.0 }))
@@ -179,6 +181,7 @@ impl RenderOnce for InlinePopconfirm {
             )
             .child(
                 Button::new(SharedString::from(format!("{id_str}-cancel")))
+                    .cursor_pointer()
                     .with_size(Size::XSmall)
                     .compact()
                     .w(px(if self.dark_hud { 20.0 } else { 22.0 }))

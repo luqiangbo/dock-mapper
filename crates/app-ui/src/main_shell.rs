@@ -352,6 +352,9 @@ impl MainShell {
         if let Some(page) = &self.taskbar_widget {
             page.update(cx, |p, cx| p.reload_from_store(window, cx));
         }
+        if let Some(page) = &self.desktop_pet {
+            page.update(cx, |p, cx| p.reload_from_store(cx));
+        }
         cx.notify();
     }
 
@@ -449,7 +452,7 @@ impl Render for MainShell {
         // 统一扁平一级导航：效率组（截图 / 剪贴板 / 画板） + 系统组（系统监控 / 按键映射 / 任务栏挂件）
         let shell_for_ctx = cx.entity().clone();
         let last_capture = self.last_capture_nav;
-        let capture_item = SidebarMenuItem::new("截图")
+        let capture_item = SidebarMenuItem::new("截图").cursor_pointer()
             .id("nav-capture-group")
             .icon(icon(ActionIcon::Capture))
             .active(self.active_nav.is_capture_group())
@@ -473,7 +476,7 @@ impl Render for MainShell {
         let productivity_menu = SidebarMenu::new()
             .child(capture_item)
             .child(
-                SidebarMenuItem::new("剪贴板")
+                SidebarMenuItem::new("剪贴板").cursor_pointer()
                     .id("nav-clipboard")
                     .icon(icon(ActionIcon::Clipboard))
                     .active(self.active_nav == MainNav::Clipboard)
@@ -482,7 +485,7 @@ impl Render for MainShell {
                     })),
             )
             .child(
-                SidebarMenuItem::new("画板")
+                SidebarMenuItem::new("画板").cursor_pointer()
                     .id("nav-studio")
                     .icon(icon(ActionIcon::Studio))
                     .active(self.active_nav == MainNav::Studio)
@@ -492,7 +495,7 @@ impl Render for MainShell {
             );
 
         let productivity_menu = productivity_menu.child(
-            SidebarMenuItem::new("桌面宠物")
+            SidebarMenuItem::new("桌面宠物").cursor_pointer()
                 .id("nav-desktop-pet")
                 .icon(icon(ActionIcon::DesktopPet))
                 .active(self.active_nav == MainNav::DesktopPet)
@@ -502,7 +505,7 @@ impl Render for MainShell {
         );
         let system_menu = SidebarMenu::new()
             .child(
-                SidebarMenuItem::new("系统监控")
+                SidebarMenuItem::new("系统监控").cursor_pointer()
                     .id("nav-dashboard")
                     .icon(icon(ActionIcon::Dashboard))
                     .active(self.active_nav == MainNav::Dashboard)
@@ -511,7 +514,7 @@ impl Render for MainShell {
                     })),
             )
             .child(
-                SidebarMenuItem::new("按键映射")
+                SidebarMenuItem::new("按键映射").cursor_pointer()
                     .id("nav-key-mapping")
                     .icon(icon(ActionIcon::KeyMapping))
                     .active(self.active_nav == MainNav::KeyMapping)
@@ -520,7 +523,7 @@ impl Render for MainShell {
                     })),
             )
             .child(
-                SidebarMenuItem::new("任务栏挂件")
+                SidebarMenuItem::new("任务栏挂件").cursor_pointer()
                     .id("nav-taskbar-widget")
                     .icon(icon(ActionIcon::TaskbarWidget))
                     .active(self.active_nav == MainNav::TaskbarWidget)
@@ -534,7 +537,7 @@ impl Render for MainShell {
         let active_fg = cx.theme().sidebar_accent_foreground;
         let footer_settings_btn =
             if collapsed {
-                Button::new("nav-settings")
+                Button::new("nav-settings").cursor_pointer()
                     .with_size(Size::Small)
                     .w(px(32.0))
                     .h(px(32.0))
@@ -548,7 +551,7 @@ impl Render for MainShell {
                         this.select_nav(MainNav::Settings, window, cx)
                     }))
             } else {
-                Button::new("nav-settings")
+                Button::new("nav-settings").cursor_pointer()
                     .with_size(Size::Small)
                     .w_full()
                     .h(px(32.0))
@@ -565,7 +568,7 @@ impl Render for MainShell {
             };
 
         let quick_capture_btn = if collapsed {
-            Button::new("sidebar-quick-capture")
+            Button::new("sidebar-quick-capture").cursor_pointer()
                 .primary()
                 .with_size(Size::Small)
                 .w(px(32.0))
@@ -578,13 +581,12 @@ impl Render for MainShell {
                     this.services.router.trigger_screenshot();
                 }))
         } else {
-            Button::new("sidebar-quick-capture")
+            Button::new("sidebar-quick-capture").cursor_pointer()
                 .primary()
                 .with_size(Size::Small)
                 .w_full()
                 .h(px(32.0))
                 .rounded(cx.theme().radius)
-                .icon(icon(ActionIcon::Capture))
                 .label("快速截图")
                 .on_click(cx.listener(|this, _, _, _| {
                     this.services.router.trigger_screenshot();
@@ -717,13 +719,13 @@ impl Render for MainShell {
                         .pill()
                         .with_size(Size::Small)
                         .selected_index(selected_tab)
-                        .child(Tab::new().label("历史"))
-                        .child(Tab::new().label("常规"))
-                        .child(Tab::new().label("截屏与标注"))
-                        .child(Tab::new().label("贴图与长截图"))
-                        .child(Tab::new().label("水印与取色"))
-                        .child(Tab::new().label("贴图分组"))
-                        .child(Tab::new().label("翻译"))
+                        .child(Tab::new().cursor_pointer().label("历史"))
+                        .child(Tab::new().cursor_pointer().label("常规"))
+                        .child(Tab::new().cursor_pointer().label("截屏与标注"))
+                        .child(Tab::new().cursor_pointer().label("贴图与长截图"))
+                        .child(Tab::new().cursor_pointer().label("水印与取色"))
+                        .child(Tab::new().cursor_pointer().label("贴图分组"))
+                        .child(Tab::new().cursor_pointer().label("翻译"))
                         .on_click(cx.listener(|this, idx: &usize, window, cx| match *idx {
                             0 => this.select_nav(MainNav::History, window, cx),
                             1..=4 => {

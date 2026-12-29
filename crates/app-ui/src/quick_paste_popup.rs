@@ -549,10 +549,9 @@ impl Render for QuickPastePopup {
                             .child(Alert::error("qp-load-err", err).with_size(Size::Small)),
                     )
                     .child(
-                        Button::new("qp-err-retry")
+                        Button::new("qp-err-retry").cursor_pointer()
                             .with_size(Size::XSmall)
-                            .secondary()
-                            .icon(icon(ActionIcon::Refresh))
+                            .warning()
                             .label("重试")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.schedule_reload(0, cx);

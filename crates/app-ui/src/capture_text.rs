@@ -470,7 +470,7 @@ impl CaptureShell {
             {
                 let active = target == self.translation_target;
                 bar = bar.child(
-                    Button::new(("cap-target", index))
+                    Button::new(("cap-target", index)).cursor_pointer()
                         .label(label)
                         .with_size(Size::XSmall)
                         .compact()
@@ -504,7 +504,7 @@ impl CaptureShell {
                         .color(hud_theme::separator()),
                 )
                 .child(
-                    Button::new("cap-copy-translation")
+                    Button::new("cap-copy-translation").cursor_pointer()
                         .label("复制全文")
                         .with_size(Size::XSmall)
                         .compact()
@@ -549,7 +549,7 @@ impl CaptureShell {
                             .unwrap_or_default()
                     ))
                     .child(
-                        Button::new("cap-ocr-close")
+                        Button::new("cap-ocr-close").cursor_pointer()
                             .label("关闭")
                             .with_size(Size::Small)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -587,7 +587,7 @@ impl CaptureShell {
                 h_flex()
                     .gap_2()
                     .child(
-                        Button::new("cap-ocr-retry")
+                        Button::new("cap-ocr-retry").cursor_pointer()
                             .label("重新识别")
                             .with_size(Size::Small)
                             .disabled(self.ocr_pending || self.ocr_busy || self.export_busy)
@@ -597,14 +597,14 @@ impl CaptureShell {
                             })),
                     )
                     .child(
-                        Button::new("cap-ocr-copy")
+                        Button::new("cap-ocr-copy").cursor_pointer()
                             .label("复制全文")
                             .with_size(Size::Small)
                             .disabled(self.ocr_pending || self.ocr_text.trim().is_empty())
                             .on_click(cx.listener(|this, _, _, cx| this.copy_ocr_full(false, cx))),
                     )
                     .child(
-                        Button::new("cap-ocr-markdown")
+                        Button::new("cap-ocr-markdown").cursor_pointer()
                             .label("复制 Markdown")
                             .with_size(Size::Small)
                             .disabled(self.ocr_pending || self.ocr_text.trim().is_empty())

@@ -424,7 +424,7 @@ impl Render for TaskbarWidgetPage {
                             .gap_1p5()
                             .child(div().text_xs().font_medium().child("启用挂件"))
                             .child(
-                                Switch::new("taskbar-widget-master-switch")
+                                Switch::new("taskbar-widget-master-switch").cursor_pointer()
                                     .checked(enabled)
                                     .on_click(cx.listener(|this, checked: &bool, window, cx| {
                                         let v = *checked;
@@ -439,26 +439,6 @@ impl Render for TaskbarWidgetPage {
                                         );
                                     })),
                             ),
-                    )
-                    .child(Separator::vertical().h(px(16.0)))
-                    .child(
-                        Button::new("taskbar-widget-reset")
-                            .ghost()
-                            .with_size(Size::XSmall)
-                            .icon(icon(ActionIcon::Reset))
-                            .label("恢复默认")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.persist_and_apply(TaskbarWidgetConfig::default(), window, cx);
-                                this.sync_selects(window, cx);
-                                window.push_notification(
-                                    Notification::info("已恢复任务栏挂件默认配置"),
-                                    cx,
-                                );
-                                window.push_notification(
-                                    Notification::info("已恢复任务栏挂件默认配置"),
-                                    cx,
-                                );
-                            })),
                     )
                     .into_any_element(),
             ),
@@ -608,8 +588,8 @@ impl Render for TaskbarWidgetPage {
                                     this.preview_dark = *idx == 0;
                                     cx.notify();
                                 }))
-                                .child(Tab::new().label("深色任务栏"))
-                                .child(Tab::new().label("浅色任务栏")),
+                                .child(Tab::new().cursor_pointer().label("深色任务栏"))
+                                .child(Tab::new().cursor_pointer().label("浅色任务栏")),
                         ),
                 )
                 .child(
@@ -745,7 +725,7 @@ impl Render for TaskbarWidgetPage {
                             .child(div().text_xs().font_medium().child(title)),
                     )
                     .child(
-                        Button::new(("rm-item", g_idx * 10 + item_kind as usize))
+                        Button::new(("rm-item", g_idx * 10 + item_kind as usize)).cursor_pointer()
                             .ghost()
                             .with_size(Size::XSmall)
                             .icon(icon(ActionIcon::Close))
@@ -838,7 +818,7 @@ impl Render for TaskbarWidgetPage {
                         )
                         .when(is_double, |row| {
                             row.child(
-                                Button::new(("swap-group", g_idx))
+                                Button::new(("swap-group", g_idx)).cursor_pointer()
                                     .ghost()
                                     .with_size(Size::XSmall)
                                     .icon(icon(ActionIcon::Swap))
@@ -916,7 +896,7 @@ impl Render for TaskbarWidgetPage {
                         .child(Icon::new(icon(action_icon)).size(px(14.0)))
                         .child(div().text_xs().font_medium().child(title))
                         .child(
-                            Button::new(("quick-add", kind as usize))
+                            Button::new(("quick-add", kind as usize)).cursor_pointer()
                                 .ghost()
                                 .with_size(Size::XSmall)
                                 .icon(icon(ActionIcon::Add))
@@ -969,8 +949,8 @@ impl Render for TaskbarWidgetPage {
                                         cx,
                                     );
                                 }))
-                                .child(Tab::new().label("紧凑双行"))
-                                .child(Tab::new().label("全单行"))
+                                .child(Tab::new().cursor_pointer().label("紧凑双行"))
+                                .child(Tab::new().cursor_pointer().label("全单行"))
                         }),
                 )
                 .child(groups_board)
@@ -992,7 +972,7 @@ impl Render for TaskbarWidgetPage {
                     "字体粗细",
                     div()
                         .w(px(136.0))
-                        .child(Select::new(&self.weight_select).with_size(Size::Small)),
+                        .child(Select::new(&self.weight_select).cursor_pointer().with_size(Size::Small)),
                 )
                 .item(
                     "布局密度",
@@ -1064,13 +1044,13 @@ impl Render for TaskbarWidgetPage {
                             "内存显示",
                             div()
                                 .w(px(148.0))
-                                .child(Select::new(&self.mem_mode_select).with_size(Size::Small)),
+                                .child(Select::new(&self.mem_mode_select).cursor_pointer().with_size(Size::Small)),
                         )
                         .item(
                             "显存显示",
                             div()
                                 .w(px(148.0))
-                                .child(Select::new(&self.vram_mode_select).with_size(Size::Small)),
+                                .child(Select::new(&self.vram_mode_select).cursor_pointer().with_size(Size::Small)),
                         )
                         .item(
                             "底部微可视化",
@@ -1087,7 +1067,7 @@ impl Render for TaskbarWidgetPage {
                 .child(
                     SettingFlexCard::new()
                         .child(
-                            Switch::new("widget-compact-units")
+                            Switch::new("widget-compact-units").cursor_pointer()
                                 .with_size(Size::Small)
                                 .checked(self.config.compact_units)
                                 .label("极简单位（0K / 1.2M）")
@@ -1097,7 +1077,7 @@ impl Render for TaskbarWidgetPage {
                                 })),
                         )
                         .child(
-                            Switch::new("widget-dim-zero")
+                            Switch::new("widget-dim-zero").cursor_pointer()
                                 .with_size(Size::Small)
                                 .checked(self.config.dim_zero_speed)
                                 .label("零速弱化（< 1 KB/s）")

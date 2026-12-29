@@ -858,8 +858,8 @@ impl Render for DashboardPage {
                     .pill()
                     .with_size(Size::Small)
                     .selected_index(usize::from(self.mode == DashboardViewMode::History))
-                    .child(Tab::new().label("实时监控"))
-                    .child(Tab::new().label("历史记录"))
+                    .child(Tab::new().cursor_pointer().label("实时监控"))
+                    .child(Tab::new().cursor_pointer().label("历史记录"))
                     .on_click(cx.listener(|this, idx: &usize, window, cx| {
                         let next = if *idx == 1 {
                             DashboardViewMode::History
@@ -878,7 +878,7 @@ impl Render for DashboardPage {
             )
             .when(self.mode == DashboardViewMode::History, |el| {
                 el.child(
-                    Button::new("dashboard-history-refresh")
+                    Button::new("dashboard-history-refresh").cursor_pointer()
                         .with_size(Size::Small)
                         .ghost()
                         .icon(icon(ActionIcon::Refresh))

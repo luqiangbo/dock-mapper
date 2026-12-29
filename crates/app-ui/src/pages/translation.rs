@@ -1238,41 +1238,6 @@ impl TranslationSettingsPage {
         .detach();
     }
 
-    fn confirm_reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entity = cx.entity().clone();
-        window.open_alert_dialog(cx, move |alert, _, _| {
-            let entity = entity.clone();
-            alert
-                .confirm()
-                .title("重置翻译与术语表配置")
-                .description(
-                    "将清空已保存的翻译 API 密钥、接口地址和术语表并恢复默认值。确认继续吗？",
-                )
-                .show_cancel(true)
-                .cancel_text("取消")
-                .ok_text("确认重置")
-                .on_ok(move |_, window, cx| {
-                    entity.update(cx, |this, cx| {
-                        match this.services.translation.reset_settings() {
-                            Ok(snap) => {
-                                this.sync_from_snapshot(snap, window, cx);
-                                this.last_test_outcome = None;
-                                window
-                                    .push_notification(Notification::success("已重置翻译配置"), cx);
-                            }
-                            Err(err) => {
-                                window.push_notification(
-                                    Notification::error(format!("重置失败：{err}")),
-                                    cx,
-                                );
-                            }
-                        }
-                    });
-                    true
-                })
-        });
-    }
-
     fn add_or_update_glossary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.testing {
             return;
@@ -1529,8 +1494,7 @@ impl TranslationSettingsPage {
                     )
                     .when(configured && self.editing_config, |el| {
                         el.child(
-                            Button::new((id, 1usize))
-                                .ghost()
+                            Button::new((id, 1usize)).cursor_pointer()
                                 .danger()
                                 .with_size(Size::XSmall)
                                 .disabled(self.testing)
@@ -1547,7 +1511,7 @@ impl TranslationSettingsPage {
                     .disabled(locked)
                     .when(can_toggle_eye, |inp| {
                         inp.suffix(
-                            Button::new(id)
+                            Button::new(id).cursor_pointer()
                                 .ghost()
                                 .with_size(Size::XSmall)
                                 .icon(icon(if visible {
@@ -1599,10 +1563,9 @@ impl Render for TranslationSettingsPage {
         let current_base_url = self.openai_base_url.read(cx).value().to_string();
         let (console_label, console_url) =
             developer_console_link(self.provider, &self.active_openai_preset, &current_base_url);
-        let console_link_btn = Button::new("tr-open-console")
-            .link()
+        let console_link_btn = Button::new("tr-open-console").cursor_pointer()
+            .warning()
             .with_size(Size::XSmall)
-            .icon(icon(ActionIcon::ExternalLink))
             .label(console_label)
             .tooltip(format!("在系统默认浏览器中打开 {console_url}"))
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1614,8 +1577,8 @@ impl Render for TranslationSettingsPage {
             .pill()
             .with_size(Size::Small)
             .selected_index(usize::from(is_ai_tab))
-            .child(Tab::new().label("翻译 API"))
-            .child(Tab::new().label("AI 大模型"))
+            .child(Tab::new().cursor_pointer().label("翻译 API"))
+            .child(Tab::new().cursor_pointer().label("AI 大模型"))
             .on_click(cx.listener(|this, idx: &usize, _, cx| {
                 if this.testing {
                     return;
@@ -1987,7 +1950,7 @@ impl Render for TranslationSettingsPage {
                         cx,
                     ))
                     .child(
-                        Switch::new("tr-deepl-free")
+                        Switch::new("tr-deepl-free").cursor_pointer()
                             .disabled(fields_disabled)
                             .with_size(Size::Small)
                             .checked(self.deepl_free)
@@ -2072,11 +2035,10 @@ impl Render for TranslationSettingsPage {
 
         let footer_right = if is_bing {
             h_flex().items_center().gap_1p5().child(
-                Button::new("tr-save-settings")
+                Button::new("tr-save-settings").cursor_pointer()
                     .with_size(Size::Small)
-                    .when(!is_active_saved_engine, |b| b.primary())
+                    .primary()
                     .disabled(self.testing || is_active_saved_engine)
-                    .icon(icon(ActionIcon::Check))
                     .label(if is_active_saved_engine {
                         "当前已启用"
                     } else {
@@ -2090,9 +2052,9 @@ impl Render for TranslationSettingsPage {
                 .gap_1p5()
                 .when(current_configured || dirty, |el| {
                     el.child(
-                        Button::new("tr-discard-settings")
+                        Button::new("tr-discard-settings").cursor_pointer()
                             .with_size(Size::Small)
-                            .ghost()
+                            .warning()
                             .disabled(self.testing)
                             .label("取消")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -2101,11 +2063,10 @@ impl Render for TranslationSettingsPage {
                     )
                 })
                 .child(
-                    Button::new("tr-save-settings")
+                    Button::new("tr-save-settings").cursor_pointer()
                         .with_size(Size::Small)
                         .primary()
                         .disabled(self.testing)
-                        .icon(icon(ActionIcon::Save))
                         .label("保存")
                         .on_click(
                             cx.listener(|this, _, window, cx| this.save_settings(window, cx)),
@@ -2116,22 +2077,20 @@ impl Render for TranslationSettingsPage {
                 .items_center()
                 .gap_1p5()
                 .child(
-                    Button::new("tr-edit-settings")
+                    Button::new("tr-edit-settings").cursor_pointer()
                         .with_size(Size::Small)
-                        .ghost()
+                        .warning()
                         .disabled(self.testing)
-                        .icon(icon(ActionIcon::Edit))
                         .label("编辑")
                         .on_click(
                             cx.listener(|this, _, window, cx| this.enter_edit_mode(window, cx)),
                         ),
                 )
                 .child(
-                    Button::new("tr-activate-settings")
+                    Button::new("tr-activate-settings").cursor_pointer()
                         .with_size(Size::Small)
-                        .when(!is_active_saved_engine, |b| b.primary())
+                        .primary()
                         .disabled(self.testing || is_active_saved_engine)
-                        .icon(icon(ActionIcon::Check))
                         .label(if is_active_saved_engine {
                             "当前已启用"
                         } else {
@@ -2211,16 +2170,15 @@ impl Render for TranslationSettingsPage {
                             .items_center()
                             .child(
                                 div().w(px(172.0)).child(
-                                    Select::new(&self.sample_select)
+                                    Select::new(&self.sample_select).cursor_pointer()
                                         .disabled(self.testing)
                                         .with_size(Size::Small)
                                         .placeholder("选择长文本样本"),
                                 ),
                             )
                             .child(
-                                Button::new("tr-test-btn")
+                                Button::new("tr-test-btn").cursor_pointer()
                                     .loading(self.testing)
-                                    .icon(icon(ActionIcon::Translation))
                                     .tooltip("使用当前配置试译左侧文本")
                                     .disabled(self.testing)
                                     .with_size(Size::Small)
@@ -2249,13 +2207,13 @@ impl Render for TranslationSettingsPage {
                             .gap_1()
                             .child(div().text_xs().font_medium().text_color(fg).child("源语言"))
                             .child(
-                                Select::new(&self.source_select)
+                                Select::new(&self.source_select).cursor_pointer()
                                     .disabled(self.testing)
                                     .with_size(Size::Small),
                             ),
                     )
                     .child(
-                        Button::new("tr-lang-swap")
+                        Button::new("tr-lang-swap").cursor_pointer()
                             .ghost()
                             .with_size(Size::Small)
                             .disabled(self.testing)
@@ -2279,7 +2237,7 @@ impl Render for TranslationSettingsPage {
                                     .child("目标语言"),
                             )
                             .child(
-                                Select::new(&self.target_select)
+                                Select::new(&self.target_select).cursor_pointer()
                                     .disabled(self.testing)
                                     .with_size(Size::Small),
                             ),
@@ -2388,24 +2346,21 @@ impl Render for TranslationSettingsPage {
                                 h_flex()
                                     .gap_1()
                                     .child(
-                                        Button::new(("gl-edit", idx))
-                                            .icon(icon(ActionIcon::Edit))
+                                        Button::new(("gl-edit", idx)).cursor_pointer()
                                             .tooltip("编辑术语草稿")
                                             .disabled(self.testing)
                                             .with_size(Size::XSmall)
-                                            .ghost()
+                                            .warning()
                                             .label("编辑")
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.edit_glossary_row(idx, window, cx);
                                             })),
                                     )
                                     .child(
-                                        Button::new(("gl-del", idx))
-                                            .icon(icon(ActionIcon::Clear))
+                                        Button::new(("gl-del", idx)).cursor_pointer()
                                             .tooltip("从草稿删除术语；保存后落盘")
                                             .disabled(self.testing)
                                             .with_size(Size::XSmall)
-                                            .ghost()
                                             .danger()
                                             .label("删除")
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2473,8 +2428,7 @@ impl Render for TranslationSettingsPage {
                         ),
                     )
                     .child(
-                        Button::new("gl-add-btn")
-                            .icon(icon(ActionIcon::Add))
+                        Button::new("gl-add-btn").cursor_pointer()
                             .tooltip("添加或更新术语并立即保存生效")
                             .disabled(self.testing)
                             .with_size(Size::Small)
@@ -2490,12 +2444,11 @@ impl Render for TranslationSettingsPage {
                     )
                     .when(self.editing_glossary_idx.is_some(), |el| {
                         el.child(
-                            Button::new("gl-cancel-edit")
-                                .icon(icon(ActionIcon::Close))
+                            Button::new("gl-cancel-edit").cursor_pointer()
                                 .tooltip("取消术语编辑")
                                 .disabled(self.testing)
                                 .with_size(Size::Small)
-                                .ghost()
+                                .warning()
                                 .label("取消")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.editing_glossary_idx = None;
@@ -2510,36 +2463,11 @@ impl Render for TranslationSettingsPage {
             )
             .child(glossary_table);
 
-        let header_actions = h_flex()
-            .gap_2()
-            .flex_wrap()
-            .items_center()
-            .child(Separator::vertical().h(px(18.0)))
-            .child(
-                Button::new("tr-reset-btn")
-                    .with_size(Size::Small)
-                    .ghost()
-                    .danger()
-                    .disabled(self.testing)
-                    .icon(icon(ActionIcon::Reset))
-                    .label("恢复默认")
-                    .tooltip("确认后清空已保存的密钥与术语表")
-                    .on_click(cx.listener(|this, _, window, cx| this.confirm_reset(window, cx))),
-            )
-            .into_any_element();
-
         v_flex()
             .size_full()
             .min_w_0()
             .overflow_hidden()
-            .child(page_header(
-                "翻译设置",
-                None,
-                None,
-                None,
-                Some(header_actions),
-                cx,
-            ))
+            .child(page_header("翻译设置", None, None, None, None, cx))
             .child(
                 div()
                     .id("translation-page-scroll")

@@ -2,7 +2,7 @@ use super::*;
 use crate::components::antd::empty_state::EmptyState;
 use crate::components::antd::statistic::Statistic;
 use gpui_kit::component::button::ButtonVariants as _;
-use gpui_kit::component::Disableable as _;
+use gpui_kit::component::{Disableable as _, Selectable as _};
 use gpui_kit::gpui::StatefulInteractiveElement as _;
 use gpui_kit::gpui::prelude::FluentBuilder as _;
 use storage::monitor::{DaySummary, Sample};
@@ -240,10 +240,11 @@ impl DashboardPage {
             .flex_wrap()
             .children(self.history.days.iter().enumerate().take(14).map(|(i, day)| {
                 let active = i == cur_idx;
-                Button::new(("dash-hist-day", i))
+                Button::new(("dash-hist-day", i)).cursor_pointer()
                     .with_size(Size::XSmall)
                     .when(active, |b| b.primary())
-                    .when(!active, |b| b.secondary())
+                    .when(!active, |b| b.warning())
+                    .selected(active)
                     .label(day.date.clone())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_history_day(i, window, cx);
@@ -269,7 +270,7 @@ impl DashboardPage {
                                     .items_center()
                                     .gap_2()
                                     .child(
-                                        Button::new("dash-hist-older")
+                                        Button::new("dash-hist-older").cursor_pointer()
                                             .with_size(Size::XSmall)
                                             .secondary()
                                             .icon(icon(ActionIcon::Back))
@@ -290,7 +291,7 @@ impl DashboardPage {
                                             .child(cur_day.date.clone()),
                                     )
                                     .child(
-                                        Button::new("dash-hist-newer")
+                                        Button::new("dash-hist-newer").cursor_pointer()
                                             .with_size(Size::XSmall)
                                             .secondary()
                                             .icon(icon(ActionIcon::ArrowRight))

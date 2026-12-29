@@ -928,10 +928,9 @@ impl HistoryPage {
                 EmptyState::new(ActionIcon::Search, "无匹配截图")
                     .description("可重置筛选条件查看全部截图记录")
                     .action(
-                        Button::new("hist-empty-reset")
+                        Button::new("hist-empty-reset").cursor_pointer()
                             .with_size(Size::Small)
-                            .secondary()
-                            .icon(icon(ActionIcon::Reset))
+                            .warning()
                             .label("重置筛选")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reset_filters(window, cx);
@@ -1142,7 +1141,7 @@ impl HistoryPage {
                                                     .gap_0p5()
                                                     .flex_shrink_0()
                                                     .child(
-                                                        Button::new(("hist-card-copy", idx))
+                                                        Button::new(("hist-card-copy", idx)).cursor_pointer()
                                                             .with_size(Size::XSmall)
                                                             .ghost()
                                                             .icon(icon(if has_saved_path {
@@ -1174,7 +1173,7 @@ impl HistoryPage {
                                                             )),
                                                     )
                                                     .child(
-                                                        Button::new(("hist-card-fav", idx))
+                                                        Button::new(("hist-card-fav", idx)).cursor_pointer()
                                                             .with_size(Size::XSmall)
                                                             .ghost()
                                                             .icon(icon(if is_fav {
@@ -1220,8 +1219,9 @@ impl HistoryPage {
                         .pt_4()
                         .pb_2()
                         .child(
-                            Button::new("hist-load-more")
+                            Button::new("hist-load-more").cursor_pointer()
                                 .small()
+                                .warning()
                                 .label(format!("加载更多（剩余 {remaining_count} 条）"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.visible_limit = this.visible_limit.saturating_add(36);
@@ -1254,20 +1254,18 @@ impl Render for HistoryPage {
             .flex_wrap()
             .items_center()
             .child(
-                Button::new("hist-refresh")
+                Button::new("hist-refresh").cursor_pointer()
                     .with_size(Size::Small)
-                    .secondary()
-                    .icon(icon(ActionIcon::Refresh))
+                    .warning()
                     .label("刷新")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.reload(cx);
                     })),
             )
             .child(
-                Button::new("hist-clear")
+                Button::new("hist-clear").cursor_pointer()
                     .with_size(Size::Small)
                     .danger()
-                    .icon(icon(ActionIcon::ClearAll))
                     .label("清空未收藏")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.confirm_clear_unfavorited(window, cx);
@@ -1319,8 +1317,8 @@ impl Render for HistoryPage {
                         this.favorites_only = *idx == 1;
                         this.apply_filters(cx);
                     }))
-                    .child(Tab::new().label("全部"))
-                    .child(Tab::new().label("仅收藏")),
+                    .child(Tab::new().cursor_pointer().label("全部"))
+                    .child(Tab::new().cursor_pointer().label("仅收藏")),
             )
             .child(
                 TabBar::new("hist-time-tabs")
@@ -1336,7 +1334,7 @@ impl Render for HistoryPage {
                     .children(
                         HistoryTimeFilter::ALL
                             .iter()
-                            .map(|(_, label)| Tab::new().label(*label)),
+                            .map(|(_, label)| Tab::new().cursor_pointer().label(*label)),
                     ),
             );
 
@@ -1362,10 +1360,9 @@ impl Render for HistoryPage {
                             .child(Alert::error("hist-load-err", err).title("读取失败")),
                     )
                     .child(
-                        Button::new("hist-err-retry")
+                        Button::new("hist-err-retry").cursor_pointer()
                             .with_size(Size::Small)
-                            .secondary()
-                            .icon(icon(ActionIcon::Refresh))
+                            .warning()
                             .label("重试")
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     )

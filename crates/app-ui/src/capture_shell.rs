@@ -1037,6 +1037,7 @@ pub(crate) fn apply_element_margin(rect: RectF, margin_logical: f32, vw: f32, vh
 
 fn isolate_hud_events(el: Div) -> Div {
     el.occlude()
+        .cursor_default()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
@@ -5842,7 +5843,11 @@ impl CaptureShell {
         div()
             .px_1()
             .py_1p5()
-            .cursor(CursorStyle::ClosedHand)
+            .cursor(if self.toolbar_drag.is_some() {
+                CursorStyle::ClosedHand
+            } else {
+                CursorStyle::OpenHand
+            })
             .child(capture_icon(ActionIcon::DragHandle).size(px(14.0)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -5896,7 +5901,7 @@ impl CaptureShell {
                 if matches!(self.active_tool, CaptureTool::Arrow | CaptureTool::Line) {
                     bar = bar
                         .child(
-                            Button::new("cap-sub-arrow")
+                            Button::new("cap-sub-arrow").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .w(px(24.0))
@@ -5916,7 +5921,7 @@ impl CaptureShell {
                                 })),
                         )
                         .child(
-                            Button::new("cap-sub-line")
+                            Button::new("cap-sub-line").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .w(px(24.0))
@@ -5940,7 +5945,7 @@ impl CaptureShell {
 
                 bar = bar
                     .child(
-                        ColorPicker::new(&self.color_picker)
+                        ColorPicker::new(&self.color_picker).cursor_pointer()
                             .with_size(Size::XSmall)
                             .anchor(Anchor::TopLeft)
                             .featured_colors(capture_featured_colors())
@@ -5952,7 +5957,7 @@ impl CaptureShell {
                     let active = (self.stroke_width - w).abs() < 0.5;
                     let dot_sz = (4.0 + (idx as f32) * 3.0).clamp(4.0, 11.0);
                     bar = bar.child(
-                        Button::new(("cap-sw", idx))
+                        Button::new(("cap-sw", idx)).cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -5981,7 +5986,7 @@ impl CaptureShell {
                     CaptureTool::Rectangle | CaptureTool::Ellipse
                 ) {
                     bar = bar.child(make_sep()).child(
-                        Button::new("cap-fill-toggle")
+                        Button::new("cap-fill-toggle").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6010,7 +6015,7 @@ impl CaptureShell {
             CaptureTool::Step => {
                 bar = bar
                     .child(
-                        ColorPicker::new(&self.color_picker)
+                        ColorPicker::new(&self.color_picker).cursor_pointer()
                             .with_size(Size::XSmall)
                             .anchor(Anchor::TopLeft)
                             .featured_colors(capture_featured_colors())
@@ -6018,7 +6023,7 @@ impl CaptureShell {
                     )
                     .child(make_sep())
                     .child(
-                        Button::new("step-prev")
+                        Button::new("step-prev").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6036,7 +6041,7 @@ impl CaptureShell {
                             })),
                     )
                     .child(
-                        Button::new("step-next")
+                        Button::new("step-next").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6054,7 +6059,7 @@ impl CaptureShell {
                             })),
                     )
                     .child(
-                        Button::new("step-reset")
+                        Button::new("step-reset").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6079,7 +6084,7 @@ impl CaptureShell {
             }
             CaptureTool::Text => {
                 bar = bar.child(
-                    Button::new("cap-text-style")
+                    Button::new("cap-text-style").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
                         .custom(if self.text_background {
@@ -6117,7 +6122,7 @@ impl CaptureShell {
                 );
                 bar = bar
                     .child(
-                        ColorPicker::new(&self.color_picker)
+                        ColorPicker::new(&self.color_picker).cursor_pointer()
                             .with_size(Size::XSmall)
                             .anchor(Anchor::TopLeft)
                             .featured_colors(capture_featured_colors())
@@ -6126,7 +6131,7 @@ impl CaptureShell {
                     .child(make_sep())
                     // 字体大小：减号 icon + 数字 input + 加号 icon（要求 #5）
                     .child(
-                        Button::new("cap-fs-dec")
+                        Button::new("cap-fs-dec").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(22.0))
@@ -6152,7 +6157,7 @@ impl CaptureShell {
                         ),
                     )
                     .child(
-                        Button::new("cap-fs-inc")
+                        Button::new("cap-fs-inc").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(22.0))
@@ -6175,7 +6180,7 @@ impl CaptureShell {
             CaptureTool::Mosaic => {
                 bar = bar
                     .child(
-                        Button::new("cap-mosaic-pixel")
+                        Button::new("cap-mosaic-pixel").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6196,7 +6201,7 @@ impl CaptureShell {
                             })),
                     )
                     .child(
-                        Button::new("cap-mosaic-blur")
+                        Button::new("cap-mosaic-blur").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6221,7 +6226,7 @@ impl CaptureShell {
                     let active = (self.mosaic_block_size - sz).abs() < 0.5;
                     let sq_sz = (5.0 + (idx as f32) * 3.5).clamp(5.0, 12.0);
                     bar = bar.child(
-                        Button::new(("cap-msz", idx))
+                        Button::new(("cap-msz", idx)).cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6253,7 +6258,7 @@ impl CaptureShell {
                     .unwrap_or(0);
                 bar = bar
                     .child(
-                        Button::new("cap-spot-rect")
+                        Button::new("cap-spot-rect").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6274,7 +6279,7 @@ impl CaptureShell {
                             })),
                     )
                     .child(
-                        Button::new("cap-spot-ellipse")
+                        Button::new("cap-spot-ellipse").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6298,7 +6303,7 @@ impl CaptureShell {
                 bar = bar
                     .child(make_sep())
                     .child(
-                        Button::new("cap-spot-op-dec")
+                        Button::new("cap-spot-op-dec").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(22.0))
@@ -6324,7 +6329,7 @@ impl CaptureShell {
                         ),
                     )
                     .child(
-                        Button::new("cap-spot-op-inc")
+                        Button::new("cap-spot-op-inc").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(22.0))
@@ -6344,7 +6349,7 @@ impl CaptureShell {
                             })),
                     );
                 bar = bar.child(make_sep()).child(
-                    Button::new("cap-spot-stroke-toggle")
+                    Button::new("cap-spot-stroke-toggle").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
                         .w(px(24.0))
@@ -6373,7 +6378,7 @@ impl CaptureShell {
                         let active = (self.spotlight_stroke_width - sw).abs() < 0.5;
                         let dot_sz = (4.0 + (idx as f32) * 3.0).clamp(4.0, 11.0);
                         bar = bar.child(
-                            Button::new(("cap-spot-sw", idx))
+                            Button::new(("cap-spot-sw", idx)).cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .w(px(24.0))
@@ -6397,7 +6402,7 @@ impl CaptureShell {
                         );
                     }
                     bar = bar.child(
-                        ColorPicker::new(&self.color_picker)
+                        ColorPicker::new(&self.color_picker).cursor_pointer()
                             .with_size(Size::XSmall)
                             .anchor(Anchor::TopLeft)
                             .featured_colors(capture_featured_colors())
@@ -6406,7 +6411,7 @@ impl CaptureShell {
                 }
                 if hole_count > 0 {
                     bar = bar.child(make_sep()).child(
-                        Button::new("cap-spot-clear")
+                        Button::new("cap-spot-clear").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6456,7 +6461,7 @@ impl CaptureShell {
                 };
                 bar = bar
                     .child(
-                        Button::new("cap-wm-edit")
+                        Button::new("cap-wm-edit").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6487,7 +6492,7 @@ impl CaptureShell {
                             })),
                     )
                     .child(
-                        Button::new("cap-wm-pos")
+                        Button::new("cap-wm-pos").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6510,7 +6515,7 @@ impl CaptureShell {
                             })),
                     )
                     .child(
-                        Button::new("cap-wm-op-cycle")
+                        Button::new("cap-wm-op-cycle").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6533,7 +6538,7 @@ impl CaptureShell {
                             })),
                     )
                     .child(
-                        Button::new("cap-wm-fs-cycle")
+                        Button::new("cap-wm-fs-cycle").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6557,14 +6562,14 @@ impl CaptureShell {
                     )
                     .child(make_sep())
                     .child(
-                        ColorPicker::new(&self.color_picker)
+                        ColorPicker::new(&self.color_picker).cursor_pointer()
                             .with_size(Size::XSmall)
                             .anchor(Anchor::TopLeft)
                             .featured_colors(capture_featured_colors())
                             .accessibility_label("水印文字颜色"),
                     )
                     .child(
-                        Button::new("cap-wm-auto")
+                        Button::new("cap-wm-auto").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6603,7 +6608,7 @@ impl CaptureShell {
                             })),
                     )
                     .child(
-                        Button::new("cap-wm-clear")
+                        Button::new("cap-wm-clear").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -6623,7 +6628,7 @@ impl CaptureShell {
                     let active = (self.eraser_radius - r).abs() < 0.5;
                     let dot_sz = (5.0 + (idx as f32) * 3.5).clamp(5.0, 12.0);
                     bar = bar.child(
-                        Button::new(("cap-er", idx))
+                        Button::new(("cap-er", idx)).cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(24.0))
@@ -7172,7 +7177,7 @@ impl Render for CaptureShell {
             } else {
                 info_bar = info_bar
                     .child(
-                        Button::new("cap-info-dim")
+                        Button::new("cap-info-dim").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .h(px(20.0))
@@ -7197,7 +7202,7 @@ impl Render for CaptureShell {
                             })),
                     )
                     .child(
-                        Button::new("cap-info-aspect")
+                        Button::new("cap-info-aspect").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(20.0))
@@ -7228,7 +7233,7 @@ impl Render for CaptureShell {
                             })),
                     )
                     .child(
-                        Button::new("cap-info-refresh")
+                        Button::new("cap-info-refresh").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(20.0))
@@ -7277,7 +7282,7 @@ impl Render for CaptureShell {
                     .child("H")
                     .child(div().w(px(54.0)).child(Input::new(&self.crop_h_input).with_size(Size::XSmall)))
                     .child(
-                        Button::new("cap-size-apply")
+                        Button::new("cap-size-apply").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .rounded(px(5.0))
@@ -7470,7 +7475,7 @@ impl Render for CaptureShell {
                 root = root.child(
                     isolate_hud_events(div().absolute().left(px(button.x)).top(px(button.y)))
                         .child(
-                            Button::new(("qr-overlay-copy", index))
+                            Button::new(("qr-overlay-copy", index)).cursor_pointer()
                                 .with_size(Size::Small)
                                 .w(px(button.w))
                                 .h(px(button.h))
@@ -7480,11 +7485,6 @@ impl Render for CaptureShell {
                                 } else {
                                     "复制"
                                 })
-                                .icon(capture_icon(if self.qr_copied_index == Some(index) {
-                                    ActionIcon::Check
-                                } else {
-                                    ActionIcon::Copy
-                                }))
                                 .accessibility_label(format!("复制第 {} 个二维码", index + 1))
                                 .tooltip(format!("复制第 {} 个二维码的内容", index + 1))
                                 .disabled(self.export_busy)
@@ -7503,7 +7503,7 @@ impl Render for CaptureShell {
                                  tip: &'static str,
                                  selected: bool,
                                  loading: bool| {
-                Button::new(id)
+                Button::new(id).cursor_pointer()
                     .with_size(Size::XSmall)
                     .compact()
                     .w(px(24.0))
@@ -7684,7 +7684,7 @@ impl Render for CaptureShell {
                 let pulsing = self
                     .undo_pulse_until
                     .is_some_and(|until| Instant::now() < until);
-                Button::new("cap-undo")
+                Button::new("cap-undo").cursor_pointer()
                     .with_size(Size::XSmall)
                     .compact()
                     .w(px(24.0))
@@ -7712,7 +7712,7 @@ impl Render for CaptureShell {
                 let pulsing = self
                     .redo_pulse_until
                     .is_some_and(|until| Instant::now() < until);
-                Button::new("cap-redo")
+                Button::new("cap-redo").cursor_pointer()
                     .with_size(Size::XSmall)
                     .compact()
                     .w(px(24.0))
@@ -8011,7 +8011,7 @@ impl Render for CaptureShell {
                                 .items_center()
                                 .gap_1()
                                 .child(
-                                    Button::new("wm-tok-date")
+                                    Button::new("wm-tok-date").cursor_pointer()
                                         .with_size(Size::XSmall)
                                         .compact()
                                         .w(px(24.0))
@@ -8030,7 +8030,7 @@ impl Render for CaptureShell {
                                         })),
                                 )
                                 .child(
-                                    Button::new("wm-tok-time")
+                                    Button::new("wm-tok-time").cursor_pointer()
                                         .with_size(Size::XSmall)
                                         .compact()
                                         .w(px(24.0))
@@ -8050,7 +8050,7 @@ impl Render for CaptureShell {
                                 .items_center()
                                 .gap_1()
                                 .child(
-                                    Button::new("wm-cancel")
+                                    Button::new("wm-cancel").cursor_pointer()
                                         .with_size(Size::XSmall)
                                         .compact()
                                         .w(px(24.0))
@@ -8073,7 +8073,7 @@ impl Render for CaptureShell {
                                         })),
                                 )
                                 .child(
-                                    Button::new("wm-apply")
+                                    Button::new("wm-apply").cursor_pointer()
                                         .with_size(Size::XSmall)
                                         .compact()
                                         .w(px(24.0))
@@ -8156,7 +8156,7 @@ impl Render for CaptureShell {
                         .justify_between()
                         .child(div().font_semibold().child("截图快捷键速查（F1 关闭）"))
                         .child(
-                            Button::new("cap-help-close")
+                            Button::new("cap-help-close").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .custom(hud_ghost)

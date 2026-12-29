@@ -1,6 +1,6 @@
 use crate::components::antd::empty_state::EmptyState;
 use crate::components::page_header::page_header;
-use crate::icons::{ActionIcon, icon};
+use crate::icons::ActionIcon;
 use crate::layout::Breakpoint;
 use crate::services::{AppServices, ScancodeMapStatusInfo};
 use gpui_kit::component::alert::Alert;
@@ -593,21 +593,19 @@ impl Render for KeyMapperPage {
             .flex_wrap()
             .items_center()
             .child(
-                Button::new("sc-refresh")
-                    .icon(icon(ActionIcon::Refresh))
+                Button::new("sc-refresh").cursor_pointer()
                     .tooltip("刷新系统注册表状态")
                     .disabled(self.elevated_busy || self.saving)
                     .with_size(Size::Small)
-                    .secondary()
+                    .warning()
                     .label("刷新状态")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.refresh_scancode_status(window, cx);
                     })),
             )
             .child(
-                Button::new("sc-apply")
+                Button::new("sc-apply").cursor_pointer()
                     .loading(self.elevated_busy)
-                    .icon(icon(ActionIcon::Check))
                     .tooltip("请求管理员授权并写入 Windows Scancode Map 注册表（重启电脑生效）")
                     .disabled(self.elevated_busy || self.saving)
                     .with_size(Size::Small)
@@ -618,9 +616,8 @@ impl Render for KeyMapperPage {
                     })),
             )
             .child(
-                Button::new("sc-restore")
+                Button::new("sc-restore").cursor_pointer()
                     .loading(self.elevated_busy)
-                    .icon(icon(ActionIcon::Reset))
                     .tooltip("请求管理员授权并还原系统默认键位")
                     .disabled(self.elevated_busy || self.saving)
                     .with_size(Size::Small)
@@ -670,7 +667,7 @@ impl Render for KeyMapperPage {
                             .gap_1p5()
                             .child(div().text_sm().font_medium().text_color(fg).child("源按键（按下）"))
                             .child(
-                                Select::new(&self.source_select)
+                                Select::new(&self.source_select).cursor_pointer()
                                     .disabled(self.elevated_busy || self.saving)
                                     .with_size(Size::Small)
                                     .placeholder("选择源按键"),
@@ -684,7 +681,7 @@ impl Render for KeyMapperPage {
                             .gap_1p5()
                             .child(div().text_sm().font_medium().text_color(fg).child("目标按键（输出）"))
                             .child(
-                                Select::new(&self.target_select)
+                                Select::new(&self.target_select).cursor_pointer()
                                     .disabled(self.elevated_busy || self.saving)
                                     .with_size(Size::Small)
                                     .placeholder("选择目标按键"),
@@ -695,9 +692,8 @@ impl Render for KeyMapperPage {
                             .pt_4()
                             .gap_2()
                             .child(
-                                Button::new("km-add-btn")
+                                Button::new("km-add-btn").cursor_pointer()
                                     .loading(self.saving)
-                                    .icon(icon(ActionIcon::Save))
                                     .tooltip("保存并应用当前规则")
                                     .disabled(self.elevated_busy || self.saving)
                                     .with_size(Size::Small)
@@ -713,12 +709,11 @@ impl Render for KeyMapperPage {
                             )
                             .when(self.editing_rule_id.is_some(), |el| {
                                 el.child(
-                                    Button::new("km-cancel-edit")
-                                        .icon(icon(ActionIcon::Close))
+                                    Button::new("km-cancel-edit").cursor_pointer()
                                         .tooltip("取消编辑")
                                         .disabled(self.elevated_busy || self.saving)
                                         .with_size(Size::Small)
-                                        .ghost()
+                                        .warning()
                                         .label("取消编辑")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.editing_rule_id = None;
@@ -761,7 +756,7 @@ impl Render for KeyMapperPage {
                             .child(TableCell::new().child(Kbd::label(dst_text.clone())))
                             .child(
                                 TableCell::new().child(
-                                    Switch::new(("km-row-sw", idx))
+                                    Switch::new(("km-row-sw", idx)).cursor_pointer()
                                         .accessibility_label(format!(
                                             "启用 {} 到 {} 的映射",
                                             src_text, dst_text
@@ -779,12 +774,11 @@ impl Render for KeyMapperPage {
                                     h_flex()
                                         .gap_1()
                                         .child(
-                                            Button::new(("km-row-edit", idx))
-                                                .icon(icon(ActionIcon::Edit))
+                                            Button::new(("km-row-edit", idx)).cursor_pointer()
                                                 .tooltip("编辑此规则")
                                                 .disabled(self.elevated_busy || self.saving)
                                                 .with_size(Size::XSmall)
-                                                .ghost()
+                                                .warning()
                                                 .label("编辑")
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
@@ -793,12 +787,10 @@ impl Render for KeyMapperPage {
                                                 )),
                                         )
                                         .child(
-                                            Button::new(("km-row-del", idx))
-                                                .icon(icon(ActionIcon::Clear))
+                                            Button::new(("km-row-del", idx)).cursor_pointer()
                                                 .tooltip("删除并应用规则")
                                                 .disabled(self.elevated_busy || self.saving)
                                                 .with_size(Size::XSmall)
-                                                .ghost()
                                                 .danger()
                                                 .label("删除")
                                                 .on_click(cx.listener(
@@ -896,14 +888,14 @@ impl Render for KeyMapperPage {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Select::new(src_sel).disabled(true).with_size(Size::Small)),
+                                .child(Select::new(src_sel).cursor_pointer().disabled(true).with_size(Size::Small)),
                         )
                         .child(div().text_sm().text_color(muted).child("→"))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Select::new(dst_sel).disabled(true).with_size(Size::Small)),
+                                .child(Select::new(dst_sel).cursor_pointer().disabled(true).with_size(Size::Small)),
                         ),
                 );
             }

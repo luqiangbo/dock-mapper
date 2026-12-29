@@ -452,27 +452,6 @@ impl ClipboardPage {
         }
     }
 
-    fn reset_clipboard_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let mut next = self.services.settings.load_settings();
-        next.quick_paste_shortcut = "Control+Shift+U".into();
-        next.clipboard_enabled = true;
-        next.clipboard_record_images = true;
-        match self.services.settings.save_settings(next) {
-            Ok((saved, warnings)) => {
-                self.hotkey_warnings = warnings;
-                self.settings_autosave.reset_saved();
-                self.sync_settings_from_snapshot(saved, window, cx);
-                window.push_notification(Notification::success("已恢复剪贴板默认设置"), cx);
-            }
-            Err(err) => {
-                window.push_notification(
-                    Notification::error(format!("恢复默认失败：{err}")),
-                    cx,
-                );
-            }
-        }
-    }
-
     fn render_settings_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let hotkey_card = GroupBox::new()
             .id("clip-settings-hotkey")
@@ -503,7 +482,7 @@ impl ClipboardPage {
             .child(
                 SettingFlexCard::new()
                     .child(
-                        Switch::new("clip-cfg-enabled")
+                        Switch::new("clip-cfg-enabled").cursor_pointer()
                             .with_size(Size::Small)
                             .tooltip("自动记录复制的文本、代码、链接与颜色")
                             .checked(self.settings_draft.clipboard_enabled)
@@ -514,7 +493,7 @@ impl ClipboardPage {
                             })),
                     )
                     .child(
-                        Switch::new("clip-cfg-images")
+                        Switch::new("clip-cfg-images").cursor_pointer()
                             .with_size(Size::Small)
                             .tooltip("开启监听时同时归档剪贴板位图与截图")
                             .disabled(!self.settings_draft.clipboard_enabled)
@@ -1216,33 +1195,15 @@ impl Render for ClipboardPage {
                 cx.notify();
             }));
 
-        let header_actions = if self.active_tab == ClipboardTab::Settings {
+        let header_actions = (self.active_tab != ClipboardTab::Settings).then(|| {
             h_flex()
                 .gap_2()
                 .flex_wrap()
                 .items_center()
                 .child(
-                    Button::new("clip-cfg-reset")
+                    Button::new("clip-quick-paste").cursor_pointer()
                         .with_size(Size::Small)
-                        .ghost()
-                        .icon(icon(ActionIcon::Reset))
-                        .label("恢复默认")
-                        .tooltip("恢复剪贴板默认设置")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.reset_clipboard_settings(window, cx);
-                        })),
-                )
-                .into_any_element()
-        } else {
-            h_flex()
-                .gap_2()
-                .flex_wrap()
-                .items_center()
-                .child(
-                    Button::new("clip-quick-paste")
-                        .with_size(Size::Small)
-                        .outline()
-                        .icon(icon(ActionIcon::Clipboard))
+                        .primary()
                         .label("快捷粘贴")
                         .tooltip("打开快捷粘贴浮窗")
                         .on_click(cx.listener(|this, _, _, _| {
@@ -1250,34 +1211,32 @@ impl Render for ClipboardPage {
                         })),
                 )
                 .child(
-                    Button::new("clip-refresh")
+                    Button::new("clip-refresh").cursor_pointer()
                         .with_size(Size::Small)
-                        .secondary()
-                        .icon(icon(ActionIcon::Refresh))
+                        .warning()
                         .label("刷新")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.reload(cx);
                         })),
                 )
                 .child(
-                    Button::new("clip-clear")
+                    Button::new("clip-clear").cursor_pointer()
                         .with_size(Size::Small)
                         .danger()
-                        .icon(icon(ActionIcon::ClearAll))
                         .label("清空未收藏")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.confirm_clear_unfavorited(window, cx);
                         })),
                 )
                 .into_any_element()
-        };
+        });
 
         let header = page_header(
             "剪贴板",
             None,
             (self.active_tab == ClipboardTab::History).then_some(badges),
             Some(page_tabs.into_any_element()),
-            Some(header_actions),
+            header_actions,
             cx,
         );
 
@@ -1330,7 +1289,7 @@ impl Render for ClipboardPage {
                     .children(
                         ClipboardFilter::ALL
                             .iter()
-                            .map(|(_, label)| Tab::new().label(*label)),
+                            .map(|(_, label)| Tab::new().cursor_pointer().label(*label)),
                     ),
             );
 
@@ -1370,10 +1329,9 @@ impl Render for ClipboardPage {
                 EmptyState::new(ActionIcon::Search, "无匹配记录")
                     .description("可重置筛选条件查看全部剪贴板内容")
                     .action(
-                        Button::new("clip-empty-reset")
+                        Button::new("clip-empty-reset").cursor_pointer()
                             .with_size(Size::Small)
-                            .secondary()
-                            .icon(icon(ActionIcon::Reset))
+                            .warning()
                             .label("重置筛选")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reset_filters(window, cx);
@@ -1626,7 +1584,7 @@ impl Render for ClipboardPage {
                                                         .items_center()
                                                         .flex_shrink_0()
                                                         .child(if is_image {
-                                                            Button::new(("clip-card-copy-img", idx))
+                                                            Button::new(("clip-card-copy-img", idx)).cursor_pointer()
                                                                 .with_size(Size::XSmall)
                                                                 .ghost()
                                                                 .icon(icon(ActionIcon::Copy))
@@ -1663,7 +1621,7 @@ impl Render for ClipboardPage {
                                                         })
                                                         .when(!is_image, |bar| {
                                                             bar.child(
-                                                                Button::new(("clip-card-qr", idx))
+                                                                Button::new(("clip-card-qr", idx)).cursor_pointer()
                                                                     .with_size(Size::XSmall)
                                                                     .ghost()
                                                                     .icon(icon(ActionIcon::Qr))
@@ -1675,7 +1633,7 @@ impl Render for ClipboardPage {
                                                             )
                                                         })
                                                         .child(
-                                                            Button::new(("clip-card-pin", idx))
+                                                            Button::new(("clip-card-pin", idx)).cursor_pointer()
                                                                 .with_size(Size::XSmall)
                                                                 .ghost()
                                                                 .icon(icon(ActionIcon::Pin))
@@ -1692,7 +1650,7 @@ impl Render for ClipboardPage {
                                                                 )),
                                                         )
                                                         .child(
-                                                            Button::new(("clip-card-fav", idx))
+                                                            Button::new(("clip-card-fav", idx)).cursor_pointer()
                                                                 .with_size(Size::XSmall)
                                                                 .ghost()
                                                                 .icon(icon(if is_fav {
@@ -1852,8 +1810,9 @@ impl Render for ClipboardPage {
                             .pt_4()
                             .pb_2()
                             .child(
-                                Button::new("clip-load-more")
+                                Button::new("clip-load-more").cursor_pointer()
                                     .small()
+                                    .warning()
                                     .label(format!("加载更多（剩余 {remaining_count} 条）"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.visible_limit = this.visible_limit.saturating_add(36);
@@ -1885,10 +1844,9 @@ impl Render for ClipboardPage {
                             .child(Alert::error("clip-load-err", err).title("读取失败")),
                     )
                     .child(
-                        Button::new("clip-err-retry")
+                        Button::new("clip-err-retry").cursor_pointer()
                             .with_size(Size::Small)
-                            .secondary()
-                            .icon(icon(ActionIcon::Refresh))
+                            .warning()
                             .label("重试")
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     )

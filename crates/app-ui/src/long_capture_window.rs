@@ -882,7 +882,7 @@ impl Render for LongCaptureView {
                                     })),
                             )
                             .child(
-                                Button::new("long-reset")
+                                Button::new("long-reset").cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .compact()
                                     .w(px(22.0))
@@ -898,7 +898,7 @@ impl Render for LongCaptureView {
                                     })),
                             )
                             .child(
-                                Button::new("long-close")
+                                Button::new("long-close").cursor_pointer()
                                     .disabled(self.busy)
                                     .with_size(Size::XSmall)
                                     .compact()
@@ -1001,7 +1001,7 @@ impl Render for LongCaptureView {
         } else if super_long {
             actions
                 .child(
-                    Button::new("long-stream-png")
+                    Button::new("long-stream-png").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
                         .h(btn_sz)
@@ -1017,7 +1017,7 @@ impl Render for LongCaptureView {
                         })),
                 )
                 .child(
-                    Button::new("long-stream-jpg")
+                    Button::new("long-stream-jpg").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
                         .h(btn_sz)
@@ -1035,7 +1035,7 @@ impl Render for LongCaptureView {
         } else {
             actions
                 .child(
-                    Button::new("long-edit")
+                    Button::new("long-edit").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
                         .w(btn_sz)
@@ -1051,7 +1051,7 @@ impl Render for LongCaptureView {
                         })),
                 )
                 .child(
-                    Button::new("long-pin")
+                    Button::new("long-pin").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
                         .w(btn_sz)
@@ -1067,7 +1067,7 @@ impl Render for LongCaptureView {
                         })),
                 )
                 .child(
-                    Button::new("long-ocr")
+                    Button::new("long-ocr").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
                         .w(btn_sz)
@@ -1083,7 +1083,7 @@ impl Render for LongCaptureView {
                         })),
                 )
                 .child(
-                    Button::new("long-save")
+                    Button::new("long-save").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
                         .h(btn_sz)
@@ -1099,7 +1099,7 @@ impl Render for LongCaptureView {
                         })),
                 )
                 .child(
-                    Button::new("long-copy")
+                    Button::new("long-copy").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
                         .h(btn_sz)

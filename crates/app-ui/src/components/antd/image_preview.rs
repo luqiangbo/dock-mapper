@@ -678,7 +678,7 @@ impl Render for ImagePreviewModal {
                 div()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
-                        Button::new("uimg-close")
+                        Button::new("uimg-close").cursor_pointer()
                             .with_size(Size::Small)
                             .rounded_full()
                             .w(px(36.0))
@@ -719,7 +719,7 @@ impl Render for ImagePreviewModal {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // 1. Antd 经典视图操作组
                     .child(
-                        Button::new("uimg-flip-h")
+                        Button::new("uimg-flip-h").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(30.0))
@@ -734,7 +734,7 @@ impl Render for ImagePreviewModal {
                             })),
                     )
                     .child(
-                        Button::new("uimg-flip-v")
+                        Button::new("uimg-flip-v").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(30.0))
@@ -749,7 +749,7 @@ impl Render for ImagePreviewModal {
                             })),
                     )
                     .child(
-                        Button::new("uimg-rot-ccw")
+                        Button::new("uimg-rot-ccw").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(30.0))
@@ -764,7 +764,7 @@ impl Render for ImagePreviewModal {
                             })),
                     )
                     .child(
-                        Button::new("uimg-rot-cw")
+                        Button::new("uimg-rot-cw").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(30.0))
@@ -779,7 +779,7 @@ impl Render for ImagePreviewModal {
                             })),
                     )
                     .child(
-                        Button::new("uimg-zoom-out")
+                        Button::new("uimg-zoom-out").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(30.0))
@@ -794,7 +794,7 @@ impl Render for ImagePreviewModal {
                             })),
                     )
                     .child(
-                        Button::new("uimg-zoom-reset")
+                        Button::new("uimg-zoom-reset").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .h(px(28.0))
@@ -808,7 +808,7 @@ impl Render for ImagePreviewModal {
                             })),
                     )
                     .child(
-                        Button::new("uimg-zoom-in")
+                        Button::new("uimg-zoom-in").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(30.0))
@@ -823,7 +823,7 @@ impl Render for ImagePreviewModal {
                             })),
                     )
                     .child(
-                        Button::new("uimg-backdrop")
+                        Button::new("uimg-backdrop").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
                             .w(px(30.0))
@@ -843,14 +843,13 @@ impl Render for ImagePreviewModal {
                     .when_some(self.callbacks.on_copy.clone(), |bar, cb| {
                         let id = item_id.clone();
                         bar.child(
-                            Button::new("uimg-act-copy")
+                            Button::new("uimg-act-copy").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .h(px(28.0))
                                 .px_2p5()
                                 .rounded_full()
                                 .primary()
-                                .icon(icon(ActionIcon::Copy))
                                 .label("复制")
                                 .tooltip("复制图片 (Ctrl+C)")
                                 .on_click(move |_, window, cx| cb(&id, window, cx)),
@@ -859,7 +858,7 @@ impl Render for ImagePreviewModal {
                     .when_some(self.callbacks.on_save.clone(), |bar, cb| {
                         let id = item_id.clone();
                         bar.child(
-                            Button::new("uimg-act-save")
+                            Button::new("uimg-act-save").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .w(px(30.0))
@@ -875,7 +874,7 @@ impl Render for ImagePreviewModal {
                     .when_some(self.callbacks.on_pin.clone(), |bar, cb| {
                         let id = item_id.clone();
                         bar.child(
-                            Button::new("uimg-act-pin")
+                            Button::new("uimg-act-pin").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .w(px(30.0))
@@ -892,7 +891,7 @@ impl Render for ImagePreviewModal {
                         let id = item_id.clone();
                         let busy = self.ocr_busy;
                         bar.child(
-                            Button::new("uimg-act-ocr")
+                            Button::new("uimg-act-ocr").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .w(px(30.0))
@@ -909,7 +908,7 @@ impl Render for ImagePreviewModal {
                     .when_some(self.callbacks.on_qr.clone(), |bar, cb| {
                         let id = item_id.clone();
                         bar.child(
-                            Button::new("uimg-act-qr")
+                            Button::new("uimg-act-qr").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .w(px(30.0))
@@ -925,7 +924,7 @@ impl Render for ImagePreviewModal {
                     .when_some(self.callbacks.on_studio.clone(), |bar, cb| {
                         let id = item_id.clone();
                         bar.child(
-                            Button::new("uimg-act-studio")
+                            Button::new("uimg-act-studio").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .w(px(30.0))
@@ -941,7 +940,7 @@ impl Render for ImagePreviewModal {
                     .when_some(self.callbacks.on_toggle_favorite.clone(), |bar, cb| {
                         let id = item_id.clone();
                         bar.child(
-                            Button::new("uimg-act-fav")
+                            Button::new("uimg-act-fav").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .w(px(30.0))
@@ -960,7 +959,7 @@ impl Render for ImagePreviewModal {
                     })
                     .when(has_drawer_content, |bar| {
                         bar.child(
-                            Button::new("uimg-act-info")
+                            Button::new("uimg-act-info").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .w(px(30.0))
@@ -1025,7 +1024,7 @@ impl Render for ImagePreviewModal {
                         .justify_between()
                         .child(div().text_xs().text_color(rgba(0xFFFF_FFAA)).child("图片详情"))
                         .child(
-                            Button::new("uimg-drawer-close")
+                            Button::new("uimg-drawer-close").cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .compact()
                                 .w(px(22.0))
@@ -1237,7 +1236,7 @@ impl Render for ImagePreviewModal {
                         .mt(px(-22.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
-                            Button::new("uimg-prev")
+                            Button::new("uimg-prev").cursor_pointer()
                                 .with_size(Size::Medium)
                                 .rounded_full()
                                 .w(px(44.0))
@@ -1266,7 +1265,7 @@ impl Render for ImagePreviewModal {
                         .mt(px(-22.0))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(
-                            Button::new("uimg-next")
+                            Button::new("uimg-next").cursor_pointer()
                                 .with_size(Size::Medium)
                                 .rounded_full()
                                 .w(px(44.0))

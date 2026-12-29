@@ -250,7 +250,7 @@ impl Render for StudioExportDialog {
                             .with_size(Size::Small)
                             .selected_index(fmt_idx)
                             .children(formats.iter().map(|(_, label)| {
-                                Tab::new().label(*label).disabled(self.exporting)
+                                Tab::new().cursor_pointer().label(*label).disabled(self.exporting)
                             }))
                             .on_click(cx.listener(move |this, idx: &usize, _, cx| {
                                 if !this.exporting {
@@ -291,7 +291,7 @@ impl Render for StudioExportDialog {
                             .with_size(Size::Small)
                             .selected_index(scale_idx)
                             .children(scales.iter().map(|s| {
-                                Tab::new()
+                                Tab::new().cursor_pointer()
                                     .label(format!("{}x", *s as u32))
                                     .disabled(self.exporting || !supports_scale)
                             }))
@@ -351,9 +351,9 @@ impl Render for StudioExportDialog {
                             .selected_index(usize::from(
                                 self.config.scope == ExportScope::Selection,
                             ))
-                            .child(Tab::new().label("当前画布整页").disabled(self.exporting))
+                            .child(Tab::new().cursor_pointer().label("当前画布整页").disabled(self.exporting))
                             .child(
-                                Tab::new()
+                                Tab::new().cursor_pointer()
                                     .label("仅选中对象")
                                     .disabled(self.exporting || !has_selection),
                             )
@@ -382,7 +382,7 @@ impl Render for StudioExportDialog {
                         },
                     ))
                     .child(
-                        Switch::new("studio-export-transparent")
+                        Switch::new("studio-export-transparent").cursor_pointer()
                             .with_size(Size::Small)
                             .checked(self.config.transparent_background)
                             .disabled(self.exporting || !supports_transparent)
@@ -420,20 +420,19 @@ impl Render for StudioExportDialog {
                     .gap_2()
                     .justify_end()
                     .child(
-                        Button::new("studio-export-cancel")
+                        Button::new("studio-export-cancel").cursor_pointer()
                             .with_size(Size::Small)
-                            .ghost()
+                            .warning()
                             .disabled(self.exporting)
                             .label("取消")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     )
                     .child(
-                        Button::new("studio-export-confirm")
+                        Button::new("studio-export-confirm").cursor_pointer()
                             .with_size(Size::Small)
                             .primary()
                             .loading(self.exporting)
                             .disabled(self.exporting)
-                            .icon(icon(ActionIcon::Export))
                             .label(if self.exporting {
                                 "正在导出…"
                             } else {
@@ -2143,7 +2142,7 @@ impl StudioShell {
                     h_flex()
                         .gap_2()
                         .child(
-                            Button::new("close-save")
+                            Button::new("close-save").cursor_pointer()
                                 .primary()
                                 .label("保存并关闭")
                                 .on_click(move |_, window, cx| {
@@ -2154,7 +2153,7 @@ impl StudioShell {
                                 }),
                         )
                         .child(
-                            Button::new("close-discard")
+                            Button::new("close-discard").cursor_pointer()
                                 .danger()
                                 .label("放弃修改")
                                 .on_click(move |_, window, cx| {
@@ -2164,7 +2163,8 @@ impl StudioShell {
                                 }),
                         )
                         .child(
-                            Button::new("close-cancel")
+                            Button::new("close-cancel").cursor_pointer()
+                                .warning()
                                 .label("取消")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         ),
@@ -3338,7 +3338,7 @@ impl StudioShell {
                         )
                         .when(active, |row| {
                             row.child(
-                                Button::new(("studio-page-rename-btn", pid))
+                                Button::new(("studio-page-rename-btn", pid)).cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .ghost()
                                     .compact()
@@ -3350,7 +3350,7 @@ impl StudioShell {
                             )
                             .when(can_delete_page, |row| {
                                 row.child(
-                                    Button::new(("studio-page-del-btn", pid))
+                                    Button::new(("studio-page-del-btn", pid)).cursor_pointer()
                                         .with_size(Size::XSmall)
                                         .ghost()
                                         .compact()
@@ -3489,7 +3489,7 @@ impl StudioShell {
                                     row.bg(cx.theme().tokens.sidebar_accent)
                                 })
                                 .child(if has_children {
-                                    Button::new(("layer-fold", lid))
+                                    Button::new(("layer-fold", lid)).cursor_pointer()
                                         .with_size(Size::XSmall)
                                         .ghost()
                                         .compact()
@@ -3523,7 +3523,7 @@ impl StudioShell {
                                 )
                                 .when(layer.selected, |row| {
                                     row.child(
-                                        Button::new(("layer-up", lid))
+                                        Button::new(("layer-up", lid)).cursor_pointer()
                                             .with_size(Size::XSmall)
                                             .ghost()
                                             .compact()
@@ -3539,7 +3539,7 @@ impl StudioShell {
                                             })),
                                     )
                                     .child(
-                                        Button::new(("layer-down", lid))
+                                        Button::new(("layer-down", lid)).cursor_pointer()
                                             .with_size(Size::XSmall)
                                             .ghost()
                                             .compact()
@@ -3556,7 +3556,7 @@ impl StudioShell {
                                     )
                                 })
                                 .child(
-                                    Button::new(("layer-vis", lid))
+                                    Button::new(("layer-vis", lid)).cursor_pointer()
                                         .with_size(Size::XSmall)
                                         .ghost()
                                         .compact()
@@ -3577,7 +3577,7 @@ impl StudioShell {
                                         })),
                                 )
                                 .child(
-                                    Button::new(("layer-lock", lid))
+                                    Button::new(("layer-lock", lid)).cursor_pointer()
                                         .with_size(Size::XSmall)
                                         .ghost()
                                         .compact()
@@ -3805,7 +3805,7 @@ impl StudioShell {
                         h_flex()
                             .gap_0p5()
                             .child(
-                                Button::new("studio-history-undo")
+                                Button::new("studio-history-undo").cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .ghost()
                                     .compact()
@@ -3818,7 +3818,7 @@ impl StudioShell {
                                     })),
                             )
                             .child(
-                                Button::new("studio-history-redo")
+                                Button::new("studio-history-redo").cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .ghost()
                                     .compact()
@@ -3897,7 +3897,7 @@ impl StudioShell {
                     .items_center()
                     .child(div().text_sm().font_semibold().child("页面"))
                     .child(
-                        Button::new("studio-add-page")
+                        Button::new("studio-add-page").cursor_pointer()
                             .with_size(Size::XSmall)
                             .ghost()
                             .compact()
@@ -3960,8 +3960,8 @@ impl Render for StudioShell {
                 } else {
                     tab.overview.title.clone()
                 };
-                Tab::new().label(title).suffix(
-                    Button::new(("close-tab", tab.id))
+                Tab::new().cursor_pointer().label(title).suffix(
+                    Button::new(("close-tab", tab.id)).cursor_pointer()
                         .with_size(Size::XSmall)
                         .ghost()
                         .compact()
@@ -4007,7 +4007,7 @@ impl Render for StudioShell {
             .compact()
             .with_size(Size::XSmall)
             .child(
-                Button::new("studio-act-new")
+                Button::new("studio-act-new").cursor_pointer()
                     .ghost()
                     .compact()
                     .disabled(is_busy)
@@ -4019,7 +4019,7 @@ impl Render for StudioShell {
                     })),
             )
             .child(
-                Button::new("studio-act-open")
+                Button::new("studio-act-open").cursor_pointer()
                     .ghost()
                     .compact()
                     .disabled(is_busy)
@@ -4032,7 +4032,7 @@ impl Render for StudioShell {
                     })),
             )
             .child(
-                Button::new("studio-act-save")
+                Button::new("studio-act-save").cursor_pointer()
                     .ghost()
                     .compact()
                     .disabled(is_busy)
@@ -4045,7 +4045,7 @@ impl Render for StudioShell {
                     })),
             )
             .child(
-                Button::new("studio-act-import")
+                Button::new("studio-act-import").cursor_pointer()
                     .ghost()
                     .compact()
                     .disabled(is_busy)
@@ -4058,7 +4058,7 @@ impl Render for StudioShell {
                     })),
             )
             .child(
-                Button::new("studio-act-export")
+                Button::new("studio-act-export").cursor_pointer()
                     .ghost()
                     .compact()
                     .disabled(is_busy)
@@ -4082,7 +4082,7 @@ impl Render for StudioShell {
             .border_b_1()
             .border_color(cx.theme().sidebar_border)
             .child(
-                Button::new("studio-toggle-left")
+                Button::new("studio-toggle-left").cursor_pointer()
                     .with_size(Size::XSmall)
                     .ghost()
                     .compact()
@@ -4106,7 +4106,7 @@ impl Render for StudioShell {
             .child(top_file_actions)
             .child(Separator::vertical().h(px(16.0)))
             .child(
-                Button::new("studio-toggle-right")
+                Button::new("studio-toggle-right").cursor_pointer()
                     .with_size(Size::XSmall)
                     .ghost()
                     .compact()
@@ -4170,7 +4170,7 @@ impl Render for StudioShell {
             let is_sb = cmd == "tool.shapeBuilder";
             let sb_disabled = is_sb && active_overview.selection.len() < 2;
             tools_btn_group = tools_btn_group.child(
-                Button::new(("studio-tool", idx))
+                Button::new(("studio-tool", idx)).cursor_pointer()
                     .when(active, |b| {
                         b.bg(rgb(0x059669))
                             .text_color(rgb(0xFFFFFF))
@@ -4205,7 +4205,7 @@ impl Render for StudioShell {
         let zoom_group = ToolbarGroup::new("studio-floating-zoom")
             .label("视口缩放")
             .child(
-                Button::new("studio-zoom-out")
+                Button::new("studio-zoom-out").cursor_pointer()
                     .ghost()
                     .compact()
                     .icon(icon(ActionIcon::ZoomOut))
@@ -4218,7 +4218,7 @@ impl Render for StudioShell {
                     })),
             )
             .child(
-                Button::new("studio-zoom-100")
+                Button::new("studio-zoom-100").cursor_pointer()
                     .ghost()
                     .compact()
                     .font_family("Consolas")
@@ -4235,7 +4235,7 @@ impl Render for StudioShell {
                     })),
             )
             .child(
-                Button::new("studio-zoom-in")
+                Button::new("studio-zoom-in").cursor_pointer()
                     .ghost()
                     .compact()
                     .icon(icon(ActionIcon::ZoomIn))
@@ -4248,7 +4248,7 @@ impl Render for StudioShell {
                     })),
             )
             .child(
-                Button::new("studio-zoom-fit")
+                Button::new("studio-zoom-fit").cursor_pointer()
                     .ghost()
                     .compact()
                     .icon(icon(ActionIcon::ZoomFit))

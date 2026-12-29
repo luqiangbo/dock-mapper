@@ -198,6 +198,22 @@ impl DesktopPetPage {
         }
         self.engine.input(event, self.preview_clock);
     }
+    pub fn reload_from_store(&mut self, cx: &mut Context<Self>) {
+        self.apply_gen = self.apply_gen.wrapping_add(1);
+        self.manual_pause = None;
+        self.error = None;
+        match self.services.desktop_pet.snapshot() {
+            Ok(snapshot) => {
+                self.config = snapshot.config;
+                self.status = snapshot.status;
+            }
+            Err(err) => {
+                self.error = Some(err);
+            }
+        }
+        cx.notify();
+    }
+
     fn apply(&mut self, mut next: DesktopPetConfig, window: &mut Window, cx: &mut Context<Self>) {
         next.normalize();
         // 乐观即时更新本地状态：点击瞬间零延迟响应，绝不插入临时提示行或闪烁置灰导致页面抖动
@@ -425,7 +441,8 @@ impl Render for DesktopPetPage {
             .gap_2()
             .flex_wrap()
             .child(
-                Button::new("puppy-preview-pause")
+                Button::new("puppy-preview-pause").cursor_pointer()
+                    .warning()
                     .label(if self.preview_paused {
                         "播放预览"
                     } else {
@@ -437,7 +454,8 @@ impl Render for DesktopPetPage {
                     })),
             )
             .child(
-                Button::new("puppy-preview-slow")
+                Button::new("puppy-preview-slow").cursor_pointer()
+                    .warning()
                     .label(if self.slow {
                         "恢复速度"
                     } else {
@@ -449,7 +467,8 @@ impl Render for DesktopPetPage {
                     })),
             )
             .child(
-                Button::new("puppy-preview-bones")
+                Button::new("puppy-preview-bones").cursor_pointer()
+                    .warning()
                     .label(if self.bones {
                         "隐藏骨骼"
                     } else {
@@ -462,7 +481,8 @@ impl Render for DesktopPetPage {
             )
             .when(preview_error.is_some(), |d| {
                 d.child(
-                    Button::new("puppy-preview-retry")
+                    Button::new("puppy-preview-retry").cursor_pointer()
+                        .warning()
                         .label("重试预览")
                         .on_click(cx.listener(|p, _, _, cx| {
                             if let Ok(mut s) = p.preview.lock() {
@@ -489,11 +509,11 @@ impl Render for DesktopPetPage {
             .w_full()
             .min_w_0()
             .selected_index(selected_tab)
-            .child(Tab::new().label("互动跟随"))
+            .child(Tab::new().cursor_pointer().label("互动跟随"))
             .children(
                 PreviewPreset::ALL
                     .into_iter()
-                    .map(|preset| Tab::new().label(preset.label())),
+                    .map(|preset| Tab::new().cursor_pointer().label(preset.label())),
             )
             .on_click(cx.listener(|p, index: &usize, _, cx| {
                 if *index == 0 {
@@ -522,7 +542,7 @@ impl Render for DesktopPetPage {
                         .child(
                             SettingFlexCard::new()
                                 .child(
-                                    Switch::new("companion-enabled")
+                                    Switch::new("companion-enabled").cursor_pointer()
                                         .with_size(Size::Small)
                                         .checked(self.config.enabled)
                                         .label("启用桌面宠物")
@@ -533,7 +553,7 @@ impl Render for DesktopPetPage {
                                         })),
                                 )
                                 .child(
-                                    Switch::new("companion-hide-on-capture")
+                                    Switch::new("companion-hide-on-capture").cursor_pointer()
                                         .with_size(Size::Small)
                                         .checked(self.config.hide_on_capture)
                                         .label("截屏时隐藏桌面宠物")
@@ -544,7 +564,7 @@ impl Render for DesktopPetPage {
                                         })),
                                 )
                                 .child(
-                                    Switch::new("companion-pointer")
+                                    Switch::new("companion-pointer").cursor_pointer()
                                         .with_size(Size::Small)
                                         .checked(self.config.replace_pointer)
                                         .label("红点替代系统光标")
@@ -611,7 +631,9 @@ impl Render for DesktopPetPage {
                             h_flex()
                                 .gap_2()
                                 .child(
-                                    Button::new("companion-pause")
+                                    Button::new("companion-pause").cursor_pointer()
+                                        .when(self.manual_pause.is_some(), |b| b.primary())
+                                        .when(self.manual_pause.is_none(), |b| b.warning())
                                         .label(if self.manual_pause.is_some() {
                                             "继续陪伴"
                                         } else {
@@ -626,14 +648,6 @@ impl Render for DesktopPetPage {
                                                 }
                                             }
                                             cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("companion-reset")
-                                        .ghost()
-                                        .label("恢复默认")
-                                        .on_click(cx.listener(|p, _, window, cx| {
-                                            p.apply(DesktopPetConfig::default(), window, cx)
                                         })),
                                 ),
                         ),

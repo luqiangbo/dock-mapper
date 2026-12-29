@@ -872,6 +872,7 @@ pub struct LocalSettingsBridge {
     minimize_to_tray: Arc<AtomicBool>,
     hotkey_slot: Arc<Mutex<Option<HotkeyService>>>,
     taskbar_widget: Arc<Mutex<Option<TaskbarWidgetService>>>,
+    desktop_pet: Option<Arc<crate::desktop_pet_bridge::LocalDesktopPetBridge>>,
     sys_monitor: Arc<SysMonitorControl>,
     telemetry_interval: AtomicU8,
     events: EventBus,
@@ -889,6 +890,7 @@ impl LocalSettingsBridge {
         minimize_to_tray: Arc<AtomicBool>,
         hotkey_slot: Arc<Mutex<Option<HotkeyService>>>,
         taskbar_widget: Arc<Mutex<Option<TaskbarWidgetService>>>,
+        desktop_pet: Option<Arc<crate::desktop_pet_bridge::LocalDesktopPetBridge>>,
         sys_monitor: Arc<SysMonitorControl>,
         events: EventBus,
         live: Arc<LiveStateHub>,
@@ -902,6 +904,7 @@ impl LocalSettingsBridge {
             minimize_to_tray,
             hotkey_slot,
             taskbar_widget,
+            desktop_pet,
             sys_monitor,
             reset_epoch: AtomicU64::new(0),
             read_autostart: autostart_enabled,
@@ -944,6 +947,11 @@ impl LocalSettingsBridge {
             .store(next.minimize_to_tray, Ordering::Release);
         self.storage.monitor.set_days(next.monitor_retention_days);
         self.sync_taskbar_widget(&next.taskbar_widget);
+        if let Some(pet) = &self.desktop_pet {
+            if let Err(err) = pet.sync_runtime(&next.desktop_pet) {
+                warnings.push(format!("同步桌面宠物状态失败：{err}"));
+            }
+        }
         if let Ok(mut guard) = self.storage_clip_cfg.lock() {
             *guard = next.clipboard.clone();
         } else {
@@ -1334,18 +1342,11 @@ impl SettingsBridge for LocalSettingsBridge {
     fn reset_defaults(&self) -> Result<(GeneralSettingsSnapshot, Vec<String>), String> {
         let _guard = self.translation.lock_mutation()?;
         let mut defaults = ocr_translate::config::AppConfig::default();
-        // 保留用户已填写的第三方翻译 API 密钥、预设档案与自定义术语表，仅将默认引擎切回「必应免密」。
-        {
-            let cur = self.translation.config.lock().map_err(|_| "配置锁损坏")?;
-            // 猫猫光标有独立「恢复默认」入口，常规重置保留其运行配置。
-            defaults.desktop_pet = cur.desktop_pet.clone();
-            defaults.translation_config = cur
-                .translation_config
-                .reset_preferences_preserving_credentials();
-        }
         defaults.screenshot_config.save_directory = Some(storage::config::default_save_dir());
         defaults.file_naming_pattern = storage::config::FileNamingPattern::default();
         defaults.clipboard.normalize();
+        defaults.taskbar_widget.normalize();
+        defaults.desktop_pet.normalize();
 
         let warnings = self.commit_settings(&defaults, true)?;
         self.set_telemetry_interval(1);
@@ -1356,7 +1357,7 @@ impl SettingsBridge for LocalSettingsBridge {
             &self.live,
             LogLevel::Info,
             LogSource::Settings,
-            "已保存全局默认设置，保留历史记录、桌面宠物配置、翻译密钥与术语表",
+            "已一键重置全应用所有设置（含桌面宠物、翻译配置与术语表），保留历史记录",
         );
 
         Ok((self.snapshot_from_config(&defaults), warnings))
@@ -1418,6 +1419,7 @@ mod settings_tests {
             Default::default(),
             Default::default(),
             Default::default(),
+            None,
             Arc::new(SysMonitorControl::new(1)),
             EventBus::default(),
             Arc::new(LiveStateHub::new(90)),
@@ -1468,5 +1470,30 @@ mod settings_tests {
             assert!(disk.screenshot_config.crop_region_history.is_empty());
             assert!(disk.screenshot_config.pin_prefs.window_shadow);
         }
+    }
+
+    #[test]
+    fn reset_defaults_resets_desktop_pet_and_translation_config() {
+        let bridge = settings();
+        {
+            let mut cfg = bridge.translation.config.lock().unwrap();
+            cfg.desktop_pet.enabled = true;
+            cfg.desktop_pet.size = 132;
+            cfg.desktop_pet.replace_pointer = true;
+            cfg.translation_config.custom_glossary = "foo=bar".into();
+            cfg.translation_config.openai_key = Some("sk-test".into());
+            cfg.taskbar_widget.enabled = !storage::config::TaskbarWidgetConfig::default().enabled;
+            bridge.translation.persist(&cfg).unwrap();
+        }
+        let (_, warnings) = bridge.reset_defaults().unwrap();
+        assert!(warnings.is_empty());
+        let disk = ocr_translate::config::load(&bridge.storage.database).unwrap();
+        assert_eq!(disk.desktop_pet, storage::desktop_pet::DesktopPetConfig::default());
+        assert!(disk.translation_config.custom_glossary.is_empty());
+        assert!(disk.translation_config.openai_key.is_none());
+        assert_eq!(
+            disk.taskbar_widget.enabled,
+            storage::config::TaskbarWidgetConfig::default().enabled
+        );
     }
 }

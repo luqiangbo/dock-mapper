@@ -10,7 +10,8 @@ use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::{
-    ActiveTheme as _, Colorize as _, Sizable as _, Size, StyledExt as _, h_flex, v_flex,
+    ActiveTheme as _, Colorize as _, Selectable as _, Sizable as _, Size, StyledExt as _, h_flex,
+    v_flex,
 };
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FocusHandle, Focusable as _, Hsla, InteractiveElement as _,
@@ -401,10 +402,11 @@ impl Render for PinGroupSwitcherPopup {
             .enumerate()
             .map(|(i, (mode, label))| {
                 let active = self.sort_mode == mode;
-                Button::new(("pg-sort", i))
+                Button::new(("pg-sort", i)).cursor_pointer()
                     .with_size(Size::XSmall)
                     .when(active, |b| b.primary())
-                    .when(!active, |b| b.ghost())
+                    .when(!active, |b| b.warning())
+                    .selected(active)
                     .label(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.sort_mode = mode;
@@ -432,6 +434,7 @@ impl Render for PinGroupSwitcherPopup {
 
             let row_el = h_flex()
                 .id(("pg-row", idx))
+                .cursor_pointer()
                 .w_full()
                 .px_2p5()
                 .py_1p5()
@@ -453,7 +456,7 @@ impl Render for PinGroupSwitcherPopup {
                         .gap_2()
                         .items_center()
                         .child(
-                            Button::new(("pg-color", idx))
+                            Button::new(("pg-color", idx)).cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .ghost()
                                 .p_0()
@@ -512,7 +515,7 @@ impl Render for PinGroupSwitcherPopup {
                         .gap_0p5()
                         .items_center()
                         .child(
-                            Button::new(("pg-rename", idx))
+                            Button::new(("pg-rename", idx)).cursor_pointer()
                                 .with_size(Size::XSmall)
                                 .ghost()
                                 .icon(icon(ActionIcon::Edit))
@@ -529,7 +532,7 @@ impl Render for PinGroupSwitcherPopup {
                         )
                         .when(!row.is_default, |h| {
                             h.child(
-                                Button::new(("pg-up", idx))
+                                Button::new(("pg-up", idx)).cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .ghost()
                                     .icon(icon(ActionIcon::ArrowUp))
@@ -540,7 +543,7 @@ impl Render for PinGroupSwitcherPopup {
                                     })),
                             )
                             .child(
-                                Button::new(("pg-dn", idx))
+                                Button::new(("pg-dn", idx)).cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .ghost()
                                     .icon(icon(ActionIcon::ArrowDown))
@@ -551,7 +554,7 @@ impl Render for PinGroupSwitcherPopup {
                                     })),
                             )
                             .child(
-                                Button::new(("pg-clear", idx))
+                                Button::new(("pg-clear", idx)).cursor_pointer()
                                     .with_size(Size::XSmall)
                                     .ghost()
                                     .icon(icon(ActionIcon::ClearAll))
@@ -622,7 +625,7 @@ impl Render for PinGroupSwitcherPopup {
             let hex_owned = (*hex).to_string();
             let col = Hsla::parse_hex(hex).unwrap_or(accent);
             swatch_row = swatch_row.child(
-                Button::new(("pg-new-c", i))
+                Button::new(("pg-new-c", i)).cursor_pointer()
                     .with_size(Size::XSmall)
                     .p_0()
                     .w(px(18.0))
@@ -703,10 +706,9 @@ impl Render for PinGroupSwitcherPopup {
                                     .child(Input::new(&self.new_name_input).with_size(Size::Small)),
                             )
                             .child(
-                                Button::new("pg-create-btn")
+                                Button::new("pg-create-btn").cursor_pointer()
                                     .with_size(Size::Small)
                                     .primary()
-                                    .icon(icon(ActionIcon::Add))
                                     .label("新建")
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.create_new_group(window, cx);

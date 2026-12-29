@@ -272,6 +272,20 @@ fn main() {
     ));
     // 启动阶段后台检查系统注册表 Scancode Map 状态并缓存，打开按键映射页即可直接呈现。
     key_mapper_bridge.spawn_startup_registry_check();
+    let desktop_pet = Arc::new(desktop_pet_bridge::LocalDesktopPetBridge::new(
+        &local_storage,
+        translation_service.clone(),
+    ));
+    if let Err(err) = desktop_pet.restore_saved() {
+        tracing::warn!("恢复桌面宠物失败：{err}");
+        record_log(
+            &local_storage,
+            &live,
+            LogLevel::Warn,
+            LogSource::Application,
+            &format!("恢复桌面宠物失败：{err}"),
+        );
+    }
     let settings_bridge = Arc::new(LocalSettingsBridge::new(
         translation_service.clone(),
         local_storage.clone(),
@@ -281,6 +295,7 @@ fn main() {
         minimize_to_tray.clone(),
         hotkey_slot.clone(),
         taskbar_widget_slot.clone(),
+        Some(desktop_pet.clone()),
         sys_monitor_ctrl.clone(),
         events.clone(),
         live.clone(),
@@ -299,11 +314,6 @@ fn main() {
         RecordOutputFormat::Mp4H264
     };
 
-    let desktop_pet = Arc::new(desktop_pet_bridge::LocalDesktopPetBridge::new(&local_storage, translation_service.clone()));
-    if let Err(err) = desktop_pet.restore_saved() {
-        tracing::warn!("恢复桌面宠物失败：{err}");
-        record_log(&local_storage, &live, LogLevel::Warn, LogSource::Application, &format!("恢复桌面宠物失败：{err}"));
-    }
     let services = AppServices {
         storage: local_storage.clone(),
         pins: pins.clone(),
