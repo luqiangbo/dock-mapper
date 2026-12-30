@@ -7,7 +7,7 @@
 
 use crate::hud_theme;
 use crate::icons::{ActionIcon, icon};
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::{Icon, Sizable as _, Size, h_flex};
 use gpui_kit::gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement, Render,
@@ -113,7 +113,7 @@ impl Render for SaveToastView {
             .gap_2()
             .items_center()
             .justify_between()
-            .rounded(px(10.0))
+            .rounded(gpui_kit::component::theme::Theme::global(cx).radius_lg)
             .bg(hud_theme::surface())
             .border_1()
             .border_color(hud_theme::border())
@@ -151,7 +151,6 @@ impl Render for SaveToastView {
                 Button::new("save-toast-reveal").cursor_pointer()
                     .with_size(Size::XSmall)
                     .compact()
-                    .warning()
                     .label("打开位置")
                     .on_click(cx.listener(|this, _, window, _| {
                         this.open_location(window);

@@ -1067,6 +1067,7 @@ impl LocalSettingsBridge {
                 .to_string(),
             dark_theme_name: app_ui::themes::resolve_dark_theme_name(&cfg.dark_theme_name)
                 .to_string(),
+            appearance: cfg.appearance.clone(),
             ui_font: if cfg.ui_font.trim().is_empty() {
                 "Microsoft YaHei UI".into()
             } else {
@@ -1246,16 +1247,8 @@ impl SettingsBridge for LocalSettingsBridge {
 
         next.minimize_to_tray = next_ui.minimize_to_tray;
         next.autostart = next_ui.autostart;
-        next.theme = next_ui.theme_mode.clone();
-        next.theme_name = if next_ui.theme_name.trim().is_empty() {
-            "Default".into()
-        } else {
-            next_ui.theme_name.trim().to_string()
-        };
-        next.light_theme_name =
-            app_ui::themes::resolve_light_theme_name(&next_ui.light_theme_name).to_string();
-        next.dark_theme_name =
-            app_ui::themes::resolve_dark_theme_name(&next_ui.dark_theme_name).to_string();
+        // Presets and design overrides are owned by save_appearance. Other pages
+        // can submit a snapshot taken before the most recent theme change.
         next.ui_font = if next_ui.ui_font.trim().is_empty() {
             "Microsoft YaHei UI".into()
         } else {
@@ -1282,6 +1275,7 @@ impl SettingsBridge for LocalSettingsBridge {
         light_theme_name: Option<String>,
         dark_theme_name: Option<String>,
         font: Option<String>,
+        appearance: Option<storage::config::AppearanceOverrides>,
     ) -> Result<GeneralSettingsSnapshot, String> {
         let _guard = self.translation.lock_mutation()?;
         let mut config = self
@@ -1301,6 +1295,9 @@ impl SettingsBridge for LocalSettingsBridge {
         }
         if let Some(font) = font {
             next.ui_font = font;
+        }
+        if let Some(appearance) = appearance {
+            next.appearance = appearance.normalized();
         }
         self.translation.persist(&next)?;
         *config = next;
@@ -1397,10 +1394,14 @@ pub fn record_log(
 }
 
 #[cfg(test)]
+#[path = "shell_probe.rs"]
+mod shell_probe;
+
+#[cfg(test)]
 mod settings_tests {
     use super::*;
 
-    fn settings() -> LocalSettingsBridge {
+    pub(super) fn settings() -> LocalSettingsBridge {
         let db = storage::db::Database::open(std::path::Path::new(":memory:")).unwrap();
         let storage = LocalStorage {
             database: db.clone(),
@@ -1470,6 +1471,52 @@ mod settings_tests {
             assert!(disk.screenshot_config.crop_region_history.is_empty());
             assert!(disk.screenshot_config.pin_prefs.window_shadow);
         }
+    }
+
+    #[test]
+    fn appearance_save_failure_preserves_last_success() {
+        let bridge = settings();
+        let saved = bridge.save_appearance(
+            Some("dark".into()), None, None, None,
+            Some(storage::config::AppearanceOverrides {
+                radius: Some(4),
+                ..Default::default()
+            }),
+        ).unwrap();
+        // The bridge fixture owns an isolated in-memory SQLite connection.
+        bridge.storage.database.lock().unwrap()
+            .execute_batch("PRAGMA query_only = ON;").unwrap();
+        assert!(bridge.save_appearance(
+            Some("light".into()), None, None, None, Some(Default::default()),
+        ).is_err());
+        let actual = bridge.load_settings();
+        assert_eq!(actual.theme_mode, saved.theme_mode);
+        assert_eq!(actual.appearance, saved.appearance);
+        let disk = ocr_translate::config::load(&bridge.storage.database).unwrap();
+        assert_eq!(disk.appearance, saved.appearance);
+    }
+
+    #[test]
+    fn appearance_save_order() {
+        let bridge = settings();
+        let stale = bridge.load_settings();
+        let appearance = storage::config::AppearanceOverrides {
+            radius: Some(4),
+            accent: Some("#8040FF".into()),
+            density: storage::config::UiDensity::Compact,
+        };
+        bridge.save_appearance(
+            Some("dark".into()), None, None, None, Some(appearance.clone()),
+        ).unwrap();
+        bridge.save_settings(stale).unwrap();
+        let disk = ocr_translate::config::load(&bridge.storage.database).unwrap();
+        assert_eq!(disk.theme, "dark");
+        assert_eq!(disk.appearance, appearance);
+        let reset = bridge.save_appearance(
+            Some("system".into()), None, None, None, Some(Default::default()),
+        ).unwrap();
+        assert_eq!(reset.appearance, Default::default());
+        assert_eq!(reset.screenshot_shortcut, disk.screenshot_config.shortcut);
     }
 
     #[test]

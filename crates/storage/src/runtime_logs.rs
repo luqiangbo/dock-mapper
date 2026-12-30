@@ -31,23 +31,47 @@ impl LogStore {
         tx.commit().map_err(|e| e.to_string())
     }
     pub fn snapshot(&self) -> Result<LogSnapshot, String> {
-        let conn = self.0.lock()?;
-        let mut stmt = conn
-            .prepare("SELECT id,line FROM runtime_logs ORDER BY id DESC LIMIT ?1")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([MAX_LINES + 1], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })
-            .map_err(|e| e.to_string())?;
-        let mut lines = rows
-            .map(|r| r.map(|(id, line)| parse_line(id.to_string(), line.trim_end())))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
+        let mut lines = self.recent_since(0)?;
         let truncated = lines.len() > MAX_LINES;
         lines.truncate(MAX_LINES);
         lines.reverse();
         Ok(LogSnapshot { lines, truncated })
+    }
+
+    /// Update the newest-first UI cache. Include the previous head to detect
+    /// clears and SQLite rowid reuse without re-parsing 500 lines per append.
+    pub fn refresh_recent(&self, cache: &mut Vec<LogLine>) -> Result<(), String> {
+        let since = cache.first().and_then(|line| line.id.parse().ok()).unwrap_or(0);
+        let mut delta = self.recent_since(since)?;
+        if since > 0 && delta.last() == cache.first() {
+            delta.pop();
+            if delta.is_empty() {
+                return Ok(());
+            }
+            cache.truncate(MAX_LINES.saturating_sub(delta.len()));
+            delta.append(cache);
+        } else if since > 0 && delta.len() < MAX_LINES {
+            delta = self.recent_since(0)?;
+        }
+        delta.truncate(MAX_LINES);
+        *cache = delta;
+        Ok(())
+    }
+
+    fn recent_since(&self, since: i64) -> Result<Vec<LogLine>, String> {
+        let conn = self.0.lock()?;
+        let mut stmt = conn
+            .prepare("SELECT id,line FROM runtime_logs WHERE id >= ?1 ORDER BY id DESC LIMIT ?2")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([since, MAX_LINES as i64 + 1], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        rows
+            .map(|r| r.map(|(id, line)| parse_line(id.to_string(), line.trim_end())))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())
     }
     pub fn clear(&self) -> Result<(), String> {
         self.0
@@ -113,7 +137,7 @@ impl LogSource {
         }
     }
 }
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LogLine {
     pub id: String,
@@ -326,6 +350,44 @@ fn frontend_line(level: LogLevel, source: LogSource, message: &str) -> Result<St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recent_logs_merge_new_rows_and_recover_after_clear() {
+        let store = LogStore::new(crate::db::Database::open(Path::new(":memory:")).unwrap()).unwrap();
+        let mut lines = Vec::new();
+        for message in ["first", "second"] {
+            store.append(LogLevel::Info, LogSource::Settings, message).unwrap();
+            store.refresh_recent(&mut lines).unwrap();
+        }
+        store.refresh_recent(&mut lines).unwrap();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].message, "second");
+        store.clear().unwrap();
+        store.append(LogLevel::Info, LogSource::Settings, "new").unwrap();
+        store.refresh_recent(&mut lines).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].message, "new");
+        store.clear().unwrap();
+        store.refresh_recent(&mut lines).unwrap();
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn recent_log_burst_matches_bounded_snapshot() {
+        let store = LogStore::new(crate::db::Database::open(Path::new(":memory:")).unwrap()).unwrap();
+        let mut lines = Vec::new();
+        for n in 0..(MAX_LINES + 3) {
+            store.append(LogLevel::Info, LogSource::Settings, &n.to_string()).unwrap();
+            if n == 0 {
+                store.refresh_recent(&mut lines).unwrap();
+            }
+        }
+        store.refresh_recent(&mut lines).unwrap();
+        assert_eq!(lines.len(), MAX_LINES);
+        let mut expected = store.snapshot().unwrap().lines;
+        expected.reverse();
+        assert_eq!(lines, expected);
+    }
     fn fixture() -> std::path::PathBuf {
         crate::test_support::temporary_directory("dockmapper-logs")
     }

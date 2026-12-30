@@ -87,7 +87,6 @@ impl StudioShell {
                     .child(
                         Button::new("insp-frame-from-sel").cursor_pointer()
                             .small()
-                            .warning()
                             .w_full()
                             .disabled(!can_frame_sel)
                             .label("从选区创建画框")
@@ -214,7 +213,6 @@ impl StudioShell {
                             .gap_1()
                             .child(
                                 Button::new("insp-scale-05").cursor_pointer()
-                                    .warning()
                                     .xsmall()
                                     .flex_1()
                                     .label("0.5x")
@@ -224,7 +222,6 @@ impl StudioShell {
                             )
                             .child(
                                 Button::new("insp-scale-15").cursor_pointer()
-                                    .warning()
                                     .xsmall()
                                     .flex_1()
                                     .label("1.5x")
@@ -234,7 +231,6 @@ impl StudioShell {
                             )
                             .child(
                                 Button::new("insp-scale-2").cursor_pointer()
-                                    .warning()
                                     .xsmall()
                                     .flex_1()
                                     .label("2x")
@@ -245,7 +241,6 @@ impl StudioShell {
                     )
                     .child(
                         Button::new("insp-scale-done").cursor_pointer()
-                            .warning()
                             .xsmall()
                             .w_full()
                             .label("返回选择 (V)")
@@ -2141,7 +2136,7 @@ impl StudioShell {
                                         div()
                                             .size(px(14.0))
                                             .flex_shrink_0()
-                                            .rounded(px(3.0))
+                                            .rounded(gpui_kit::component::theme::Theme::global(cx).radius * 0.5)
                                             .border_1()
                                             .border_color(border)
                                             .bg(rgb(swatch_rgba)),

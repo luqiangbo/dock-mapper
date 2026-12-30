@@ -5,7 +5,6 @@ use gpui_kit::gpui::{App, Hsla, rgb};
 /// 统一 HUD 紧凑图标按钮尺寸（录屏 / 长截图 / 视频剪辑共用，避免同栏按钮大小不一）。
 pub const HUD_BTN_SIZE: f32 = 22.0;
 pub const HUD_ICON_SIZE: f32 = 13.0;
-pub const HUD_BTN_RADIUS: f32 = 5.0;
 
 /// 独立 HUD 浮窗统一外壳：铺满与面板同色的全尺寸底色，避免 `gpui_kit::Root` 浅色主题白底从四角透出。
 pub fn tool_window(bg: Hsla, inner: impl gpui_kit::gpui::IntoElement) -> gpui_kit::gpui::Div {
@@ -14,11 +13,11 @@ pub fn tool_window(bg: Hsla, inner: impl gpui_kit::gpui::IntoElement) -> gpui_ki
 }
 
 /// 录屏和长截图共享轻量深色面板，状态色仅用于当前操作。
-pub fn tool_panel() -> gpui_kit::gpui::Div {
+pub fn tool_panel(cx: &App) -> gpui_kit::gpui::Div {
     use gpui_kit::gpui::{Styled, px};
     gpui_kit::component::v_flex()
         .size_full()
-        .rounded(px(8.0))
+        .rounded(gpui_kit::component::theme::Theme::global(cx).radius)
         .border_1()
         .border_color(rgb(0x465162))
         .bg(rgb(0x161B24))

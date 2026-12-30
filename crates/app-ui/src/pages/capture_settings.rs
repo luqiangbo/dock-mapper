@@ -640,13 +640,15 @@ impl Render for CaptureSettingsPage {
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
 
+        let control_size = crate::themes::tokens::form_size(cx);
+        let swatch_size = crate::themes::tokens::swatch_size(control_size);
         let field = |label: &'static str, input: &Entity<InputState>| {
             v_flex()
                 .flex_1()
                 .min_w_0()
                 .gap_1p5()
                 .child(div().text_sm().font_medium().text_color(fg).child(label))
-                .child(Input::new(input).with_size(Size::Small))
+                .child(Input::new(input).with_size(control_size))
         };
 
         let hotkey_row = |label: &'static str, picker: Entity<HotkeyPicker>| {
@@ -670,7 +672,7 @@ impl Render for CaptureSettingsPage {
                     .items_center()
                     .child(
                         Button::new("cap-start-shot").cursor_pointer()
-                            .with_size(Size::Small)
+                            .with_size(control_size)
                             .primary()
                             .label("快速截图")
                             .on_click(cx.listener(|this, _, _, _| {
@@ -679,8 +681,7 @@ impl Render for CaptureSettingsPage {
                     )
                     .child(
                         Button::new("cap-start-custom").cursor_pointer()
-                            .with_size(Size::Small)
-                            .warning()
+                            .with_size(control_size)
                             .label("自定义/延时")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.services.router.open_custom_capture();
@@ -688,8 +689,7 @@ impl Render for CaptureSettingsPage {
                     )
                     .child(
                         Button::new("cap-start-pin").cursor_pointer()
-                            .with_size(Size::Small)
-                            .warning()
+                            .with_size(control_size)
                             .label("快速贴图")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.services.router.trigger_quick_pin();
@@ -697,8 +697,7 @@ impl Render for CaptureSettingsPage {
                     )
                     .child(
                         Button::new("cap-open-pin-groups").cursor_pointer()
-                            .with_size(Size::Small)
-                            .warning()
+                            .with_size(control_size)
                             .label("贴图分组")
                             .on_click(cx.listener(|this, _, _, _| {
                                 this.services.router.open_pin_groups();
@@ -767,7 +766,7 @@ impl Render for CaptureSettingsPage {
                     .child(field("保存路径", &self.save_dir_input))
                     .child(
                         Button::new("cap-pick-dir").cursor_pointer()
-                            .with_size(Size::Small)
+                            .with_size(control_size)
                             .icon(icon(ActionIcon::Folder))
                             .tooltip("选择目录")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -776,7 +775,7 @@ impl Render for CaptureSettingsPage {
                     )
                     .child(
                         Button::new("cap-open-dir").cursor_pointer()
-                            .with_size(Size::Small)
+                            .with_size(control_size)
                             .icon(icon(ActionIcon::FolderOpen))
                             .tooltip("在资源管理器中打开目录")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -789,7 +788,7 @@ impl Render for CaptureSettingsPage {
                     "文件命名格式",
                     div()
                         .w(px(260.0))
-                        .child(Select::new(&self.naming_select).cursor_pointer().with_size(Size::Small)),
+                        .child(Select::new(&self.naming_select).cursor_pointer().with_size(control_size)),
                 ),
             );
 
@@ -1029,17 +1028,17 @@ impl Render for CaptureSettingsPage {
                     .child(
                         div()
                             .w(px(110.0))
-                            .child(Input::new(&self.custom_fmt_name).with_size(Size::Small)),
+                            .child(Input::new(&self.custom_fmt_name).with_size(control_size)),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(140.0))
-                            .child(Input::new(&self.custom_fmt_tpl).with_size(Size::Small)),
+                            .child(Input::new(&self.custom_fmt_tpl).with_size(control_size)),
                     )
                     .child(
                         Button::new("cap-cfmt-add").cursor_pointer()
-                            .with_size(Size::Small)
+                            .with_size(control_size)
                             .primary()
                             .label("添加")
                             .tooltip("占位符：%Re %Gr %Bl %Al %Hu %Sb %Va %Sl %Li %Cy %Ma %Ye %Ke %Na")
@@ -1074,7 +1073,6 @@ impl Render for CaptureSettingsPage {
                     .child(
                         Button::new("cap-cfmt-reset").cursor_pointer()
                             .with_size(Size::Small)
-                            .warning()
                             .label("恢复内置")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.draft.color_formats = default_color_formats();
@@ -1097,11 +1095,11 @@ impl Render for CaptureSettingsPage {
                 "位置",
                 div()
                     .w(px(136.0))
-                    .child(Select::new(&self.wm_pos_select).cursor_pointer().with_size(Size::Small)),
+                    .child(Select::new(&self.wm_pos_select).cursor_pointer().with_size(control_size)),
             )
             .item(
                 "颜色",
-                ColorPicker::new(&self.wm_color_picker).cursor_pointer().with_size(Size::Small),
+                ColorPicker::new(&self.wm_color_picker).accessibility_label("水印颜色").with_size(swatch_size),
             )
             .item(
                 "不透明度",
@@ -1172,12 +1170,11 @@ impl Render for CaptureSettingsPage {
                         div()
                             .flex_1()
                             .min_w(px(150.0))
-                            .child(Input::new(&self.wm_text_input).with_size(Size::Small)),
+                            .child(Input::new(&self.wm_text_input).with_size(control_size)),
                     )
                     .child(
                         Button::new("cap-wm-ins-date").cursor_pointer()
                             .with_size(Size::XSmall)
-                            .warning()
                             .label("日期")
                             .tooltip("插入 $yyyy-MM-dd$")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1196,7 +1193,6 @@ impl Render for CaptureSettingsPage {
                     .child(
                         Button::new("cap-wm-ins-time").cursor_pointer()
                             .with_size(Size::XSmall)
-                            .warning()
                             .label("时间")
                             .tooltip("插入 $HH:mm$")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -1350,13 +1346,13 @@ impl Render for CaptureSettingsPage {
                         "左键双击",
                         div()
                             .w(px(150.0))
-                            .child(Select::new(&self.dbl_click_select).cursor_pointer().with_size(Size::Small)),
+                            .child(Select::new(&self.dbl_click_select).cursor_pointer().with_size(control_size)),
                     )
                     .item(
                         "中键单击",
                         div()
                             .w(px(150.0))
-                            .child(Select::new(&self.mid_click_select).cursor_pointer().with_size(Size::Small)),
+                            .child(Select::new(&self.mid_click_select).cursor_pointer().with_size(control_size)),
                     ),
             );
 
@@ -1560,7 +1556,7 @@ impl Render for CaptureSettingsPage {
                     )
                     .item(
                         "颜色",
-                        ColorPicker::new(&self.bf_color_picker).cursor_pointer().with_size(Size::Small),
+                        ColorPicker::new(&self.bf_color_picker).accessibility_label("美化背景颜色").with_size(swatch_size),
                     ),
             );
 
@@ -1575,7 +1571,7 @@ impl Render for CaptureSettingsPage {
                     .title("画笔与文字")
                     .item(
                         "默认颜色",
-                        ColorPicker::new(&self.ann_color_picker).cursor_pointer().with_size(Size::Small),
+                        ColorPicker::new(&self.ann_color_picker).accessibility_label("标注颜色").with_size(swatch_size),
                     )
                     .item(
                         "线宽",

@@ -25,6 +25,11 @@ use gpui_kit::gpui::{
 use std::rc::Rc;
 use std::time::Duration;
 
+/// CPU, memory, GPU, receive, transmit. Disk reuses memory/CPU, VRAM uses transmit.
+fn monitor_series(theme: &gpui_kit::component::theme::Theme) -> [gpui_kit::gpui::Hsla; 5] {
+    [theme.chart_1, theme.chart_2, theme.chart_3, theme.chart_4, theme.chart_5]
+}
+
 /// 仪表盘（系统监控）：接入 `platform-win32` 后台遥测 `TelemetryPoint` 环形缓冲，
 /// 顶行 4 张等高指标卡 + 下方 2×2 多维实时可视化趋势图（CPU/内存、网络双轨、GPU/VRAM、磁盘读写）。
 struct ChartSample {
@@ -99,16 +104,31 @@ pub struct DashboardPage {
     chart_samples: Vec<Rc<ChartSample>>,
     capacity: usize,
     last_rev: u64,
-    active: bool,
-    _poll_task: Task<()>,
+    poll_task: Option<Task<()>>,
 }
 
 impl DashboardPage {
     pub fn new(services: AppServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (rev, samples, capacity) = services.live.telemetry_snapshot();
-        let live = services.live.clone();
+        let poll_task = Self::watch_live(&services, window, cx);
+        Self {
+            services,
+            mode: DashboardViewMode::Live,
+            history: monitor_history::MonitorHistoryState::default(),
+            chart_samples: samples
+                .iter()
+                .map(|entry| Rc::new(ChartSample::from(entry)))
+                .collect(),
+            samples,
+            capacity,
+            last_rev: rev,
+            poll_task: Some(poll_task),
+        }
+    }
 
-        let poll_task = cx.spawn_in(window, async move |this, cx| {
+    fn watch_live(services: &AppServices, window: &mut Window, cx: &mut Context<Self>) -> Task<()> {
+        let live = services.live.clone();
+        cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(450))
@@ -118,7 +138,7 @@ impl DashboardPage {
                     if !window.is_visible() {
                         return;
                     }
-                    if view.active && current_rev != view.last_rev {
+                    if current_rev != view.last_rev {
                         let (rev, samples, cap) = view.services.live.telemetry_snapshot();
                         view.last_rev = rev;
                         view.chart_samples = samples
@@ -134,26 +154,15 @@ impl DashboardPage {
                     break;
                 }
             }
-        });
-
-        Self {
-            services,
-            mode: DashboardViewMode::Live,
-            history: monitor_history::MonitorHistoryState::default(),
-            chart_samples: samples
-                .iter()
-                .map(|entry| Rc::new(ChartSample::from(entry)))
-                .collect(),
-            samples,
-            capacity,
-            last_rev: rev,
-            active: true,
-            _poll_task: poll_task,
-        }
+        })
     }
 
-    pub fn set_active(&mut self, active: bool) {
-        self.active = active;
+    pub fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !active || self.mode != DashboardViewMode::Live {
+            self.poll_task = None;
+        } else if self.poll_task.is_none() {
+            self.poll_task = Some(Self::watch_live(&self.services, window, cx));
+        }
     }
 
     fn threshold_color(
@@ -284,11 +293,7 @@ impl DashboardPage {
 impl Render for DashboardPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
-        let c_cpu = cx.theme().chart_1;
-        let c_mem = cx.theme().chart_2;
-        let c_gpu = cx.theme().chart_3;
-        let c_rx = cx.theme().chart_4;
-        let c_tx = cx.theme().chart_5;
+        let [c_cpu, c_mem, c_gpu, c_rx, c_tx] = monitor_series(cx.theme());
         let mono = cx.theme().mono_font_family.clone();
 
         let latest = self.samples.last().map(|e| &e.point);
@@ -430,7 +435,7 @@ impl Render for DashboardPage {
                                 div()
                                     .w(px(24.0))
                                     .h(px(24.0))
-                                    .rounded(px(6.0))
+                                    .rounded(cx.theme().radius * 0.75)
                                     .bg(ic_color.opacity(0.14))
                                     .flex()
                                     .items_center()
@@ -868,6 +873,7 @@ impl Render for DashboardPage {
                         };
                         if this.mode != next {
                             this.mode = next;
+                            this.set_active(true, window, cx);
                             if next == DashboardViewMode::History {
                                 this.load_history_days(window, cx);
                             } else {
@@ -918,6 +924,14 @@ impl Render for DashboardPage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn monitor_series_consistency() {
+        let theme = gpui_kit::component::theme::Theme::default();
+        let [cpu, memory, gpu, rx, tx] = monitor_series(&theme);
+        assert_eq!((cpu, memory), (theme.chart_1, theme.chart_2));
+        assert_eq!((gpu, rx, tx), (theme.chart_3, theme.chart_4, theme.chart_5));
+    }
 
     #[test]
     fn derived_chart_samples_handle_missing_counters_and_convert_rates() {

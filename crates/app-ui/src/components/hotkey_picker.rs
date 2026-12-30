@@ -5,7 +5,7 @@
 //! 解析与序列化保持与 `storage` 与 Win32 `RegisterHotKey` 100% 兼容。
 
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, Size, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, h_flex};
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, EventEmitter, IntoElement, ParentElement, Render,
     SharedString, Styled, Subscription, Window, div, px,
@@ -447,20 +447,20 @@ impl Render for HotkeyPicker {
                 div()
                     .w(px(82.0))
                     .flex_shrink_0()
-                    .child(Select::new(&self.mod1_select).cursor_pointer().with_size(Size::Small)),
+                    .child(Select::new(&self.mod1_select).cursor_pointer().with_size(crate::themes::tokens::form_size(cx))),
             )
             .child(div().text_xs().text_color(muted).child("+"))
             .child(
                 div()
                     .w(px(82.0))
                     .flex_shrink_0()
-                    .child(Select::new(&self.mod2_select).cursor_pointer().with_size(Size::Small)),
+                    .child(Select::new(&self.mod2_select).cursor_pointer().with_size(crate::themes::tokens::form_size(cx))),
             )
             .child(div().text_xs().text_color(muted).child("+"))
             .child(
                 div().flex_1().min_w(px(96.0)).max_w(px(176.0)).child(
                     Select::new(&self.key_select).cursor_pointer()
-                        .with_size(Size::Small)
+                        .with_size(crate::themes::tokens::form_size(cx))
                         .placeholder("选择主键"),
                 ),
             )

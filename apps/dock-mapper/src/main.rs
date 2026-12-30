@@ -355,6 +355,7 @@ fn main() {
     let initial_light_theme = app_config.light_theme_name.clone();
     let initial_dark_theme = app_config.dark_theme_name.clone();
     let initial_font = app_config.ui_font.clone();
+    let initial_appearance = app_config.appearance.clone();
 
     let router_cmd_tx = cmd_tx.clone();
     let router_taskbar_widget = taskbar_widget_slot.clone();
@@ -368,6 +369,7 @@ fn main() {
                 &initial_light_theme,
                 &initial_dark_theme,
                 &initial_font,
+                &initial_appearance,
                 cx,
             );
             let router = WindowRouter::new(

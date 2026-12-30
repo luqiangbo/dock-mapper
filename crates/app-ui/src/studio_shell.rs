@@ -44,7 +44,7 @@ use gpui_kit::gpui::{
     Anchor, App, AppContext as _, Context, Entity, Focusable as _, Hsla, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, ParentElement, PathPromptOptions, Pixels, Render,
     SharedString, StatefulInteractiveElement as _, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _, px, rgb, rgba, size, transparent_black,
+    prelude::FluentBuilder as _, px, rgb, size, transparent_black,
 };
 use serde_json::json;
 use std::collections::{BTreeMap, HashSet};
@@ -422,7 +422,6 @@ impl Render for StudioExportDialog {
                     .child(
                         Button::new("studio-export-cancel").cursor_pointer()
                             .with_size(Size::Small)
-                            .warning()
                             .disabled(self.exporting)
                             .label("取消")
                             .on_click(|_, window, cx| window.close_dialog(cx)),
@@ -2164,7 +2163,7 @@ impl StudioShell {
                         )
                         .child(
                             Button::new("close-cancel").cursor_pointer()
-                                .warning()
+                                .ghost()
                                 .label("取消")
                                 .on_click(|_, window, cx| window.close_dialog(cx)),
                         ),
@@ -3315,7 +3314,7 @@ impl StudioShell {
                                 .px_2()
                                 .items_center()
                                 .justify_start()
-                                .rounded_sm()
+                                .rounded(crate::themes::tokens::small_radius(cx))
                                 .cursor(gpui_kit::gpui::CursorStyle::PointingHand)
                                 .text_xs()
                                 .when(active, |el| {
@@ -3474,7 +3473,7 @@ impl StudioShell {
                                 .pr_1()
                                 .gap_0p5()
                                 .items_center()
-                                .rounded(px(4.0))
+                                .rounded(cx.theme().radius * 0.5)
                                 .when(layer.selected, |this| this.bg(selected_bg))
                                 .hover(move |s| s.bg(hover_bg))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -3860,7 +3859,7 @@ impl StudioShell {
                             .w_full()
                             .px_1p5()
                             .py_1()
-                            .rounded_sm()
+                            .rounded(crate::themes::tokens::small_radius(cx))
                             .text_color(muted)
                             .truncate()
                             .child(format!("↷ {}", localize_history_label(label)))
@@ -3871,7 +3870,7 @@ impl StudioShell {
                             .w_full()
                             .px_1p5()
                             .py_1()
-                            .rounded_sm()
+                            .rounded(crate::themes::tokens::small_radius(cx))
                             .when(i == 0, |el| {
                                 el.bg(cx.theme().accent).text_color(cx.theme().accent_foreground)
                             })
@@ -4172,9 +4171,9 @@ impl Render for StudioShell {
             tools_btn_group = tools_btn_group.child(
                 Button::new(("studio-tool", idx)).cursor_pointer()
                     .when(active, |b| {
-                        b.bg(rgb(0x059669))
-                            .text_color(rgb(0xFFFFFF))
-                            .rounded_md()
+                        b.bg(cx.theme().primary)
+                            .text_color(cx.theme().primary_foreground)
+                            .rounded(cx.theme().radius)
                     })
                     .when(!active, |b| b.ghost())
                     .disabled(sb_disabled)
@@ -4275,7 +4274,7 @@ impl Render for StudioShell {
             .px_1p5()
             .py_0p5()
             .items_center()
-            .rounded(px(12.0))
+            .rounded(cx.theme().radius_lg)
             .bg(popover_bg)
             .border_1()
             .border_color(border)
@@ -4338,8 +4337,8 @@ impl Render for StudioShell {
                     .bg(transparent_black())
                     .border_1()
                     .border_dashed()
-                    .border_color(rgba(0x1677_FF99))
-                    .rounded(px(2.0))
+                    .border_color(cx.theme().ring.opacity(0.6))
+                    .rounded(cx.theme().radius * 0.25)
                     .child(
                         Textarea::new(&self.inline_text_input)
                             .appearance(false)

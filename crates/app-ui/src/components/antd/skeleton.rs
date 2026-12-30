@@ -55,7 +55,7 @@ impl RenderOnce for Skeleton {
             } => div()
                 .w(relative(width_ratio))
                 .h(px(height))
-                .rounded_sm()
+                .rounded(radius * 0.5)
                 .bg(bar_bg)
                 .into_any_element(),
             SkeletonKind::Paragraph { lines } => v_flex()
@@ -73,7 +73,7 @@ impl RenderOnce for Skeleton {
                     div()
                         .w(relative(ratio))
                         .h(px(if i == 0 { 14.0 } else { 11.0 }))
-                        .rounded_sm()
+                        .rounded(radius * 0.5)
                         .bg(bar_bg)
                 }))
                 .into_any_element(),
@@ -86,9 +86,9 @@ impl RenderOnce for Skeleton {
                 .border_1()
                 .border_color(border)
                 .bg(cx.theme().background.opacity(0.55))
-                .child(div().w_full().h(px(96.0)).rounded_sm().bg(bar_bg))
-                .child(div().w(relative(0.65)).h(px(12.0)).rounded_sm().bg(bar_bg))
-                .child(div().w(relative(0.40)).h(px(10.0)).rounded_sm().bg(bar_bg))
+                .child(div().w_full().h(px(96.0)).rounded(radius * 0.5).bg(bar_bg))
+                .child(div().w(relative(0.65)).h(px(12.0)).rounded(radius * 0.5).bg(bar_bg))
+                .child(div().w(relative(0.40)).h(px(10.0)).rounded(radius * 0.5).bg(bar_bg))
                 .into_any_element(),
         }
     }

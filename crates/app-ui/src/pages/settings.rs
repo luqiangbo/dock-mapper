@@ -14,13 +14,17 @@ use crate::themes::{
 use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::clipboard::Clipboard;
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
+use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
+use crate::themes::tokens::{DEFAULT_RADIUS, form_size};
+use storage::config::{AppearanceOverrides, UiDensity};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::notification::Notification;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IndexPath, Sizable as _, Size,
+    ActiveTheme as _, Icon, IndexPath, Selectable as _, Sizable as _, Size,
     VirtualListScrollHandle, WindowExt as _, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::component::{
@@ -226,6 +230,8 @@ pub struct SettingsAndLogsPage {
     dark_theme_select: Entity<SelectState<SearchableVec<ThemeSelectItem>>>,
     font_select: Entity<SelectState<SearchableVec<FontSelectItem>>>,
     font_input: Entity<InputState>,
+    accent_picker: Entity<ColorPickerState>,
+    radius_slider: Entity<SliderState>,
     using_custom_font: bool,
     autosave: AutoSaveTracker,
     syncing_from_store: bool,
@@ -315,6 +321,31 @@ impl SettingsAndLogsPage {
             cx.new(|cx| InputState::new(window, cx).placeholder("按关键词或模块筛选日志…"));
 
         let mut subs = Vec::new();
+        let accent_picker = cx.new(|cx| ColorPickerState::new(window, cx));
+        let radius_slider = cx.new(|_| {
+            SliderState::new().min(0.).max(12.).step(1.)
+                .default_value(f32::from(draft.appearance.radius.unwrap_or(DEFAULT_RADIUS)))
+        });
+        subs.push(cx.subscribe_in(&accent_picker, window, |this, _, ev, window, cx| {
+            let ColorPickerEvent::Change(color) = ev;
+            let mut next = this.draft.appearance.clone();
+            next.accent = color.map(|c| format!("#{:06X}", u32::from(c.to_rgb()) >> 8));
+            this.save_design(next, false, window, cx);
+        }));
+        subs.push(cx.subscribe_in(&radius_slider, window, |this, _, ev, window, cx| {
+            match ev {
+                SliderEvent::Change(value) => {
+                    let radius = value.start().round() as u8;
+                    this.draft.appearance.radius = Some(radius);
+                    crate::themes::tokens::preview_radius(radius, cx);
+                }
+                SliderEvent::Release(value) => {
+                    let mut next = this.draft.appearance.clone();
+                    next.radius = Some(value.start().round() as u8);
+                    this.save_design(next, false, window, cx);
+                }
+            }
+        }));
         subs.push(
             cx.subscribe_in(&light_theme_select, window, |this, _, ev, window, cx| {
                 if let SelectEvent::Confirm(Some(val)) = ev {
@@ -397,6 +428,8 @@ impl SettingsAndLogsPage {
             dark_theme_select,
             font_select,
             font_input,
+            accent_picker,
+            radius_slider,
             using_custom_font,
             autosave: AutoSaveTracker::default(),
             syncing_from_store: false,
@@ -411,12 +444,63 @@ impl SettingsAndLogsPage {
             _subs: subs,
             _log_watch: log_watch,
         };
+        page.sync_design_controls(window, cx);
         page.reload_logs(cx);
         page
     }
 
     pub fn set_active(&mut self, active: bool) {
         self.active = active;
+    }
+
+    fn sync_design_controls(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let radius = self.draft.appearance.radius.unwrap_or(DEFAULT_RADIUS);
+        self.radius_slider.update(cx, |s, cx| s.set_value(f32::from(radius), window, cx));
+        let color = self.draft.appearance.accent.as_deref()
+            .and_then(|s| s.strip_prefix('#'))
+            .and_then(|s| u32::from_str_radix(s, 16).ok());
+        self.accent_picker.update(cx, |s, cx| match color {
+            Some(rgb) => s.set_value(gpui_kit::gpui::rgb(rgb), window, cx),
+            None => s.clear_value(window, cx),
+        });
+    }
+
+    fn save_design(
+        &mut self,
+        next: AppearanceOverrides,
+        reset: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let defaults = reset.then(storage::config::AppConfig::<serde_json::Value>::default);
+        let result = self.services.settings.save_appearance(
+            defaults.as_ref().map(|d| d.theme.clone()),
+            defaults.as_ref().map(|d| d.light_theme_name.clone()),
+            defaults.as_ref().map(|d| d.dark_theme_name.clone()),
+            defaults.map(|d| d.ui_font),
+            Some(next),
+        );
+        match result {
+            Ok(saved) => {
+                if reset {
+                    self.font_input.update(cx, |s, cx| s.set_value(saved.ui_font.clone(), window, cx));
+                    self.saved_snapshot.ui_font = saved.ui_font.clone();
+                }
+                self.sync_saved_appearance(saved.clone(), window, cx);
+                self.services.router.apply_theme_and_font(
+                    saved.theme_mode, saved.light_theme_name, saved.dark_theme_name, saved.ui_font,
+                );
+            }
+            Err(err) => {
+                self.draft.appearance = self.saved_snapshot.appearance.clone();
+                self.sync_design_controls(window, cx);
+                crate::themes::tokens::preview_radius(
+                    self.draft.appearance.radius.unwrap_or(DEFAULT_RADIUS), cx,
+                );
+                window.push_notification(Notification::error(format!("外观保存失败，已恢复，请重试。{err}")), cx);
+            }
+        }
+        cx.notify();
     }
 
     // Commit only appearance; other unsaved form inputs stay in the draft.
@@ -433,7 +517,7 @@ impl SettingsAndLogsPage {
         match self
             .services
             .settings
-            .save_appearance(theme, light_theme_name, dark_theme_name, font)
+            .save_appearance(theme, light_theme_name, dark_theme_name, font, None)
         {
             Ok(saved) => {
                 self.sync_saved_appearance(saved.clone(), window, cx);
@@ -448,8 +532,10 @@ impl SettingsAndLogsPage {
                     saved.ui_font,
                 );
             }
-            Err(err) => window
-                .push_notification(Notification::error(format!("保存外观偏好失败：{err}")), cx),
+            Err(err) => {
+                self.sync_saved_appearance(self.saved_snapshot.clone(), window, cx);
+                window.push_notification(Notification::error(format!("保存外观偏好失败：{err}")), cx);
+            }
         }
         cx.notify();
     }
@@ -465,6 +551,9 @@ impl SettingsAndLogsPage {
         let light_val = resolve_light_theme_name(&saved.light_theme_name).to_string();
         let dark_val = resolve_dark_theme_name(&saved.dark_theme_name).to_string();
         self.draft.theme_mode = saved.theme_mode.clone();
+        self.draft.appearance = saved.appearance.clone();
+        self.saved_snapshot.appearance = saved.appearance;
+        self.sync_design_controls(window, cx);
         self.draft.light_theme_name = light_val.clone();
         self.draft.dark_theme_name = dark_val.clone();
         self.draft.ui_font = saved.ui_font.clone();
@@ -496,9 +585,6 @@ impl SettingsAndLogsPage {
         next.autostart = self.draft.autostart;
         next.minimize_to_tray = self.draft.minimize_to_tray;
         next.monitor_retention_days = self.draft.monitor_retention_days;
-        next.theme_mode = self.draft.theme_mode.clone();
-        next.light_theme_name = self.draft.light_theme_name.clone();
-        next.dark_theme_name = self.draft.dark_theme_name.clone();
         let font_text = self.font_input.read(cx).value().trim().to_string();
         if !font_text.is_empty() {
             next.ui_font = font_text;
@@ -529,6 +615,7 @@ impl SettingsAndLogsPage {
             .update(cx, |i, cx| i.set_value(snap.ui_font.clone(), window, cx));
         self.saved_snapshot = snap.clone();
         self.draft = snap;
+        self.sync_design_controls(window, cx);
         cx.notify();
     }
 
@@ -625,17 +712,14 @@ impl SettingsAndLogsPage {
     }
 
     fn reload_logs(&mut self, cx: &mut Context<Self>) {
-        match self.services.storage.logs.snapshot() {
-            Ok(snap) => {
+        match self.services.storage.logs.refresh_recent(&mut self.log_lines) {
+            Ok(()) => {
                 self.log_error = None;
-                let mut lines = snap.lines;
-                lines.reverse();
-                self.log_lines = lines;
                 self.apply_log_filter(cx);
             }
             Err(err) => {
                 self.selected_log = None;
-                self.log_error = Some(format!("读取日志失败：{err}；可点击刷新重试"));
+                self.log_error = Some(err);
                 cx.notify();
             }
         }
@@ -670,6 +754,7 @@ impl SettingsAndLogsPage {
     fn clear_logs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.services.storage.logs.clear() {
             Ok(()) => {
+                self.log_lines.clear();
                 self.reload_logs(cx);
                 window.push_notification(Notification::info("已清空运行日志"), cx);
             }
@@ -753,7 +838,7 @@ impl SettingsAndLogsPage {
                     "监控记录保留时长",
                     div()
                         .w(px(150.0))
-                        .child(Select::new(&self.monitor_retention_select).cursor_pointer().with_size(Size::Small)),
+                        .child(Select::new(&self.monitor_retention_select).cursor_pointer().with_size(crate::themes::tokens::form_size(cx))),
                 ),
             );
 
@@ -769,6 +854,40 @@ impl SettingsAndLogsPage {
             "dark" => 1,
             _ => 2,
         };
+        let size = form_size(cx);
+        let design = &self.draft.appearance;
+        let densities = [UiDensity::Compact, UiDensity::Standard, UiDensity::Spacious];
+        let density_index = densities.iter().position(|v| *v == design.density).unwrap_or(1);
+        let radius = design.radius.unwrap_or(DEFAULT_RADIUS);
+        let color_row = h_flex()
+            .gap_2()
+            .flex_wrap()
+            .children([0x007AFFu32, 0x7857DA, 0xD44077, 0xC95B18, 0x00856A]
+                .into_iter().enumerate().map(|(idx, color)| {
+                    let hex = format!("#{color:06X}");
+                    Button::new(("accent", idx))
+                        .ghost()
+                        .with_size(Size::Small)
+                        .selected(design.accent.as_ref() == Some(&hex))
+                        .tooltip(hex.clone())
+                        .accessibility_label(format!("强调色 {hex}"))
+                        .child(div().size_4().rounded_full().bg(gpui_kit::gpui::rgb(color)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let mut next = this.draft.appearance.clone();
+                            next.accent = Some(hex.clone());
+                            this.save_design(next, false, window, cx);
+                        }))
+                }))
+            .child(ColorPicker::new(&self.accent_picker)
+                .accessibility_label("自定义强调色")
+                .with_size(crate::themes::tokens::swatch_size(size)))
+            .child(Button::new("accent-auto").ghost().with_size(Size::Small)
+                .label("跟随主题").selected(design.accent.is_none())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let mut next = this.draft.appearance.clone();
+                    next.accent = None;
+                    this.save_design(next, false, window, cx);
+                })));
 
         let theme_pair_row = SettingPairCard::new()
             .item_min_width(210.0)
@@ -776,7 +895,7 @@ impl SettingsAndLogsPage {
                 "亮色主题",
                 div().w(px(155.0)).child(
                     Select::new(&self.light_theme_select).cursor_pointer()
-                        .with_size(Size::Small)
+                        .with_size(size)
                         .placeholder("选择亮色主题"),
                 ),
             )
@@ -784,42 +903,68 @@ impl SettingsAndLogsPage {
                 "暗色主题",
                 div().w(px(155.0)).child(
                     Select::new(&self.dark_theme_select).cursor_pointer()
-                        .with_size(Size::Small)
+                        .with_size(size)
                         .placeholder("选择暗色主题"),
                 ),
             );
 
+        let modes = h_flex().gap_2().flex_wrap().children(
+            ["浅色", "深色", "自动"].into_iter().enumerate().map(|(idx, name)| {
+                let preview = h_flex().gap_1().children((0..2).map(|side| {
+                    let dark = idx == 1 || (idx == 2 && side == 1);
+                    div().w(px(22.)).h(px(28.))
+                        .rounded(cx.theme().radius * 0.5)
+                        .bg(gpui_kit::gpui::rgb(if dark { 0x24272D } else { 0xF5F6F8 }))
+                        .border_1().border_color(cx.theme().border)
+                        .p_1()
+                        .child(div().h_1().w_full().rounded_full().bg(cx.theme().chart_1))
+                }));
+                Button::new(("appearance-mode", idx))
+                    .selected(idx == theme_index)
+                    .accessibility_label(name)
+                    .tooltip(if idx == 2 { "跟随系统外观" } else { name })
+                    .h(px(66.))
+                    .child(v_flex().items_center().gap_1().child(preview)
+                        .child(div().text_xs().child(name)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.persist_appearance(
+                            Some(["light", "dark", "system"][idx].into()),
+                            None, None, None, window, cx,
+                        );
+                    }))
+            }),
+        );
         let appearance_card = GroupBox::new()
             .id("settings-appearance")
             .fill()
             .min_w_0()
             .title("外观与主题")
-            .child(
-                SettingPairCard::new().item(
-                    "外观模式",
-                    Segmented::new("settings-theme")
-                        .small()
-                        .selected(theme_index)
-                        .options(["浅色", "深色", "跟随系统"])
-                        .on_change(cx.listener(|this, index: &usize, window, cx| {
-                            this.persist_appearance(
-                                Some(["light", "dark", "system"][*index].into()),
-                                None,
-                                None,
-                                None,
-                                window,
-                                cx,
-                            );
-                        })),
-                ),
-            )
+            .child(modes)
             .child(theme_pair_row)
+            .child(SettingPairCard::new().item("强调色", color_row))
+            .child(SettingPairCard::new().item(
+                "界面密度",
+                Segmented::new("design-density")
+                    .selected(density_index)
+                    .options(["紧凑", "标准", "宽松"])
+                    .on_change(cx.listener(move |this, idx: &usize, window, cx| {
+                        let mut next = this.draft.appearance.clone();
+                        next.density = densities[*idx];
+                        this.save_design(next, false, window, cx);
+                    })),
+            ))
+            .child(SettingPairCard::new().item(
+                "圆角",
+                h_flex().gap_2().items_center()
+                    .child(div().w(px(144.)).child(Slider::new(&self.radius_slider)))
+                    .child(div().w(px(42.)).text_sm().child(format!("{radius} px"))),
+            ))
             .child(
                 SettingPairCard::new().item(
                     "界面字体",
                     div().w(px(210.0)).child(
                         Select::new(&self.font_select).cursor_pointer()
-                            .with_size(Size::Small)
+                            .with_size(size)
                             .placeholder("选择界面字体"),
                     ),
                 ),
@@ -830,10 +975,17 @@ impl SettingsAndLogsPage {
                         "自定义字体名",
                         div()
                             .w(px(210.0))
-                            .child(Input::new(&self.font_input).with_size(Size::Small)),
+                            .child(Input::new(&self.font_input).with_size(size)),
                     ),
                 )
-            });
+            })
+            .child(h_flex().justify_end().child(
+                Button::new("reset-appearance").ghost().with_size(size)
+                    .label("恢复默认外观")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.save_design(AppearanceOverrides::default(), true, window, cx);
+                    })),
+            ));
 
         let grid_body = Row::new()
             .gutter(16.0)
@@ -871,7 +1023,7 @@ impl SettingsAndLogsPage {
                     .min_w(px(150.0))
                     .child(
                         Input::new(&self.log_search)
-                            .with_size(Size::Small)
+                            .with_size(crate::themes::tokens::form_size(cx))
                             .prefix(
                                 Icon::new(icon(ActionIcon::Search))
                                     .small()
@@ -897,18 +1049,13 @@ impl SettingsAndLogsPage {
                     })),
             )
             .child(Tag::color(ColorName::Gray).child(format!("{} 条", self.filtered_logs.len())))
-            .child(
-                Button::new("log-refresh").cursor_pointer()
-                    .with_size(Size::Small)
-                    .warning()
-                    .label("刷新")
-                    .tooltip("重新读取运行日志")
+            .when(self.log_error.is_some(), |row| row.child(
+                Button::new("log-retry").with_size(Size::Small).label("重试")
                     .on_click(cx.listener(|this, _, _, cx| this.reload_logs(cx))),
-            )
+            ))
             .child(
                 Button::new("log-export").cursor_pointer()
                     .with_size(Size::Small)
-                    .warning()
                     .label("导出")
                     .tooltip("导出完整运行日志")
                     .on_click(cx.listener(|this, _, window, cx| this.export_logs(window, cx))),
@@ -927,7 +1074,7 @@ impl SettingsAndLogsPage {
             div()
                 .p_4()
                 .child(
-                    Alert::error("settings-log-error", format!("{err} · 请点击刷新重试"))
+                    Alert::error("settings-log-error", err.clone())
                         .title("读取日志失败"),
                 )
                 .into_any_element()
@@ -948,7 +1095,7 @@ impl SettingsAndLogsPage {
                 empty = empty.action(
                     Button::new("log-reset-filter").cursor_pointer()
                         .with_size(Size::Small)
-                        .warning()
+                        .ghost()
                         .label("重置筛选")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.log_level_filter = LogLevelFilter::All;

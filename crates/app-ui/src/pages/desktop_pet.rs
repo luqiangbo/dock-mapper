@@ -1,4 +1,5 @@
 use crate::{
+    icons::{ActionIcon, icon},
     components::{
         antd::{
             badge::{BadgeStatus, StatusBadge},
@@ -305,7 +306,7 @@ impl Render for DesktopPetPage {
             .w_full()
             .h(px(300.0))
             .overflow_hidden()
-            .rounded_lg()
+            .rounded(gpui_kit::component::theme::Theme::global(cx).radius_lg)
             .bg(cx.theme().secondary)
             .child(
                 canvas(
@@ -438,12 +439,15 @@ impl Render for DesktopPetPage {
             .or(self.status.error.clone())
             .or(preview_error.clone());
         let controls = h_flex()
+            .items_center()
             .gap_2()
             .flex_wrap()
             .child(
                 Button::new("puppy-preview-pause").cursor_pointer()
-                    .warning()
-                    .label(if self.preview_paused {
+                    .ghost()
+                    .with_size(Size::Small)
+                    .icon(icon(if self.preview_paused { ActionIcon::Resume } else { ActionIcon::Pause }))
+                    .tooltip(if self.preview_paused {
                         "播放预览"
                     } else {
                         "暂停预览"
@@ -454,35 +458,28 @@ impl Render for DesktopPetPage {
                     })),
             )
             .child(
-                Button::new("puppy-preview-slow").cursor_pointer()
-                    .warning()
-                    .label(if self.slow {
-                        "恢复速度"
-                    } else {
-                        "慢放 0.25×"
-                    })
-                    .on_click(cx.listener(|p, _, _, cx| {
-                        p.slow = !p.slow;
+                Segmented::new("puppy-preview-speed")
+                    .small()
+                    .options(["0.25×", "1×"])
+                    .selected(usize::from(!self.slow))
+                    .on_change(cx.listener(|p, index: &usize, _, cx| {
+                        p.slow = *index == 0;
                         cx.notify();
                     })),
             )
             .child(
-                Button::new("puppy-preview-bones").cursor_pointer()
-                    .warning()
-                    .label(if self.bones {
-                        "隐藏骨骼"
-                    } else {
-                        "显示骨骼"
-                    })
-                    .on_click(cx.listener(|p, _, _, cx| {
-                        p.bones = !p.bones;
+                Switch::new("puppy-preview-bones")
+                    .with_size(Size::Small)
+                    .label("显示骨骼")
+                    .checked(self.bones)
+                    .on_change(cx.listener(|p, checked: &bool, _, cx| {
+                        p.bones = *checked;
                         cx.notify();
                     })),
             )
             .when(preview_error.is_some(), |d| {
                 d.child(
                     Button::new("puppy-preview-retry").cursor_pointer()
-                        .warning()
                         .label("重试预览")
                         .on_click(cx.listener(|p, _, _, cx| {
                             if let Ok(mut s) = p.preview.lock() {
@@ -633,7 +630,6 @@ impl Render for DesktopPetPage {
                                 .child(
                                     Button::new("companion-pause").cursor_pointer()
                                         .when(self.manual_pause.is_some(), |b| b.primary())
-                                        .when(self.manual_pause.is_none(), |b| b.warning())
                                         .label(if self.manual_pause.is_some() {
                                             "继续陪伴"
                                         } else {

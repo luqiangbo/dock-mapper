@@ -828,7 +828,7 @@ impl Render for LongCaptureView {
 
         let controls_locked = self.busy || self.pending_restart.is_some();
         let unavailable = controls_locked || self.preview_meta.is_none();
-        let mut root = hud_theme::tool_panel()
+        let mut root = hud_theme::tool_panel(cx)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .p(px(8.0))
@@ -888,7 +888,7 @@ impl Render for LongCaptureView {
                                     .w(px(22.0))
                                     .h(px(22.0))
                                     .p_0()
-                                    .rounded(px(5.0))
+                                    .rounded(crate::themes::tokens::small_radius(cx))
                                     .custom(hud_ghost)
                                     .icon(Icon::new(icon(ActionIcon::Retry)).size(px(12.0)))
                                     .disabled(unavailable)
@@ -905,7 +905,7 @@ impl Render for LongCaptureView {
                                     .w(px(22.0))
                                     .h(px(22.0))
                                     .p_0()
-                                    .rounded(px(5.0))
+                                    .rounded(crate::themes::tokens::small_radius(cx))
                                     .custom(hud_ghost)
                                     .icon(Icon::new(icon(ActionIcon::Close)).size(px(12.0)))
                                     .tooltip("取消长截图 (Esc)")
@@ -923,7 +923,7 @@ impl Render for LongCaptureView {
                     .justify_between()
                     .px(px(6.0))
                     .py(px(2.0))
-                    .rounded(px(5.0))
+                    .rounded(crate::themes::tokens::small_radius(cx))
                     .bg(hud_theme::elevated())
                     .text_size(px(10.5))
                     .child(
@@ -959,7 +959,7 @@ impl Render for LongCaptureView {
                     .min_h(px(72.0))
                     .w_full()
                     .p_0p5()
-                    .rounded(px(6.0))
+                    .rounded(crate::themes::tokens::small_radius(cx))
                     .bg(rgba(0x0C1017FF))
                     .border_1()
                     .border_color(if mismatch {
@@ -972,7 +972,7 @@ impl Render for LongCaptureView {
 
         let btn_sz = px(hud_theme::HUD_BTN_SIZE);
         let icon_sz = px(hud_theme::HUD_ICON_SIZE);
-        let btn_r = px(hud_theme::HUD_BTN_RADIUS);
+        let btn_r = crate::themes::tokens::small_radius(cx);
         let actions = h_flex().gap(px(4.0)).flex_shrink_0().items_center();
         let actions = if let Some(next) = self.pending_restart {
             let prompt = if next == self.direction {

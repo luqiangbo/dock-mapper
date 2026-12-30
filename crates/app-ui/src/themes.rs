@@ -7,6 +7,8 @@ use gpui_kit::component::theme::{Theme, ThemeMode, ThemeRegistry};
 use gpui_kit::gpui::{App, SharedString};
 use std::rc::Rc;
 
+pub mod tokens;
+
 pub const DEFAULT_LIGHT_THEME: &str = "Default Light";
 pub const DEFAULT_DARK_THEME: &str = "Default Dark";
 
@@ -1026,6 +1028,19 @@ pub fn apply_theme_and_font(
     ui_font: &str,
     cx: &mut App,
 ) {
+    apply_appearance(
+        theme_mode, light_theme_name, dark_theme_name, ui_font, &Default::default(), cx,
+    );
+}
+
+pub fn apply_appearance(
+    theme_mode: &str,
+    light_theme_name: &str,
+    dark_theme_name: &str,
+    ui_font: &str,
+    appearance: &storage::config::AppearanceOverrides,
+    cx: &mut App,
+) {
     ensure_builtin_themes_loaded(cx);
 
     let light_key = SharedString::from(resolve_light_theme_name(light_theme_name));
@@ -1057,20 +1072,55 @@ pub fn apply_theme_and_font(
         _ => Theme::change(ThemeMode::Light, None, cx),
     }
 
-    let font = ui_font.trim();
-    if !font.is_empty() {
-        let font_owned = font.to_string();
-        Theme::update(cx, |theme| {
-            theme.font_family = font_owned.into();
-        });
-    }
+    // Kit reloads its palette on every mode change, even when the mode is unchanged.
+    Theme::update(cx, |theme| tokens::apply(theme, appearance, ui_font));
+    cx.set_global(tokens::Density(appearance.density));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use storage::config::AppearanceOverrides;
     use gpui_kit::component::theme::ThemeSet;
     use std::collections::HashSet;
+
+    #[test]
+    fn radius_scale_tracks_base() {
+        for base in [0., 6., 8., 12.] {
+            let r = tokens::radius_scale(base);
+            assert_eq!([r.xs, r.sm, r.control, r.lg, r.xl],
+                [base * 0.5, base * 0.75, base, base * 1.5, base * 2.]);
+        }
+    }
+
+    #[test]
+    fn theme_switch_preserves_overrides() {
+        let set: ThemeSet =
+            serde_json::from_str(&build_builtin_theme_set_json()).unwrap();
+        assert!(!set.themes.is_empty());
+        let mut theme = Theme::default();
+        for cfg in set.themes {
+            theme.apply_config(&Rc::new(cfg));
+            let preset = theme.colors;
+            for accent in [None, Some("#FFFFFF"), Some("#000000"), Some("#8040FF")] {
+                theme.colors = preset;
+                tokens::apply(&mut theme, &AppearanceOverrides {
+                    radius: Some(6), accent: accent.map(str::to_owned), ..Default::default()
+                }, "Segoe UI");
+                assert_eq!(theme.radius, gpui_kit::gpui::px(6.));
+                assert_eq!(theme.radius_lg, gpui_kit::gpui::px(9.));
+                assert_eq!(theme.font_family.as_ref(), "Segoe UI");
+                assert_ne!(theme.primary, theme.primary_hover);
+                assert_ne!(theme.primary_hover, theme.primary_active);
+                assert_ne!(theme.link, theme.link_hover);
+                assert_eq!(theme.danger, preset.danger);
+                let series = [theme.chart_1, theme.chart_2, theme.chart_3, theme.chart_4, theme.chart_5];
+                for (i, color) in series.iter().enumerate() {
+                    assert!(!series[..i].contains(color));
+                }
+            }
+        }
+    }
 
     #[test]
     fn builtin_theme_set_json_parses_cleanly_and_covers_all_catalog_entries() {

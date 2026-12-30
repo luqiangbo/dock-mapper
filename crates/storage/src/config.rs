@@ -1224,6 +1224,48 @@ impl TaskbarWidgetConfig {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiDensity {
+    Compact,
+    Spacious,
+    #[default]
+    #[serde(other)]
+    Standard,
+}
+
+/// Invalid individual preferences must never prevent loading the rest of the settings.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "serde_json::Value")]
+pub struct AppearanceOverrides {
+    pub accent: Option<String>,
+    pub radius: Option<u8>,
+    pub density: UiDensity,
+}
+
+impl From<serde_json::Value> for AppearanceOverrides {
+    fn from(value: serde_json::Value) -> Self {
+        Self {
+            accent: value["accent"].as_str().map(str::to_owned),
+            radius: value["radius"].as_i64().map(|r| r.clamp(0, 12) as u8),
+            density: serde_json::from_value(value["density"].clone()).unwrap_or_default(),
+        }
+        .normalized()
+    }
+}
+
+impl AppearanceOverrides {
+    pub fn normalized(mut self) -> Self {
+        self.radius = self.radius.map(|r| r.min(12));
+        self.accent = self.accent.filter(|s| {
+            s.strip_prefix('#').is_some_and(|hex| {
+                hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        });
+        self
+    }
+}
+
 /// Translation payload is owned by ocr-translate; storage has no reverse dependency.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, bound(deserialize = "T: DeserializeOwned + Default"))]
@@ -1233,6 +1275,7 @@ pub struct AppConfig<T: Default = serde_json::Value> {
     pub key_mappings: Vec<serde_json::Value>,
     pub key_mapping_enabled: bool,
     pub ui_font: String,
+    pub appearance: AppearanceOverrides,
     pub theme: String,
     pub theme_name: String,
     pub light_theme_name: String,
@@ -1256,6 +1299,7 @@ impl<T: Default> Default for AppConfig<T> {
             key_mappings: Vec::new(),
             key_mapping_enabled: false,
             ui_font: "Microsoft YaHei UI".into(),
+            appearance: AppearanceOverrides::default(),
             theme: "system".into(),
             theme_name: "Default".into(),
             light_theme_name: "Default Light".into(),
@@ -1350,12 +1394,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn appearance_legacy_roundtrip() {
+        let mut cfg: AppConfig = serde_json::from_str(
+            r##"{"theme":"dark","ui_font":"Segoe UI","autostart":true}"##,
+        ).unwrap();
+        assert_eq!(cfg.appearance, AppearanceOverrides::default());
+        cfg.appearance = AppearanceOverrides {
+            accent: Some("#007AFF".into()),
+            radius: Some(0),
+            density: UiDensity::Compact,
+        };
+        let restored: AppConfig = serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        assert_eq!(restored.appearance, cfg.appearance);
+        assert_eq!(restored.theme, "dark");
+        assert_eq!(restored.ui_font, "Segoe UI");
+        assert!(restored.autostart);
+    }
+
+    #[test]
+    fn appearance_invalid_overrides() {
+        let cfg: AppConfig = serde_json::from_str(
+            r#"{"theme":"dark","appearance":{"radius":300,"accent":"bad","density":"other"}}"#,
+        ).unwrap();
+        assert_eq!(cfg.theme, "dark");
+        assert_eq!(cfg.appearance.radius, Some(12));
+        assert_eq!(cfg.appearance.accent, None);
+        assert_eq!(cfg.appearance.density, UiDensity::Standard);
+    }
+
+    #[test]
     fn settings_roundtrip_persists_all_fields_and_keeps_defaults() {
         let dir = crate::test_support::temporary_directory("dockmapper-config-roundtrip");
         let path = dir.join("dockmapper.db");
 
         let mut cfg = AppConfig::<serde_json::Value>::default();
         cfg.theme = "dark".into();
+        cfg.appearance.radius = Some(6);
         cfg.theme_name = "Slate Ocean".into();
         cfg.light_theme_name = "Catppuccin Latte".into();
         cfg.dark_theme_name = "Tokyo Night".into();
@@ -1384,6 +1458,7 @@ mod tests {
         assert_eq!(loaded.light_theme_name, "Catppuccin Latte");
         assert_eq!(loaded.dark_theme_name, "Tokyo Night");
         assert_eq!(loaded.ui_font, "Segoe UI");
+        assert_eq!(loaded.appearance, cfg.appearance);
         assert!(loaded.autostart);
         assert!(!loaded.minimize_to_tray);
         assert_eq!(loaded.screenshot_config.shortcut, "Ctrl+Shift+A");

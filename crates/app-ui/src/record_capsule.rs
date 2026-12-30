@@ -805,7 +805,7 @@ impl Render for RecordCapsuleView {
             .py_1()
             .items_center()
             .justify_center()
-            .rounded(px(4.0))
+            .rounded(gpui_kit::component::theme::Theme::global(cx).radius * 0.5)
             .text_color(hud_theme::secondary_text())
             .window_control_area(WindowControlArea::Drag)
             .child(Icon::new(icon(ActionIcon::DragHandle)).xsmall());
@@ -820,9 +820,8 @@ impl Render for RecordCapsuleView {
         let panel_bg = gpui_kit::gpui::rgb(0x171B23);
         let btn_sz = px(hud_theme::HUD_BTN_SIZE);
         let icon_sz = px(hud_theme::HUD_ICON_SIZE);
-        let btn_r = px(hud_theme::HUD_BTN_RADIUS);
-        let mut container = hud_theme::tool_panel()
-            .rounded(px(8.))
+        let btn_r = crate::themes::tokens::small_radius(cx);
+        let mut container = hud_theme::tool_panel(cx)
             .bg(panel_bg)
             .border_color(gpui_kit::gpui::rgb(0x404957))
             .px(px(8.0))
@@ -957,7 +956,7 @@ impl Render for RecordCapsuleView {
                             .items_center()
                             .gap(px(2.0))
                             .p(px(1.5))
-                            .rounded(px(6.0))
+                            .rounded(crate::themes::tokens::small_radius(cx))
                             .bg(hud_theme::elevated())
                             .border_1()
                             .border_color(hud_theme::subtle_border())
@@ -968,7 +967,7 @@ impl Render for RecordCapsuleView {
                                     .w(btn_sz)
                                     .h(btn_sz)
                                     .p_0()
-                                    .rounded(px(4.0))
+                                    .rounded(gpui_kit::component::theme::Theme::global(cx).radius * 0.5)
                                     .selected(is_mp4)
                                     .custom(if is_mp4 { btn_active } else { btn_ghost })
                                     .icon(Icon::new(icon(ActionIcon::Film)).size(icon_sz))
@@ -984,7 +983,7 @@ impl Render for RecordCapsuleView {
                                     .w(btn_sz)
                                     .h(btn_sz)
                                     .p_0()
-                                    .rounded(px(4.0))
+                                    .rounded(gpui_kit::component::theme::Theme::global(cx).radius * 0.5)
                                     .selected(is_webp)
                                     .custom(if is_webp { btn_active } else { btn_ghost })
                                     .icon(Icon::new(icon(ActionIcon::ToolFrame)).size(icon_sz))
@@ -1000,7 +999,7 @@ impl Render for RecordCapsuleView {
                                     .w(btn_sz)
                                     .h(btn_sz)
                                     .p_0()
-                                    .rounded(px(4.0))
+                                    .rounded(gpui_kit::component::theme::Theme::global(cx).radius * 0.5)
                                     .selected(is_gif)
                                     .custom(if is_gif { btn_active } else { btn_ghost })
                                     .icon(Icon::new(icon(ActionIcon::History)).size(icon_sz))

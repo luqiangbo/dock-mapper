@@ -5863,6 +5863,7 @@ impl CaptureShell {
     }
 
     fn render_secondary_bar(&mut self, max_w: f32, cx: &mut Context<Self>) -> Option<Div> {
+        let tool_radius = crate::themes::tokens::small_radius(cx);
         if !self.has_secondary_property_bar() {
             return None;
         }
@@ -5880,7 +5881,7 @@ impl CaptureShell {
                 .py_1()
                 .gap_1()
                 .items_center()
-                .rounded(px(10.0))
+                .rounded(gpui_kit::component::theme::Theme::global(cx).radius_lg)
                 .bg(hud_surface)
                 .border_1()
                 .border_color(hud_border)
@@ -5907,7 +5908,7 @@ impl CaptureShell {
                                 .w(px(24.0))
                                 .h(px(24.0))
                                 .p_0()
-                                .rounded(px(6.0))
+                                .rounded(tool_radius)
                                 .custom(if self.active_tool == CaptureTool::Arrow {
                                     hud_active
                                 } else {
@@ -5927,7 +5928,7 @@ impl CaptureShell {
                                 .w(px(24.0))
                                 .h(px(24.0))
                                 .p_0()
-                                .rounded(px(6.0))
+                                .rounded(tool_radius)
                                 .custom(if self.active_tool == CaptureTool::Line {
                                     hud_active
                                 } else {
@@ -5963,7 +5964,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(if active { hud_active } else { hud_ghost })
                             .selected(active)
                             .tooltip(format!("线宽：{name} ({w:.0}px)"))
@@ -5992,7 +5993,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(if self.shape_filled {
                                 hud_active
                             } else {
@@ -6029,7 +6030,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(hud_ghost)
                             .icon(capture_icon(ActionIcon::Minus).size(px(13.0)))
                             .accessibility_label("减小编号")
@@ -6047,7 +6048,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(hud_ghost)
                             .icon(capture_icon(ActionIcon::Add).size(px(13.0)))
                             .accessibility_label("增大编号")
@@ -6065,7 +6066,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(hud_ghost)
                             .icon(capture_icon(ActionIcon::Reset).size(px(13.0)))
                             .accessibility_label("重置编号")
@@ -6095,7 +6096,7 @@ impl CaptureShell {
                         .w(px(24.0))
                         .h(px(24.0))
                         .p_0()
-                        .rounded(px(6.0))
+                        .rounded(tool_radius)
                         .icon(
                             capture_icon(if self.text_background {
                                 ActionIcon::ToolFrame
@@ -6137,7 +6138,7 @@ impl CaptureShell {
                             .w(px(22.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(hud_ghost)
                             .icon(capture_icon(ActionIcon::Minus).size(px(12.0)))
                             .tooltip("减小字号")
@@ -6163,7 +6164,7 @@ impl CaptureShell {
                             .w(px(22.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(hud_ghost)
                             .icon(capture_icon(ActionIcon::Add).size(px(12.0)))
                             .tooltip("增大字号")
@@ -6186,7 +6187,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(if self.mosaic_mode == MosaicMode::Pixelate {
                                 hud_active
                             } else {
@@ -6207,7 +6208,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(if self.mosaic_mode == MosaicMode::Blur {
                                 hud_active
                             } else {
@@ -6232,7 +6233,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(if active { hud_active } else { hud_ghost })
                             .selected(active)
                             .tooltip(format!("粒度：{name} ({sz:.0}px)"))
@@ -6264,7 +6265,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(if self.spotlight_shape == SpotlightShape::Rect {
                                 hud_active
                             } else {
@@ -6285,7 +6286,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(if self.spotlight_shape == SpotlightShape::Ellipse {
                                 hud_active
                             } else {
@@ -6309,7 +6310,7 @@ impl CaptureShell {
                             .w(px(22.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(hud_ghost)
                             .icon(capture_icon(ActionIcon::Minus).size(px(12.0)))
                             .tooltip("减淡遮罩 (-10%)")
@@ -6335,7 +6336,7 @@ impl CaptureShell {
                             .w(px(22.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(hud_ghost)
                             .icon(capture_icon(ActionIcon::Add).size(px(12.0)))
                             .tooltip("加深遮罩 (+10%)")
@@ -6355,7 +6356,7 @@ impl CaptureShell {
                         .w(px(24.0))
                         .h(px(24.0))
                         .p_0()
-                        .rounded(px(6.0))
+                        .rounded(tool_radius)
                         .custom(if self.spotlight_stroke_enabled {
                             hud_active
                         } else {
@@ -6384,7 +6385,7 @@ impl CaptureShell {
                                 .w(px(24.0))
                                 .h(px(24.0))
                                 .p_0()
-                                .rounded(px(6.0))
+                                .rounded(tool_radius)
                                 .custom(if active { hud_active } else { hud_ghost })
                                 .selected(active)
                                 .tooltip(format!("描边宽度：{sw:.0}px"))
@@ -6417,7 +6418,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(hud_ghost)
                             .icon(capture_icon(ActionIcon::Clear).size(px(13.0)))
                             .tooltip(format!("清除全部 {hole_count} 处聚光灯"))
@@ -6467,7 +6468,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(if self.watermark_editor_open {
                                 hud_active
                             } else {
@@ -6498,7 +6499,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(hud_ghost)
                             .icon(capture_icon(pos_icon).size(px(14.0)))
                             .tooltip(format!(
@@ -6521,7 +6522,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(hud_ghost)
                             .icon(capture_icon(ActionIcon::Opacity).size(px(14.0)))
                             .tooltip(format!(
@@ -6544,7 +6545,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(hud_ghost)
                             .icon(capture_icon(ActionIcon::ToolText).size(px(14.0)))
                             .tooltip(format!(
@@ -6575,7 +6576,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(if self.watermark_cfg.auto_apply {
                                 hud_active
                             } else {
@@ -6614,7 +6615,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(hud_ghost)
                             .icon(capture_icon(ActionIcon::Clear).size(px(13.0)))
                             .tooltip("清除当前水印（Ctrl+Z 可撤销）")
@@ -6634,7 +6635,7 @@ impl CaptureShell {
                             .w(px(24.0))
                             .h(px(24.0))
                             .p_0()
-                            .rounded(px(6.0))
+                            .rounded(tool_radius)
                             .custom(if active { hud_active } else { hud_ghost })
                             .selected(active)
                             .tooltip(format!("橡皮擦半径：{name} ({r:.0}px)"))
@@ -6662,6 +6663,7 @@ impl CaptureShell {
 
 impl Render for CaptureShell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let tool_radius = crate::themes::tokens::small_radius(cx);
         let live_scale = window.scale_factor().max(0.5);
         if (self.scale_factor - live_scale).abs() > 0.01 {
             let source = self.canvas.read(cx).capture_source_at_scale(live_scale);
@@ -7015,7 +7017,7 @@ impl Render for CaptureShell {
                         div()
                             .px(px(4.0))
                             .py(px(0.5))
-                            .rounded(px(3.5))
+                            .rounded(tool_radius * 0.6)
                             .bg(rgba(0xFFFF_FF16))
                             .border_1()
                             .border_color(rgba(0xFFFF_FF24))
@@ -7032,7 +7034,7 @@ impl Render for CaptureShell {
                         .w(px(card_w))
                         .h(px(grid_px + 64.0))
                         .p(px(6.0))
-                        .rounded(px(11.0))
+                        .rounded(gpui_kit::component::theme::Theme::global(cx).radius_lg)
                         .shadow_lg()
                         .bg(hud_theme::surface())
                         .border_1()
@@ -7098,7 +7100,7 @@ impl Render for CaptureShell {
                                                 .w(px(15.0))
                                                 .h(px(15.0))
                                                 .flex_shrink_0()
-                                                .rounded(px(5.0))
+                                                .rounded(tool_radius)
                                                 .bg(rgb(color_hex_u32))
                                                 .border_1()
                                                 .border_color(rgba(0xFFFF_FF44))
@@ -7160,7 +7162,7 @@ impl Render for CaptureShell {
                     .py(px(2.0))
                     .gap_1()
                     .items_center()
-                    .rounded(px(6.0))
+                    .rounded(tool_radius)
                     .bg(hud_surface)
                     .border_1()
                     .border_color(hud_subtle)
@@ -7181,7 +7183,7 @@ impl Render for CaptureShell {
                             .with_size(Size::XSmall)
                             .compact()
                             .h(px(20.0))
-                            .rounded(px(4.0))
+                            .rounded(gpui_kit::component::theme::Theme::global(cx).radius * 0.5)
                             .custom(if self.size_editor_open {
                                 hud_active
                             } else {
@@ -7208,7 +7210,7 @@ impl Render for CaptureShell {
                             .w(px(20.0))
                             .h(px(20.0))
                             .p_0()
-                            .rounded(px(4.0))
+                            .rounded(gpui_kit::component::theme::Theme::global(cx).radius * 0.5)
                             .custom(if self.crop_aspect_locked {
                                 hud_active
                             } else {
@@ -7239,7 +7241,7 @@ impl Render for CaptureShell {
                             .w(px(20.0))
                             .h(px(20.0))
                             .p_0()
-                            .rounded(px(4.0))
+                            .rounded(gpui_kit::component::theme::Theme::global(cx).radius * 0.5)
                             .custom(hud_ghost)
                             .loading(self.refresh_busy)
                             .icon(capture_icon(ActionIcon::Refresh).size(px(12.0)))
@@ -7265,7 +7267,7 @@ impl Render for CaptureShell {
                             .py_1p5()
                             .gap_1p5()
                             .items_center()
-                            .rounded(px(8.0))
+                            .rounded(gpui_kit::component::theme::Theme::global(cx).radius)
                             .shadow_lg()
                             .bg(hud_surface)
                             .border_1()
@@ -7285,7 +7287,7 @@ impl Render for CaptureShell {
                         Button::new("cap-size-apply").cursor_pointer()
                             .with_size(Size::XSmall)
                             .compact()
-                            .rounded(px(5.0))
+                            .rounded(tool_radius)
                             .custom(hud_active)
                             .label("应用")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -7468,7 +7470,7 @@ impl Render for CaptureShell {
                         .w(px(screen.w + 8.0))
                         .h(px(screen.h + 8.0))
                         .border_2()
-                        .rounded(px(6.0))
+                        .rounded(tool_radius)
                         .border_color(rgb(0x3B82F6)),
                 );
                 let button = qr_copy_button_rect(bounds, viewport, win_w, win_h);
@@ -7509,7 +7511,7 @@ impl Render for CaptureShell {
                     .w(px(24.0))
                     .h(px(24.0))
                     .p_0()
-                    .rounded(px(6.0))
+                    .rounded(tool_radius)
                     .custom(if selected { hud_active } else { hud_ghost })
                     .selected(selected)
                     .loading(loading)
@@ -7532,7 +7534,7 @@ impl Render for CaptureShell {
                     .gap_1()
                     .when(layout.wrapped, |el| el.flex_wrap())
                     .items_center()
-                    .rounded(px(10.0))
+                    .rounded(gpui_kit::component::theme::Theme::global(cx).radius_lg)
                     .bg(hud_surface)
                     .border_1()
                     .border_color(hud_border)
@@ -7690,7 +7692,7 @@ impl Render for CaptureShell {
                     .w(px(24.0))
                     .h(px(24.0))
                     .p_0()
-                    .rounded(px(6.0))
+                    .rounded(tool_radius)
                     .custom(if pulsing { hud_active } else { hud_ghost })
                     .disabled(!can_undo)
                     .when(!can_undo, |b| b.opacity(0.35).text_color(hud_muted))
@@ -7718,7 +7720,7 @@ impl Render for CaptureShell {
                     .w(px(24.0))
                     .h(px(24.0))
                     .p_0()
-                    .rounded(px(6.0))
+                    .rounded(tool_radius)
                     .custom(if pulsing { hud_active } else { hud_ghost })
                     .disabled(!can_redo)
                     .when(!can_redo, |b| b.opacity(0.35).text_color(hud_muted))
@@ -7988,7 +7990,7 @@ impl Render for CaptureShell {
                         .w(px(panel_w))
                         .p_2()
                         .gap_1p5()
-                        .rounded(px(10.0))
+                        .rounded(gpui_kit::component::theme::Theme::global(cx).radius_lg)
                         .shadow_lg()
                         .bg(hud_surface)
                         .border_1()
@@ -8017,7 +8019,7 @@ impl Render for CaptureShell {
                                         .w(px(24.0))
                                         .h(px(24.0))
                                         .p_0()
-                                        .rounded(px(5.0))
+                                        .rounded(tool_radius)
                                         .custom(hud_ghost)
                                         .icon(capture_icon(ActionIcon::History).size(px(13.0)))
                                         .tooltip("插入日期 $yyyy-MM-dd$")
@@ -8036,7 +8038,7 @@ impl Render for CaptureShell {
                                         .w(px(24.0))
                                         .h(px(24.0))
                                         .p_0()
-                                        .rounded(px(5.0))
+                                        .rounded(tool_radius)
                                         .custom(hud_ghost)
                                         .icon(capture_icon(ActionIcon::Timer).size(px(13.0)))
                                         .tooltip("插入时间 $HH:mm:ss$")
@@ -8056,7 +8058,7 @@ impl Render for CaptureShell {
                                         .w(px(24.0))
                                         .h(px(24.0))
                                         .p_0()
-                                        .rounded(px(5.0))
+                                        .rounded(tool_radius)
                                         .custom(hud_ghost)
                                         .icon(capture_icon(ActionIcon::Close).size(px(13.0)))
                                         .tooltip("取消 (Esc)")
@@ -8079,7 +8081,7 @@ impl Render for CaptureShell {
                                         .w(px(24.0))
                                         .h(px(24.0))
                                         .p_0()
-                                        .rounded(px(5.0))
+                                        .rounded(tool_radius)
                                         .custom(hud_active)
                                         .icon(capture_icon(ActionIcon::Check).size(px(13.0)))
                                         .tooltip("应用水印 (Ctrl+Enter)")
@@ -8142,7 +8144,7 @@ impl Render for CaptureShell {
                         .w(px(help_w))
                         .p_3()
                         .gap_2()
-                        .rounded(px(10.0))
+                        .rounded(gpui_kit::component::theme::Theme::global(cx).radius_lg)
                         .shadow_lg()
                         .bg(hud_surface)
                         .border_1()

@@ -24,7 +24,6 @@ use app_ui::services::{
 use app_ui::tray_menu_popup::TrayMenuPopup;
 use core_session::CoreSession;
 use gpui_kit::component::ActiveTheme as _;
-use gpui_kit::component::theme::Theme;
 use gpui_kit::component::{
     TitleBar, WindowExt as _,
     notification::Notification,
@@ -64,6 +63,10 @@ pub enum RouterCommand {
         path: PathBuf,
     },
     TriggerCapture(CaptureIntent),
+    CountdownElapsed {
+        params: storage::capture_presets::CustomCaptureParams,
+        cancelled: Arc<AtomicBool>,
+    },
     OpenCustomCapture,
     TriggerCustomCapture {
         params: storage::capture_presets::CustomCaptureParams,
@@ -227,10 +230,17 @@ pub fn apply_theme_and_font_to_app(
     light_theme_name: &str,
     dark_theme_name: &str,
     ui_font: &str,
+    appearance: &storage::config::AppearanceOverrides,
     cx: &mut App,
 ) {
-    app_ui::apply_theme_and_font(theme_mode, light_theme_name, dark_theme_name, ui_font, cx);
+    app_ui::themes::apply_appearance(
+        theme_mode, light_theme_name, dark_theme_name, ui_font, appearance, cx,
+    );
     let is_dark = cx.theme().mode.is_dark();
+    let [r, g, b, _] = u32::from(cx.theme().primary.to_rgb()).to_be_bytes();
+    platform_win32::pin::native_pin::set_pin_toolbar_style(
+        f32::from(cx.theme().radius) as u8, [r, g, b],
+    );
     platform_win32::pin::native_pin::set_pin_menu_dark_mode(is_dark);
 }
 
@@ -358,6 +368,11 @@ impl WindowRouter {
                 RouterCommand::TriggerCapture(intent) => {
                     self.open_capture_overlay(intent, cx).await;
                 }
+                RouterCommand::CountdownElapsed { params, cancelled } => {
+                    if take_active_countdown(&mut self.countdown_cancel, &cancelled) {
+                        self.open_capture_overlay(CaptureIntent::Custom(params), cx).await;
+                    }
+                }
                 RouterCommand::OpenCustomCapture => {
                     self.open_custom_capture_popup(cx).await;
                 }
@@ -422,6 +437,7 @@ impl WindowRouter {
                             &light_theme_name,
                             &dark_theme_name,
                             &ui_font,
+                            &self.services.settings.load_settings().appearance,
                             cx,
                         );
                     });
@@ -569,9 +585,17 @@ impl WindowRouter {
                 }
                 let appearance_settings = services.settings.clone();
                 window
-                    .observe_window_appearance(move |window, cx| {
-                        if appearance_settings.load_settings().theme_mode == "system" {
-                            Theme::sync_system_appearance(Some(window), cx);
+                    .observe_window_appearance(move |_, cx| {
+                        let saved = appearance_settings.load_settings();
+                        if saved.theme_mode == "system" {
+                            apply_theme_and_font_to_app(
+                                &saved.theme_mode,
+                                &saved.light_theme_name,
+                                &saved.dark_theme_name,
+                                &saved.ui_font,
+                                &saved.appearance,
+                                cx,
+                            );
                         }
                     })
                     .detach();
@@ -1963,14 +1987,14 @@ impl WindowRouter {
         }
 
         let cmd_tx = self.cmd_tx.clone();
-        let cancel_wait = cancelled;
+        let delay = cx
+            .background_executor()
+            .timer(std::time::Duration::from_millis(u64::from(delay_ms) + 80));
         cx.background_executor()
             .spawn(async move {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms as u64 + 80));
-                if !cancel_wait.load(Ordering::Acquire) {
-                    let _ = cmd_tx.try_send(RouterCommand::TriggerCapture(CaptureIntent::Custom(
-                        params,
-                    )));
+                delay.await;
+                if !cancelled.load(Ordering::Acquire) {
+                    send_router(&cmd_tx, RouterCommand::CountdownElapsed { params, cancelled });
                 }
             })
             .detach();
@@ -2580,6 +2604,27 @@ pub fn spawn_event_bridge(
             }
         }
     });
+}
+
+// 到期消息排队后，用户仍可能取消或开始另一次倒计时。只消费当前请求一次。
+fn take_active_countdown(active: &mut Option<Arc<AtomicBool>>, token: &Arc<AtomicBool>) -> bool {
+    active
+        .take_if(|current| Arc::ptr_eq(current, token))
+        .is_some_and(|current| !current.load(Ordering::Acquire))
+}
+
+#[test]
+fn countdown_rejects_cancelled_replaced_and_duplicate_events() {
+    let old = Arc::new(AtomicBool::new(false));
+    let current = Arc::new(AtomicBool::new(false));
+    let mut active = Some(current.clone());
+    assert!(!take_active_countdown(&mut active, &old));
+    assert!(take_active_countdown(&mut active, &current));
+    assert!(!take_active_countdown(&mut active, &current));
+    active = Some(old.clone());
+    old.store(true, Ordering::Release);
+    assert!(!take_active_countdown(&mut active, &old));
+    assert!(active.is_none());
 }
 
 fn send_router(tx: &async_channel::Sender<RouterCommand>, cmd: RouterCommand) {

@@ -106,7 +106,7 @@ impl RenderOnce for InlinePopconfirm {
             if self.dark_hud {
                 btn = btn
                     .h(px(22.0))
-                    .rounded(px(5.0))
+                    .rounded(crate::themes::tokens::small_radius(cx))
                     .custom(crate::hud_theme::ghost_button_variant(cx));
                 if let Some(lbl) = self.trigger_label {
                     btn = btn

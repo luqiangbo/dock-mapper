@@ -270,10 +270,10 @@ pub struct ClipboardPage {
     settings_autosave: AutoSaveTracker,
     syncing_settings: bool,
     focus_handle: FocusHandle,
-    last_clipboard_rev: u64,
+    query: super::ListQuery,
     active_preview: Option<WeakEntity<ImagePreviewModal>>,
     _subs: Vec<Subscription>,
-    _watch_task: Task<()>,
+    watch_task: Option<Task<()>>,
 }
 
 impl ClipboardPage {
@@ -303,6 +303,7 @@ impl ClipboardPage {
                     this.reload(cx);
                 }
                 InputEvent::Change => {
+                    this.query.advance();
                     this.search_task = Some(cx.spawn(async move |this, cx| {
                         cx.background_executor()
                             .timer(Duration::from_millis(180))
@@ -313,26 +314,6 @@ impl ClipboardPage {
                     }));
                 }
                 _ => {}
-            }
-        });
-
-        let live = services.live.clone();
-        let init_rev = live.clipboard_rev();
-        let watch_task = cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(350))
-                    .await;
-                let rev = live.clipboard_rev();
-                let alive = this.update(cx, |view, cx| {
-                    if rev != view.last_clipboard_rev {
-                        view.last_clipboard_rev = rev;
-                        view.reload(cx);
-                    }
-                });
-                if alive.is_err() {
-                    break;
-                }
             }
         });
 
@@ -356,11 +337,12 @@ impl ClipboardPage {
             settings_autosave: AutoSaveTracker::default(),
             syncing_settings: false,
             focus_handle: cx.focus_handle(),
-            last_clipboard_rev: init_rev,
+            query: super::ListQuery::default(),
             active_preview: None,
             _subs: vec![search_sub, hotkey_sub],
-            _watch_task: watch_task,
+            watch_task: None,
         };
+        page.set_active(true, window, cx);
         page.reload(cx);
         page
     }
@@ -522,7 +504,39 @@ impl ClipboardPage {
             .child(grid)
     }
 
+    pub fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !active {
+            self.watch_task = None;
+            self.load_task = None;
+            self.search_task = None;
+            self.query.advance();
+            return;
+        }
+        if self.watch_task.is_some() {
+            return;
+        }
+        let live = self.services.live.clone();
+        let mut seen = live.clipboard_rev();
+        self.watch_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(350)).await;
+                let rev = live.clipboard_rev();
+                if seen != rev {
+                    if this.update_in(cx, |view, window, cx| {
+                        if window.is_visible() {
+                            seen = rev;
+                            view.reload(cx);
+                        }
+                    }).is_err() {
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let generation = self.query.advance();
         let query = self.search_input.read(cx).value().to_string();
         let filter = self.filter;
         let db = self.services.storage.database.clone();
@@ -562,6 +576,9 @@ impl ClipboardPage {
                 .await;
 
             if let Err(err) = this.update(cx, |view, cx| {
+                if !view.query.accepts(generation) {
+                    return;
+                }
                 view.loading = false;
                 match res {
                     Ok((rows, paths)) => {
@@ -1210,24 +1227,10 @@ impl Render for ClipboardPage {
                             this.services.router.trigger_quick_paste();
                         })),
                 )
-                .child(
-                    Button::new("clip-refresh").cursor_pointer()
-                        .with_size(Size::Small)
-                        .warning()
-                        .label("刷新")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.reload(cx);
-                        })),
-                )
-                .child(
-                    Button::new("clip-clear").cursor_pointer()
-                        .with_size(Size::Small)
-                        .danger()
-                        .label("清空未收藏")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.confirm_clear_unfavorited(window, cx);
-                        })),
-                )
+                .child(crate::components::page_header::more_action(
+                    "clip-more", "清空未收藏…", false,
+                    cx.listener(|this, _, window, cx| this.confirm_clear_unfavorited(window, cx)),
+                ))
                 .into_any_element()
         });
 
@@ -1266,7 +1269,7 @@ impl Render for ClipboardPage {
                     .max_w(px(340.0))
                     .child(
                         Input::new(&self.search_input)
-                            .with_size(Size::Small)
+                            .with_size(crate::themes::tokens::form_size(cx))
                             .prefix(
                                 Icon::new(icon(ActionIcon::Search))
                                     .small()
@@ -1331,7 +1334,7 @@ impl Render for ClipboardPage {
                     .action(
                         Button::new("clip-empty-reset").cursor_pointer()
                             .with_size(Size::Small)
-                            .warning()
+                            .ghost()
                             .label("重置筛选")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reset_filters(window, cx);
@@ -1812,7 +1815,6 @@ impl Render for ClipboardPage {
                             .child(
                                 Button::new("clip-load-more").cursor_pointer()
                                     .small()
-                                    .warning()
                                     .label(format!("加载更多（剩余 {remaining_count} 条）"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.visible_limit = this.visible_limit.saturating_add(36);
@@ -1846,7 +1848,6 @@ impl Render for ClipboardPage {
                     .child(
                         Button::new("clip-err-retry").cursor_pointer()
                             .with_size(Size::Small)
-                            .warning()
                             .label("重试")
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     )

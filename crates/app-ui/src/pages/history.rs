@@ -211,13 +211,13 @@ pub struct HistoryPage {
     focus_handle: FocusHandle,
     ocr_busy: bool,
     active_preview: Option<WeakEntity<ImagePreviewModal>>,
-    last_history_rev: u64,
+    query: super::ListQuery,
     loading: bool,
     load_task: Option<Task<()>>,
     load_error: Option<String>,
     visible_limit: usize,
     _subs: Vec<Subscription>,
-    _watch_task: Task<()>,
+    watch_task: Option<Task<()>>,
 }
 
 impl HistoryPage {
@@ -245,31 +245,6 @@ impl HistoryPage {
             }
         });
 
-        let live = services.live.clone();
-        let initial_rev = live.history_rev();
-        let watch_task = cx.spawn_in(window, async move |this, cx| {
-            let mut last_seen_rev = initial_rev;
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(700))
-                    .await;
-                let rev = live.history_rev();
-                if rev == last_seen_rev {
-                    continue;
-                }
-                last_seen_rev = rev;
-                let keep = this.update(cx, |view, cx| {
-                    if rev != view.last_history_rev {
-                        view.last_history_rev = rev;
-                        view.reload(cx);
-                    }
-                });
-                if keep.is_err() {
-                    break;
-                }
-            }
-        });
-
         let mut page = Self {
             services,
             all_entries: Vec::new(),
@@ -284,19 +259,52 @@ impl HistoryPage {
             focus_handle: cx.focus_handle(),
             ocr_busy: false,
             active_preview: None,
-            last_history_rev: initial_rev,
+            query: super::ListQuery::default(),
             loading: true,
             load_task: None,
             load_error: None,
             visible_limit: 36,
             _subs: vec![search_sub],
-            _watch_task: watch_task,
+            watch_task: None,
         };
+        page.set_active(true, window, cx);
         page.reload(cx);
         page
     }
 
+    pub fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !active {
+            self.watch_task = None;
+            self.load_task = None;
+            self.search_task = None;
+            self.query.advance();
+            return;
+        }
+        if self.watch_task.is_some() {
+            return;
+        }
+        let live = self.services.live.clone();
+        let mut seen = live.history_rev();
+        self.watch_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(700)).await;
+                let rev = live.history_rev();
+                if seen != rev {
+                    if this.update_in(cx, |view, window, cx| {
+                        if window.is_visible() {
+                            seen = rev;
+                            view.reload(cx);
+                        }
+                    }).is_err() {
+                        break;
+                    }
+                }
+            }
+        }));
+    }
+
     pub fn reload(&mut self, cx: &mut Context<Self>) {
+        let generation = self.query.advance();
         let storage = self.services.storage.clone();
         self.loading = self.all_entries.is_empty();
         cx.notify();
@@ -321,6 +329,9 @@ impl HistoryPage {
                 })
                 .await;
             if let Err(err) = this.update(cx, |view, cx| {
+                if !view.query.accepts(generation) {
+                    return;
+                }
                 view.loading = false;
                 match res {
                     Ok((entries, thumbs, fulls)) => {
@@ -930,7 +941,7 @@ impl HistoryPage {
                     .action(
                         Button::new("hist-empty-reset").cursor_pointer()
                             .with_size(Size::Small)
-                            .warning()
+                            .ghost()
                             .label("重置筛选")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.reset_filters(window, cx);
@@ -1221,7 +1232,6 @@ impl HistoryPage {
                         .child(
                             Button::new("hist-load-more").cursor_pointer()
                                 .small()
-                                .warning()
                                 .label(format!("加载更多（剩余 {remaining_count} 条）"))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.visible_limit = this.visible_limit.saturating_add(36);
@@ -1253,24 +1263,10 @@ impl Render for HistoryPage {
             .gap_2()
             .flex_wrap()
             .items_center()
-            .child(
-                Button::new("hist-refresh").cursor_pointer()
-                    .with_size(Size::Small)
-                    .warning()
-                    .label("刷新")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reload(cx);
-                    })),
-            )
-            .child(
-                Button::new("hist-clear").cursor_pointer()
-                    .with_size(Size::Small)
-                    .danger()
-                    .label("清空未收藏")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.confirm_clear_unfavorited(window, cx);
-                    })),
-            )
+            .child(crate::components::page_header::more_action(
+                "hist-more", "清空未收藏…", false,
+                cx.listener(|this, _, window, cx| this.confirm_clear_unfavorited(window, cx)),
+            ))
             .into_any_element();
 
         let header = page_header(
@@ -1362,7 +1358,6 @@ impl Render for HistoryPage {
                     .child(
                         Button::new("hist-err-retry").cursor_pointer()
                             .with_size(Size::Small)
-                            .warning()
                             .label("重试")
                             .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
                     )

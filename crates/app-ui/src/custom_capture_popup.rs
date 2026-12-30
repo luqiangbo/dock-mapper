@@ -15,7 +15,7 @@ use gpui_kit::component::{
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _, px, rgb, rgba,
+    prelude::FluentBuilder as _, px, rgb,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -35,6 +35,10 @@ pub struct CustomCapturePopup {
     reset_epoch: u64,
     presets: Vec<CapturePreset>,
     selected_preset_id: Option<String>,
+    managing_presets: bool,
+    naming_preset: bool,
+    starting: bool,
+    input_error: Option<&'static str>,
     last_crop: Option<SavedCropRegion>,
 
     use_fixed_size: bool,
@@ -145,6 +149,10 @@ impl CustomCapturePopup {
             reset_epoch: cfg.reset_epoch,
             presets,
             selected_preset_id: None,
+            managing_presets: false,
+            naming_preset: false,
+            starting: false,
+            input_error: None,
             last_crop,
             use_fixed_size: true,
             width_input,
@@ -277,6 +285,9 @@ impl CustomCapturePopup {
     }
 
     fn save_current_as_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.validate_region(cx) {
+            return;
+        }
         if !self.use_fixed_size && !self.use_fixed_pos {
             self.notice = Some("保存预设至少需要启用固定尺寸或固定位置之一".into());
             cx.notify();
@@ -317,6 +328,7 @@ impl CustomCapturePopup {
             builtin: false,
         });
         self.selected_preset_id = Some(id);
+        self.naming_preset = false;
         self.preset_title_input
             .update(cx, |i, cx| i.set_value("", window, cx));
         self.persist_presets(cx);
@@ -324,7 +336,20 @@ impl CustomCapturePopup {
         cx.notify();
     }
 
-    fn start_capture(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn validate_region(&mut self, cx: &mut Context<Self>) -> bool {
+        self.input_error = region_error(
+            self.use_fixed_size.then(|| [self.width_input.read(cx).value(), self.height_input.read(cx).value()]),
+            self.use_fixed_pos.then(|| [self.x_input.read(cx).value(), self.y_input.read(cx).value()]),
+        );
+        cx.notify();
+        self.input_error.is_none()
+    }
+
+    fn start_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.starting || !self.validate_region(cx) {
+            return;
+        }
+        self.starting = true;
         let (w, h) = self.parsed_size(cx);
         let (x, y) = self.parsed_pos(cx);
         let params = CustomCaptureParams {
@@ -362,36 +387,38 @@ impl Render for CustomCapturePopup {
         let bg = cx.theme().background;
 
         let mut preset_pills = h_flex().w_full().flex_wrap().gap_1p5();
-        if self.last_crop.is_some() {
-            preset_pills = preset_pills.child(
-                Button::new("cc-preset-last").cursor_pointer()
-                    .with_size(Size::XSmall)
-                    .warning()
-                    .label("上次截图区域")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.apply_last_crop(window, cx);
-                    })),
-            );
-        }
+        preset_pills = preset_pills.child(
+            Button::new("cc-preset-last")
+                .with_size(Size::Small)
+                .disabled(self.last_crop.is_none())
+                .label("上次区域")
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.apply_last_crop(window, cx);
+                })),
+        );
         for (idx, preset) in self.presets.iter().cloned().enumerate() {
             let active = self.selected_preset_id.as_deref() == Some(preset.id.as_str());
-            let label = format!("{} ({}×{})", preset.title, preset.width, preset.height);
+            let short_title: String = preset.title.chars().take(10).collect();
+            let label = if short_title.len() < preset.title.len() {
+                format!("{short_title}…")
+            } else {
+                short_title
+            };
             let preset_for_apply = preset.clone();
             let preset_for_dup = preset.clone();
             let id_for_del = preset.id.clone();
             let is_builtin = preset.builtin;
             let mut item = h_flex().items_center().gap_0p5().child(
                 Button::new(("cc-preset", idx)).cursor_pointer()
-                    .with_size(Size::XSmall)
-                    .when(active, |b| b.primary())
-                    .when(!active, |b| b.warning())
+                    .with_size(Size::Small)
+                    .tooltip(format!("{} · {} × {}", preset.title, preset.width, preset.height))
                     .selected(active)
                     .label(label)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.apply_preset(&preset_for_apply, window, cx);
                     })),
             );
-            if active {
+            if self.managing_presets {
                 item = item.child(
                     Button::new(("cc-preset-dup", idx)).cursor_pointer()
                         .with_size(Size::XSmall)
@@ -436,22 +463,21 @@ impl Render for CustomCapturePopup {
             preset_pills = preset_pills.child(item);
         }
 
-        let mut delay_pills = h_flex().w_full().flex_wrap().gap_1p5();
-        for (idx, &(ms, label)) in CAPTURE_DELAY_OPTIONS_MS.iter().enumerate() {
-            let active = self.delay_ms == ms;
-            delay_pills = delay_pills.child(
-                Button::new(("cc-delay", idx)).cursor_pointer()
-                    .with_size(Size::XSmall)
-                    .when(active, |b| b.primary())
-                    .when(!active, |b| b.warning())
-                    .selected(active)
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.delay_ms = ms;
-                        cx.notify();
-                    })),
-            );
-        }
+        let delay_pills = v_flex().gap_1p5().children(
+            CAPTURE_DELAY_OPTIONS_MS.chunks(4).map(|row| {
+                h_flex().w_full().gap_1p5().children(row.iter().map(|&(ms, label)| {
+                    Button::new(("cc-delay", ms as usize))
+                        .flex_1()
+                        .with_size(Size::Small)
+                        .selected(self.delay_ms == ms)
+                        .label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.delay_ms = ms;
+                            cx.notify();
+                        }))
+                }))
+            }),
+        );
 
         v_flex()
             .id("custom-capture-popup")
@@ -460,7 +486,7 @@ impl Render for CustomCapturePopup {
             .text_color(fg)
             .border_1()
             .border_color(border)
-            .rounded_lg()
+            .rounded(cx.theme().radius_lg)
             .p_4()
             .gap_3()
             .track_focus(&self.focus_handle)
@@ -509,10 +535,15 @@ impl Render for CustomCapturePopup {
                                                     .font_medium()
                                                     .child("截图预设"),
                                             )
-                                            .child(
+                                            .child(Button::new("cc-manage").ghost().with_size(Size::Small)
+                                                .label(if self.managing_presets { "完成" } else { "管理" })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.managing_presets = !this.managing_presets;
+                                                    cx.notify();
+                                                })))
+                                            .when(self.managing_presets, |row| row.child(
                                                 Button::new("cc-restore-presets").cursor_pointer()
                                                     .with_size(Size::XSmall)
-                                                    .warning()
                                                     .label("恢复默认预设")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.presets = default_capture_presets();
@@ -522,7 +553,7 @@ impl Render for CustomCapturePopup {
                                                             Some("已恢复默认预设列表".into());
                                                         cx.notify();
                                                     })),
-                                            ),
+                                            )),
                                     )
                                     .child(preset_pills),
                             )
@@ -534,7 +565,7 @@ impl Render for CustomCapturePopup {
                                         Switch::new("cc-fixed-size").cursor_pointer()
                                             .with_size(Size::Small)
                                             .checked(self.use_fixed_size)
-                                            .label("使用固定截图尺寸（物理像素）")
+                                            .label("固定尺寸（物理像素）")
                                             .on_change(cx.listener(|this, v, _, cx| {
                                                 this.use_fixed_size = *v;
                                                 cx.notify();
@@ -606,7 +637,7 @@ impl Render for CustomCapturePopup {
                                         Switch::new("cc-fixed-pos").cursor_pointer()
                                             .with_size(Size::Small)
                                             .checked(self.use_fixed_pos)
-                                            .label("使用固定截图位置（左上角 X, Y）")
+                                            .label("固定左上角位置")
                                             .on_change(cx.listener(|this, v, _, cx| {
                                                 this.use_fixed_pos = *v;
                                                 cx.notify();
@@ -646,26 +677,27 @@ impl Render for CustomCapturePopup {
                                     .child(delay_pills),
                             )
                             .child(Separator::horizontal())
-                            .child(
-                                h_flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(&self.preset_title_input)
-                                                .with_size(Size::Small),
-                                        ),
-                                    )
-                                    .child(
-                                        Button::new("cc-save-preset").cursor_pointer()
-                                            .with_size(Size::Small)
-                                            .warning()
-                                            .label("存为预设")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save_current_as_preset(window, cx);
-                                            })),
-                                    ),
-                            )
+                            .child(h_flex().gap_2().items_center()
+                                .when(self.naming_preset, |row| row
+                                    .child(div().flex_1().min_w_0().child(
+                                        Input::new(&self.preset_title_input).with_size(Size::Small),
+                                    ))
+                                    .child(Button::new("cc-stop-naming").ghost().with_size(Size::Small)
+                                        .label("取消")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.naming_preset = false;
+                                            cx.notify();
+                                        }))))
+                                .child(Button::new("cc-save-preset").with_size(Size::Small)
+                                    .label(if self.naming_preset { "保存" } else { "存为预设" })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.naming_preset {
+                                            this.save_current_as_preset(window, cx);
+                                        } else {
+                                            this.naming_preset = true;
+                                            cx.notify();
+                                        }
+                                    }))))
                             .when_some(self.notice.clone(), |el, msg| {
                                 el.child(div().text_xs().text_color(muted).child(msg))
                             }),
@@ -677,24 +709,21 @@ impl Render for CustomCapturePopup {
                     .items_center()
                     .justify_end()
                     .gap_2()
+                    .when_some(self.input_error, |row, error| {
+                        row.child(div().flex_1().text_xs().text_color(cx.theme().danger).child(error))
+                    })
                     .child(
                         Button::new("cc-cancel-btn").cursor_pointer()
-                            .with_size(Size::Small)
-                            .warning()
+                            .with_size(Size::Medium)
+                            .ghost()
                             .label("取消")
                             .on_click(|_, window, _| window.remove_window()),
                     )
                     .child(
                         Button::new("cc-start-btn").cursor_pointer()
-                            .with_size(Size::Small)
+                            .with_size(Size::Medium)
                             .primary()
-                            .label(if self.delay_ms == 0 {
-                                "开始截图".to_string()
-                            } else if self.delay_ms < 1000 {
-                                "0.5 秒后截图".to_string()
-                            } else {
-                                format!("{} 秒后截图", self.delay_ms / 1000)
-                            })
+                            .label(capture_label(self.delay_ms))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_capture(window, cx);
                             })),
@@ -703,8 +732,49 @@ impl Render for CustomCapturePopup {
     }
 }
 
+fn region_error(
+    size: Option<[gpui_kit::gpui::SharedString; 2]>,
+    position: Option<[gpui_kit::gpui::SharedString; 2]>,
+) -> Option<&'static str> {
+    if size.is_some_and(|pair| pair.iter().any(|s| {
+        !s.trim().parse::<u32>().is_ok_and(|n| (16..=16384).contains(&n))
+    })) {
+        return Some("宽高须为 16–16384 的整数");
+    }
+    if position.is_some_and(|pair| pair.iter().any(|s| s.trim().parse::<i32>().is_err())) {
+        return Some("X、Y 须为整数，可为负数");
+    }
+    None
+}
+
+#[test]
+fn capture_validates_only_enabled_fields() {
+    assert_eq!(region_error(None, None), None);
+    assert_eq!(region_error(Some(["16".into(), "16384".into()]), Some(["-1920".into(), "0".into()])), None);
+    assert!(region_error(Some(["15".into(), "600".into()]), None).is_some());
+    assert!(region_error(None, Some(["".into(), "0".into()])).is_some());
+}
+
+fn capture_label(ms: u32) -> String {
+    if ms == 0 {
+        "开始截图".to_owned()
+    } else {
+        format!("{} 秒后截图", f64::from(ms) / 1000.)
+    }
+}
+
+#[test]
+fn capture_delay_labels() {
+    assert_eq!(CAPTURE_DELAY_OPTIONS_MS.len(), 8);
+    for &(ms, label) in CAPTURE_DELAY_OPTIONS_MS {
+        let expected = if ms == 0 { "开始截图".to_owned() } else { format!("{label}后截图") };
+        assert_eq!(capture_label(ms), expected);
+    }
+}
+
 /// 延时截图倒计时紧凑浮窗（Class ③ 轻量工具浮窗，S12）。
 pub struct CountdownHudPopup {
+    total_ms: u32,
     remaining_ms: u32,
     cancelled: Arc<AtomicBool>,
     focus_handle: FocusHandle,
@@ -718,6 +788,8 @@ impl CountdownHudPopup {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
+        // 只设置窗口内的键盘目标，保持倒计时窗不抢占其他应用的前台焦点。
+        window.focus(&focus_handle, cx);
         let cancel_bg = cancelled.clone();
         cx.spawn_in(window, async move |this, cx| {
             let mut rem = total_delay_ms;
@@ -748,6 +820,7 @@ impl CountdownHudPopup {
         .detach();
 
         Self {
+            total_ms: total_delay_ms.max(1),
             remaining_ms: total_delay_ms,
             cancelled,
             focus_handle,
@@ -772,7 +845,7 @@ impl Render for CountdownHudPopup {
             .gap_3()
             .items_center()
             .justify_between()
-            .rounded(px(12.0))
+            .rounded(cx.theme().radius_lg)
             .bg(hud_theme::surface())
             .border_1()
             .border_color(hud_theme::border())
@@ -789,23 +862,14 @@ impl Render for CountdownHudPopup {
                     .items_center()
                     .gap_2()
                     .child(
-                        div()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded_full()
-                            .bg(rgba(0x00C8_9633))
-                            .border_1()
-                            .border_color(rgb(0x00C896))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .font_family("Consolas")
-                            .text_sm()
-                            .font_bold()
-                            .text_color(rgb(0x00C896))
-                            .child(display),
+                        gpui_kit::component::progress::ProgressCircle::new("capture-countdown")
+                            .with_size(Size::Large)
+                            .value(self.remaining_ms as f32 / self.total_ms as f32 * 100.)
+                            .color(hud_theme::accent())
+                            .accessibility_label(format!("距离截图 {display}")),
                     )
-                    .child(div().text_xs().child("即将截图…")),
+                    .child(div().font_family("Consolas").text_sm().font_bold().child(display))
+                    .child(div().text_xs().child("后截图")),
             )
             .child(
                 Button::new("countdown-cancel").cursor_pointer()

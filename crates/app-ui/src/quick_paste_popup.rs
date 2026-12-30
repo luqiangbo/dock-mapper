@@ -465,7 +465,7 @@ impl Render for QuickPastePopup {
                                                     .w(px(44.0))
                                                     .h(px(34.0))
                                                     .flex_shrink_0()
-                                                    .rounded(px(4.0))
+                                                    .rounded(cx.theme().radius * 0.5)
                                                     .overflow_hidden()
                                                     .bg(cx.theme().background)
                                                     .child(
@@ -551,7 +551,7 @@ impl Render for QuickPastePopup {
                     .child(
                         Button::new("qp-err-retry").cursor_pointer()
                             .with_size(Size::XSmall)
-                            .warning()
+                            .ghost()
                             .label("重试")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.schedule_reload(0, cx);

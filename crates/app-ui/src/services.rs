@@ -311,6 +311,7 @@ pub struct GeneralSettingsSnapshot {
     pub light_theme_name: String,
     pub dark_theme_name: String,
     pub ui_font: String,
+    pub appearance: storage::config::AppearanceOverrides,
     pub clipboard_enabled: bool,
     pub clipboard_record_images: bool,
     pub clipboard_max_items: u32,
@@ -346,6 +347,7 @@ pub trait SettingsBridge: Send + Sync {
         light_theme_name: Option<String>,
         dark_theme_name: Option<String>,
         font: Option<String>,
+        appearance: Option<storage::config::AppearanceOverrides>,
     ) -> Result<GeneralSettingsSnapshot, String>;
     fn save_taskbar_widget(
         &self,

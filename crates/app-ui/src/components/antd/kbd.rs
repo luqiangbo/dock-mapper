@@ -75,7 +75,7 @@ impl RenderOnce for KeyCap {
                     .px_1p5()
                     .h(px(20.0))
                     .min_w(px(20.0))
-                    .rounded(px(4.0))
+                    .rounded(cx.theme().radius * 0.5)
                     .bg(bg)
                     .border_1()
                     .border_b_2()

@@ -3,10 +3,14 @@
 //! 浅灰凹槽 + 浮起高亮滑块的 2~5 项互斥参数切换器，用于与页面顶部的导航 `TabBar::pill()`
 //! 拉开视觉层级（如「浅色 | 深色 | 跟随系统」「纵向 | 横向」「像素 | 模糊」等）。
 
-use gpui_kit::component::{ActiveTheme as _, StyledExt as _, h_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Selectable as _, Sizable as _, Size,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+};
 use gpui_kit::gpui::{
-    App, ElementId, InteractiveElement as _, IntoElement, MouseButton, ParentElement, RenderOnce,
-    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
+    App, ElementId, InteractiveElement as _, IntoElement, ParentElement, RenderOnce, SharedString,
+    Styled, Window, prelude::FluentBuilder as _, px,
 };
 use std::rc::Rc;
 
@@ -59,13 +63,25 @@ impl Segmented {
         self
     }
 
-    pub fn on_change(
-        mut self,
-        handler: impl Fn(&usize, &mut Window, &mut App) + 'static,
-    ) -> Self {
+    pub fn on_change(mut self, handler: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Self {
         self.on_change = Some(Rc::new(handler));
         self
     }
+}
+
+// Kit owns the button's single hover style, including for HUD segments.
+fn inactive_button(button: Button, fg: gpui_kit::gpui::Hsla) -> Button {
+    button
+        .text_color(fg)
+        .border_1()
+        .border_color(gpui_kit::gpui::transparent_black())
+}
+
+#[test]
+fn inactive_segment_leaves_hover_registration_to_kit() {
+    let button = inactive_button(Button::new("segment").ghost(), gpui_kit::gpui::black());
+    // Kit registers this unconditionally in Button::render.
+    drop(button.hover(|style| style));
 }
 
 impl RenderOnce for Segmented {
@@ -77,12 +93,19 @@ impl RenderOnce for Segmented {
         let inactive_fg = cx.theme().muted_foreground;
         let (track_bg, track_border, active_bg, active_fg, inactive_fg) = if self.hud {
             use crate::hud_theme as hud;
-            (hud::elevated(), hud::subtle_border(), hud::button_hover(), hud::text(), hud::secondary_text())
+            (
+                hud::elevated(),
+                hud::subtle_border(),
+                hud::button_hover(),
+                hud::text(),
+                hud::secondary_text(),
+            )
         } else {
             (track_bg, track_border, active_bg, active_fg, inactive_fg)
         };
-        let radius = if self.hud { px(6.0) } else { cx.theme().radius };
-        let small = self.small;
+        let radius = cx.theme().radius;
+        let inner_radius = px((f32::from(radius) - if self.hud { 2.5 } else { 3.0 }).max(0.));
+        let small = self.small || crate::themes::tokens::form_size(cx) == Size::Small;
         let hud = self.hud;
         let selected = self.selected.min(self.options.len().saturating_sub(1));
         let on_change = self.on_change;
@@ -97,41 +120,44 @@ impl RenderOnce for Segmented {
             .border_1()
             .border_color(track_border)
             .bg(track_bg)
-            .children(self.options.into_iter().enumerate().map(move |(idx, label)| {
-                let is_active = idx == selected;
-                let handler = on_change.clone();
-                div()
-                    .id((self.id.clone(), SharedString::from(idx.to_string())))
-                    .cursor_pointer()
-                    .whitespace_nowrap()
-                    .rounded(px(4.0))
-                    .when(hud, |e| {
-                        e.px(px(6.0))
-                            .py(px(1.5))
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
-                    })
-                    .when(!hud && small, |e| e.px_2().py(px(2.0)).text_xs())
-                    .when(!hud && !small, |e| e.px_2p5().py(px(3.0)).text_xs())
-                    .when(is_active, |e| {
-                        e.bg(active_bg)
-                            .text_color(active_fg)
-                            .font_medium()
-                            .border_1()
-                            .border_color(track_border)
-                    })
-                    .when(!is_active, |e| {
-                        e.text_color(inactive_fg)
-                            .border_1()
-                            .border_color(gpui_kit::gpui::transparent_black())
-                            .hover(move |s| s.text_color(active_fg))
-                    })
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        if let Some(cb) = &handler {
-                            cb(&idx, window, cx);
-                        }
-                    })
-                    .child(label)
-            }))
+            .children(
+                self.options
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(idx, label)| {
+                        let is_active = idx == selected;
+                        let handler = on_change.clone();
+                        Button::new((self.id.clone(), SharedString::from(idx.to_string())))
+                            .ghost()
+                            .selected(is_active)
+                            .with_size(if hud || small {
+                                Size::XSmall
+                            } else {
+                                Size::Small
+                            })
+                            .rounded(inner_radius)
+                            .when(hud, |e| {
+                                e.px(px(6.0))
+                                    .h(px(17.0))
+                                    .text_size(px(11.0))
+                                    .line_height(px(14.0))
+                            })
+                            .when(!hud && small, |e| e.px_2().h(px(18.)).text_xs())
+                            .when(!hud && !small, |e| e.px_2p5().h(px(26.)).text_sm())
+                            .when(is_active, |e| {
+                                e.bg(active_bg)
+                                    .text_color(active_fg)
+                                    .border_1()
+                                    .border_color(track_border)
+                            })
+                            .when(!is_active, |e| inactive_button(e, inactive_fg))
+                            .on_click(move |_, window, cx| {
+                                if let Some(cb) = &handler {
+                                    cb(&idx, window, cx);
+                                }
+                            })
+                            .label(label)
+                    }),
+            )
     }
 }

@@ -83,7 +83,7 @@ impl Render for DragGhostView {
             .gap_1p5()
             .px_2p5()
             .py_1()
-            .rounded_md()
+            .rounded(cx.theme().radius)
             .border_1()
             .border_color(cx.theme().primary)
             .bg(cx.theme().popover)
@@ -400,14 +400,13 @@ impl Render for TaskbarWidgetPage {
         let preview_spec = to_preview_spec(&self.config);
         let est_width = estimate_preferred_width(&preview_spec).round() as i32;
         let enabled = self.config.enabled;
-        let active_count = self.config.active_item_count();
+        let drop_bg = cx.theme().primary.opacity(0.13);
         let group_count = self.config.groups.len();
         let primary_color = cx.theme().primary;
         let border_color = cx.theme().border;
         let secondary_bg = cx.theme().secondary;
         let muted_fg = cx.theme().muted_foreground;
 
-        let _ = active_count;
 
         let header = page_header(
             "任务栏挂件",
@@ -599,7 +598,7 @@ impl Render for TaskbarWidgetPage {
                         .px_3()
                         .items_center()
                         .justify_between()
-                        .rounded_md()
+                        .rounded(cx.theme().radius)
                         .border_1()
                         .border_color(bar_border)
                         .bg(bar_bg)
@@ -607,9 +606,9 @@ impl Render for TaskbarWidgetPage {
                             h_flex()
                                 .items_center()
                                 .gap_1p5()
-                                .child(div().w(px(22.0)).h(px(22.0)).rounded_sm().bg(taskbar_slot_pill))
-                                .child(div().w(px(22.0)).h(px(22.0)).rounded_sm().bg(taskbar_slot_pill))
-                                .child(div().w(px(22.0)).h(px(22.0)).rounded_sm().bg(taskbar_slot_pill)),
+                                .child(div().w(px(22.0)).h(px(22.0)).rounded(crate::themes::tokens::small_radius(cx)).bg(taskbar_slot_pill))
+                                .child(div().w(px(22.0)).h(px(22.0)).rounded(crate::themes::tokens::small_radius(cx)).bg(taskbar_slot_pill))
+                                .child(div().w(px(22.0)).h(px(22.0)).rounded(crate::themes::tokens::small_radius(cx)).bg(taskbar_slot_pill)),
                         )
                         .child(
                             h_flex()
@@ -638,14 +637,14 @@ impl Render for TaskbarWidgetPage {
                 .id(("insert-slot", slot_idx))
                 .w(px(14.0))
                 .min_h(px(74.0))
-                .rounded_md()
+                .rounded(cx.theme().radius)
                 .border_1()
                 .border_color(rgba(0x00000000))
                 .drag_over::<DragMetricPayload>(move |s, _, _, _| {
-                    s.border_color(primary_color).bg(rgba(0x3B82F622))
+                    s.border_color(primary_color).bg(drop_bg)
                 })
                 .drag_over::<DragGroupPayload>(move |s, _, _, _| {
-                    s.border_color(primary_color).bg(rgba(0x3B82F622))
+                    s.border_color(primary_color).bg(drop_bg)
                 })
                 .on_drop(cx.listener(move |this, payload: &DragMetricPayload, window, cx| {
                     this.update_config(
@@ -687,7 +686,7 @@ impl Render for TaskbarWidgetPage {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .rounded_sm()
+                    .rounded(crate::themes::tokens::small_radius(cx))
                     .bg(secondary_bg)
                     .border_1()
                     .border_color(rgba(0x00000000))
@@ -752,7 +751,7 @@ impl Render for TaskbarWidgetPage {
                         .w_full()
                         .py_1()
                         .px_2()
-                        .rounded_sm()
+                        .rounded(crate::themes::tokens::small_radius(cx))
                         .border_1()
                         .border_color(border_color)
                         .text_size(px(11.0))
@@ -764,7 +763,7 @@ impl Render for TaskbarWidgetPage {
                                 .is_some_and(|p| p.kind != single_item)
                         })
                         .drag_over::<DragMetricPayload>(move |s, _, _, _| {
-                            s.border_color(primary_color).bg(rgba(0x3B82F61A))
+                            s.border_color(primary_color).bg(drop_bg)
                         })
                         .on_drop(cx.listener(
                             move |this, payload: &DragMetricPayload, window, cx| {
@@ -785,7 +784,7 @@ impl Render for TaskbarWidgetPage {
                 .w(px(164.0))
                 .p_2()
                 .gap_2()
-                .rounded_md()
+                .rounded(cx.theme().radius)
                 .border_1()
                 .border_color(border_color)
                 .child(
@@ -851,11 +850,11 @@ impl Render for TaskbarWidgetPage {
             .gap_2()
             .flex_wrap()
             .items_center()
-            .rounded_md()
+            .rounded(cx.theme().radius)
             .border_1()
             .border_color(border_color)
             .drag_over::<DragMetricPayload>(move |s, _, _, _| {
-                s.border_color(primary_color).bg(rgba(0x3B82F614))
+                s.border_color(primary_color).bg(drop_bg)
             })
             .on_drop(cx.listener(|this, payload: &DragMetricPayload, window, cx| {
                 this.update_config(
@@ -884,7 +883,7 @@ impl Render for TaskbarWidgetPage {
                         .gap_1p5()
                         .px_2p5()
                         .py_1()
-                        .rounded_md()
+                        .rounded(cx.theme().radius)
                         .bg(secondary_bg)
                         .cursor_grab()
                         .on_drag(DragMetricPayload { kind }, move |_, _, _, cx| {
@@ -972,7 +971,7 @@ impl Render for TaskbarWidgetPage {
                     "字体粗细",
                     div()
                         .w(px(136.0))
-                        .child(Select::new(&self.weight_select).cursor_pointer().with_size(Size::Small)),
+                        .child(Select::new(&self.weight_select).cursor_pointer().with_size(crate::themes::tokens::form_size(cx))),
                 )
                 .item(
                     "布局密度",
@@ -1044,13 +1043,13 @@ impl Render for TaskbarWidgetPage {
                             "内存显示",
                             div()
                                 .w(px(148.0))
-                                .child(Select::new(&self.mem_mode_select).cursor_pointer().with_size(Size::Small)),
+                                .child(Select::new(&self.mem_mode_select).cursor_pointer().with_size(crate::themes::tokens::form_size(cx))),
                         )
                         .item(
                             "显存显示",
                             div()
                                 .w(px(148.0))
-                                .child(Select::new(&self.vram_mode_select).cursor_pointer().with_size(Size::Small)),
+                                .child(Select::new(&self.vram_mode_select).cursor_pointer().with_size(crate::themes::tokens::form_size(cx))),
                         )
                         .item(
                             "底部微可视化",

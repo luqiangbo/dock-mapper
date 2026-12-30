@@ -133,6 +133,26 @@ pub struct PinToolbarIconSet {
 }
 
 static PIN_TOOLBAR_ICONS: OnceLock<PinToolbarIconSet> = OnceLock::new();
+// One coherent snapshot across the UI and native pin threads: logical radius + RGB.
+static TOOLBAR_STYLE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x0805B5D4);
+
+pub fn set_pin_toolbar_style(radius: u8, accent: [u8; 3]) {
+    let [r, g, b] = accent;
+    TOOLBAR_STYLE.store(
+        u32::from_be_bytes([radius.min(12), r, g, b]),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+fn toolbar_style(packed: u32, dpi: u32) -> (f32, [f32; 4]) {
+    let [radius, r, g, b] = packed.to_be_bytes();
+    let scale = if dpi == 0 { 1. } else { dpi as f32 / 96. };
+    (
+        f32::from(radius) * 0.75 * scale,
+        [r as f32 / 255., g as f32 / 255., b as f32 / 255., 0.9],
+    )
+}
 /// 外部工具条方位：0=下方(默认), 1=上方, 2=左侧, 3=右侧。
 static PIN_TOOLBAR_POS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
@@ -3597,6 +3617,10 @@ mod win {
 
     fn paint_toolbar(st: &mut ThreadState, hwnd: HWND) -> Result<(), String> {
         let (_, _, w, h) = get_rect_tuple(hwnd)?;
+        let (radius, accent) = toolbar_style(
+            TOOLBAR_STYLE.load(std::sync::atomic::Ordering::Relaxed),
+            unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) },
+        );
         let opts = st
             .toolbar_owner_id
             .as_ref()
@@ -3612,7 +3636,7 @@ mod win {
             let hovered = st.toolbar_hovered_btn == Some(btn);
             let color = match btn {
                 ToolbarBtn::Close if hovered => Some([0.88, 0.23, 0.23, 0.90]),
-                ToolbarBtn::Passthrough if opts.passthrough => Some([0.02, 0.71, 0.83, 0.90]),
+                ToolbarBtn::Passthrough if opts.passthrough => Some(accent),
                 _ if hovered => Some([1.0, 1.0, 1.0, 0.19]),
                 ToolbarBtn::Opacity if opts.opacity < 0.99 => Some([1.0, 1.0, 1.0, 0.12]),
                 _ => None,
@@ -3626,7 +3650,7 @@ mod win {
             if let Some(color) = color {
                 frame
                     .decorations
-                    .push(Decoration::Panel(bounds, 6.0, color));
+                    .push(Decoration::Panel(bounds, radius.min((rc.bottom - rc.top) as f32 / 2.), color));
             }
             if let Some(mask) = pin_toolbar_icon_mask(btn, opts) {
                 let left = (rc.left + rc.right - mask.width as i32) as f32 * 0.5;
@@ -6378,6 +6402,15 @@ pub(super) use win::cancelled_create;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolbar_style_scales_only_the_logical_radius() {
+        let (r, accent) = toolbar_style(0x08FF0000, 144);
+        assert_eq!(r, 9.);
+        assert_eq!(accent, [1., 0., 0., 0.9]);
+        assert_eq!(toolbar_style(0, 192).0, 0.);
+        assert_eq!(toolbar_style(0x08000000, 0).0, 6.);
+    }
 
     #[test]
     fn arrow_nudge_moves_by_1px_or_10px_and_clamps_to_work_area() {

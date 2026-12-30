@@ -7,11 +7,14 @@
 //! - 无状态 `RenderOnce` 组件，调用处无需维护额外 `Entity<InputState>` 与防递归订阅。
 
 use crate::icons::{ActionIcon, icon};
-use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _, h_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Sizable as _, Size, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
+};
 use gpui_kit::gpui::{
     App, ElementId, InteractiveElement as _, IntoElement, ParentElement, Pixels, RenderOnce,
-    ScrollDelta, ScrollEvent, SharedString, StatefulInteractiveElement as _, Styled, Window, div,
-    prelude::FluentBuilder as _, px,
+    ScrollDelta, ScrollEvent, SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use std::rc::Rc;
 
@@ -98,7 +101,6 @@ impl RenderOnce for NumberStepper {
         let border = cx.theme().border;
         let primary = cx.theme().primary;
         let bg = cx.theme().background;
-        let hover_bg = cx.theme().secondary;
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let radius = cx.theme().radius;
@@ -114,7 +116,10 @@ impl RenderOnce for NumberStepper {
 
         h_flex()
             .id(self.id)
-            .h(px(28.0))
+            .map(|row| match crate::themes::tokens::form_size(cx) {
+                Size::Small => row.h_6(),
+                _ => row.h_8(),
+            })
             .when_some(self.width, |el, w| el.w(w))
             .when(self.width.is_none(), |el| el.min_w(px(104.0)))
             .items_center()
@@ -149,8 +154,11 @@ impl RenderOnce for NumberStepper {
             })
             // 左侧减号区
             .child(
-                div()
-                    .id(dec_id)
+                Button::new(dec_id)
+                    .ghost()
+                    .with_size(Size::Small)
+                    .disabled(!can_dec)
+                    .accessibility_label("减小")
                     .w(px(26.0))
                     .h_full()
                     .flex_shrink_0()
@@ -161,18 +169,16 @@ impl RenderOnce for NumberStepper {
                     .border_color(border.opacity(0.65))
                     .text_color(if can_dec { fg } else { muted.opacity(0.4) })
                     .when(can_dec, |el| {
-                        el.cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg).text_color(primary))
-                            .on_click(move |_, window, cx| {
-                                let next = step_clamped(cur, -step, lo, hi);
-                                if next != cur {
-                                    if let Some(cb) = on_dec.as_ref() {
-                                        cb(&next, window, cx);
-                                    }
+                        el.on_click(move |_, window, cx| {
+                            let next = step_clamped(cur, -step, lo, hi);
+                            if next != cur {
+                                if let Some(cb) = on_dec.as_ref() {
+                                    cb(&next, window, cx);
                                 }
-                            })
+                            }
+                        })
                     })
-                    .child(Icon::new(icon(ActionIcon::Minus)).size(px(12.0))),
+                    .icon(icon(ActionIcon::Minus)),
             )
             // 中间数值 + 弱化单位
             .child(
@@ -198,8 +204,11 @@ impl RenderOnce for NumberStepper {
             )
             // 右侧加号区
             .child(
-                div()
-                    .id(inc_id)
+                Button::new(inc_id)
+                    .ghost()
+                    .with_size(Size::Small)
+                    .disabled(!can_inc)
+                    .accessibility_label("增大")
                     .w(px(26.0))
                     .h_full()
                     .flex_shrink_0()
@@ -210,18 +219,16 @@ impl RenderOnce for NumberStepper {
                     .border_color(border.opacity(0.65))
                     .text_color(if can_inc { fg } else { muted.opacity(0.4) })
                     .when(can_inc, |el| {
-                        el.cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg).text_color(primary))
-                            .on_click(move |_, window, cx| {
-                                let next = step_clamped(cur, step, lo, hi);
-                                if next != cur {
-                                    if let Some(cb) = on_inc.as_ref() {
-                                        cb(&next, window, cx);
-                                    }
+                        el.on_click(move |_, window, cx| {
+                            let next = step_clamped(cur, step, lo, hi);
+                            if next != cur {
+                                if let Some(cb) = on_inc.as_ref() {
+                                    cb(&next, window, cx);
                                 }
-                            })
+                            }
+                        })
                     })
-                    .child(Icon::new(icon(ActionIcon::Add)).size(px(12.0))),
+                    .icon(icon(ActionIcon::Add)),
             )
     }
 }

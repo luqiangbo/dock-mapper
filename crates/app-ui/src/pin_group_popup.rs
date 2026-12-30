@@ -405,7 +405,6 @@ impl Render for PinGroupSwitcherPopup {
                 Button::new(("pg-sort", i)).cursor_pointer()
                     .with_size(Size::XSmall)
                     .when(active, |b| b.primary())
-                    .when(!active, |b| b.warning())
                     .selected(active)
                     .label(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -441,7 +440,7 @@ impl Render for PinGroupSwitcherPopup {
                 .gap_2()
                 .items_center()
                 .justify_between()
-                .rounded_md()
+                .rounded(cx.theme().radius)
                 .border_1()
                 .border_color(if is_selected { accent } else { border })
                 .when(is_active, |el| el.bg(accent.opacity(0.12)))
@@ -646,7 +645,7 @@ impl Render for PinGroupSwitcherPopup {
             .bg(bg)
             .text_color(fg)
             .when(!self.embedded, |el| {
-                el.border_1().border_color(border).rounded_lg().p_3()
+                el.border_1().border_color(border).rounded(gpui_kit::component::theme::Theme::global(cx).radius_lg).p_3()
             })
             .when(self.embedded, |el| el.px_6().py_4())
             .gap_2p5()

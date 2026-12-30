@@ -213,13 +213,19 @@ impl MainShell {
             self.last_capture_nav = nav;
         }
         self.ensure_page(nav, window, cx);
+        if let Some(page) = &self.history {
+            page.update(cx, |p, cx| p.set_active(nav == MainNav::History, window, cx));
+        }
+        if let Some(page) = &self.clipboard {
+            page.update(cx, |p, cx| p.set_active(nav == MainNav::Clipboard, window, cx));
+        }
         if let Some(page) = &self.desktop_pet {
             page.update(cx, |p, cx| {
                 p.set_active(nav == MainNav::DesktopPet, window, cx)
             });
         }
         if let Some(page) = &self.dashboard {
-            page.update(cx, |p, _| p.set_active(nav == MainNav::Dashboard));
+            page.update(cx, |p, cx| p.set_active(nav == MainNav::Dashboard, window, cx));
         }
         if let Some(page) = &self.taskbar_widget {
             page.update(cx, |p, _| p.set_active(nav == MainNav::TaskbarWidget));

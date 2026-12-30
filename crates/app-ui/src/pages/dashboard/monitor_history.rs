@@ -187,12 +187,8 @@ impl DashboardPage {
         let muted = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let radius = cx.theme().radius;
-        let primary = cx.theme().primary;
-        let chart_1 = cx.theme().chart_1;
-        let chart_2 = cx.theme().chart_2;
-        let chart_3 = cx.theme().chart_3;
-        let chart_4 = cx.theme().chart_4;
-        let chart_5 = cx.theme().chart_5;
+        let primary = cx.theme().link;
+        let [cpu, memory, gpu, rx, tx] = monitor_series(cx.theme());
 
         let mut container = v_flex()
             .id("dashboard-history-scroll")
@@ -243,7 +239,6 @@ impl DashboardPage {
                 Button::new(("dash-hist-day", i)).cursor_pointer()
                     .with_size(Size::XSmall)
                     .when(active, |b| b.primary())
-                    .when(!active, |b| b.warning())
                     .selected(active)
                     .label(day.date.clone())
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -329,13 +324,13 @@ impl DashboardPage {
             .child(
                 Statistic::new("当日平均 CPU", format!("{:.1}", cur_day.cpu))
                     .suffix("%")
-                    .accent(chart_1)
+                    .accent(cpu)
                     .subtext(format!("{} 条分钟样本", cur_day.count)),
             )
             .child(
                 Statistic::new("当日平均内存", format!("{:.1}", cur_day.memory))
                     .suffix("%")
-                    .accent(chart_2)
+                    .accent(memory)
                     .subtext("物理内存占用均值"),
             )
             .child(
@@ -343,7 +338,7 @@ impl DashboardPage {
                     "当日平均 GPU / 显存",
                     format!("{} / {}", fmt_pct(cur_day.gpu), fmt_pct(cur_day.vram)),
                 )
-                .accent(chart_5)
+                .accent(gpu)
                 .subtext("GPU 与显存均值"),
             )
             .child(
@@ -351,15 +346,24 @@ impl DashboardPage {
                     "当日平均网络",
                     format!("↓ {}", format_rate(cur_day.download.round() as u64)),
                 )
-                .accent(chart_3)
+                .accent(rx)
                 .subtext(format!("↑ {}", format_rate(cur_day.upload.round() as u64))),
             );
 
         // 3. 当日分钟级曲线图（2×2 网格）
         let chart_data = &self.history.day_chart_samples;
+        let legend = |unit: &'static str, series: [(&'static str, gpui_kit::gpui::Hsla); 2]| {
+            h_flex().items_center().gap_2().flex_wrap()
+                .children(series.map(|(label, color)| {
+                    h_flex().items_center().gap_1()
+                        .child(div().size_2().rounded_full().bg(color))
+                        .child(label)
+                }))
+                .child(div().text_xs().text_color(muted).child(unit))
+        };
         let cpu_mem_chart = GroupBox::new()
             .fill()
-            .title("CPU 与内存全天趋势 (%)")
+            .title(legend("%", [("CPU", cpu), ("内存", memory)]))
             .child(if self.history.loading_samples {
                 div().h(px(190.0)).flex().items_center().justify_center().text_xs().text_color(muted).child("加载曲线中…").into_any_element()
             } else if chart_data.len() < 2 {
@@ -372,11 +376,11 @@ impl DashboardPage {
                         AreaChart::new(chart_data.iter().cloned())
                             .x(|d: &Rc<ChartSample>| d.label.clone())
                             .y(|d: &Rc<ChartSample>| d.cpu)
-                            .stroke(chart_1)
-                            .fill(chart_1.opacity(0.22))
+                            .stroke(cpu)
+                            .fill(cpu.opacity(0.22))
                             .y(|d: &Rc<ChartSample>| d.memory)
-                            .stroke(chart_2)
-                            .fill(chart_2.opacity(0.18))
+                            .stroke(memory)
+                            .fill(memory.opacity(0.18))
                             .linear()
                             .tick_margin(8),
                     )
@@ -385,7 +389,7 @@ impl DashboardPage {
 
         let net_chart = GroupBox::new()
             .fill()
-            .title("网络吞吐全天趋势 (KB/s)")
+            .title(legend("KB/s", [("下载", rx), ("上传", tx)]))
             .child(if self.history.loading_samples {
                 div().h(px(190.0)).flex().items_center().justify_center().text_xs().text_color(muted).child("加载曲线中…").into_any_element()
             } else if chart_data.len() < 2 {
@@ -398,11 +402,11 @@ impl DashboardPage {
                         AreaChart::new(chart_data.iter().cloned())
                             .x(|d: &Rc<ChartSample>| d.label.clone())
                             .y(|d: &Rc<ChartSample>| d.rx)
-                            .stroke(chart_3)
-                            .fill(chart_3.opacity(0.22))
+                            .stroke(rx)
+                            .fill(rx.opacity(0.22))
                             .y(|d: &Rc<ChartSample>| d.tx)
-                            .stroke(chart_4)
-                            .fill(chart_4.opacity(0.18))
+                            .stroke(tx)
+                            .fill(tx.opacity(0.18))
                             .linear()
                             .tick_margin(8),
                     )
@@ -411,7 +415,7 @@ impl DashboardPage {
 
         let gpu_chart = GroupBox::new()
             .fill()
-            .title("GPU 与显存全天趋势 (%)")
+            .title(legend("%", [("GPU", gpu), ("显存", tx)]))
             .child(if self.history.loading_samples {
                 div().h(px(190.0)).flex().items_center().justify_center().text_xs().text_color(muted).child("加载曲线中…").into_any_element()
             } else if chart_data.len() < 2 {
@@ -424,11 +428,11 @@ impl DashboardPage {
                         AreaChart::new(chart_data.iter().cloned())
                             .x(|d: &Rc<ChartSample>| d.label.clone())
                             .y(|d: &Rc<ChartSample>| d.gpu)
-                            .stroke(chart_5)
-                            .fill(chart_5.opacity(0.22))
+                            .stroke(gpu)
+                            .fill(gpu.opacity(0.22))
                             .y(|d: &Rc<ChartSample>| d.vram)
-                            .stroke(chart_1)
-                            .fill(chart_1.opacity(0.16))
+                            .stroke(tx)
+                            .fill(tx.opacity(0.16))
                             .linear()
                             .tick_margin(8),
                     )
@@ -437,7 +441,7 @@ impl DashboardPage {
 
         let disk_chart = GroupBox::new()
             .fill()
-            .title("磁盘读写全天趋势 (KB/s)")
+            .title(legend("KB/s", [("磁盘读取", memory), ("磁盘写入", cpu)]))
             .child(if self.history.loading_samples {
                 div().h(px(190.0)).flex().items_center().justify_center().text_xs().text_color(muted).child("加载曲线中…").into_any_element()
             } else if chart_data.len() < 2 {
@@ -450,11 +454,11 @@ impl DashboardPage {
                         AreaChart::new(chart_data.iter().cloned())
                             .x(|d: &Rc<ChartSample>| d.label.clone())
                             .y(|d: &Rc<ChartSample>| d.disk_read)
-                            .stroke(chart_2)
-                            .fill(chart_2.opacity(0.22))
+                            .stroke(memory)
+                            .fill(memory.opacity(0.22))
                             .y(|d: &Rc<ChartSample>| d.disk_write)
-                            .stroke(chart_4)
-                            .fill(chart_4.opacity(0.18))
+                            .stroke(cpu)
+                            .fill(cpu.opacity(0.18))
                             .linear()
                             .tick_margin(8),
                     )
@@ -514,6 +518,7 @@ impl DashboardPage {
                             .flex_wrap()
                             .text_xs()
                             .text_color(fg)
+                            .font_family(cx.theme().mono_font_family.clone())
                             .child(format!("CPU {:.1}%", row.cpu))
                             .child(format!("内存 {:.1}%", row.memory))
                             .child(format!("GPU {}", fmt_pct(row.gpu)))

@@ -578,6 +578,7 @@ impl KeyMapperPage {
 impl Render for KeyMapperPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = Breakpoint::from_window(window).is_compact();
+        let control_size = crate::themes::tokens::form_size(cx);
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
 
@@ -592,17 +593,10 @@ impl Render for KeyMapperPage {
             .gap_2()
             .flex_wrap()
             .items_center()
-            .child(
-                Button::new("sc-refresh").cursor_pointer()
-                    .tooltip("刷新系统注册表状态")
-                    .disabled(self.elevated_busy || self.saving)
-                    .with_size(Size::Small)
-                    .warning()
-                    .label("刷新状态")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.refresh_scancode_status(window, cx);
-                    })),
-            )
+            .child(crate::components::page_header::more_action(
+                "sc-more", "重新读取注册表状态", self.elevated_busy || self.saving,
+                cx.listener(|this, _, window, cx| this.refresh_scancode_status(window, cx)),
+            ))
             .child(
                 Button::new("sc-apply").cursor_pointer()
                     .loading(self.elevated_busy)
@@ -669,7 +663,7 @@ impl Render for KeyMapperPage {
                             .child(
                                 Select::new(&self.source_select).cursor_pointer()
                                     .disabled(self.elevated_busy || self.saving)
-                                    .with_size(Size::Small)
+                                    .with_size(control_size)
                                     .placeholder("选择源按键"),
                             ),
                     )
@@ -683,7 +677,7 @@ impl Render for KeyMapperPage {
                             .child(
                                 Select::new(&self.target_select).cursor_pointer()
                                     .disabled(self.elevated_busy || self.saving)
-                                    .with_size(Size::Small)
+                                    .with_size(control_size)
                                     .placeholder("选择目标按键"),
                             ),
                     )
@@ -696,7 +690,7 @@ impl Render for KeyMapperPage {
                                     .loading(self.saving)
                                     .tooltip("保存并应用当前规则")
                                     .disabled(self.elevated_busy || self.saving)
-                                    .with_size(Size::Small)
+                                    .with_size(control_size)
                                     .primary()
                                     .label(if self.editing_rule_id.is_some() {
                                         "保存修改"
@@ -712,8 +706,8 @@ impl Render for KeyMapperPage {
                                     Button::new("km-cancel-edit").cursor_pointer()
                                         .tooltip("取消编辑")
                                         .disabled(self.elevated_busy || self.saving)
-                                        .with_size(Size::Small)
-                                        .warning()
+                                        .with_size(control_size)
+                                        .ghost()
                                         .label("取消编辑")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.editing_rule_id = None;
@@ -778,7 +772,7 @@ impl Render for KeyMapperPage {
                                                 .tooltip("编辑此规则")
                                                 .disabled(self.elevated_busy || self.saving)
                                                 .with_size(Size::XSmall)
-                                                .warning()
+                                                .ghost()
                                                 .label("编辑")
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
@@ -888,14 +882,14 @@ impl Render for KeyMapperPage {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Select::new(src_sel).cursor_pointer().disabled(true).with_size(Size::Small)),
+                                .child(Select::new(src_sel).cursor_pointer().disabled(true).with_size(crate::themes::tokens::form_size(cx))),
                         )
                         .child(div().text_sm().text_color(muted).child("→"))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .child(Select::new(dst_sel).cursor_pointer().disabled(true).with_size(Size::Small)),
+                                .child(Select::new(dst_sel).cursor_pointer().disabled(true).with_size(crate::themes::tokens::form_size(cx))),
                         ),
                 );
             }
