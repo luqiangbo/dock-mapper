@@ -7,7 +7,7 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::separator::Separator;
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    Disableable as _, Icon, Selectable as _, Sizable as _, Size, StyledExt as _, h_flex,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, StyledExt as _, h_flex,
 };
 use gpui_kit::gpui::{
     Context, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement,
@@ -766,18 +766,37 @@ impl Render for RecordCapsuleView {
         let prepared = matches!(self.phase, CapsulePhase::Armed { .. });
         let region_text = format!("{}×{}", self.req.crop.width, self.req.crop.height);
         let bitrate_mbps = self.bitrate_bps() as f32 / 1_000_000.0;
-        let btn_active = hud_theme::tool_selected(cx);
-        let btn_ghost = hud_theme::ghost_button_variant(cx);
-        let btn_danger = hud_theme::danger_button_variant(cx);
+        let (
+            panel_bg,
+            theme_border,
+            theme_fg,
+            theme_muted,
+            theme_green,
+            theme_warning,
+            theme_danger,
+            theme_primary,
+        ) = {
+            let t = cx.theme();
+            (
+                t.popover,
+                t.border,
+                t.foreground,
+                t.muted_foreground,
+                t.green,
+                t.warning,
+                t.danger,
+                t.primary,
+            )
+        };
 
         let (phase_label, tint) = match &self.phase {
-            CapsulePhase::Armed { .. } => ("准备录制", hud_theme::success()),
-            CapsulePhase::Starting => ("启动中", hud_theme::accent_border()),
-            CapsulePhase::Recording { paused: true, .. } => ("已暂停", hud_theme::warning()),
-            CapsulePhase::Recording { .. } => ("录制中", hud_theme::danger()),
-            CapsulePhase::Finalizing => ("保存中", hud_theme::accent_border()),
-            CapsulePhase::Done { is_error: true, .. } => ("录制失败", hud_theme::danger()),
-            CapsulePhase::Done { .. } => ("已保存", hud_theme::success()),
+            CapsulePhase::Armed { .. } => ("准备录制", theme_green),
+            CapsulePhase::Starting => ("启动中", theme_primary),
+            CapsulePhase::Recording { paused: true, .. } => ("已暂停", theme_warning),
+            CapsulePhase::Recording { .. } => ("录制中", theme_danger),
+            CapsulePhase::Finalizing => ("保存中", theme_primary),
+            CapsulePhase::Done { is_error: true, .. } => ("录制失败", theme_danger),
+            CapsulePhase::Done { .. } => ("已保存", theme_green),
         };
         let top_hint_text: SharedString = if self.confirm_restart {
             "重录将丢弃当前视频 · Esc 取消".into()
@@ -800,30 +819,18 @@ impl Render for RecordCapsuleView {
         };
         let top_hint_is_hover = self.hover_hint.is_some() || self.confirm_restart;
 
-        let drag_grip = h_flex()
-            .px_1()
-            .py_1()
-            .items_center()
-            .justify_center()
-            .rounded(gpui_kit::component::theme::Theme::global(cx).radius * 0.5)
-            .text_color(hud_theme::secondary_text())
-            .window_control_area(WindowControlArea::Drag)
-            .child(Icon::new(icon(ActionIcon::DragHandle)).xsmall());
-
+        let sep_color = theme_border;
         let make_sep = || {
             Separator::vertical()
                 .h(px(14.0))
                 .mx(px(1.5))
-                .color(hud_theme::separator())
+                .color(sep_color)
         };
 
-        let panel_bg = gpui_kit::gpui::rgb(0x171B23);
         let btn_sz = px(hud_theme::HUD_BTN_SIZE);
         let icon_sz = px(hud_theme::HUD_ICON_SIZE);
         let btn_r = crate::themes::tokens::small_radius(cx);
         let mut container = hud_theme::tool_panel(cx)
-            .bg(panel_bg)
-            .border_color(gpui_kit::gpui::rgb(0x404957))
             .px(px(8.0))
             .py(px(7.0))
             .gap(px(5.0))
@@ -854,9 +861,9 @@ impl Render for RecordCapsuleView {
                             .truncate()
                             .text_size(px(10.5))
                             .text_color(if top_hint_is_hover {
-                                hud_theme::text()
+                                theme_fg
                             } else {
-                                hud_theme::muted_text()
+                                theme_muted
                             })
                             .child(top_hint_text),
                     )
@@ -877,13 +884,13 @@ impl Render for RecordCapsuleView {
                                             .w(px(22.))
                                             .h(px(4.))
                                             .rounded_full()
-                                            .bg(hud_theme::border())
+                                            .bg(theme_border)
                                             .child(
                                                 div()
                                                     .rounded_full()
                                                     .h_full()
                                                     .w(px(22. * peak))
-                                                    .bg(hud_theme::success()),
+                                                    .bg(theme_green),
                                             ),
                                     );
                             }
@@ -904,8 +911,11 @@ impl Render for RecordCapsuleView {
         match &self.phase {
             CapsulePhase::Armed { .. } => {
                 let is_mp4 = self.format == RecordOutputFormat::Mp4H264;
-                let is_webp = self.format == RecordOutputFormat::AnimatedWebp;
-                let is_gif = self.format == RecordOutputFormat::AnimatedGif;
+                let format_idx = match self.format {
+                    RecordOutputFormat::Mp4H264 => 0,
+                    RecordOutputFormat::AnimatedWebp => 1,
+                    RecordOutputFormat::AnimatedGif => 2,
+                };
                 let audio_supported = is_mp4;
                 if self.remaining > 0 {
                     container = container.child(
@@ -914,11 +924,10 @@ impl Render for RecordCapsuleView {
                             .h(px(26.0))
                             .gap_1p5()
                             .items_center()
-                            .child(drag_grip)
                             .child(
                                 Icon::new(icon(ActionIcon::Timer))
                                     .size(px(13.0))
-                                    .text_color(hud_theme::warning()),
+                                    .text_color(theme_warning),
                             )
                             .child(
                                 div()
@@ -935,13 +944,13 @@ impl Render for RecordCapsuleView {
                                     .h(btn_sz)
                                     .p_0()
                                     .rounded(btn_r)
+                                    .ghost()
                                     .icon(Icon::new(icon(ActionIcon::Close)).size(icon_sz))
-                                    .custom(btn_active)
                                     .on_hover(bind_hint("取消倒计时 (Esc)", cx))
                                     .on_click(cx.listener(|v, _, _, cx| v.cancel_countdown(cx))),
                             ),
                     );
-                    return hud_theme::tool_window(panel_bg.into(), container);
+                    return hud_theme::tool_window(panel_bg, container);
                 }
                 let row = h_flex()
                     .flex_shrink_0()
@@ -949,65 +958,19 @@ impl Render for RecordCapsuleView {
                     .w_full()
                     .gap(px(4.))
                     .items_center()
-                    .child(drag_grip)
                     .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(2.0))
-                            .p(px(1.5))
-                            .rounded(crate::themes::tokens::small_radius(cx))
-                            .bg(hud_theme::elevated())
-                            .border_1()
-                            .border_color(hud_theme::subtle_border())
-                            .child(
-                                Button::new("rec-fmt-mp4").cursor_pointer()
-                                    .with_size(Size::XSmall)
-                                    .compact()
-                                    .w(btn_sz)
-                                    .h(btn_sz)
-                                    .p_0()
-                                    .rounded(gpui_kit::component::theme::Theme::global(cx).radius * 0.5)
-                                    .selected(is_mp4)
-                                    .custom(if is_mp4 { btn_active } else { btn_ghost })
-                                    .icon(Icon::new(icon(ActionIcon::Film)).size(icon_sz))
-                                    .on_hover(bind_hint("MP4 视频（H.264 硬件编码，支持双轨音频）", cx))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.select_format(RecordOutputFormat::Mp4H264, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("rec-fmt-webp").cursor_pointer()
-                                    .with_size(Size::XSmall)
-                                    .compact()
-                                    .w(btn_sz)
-                                    .h(btn_sz)
-                                    .p_0()
-                                    .rounded(gpui_kit::component::theme::Theme::global(cx).radius * 0.5)
-                                    .selected(is_webp)
-                                    .custom(if is_webp { btn_active } else { btn_ghost })
-                                    .icon(Icon::new(icon(ActionIcon::ToolFrame)).size(icon_sz))
-                                    .on_hover(bind_hint("WebP 动图（高压缩无声动图）", cx))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.select_format(RecordOutputFormat::AnimatedWebp, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("rec-fmt-gif").cursor_pointer()
-                                    .with_size(Size::XSmall)
-                                    .compact()
-                                    .w(btn_sz)
-                                    .h(btn_sz)
-                                    .p_0()
-                                    .rounded(gpui_kit::component::theme::Theme::global(cx).radius * 0.5)
-                                    .selected(is_gif)
-                                    .custom(if is_gif { btn_active } else { btn_ghost })
-                                    .icon(Icon::new(icon(ActionIcon::History)).size(icon_sz))
-                                    .on_hover(bind_hint("GIF 动图（纯 Rust 编码）", cx))
-                                    .on_click(cx.listener(|v, _, _, cx| {
-                                        v.select_format(RecordOutputFormat::AnimatedGif, cx);
-                                    })),
-                            ),
+                        crate::components::antd::segmented::Segmented::new("rec-fmt")
+                            .small()
+                            .options(["MP4", "WebP", "GIF"])
+                            .selected(format_idx)
+                            .on_change(cx.listener(|v, idx: &usize, _, cx| {
+                                let next = match *idx {
+                                    1 => RecordOutputFormat::AnimatedWebp,
+                                    2 => RecordOutputFormat::AnimatedGif,
+                                    _ => RecordOutputFormat::Mp4H264,
+                                };
+                                v.select_format(next, cx);
+                            })),
                     )
                     .child(make_sep())
                     .child(
@@ -1019,11 +982,12 @@ impl Render for RecordCapsuleView {
                             .p_0()
                             .rounded(btn_r)
                             .disabled(!audio_supported)
-                            .selected(audio_supported && self.audio_cfg.capture_system)
-                            .custom(if audio_supported && self.audio_cfg.capture_system {
-                                btn_active
-                            } else {
-                                btn_ghost
+                            .map(|b| {
+                                if audio_supported && self.audio_cfg.capture_system {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                }
                             })
                             .icon(
                                 Icon::new(icon(
@@ -1056,11 +1020,12 @@ impl Render for RecordCapsuleView {
                             .p_0()
                             .rounded(btn_r)
                             .disabled(!audio_supported)
-                            .selected(audio_supported && self.audio_cfg.capture_mic)
-                            .custom(if audio_supported && self.audio_cfg.capture_mic {
-                                btn_active
-                            } else {
-                                btn_ghost
+                            .map(|b| {
+                                if audio_supported && self.audio_cfg.capture_mic {
+                                    b.primary()
+                                } else {
+                                    b.ghost()
+                                }
                             })
                             .icon(
                                 Icon::new(icon(if audio_supported && self.audio_cfg.capture_mic {
@@ -1096,9 +1061,8 @@ impl Render for RecordCapsuleView {
                             .h(btn_sz)
                             .p_0()
                             .rounded(btn_r)
-                            .selected(true)
-                            .custom(btn_danger)
-                            .icon(Icon::new(icon(ActionIcon::Record)).size(icon_sz))
+                            .danger()
+                            .icon(Icon::new(icon(ActionIcon::RecordStart)).size(icon_sz))
                             .on_hover(bind_hint("开始录制 · Enter（帧率/画质/倒计时在截图设置配置）", cx))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.start_recording_now(cx);
@@ -1112,7 +1076,7 @@ impl Render for RecordCapsuleView {
                             .h(btn_sz)
                             .p_0()
                             .rounded(btn_r)
-                            .custom(btn_ghost)
+                            .ghost()
                             .icon(Icon::new(icon(ActionIcon::Close)).size(icon_sz))
                             .on_hover(bind_hint("取消录屏 (Esc)", cx))
                             .on_click(cx.listener(|this, _, window, _| {
@@ -1129,12 +1093,11 @@ impl Render for RecordCapsuleView {
                         .w_full()
                         .gap_2()
                         .items_center()
-                        .child(drag_grip)
-                        .child(Spinner::new().xsmall().color(hud_theme::text()))
+                        .child(Spinner::new().xsmall().color(theme_fg))
                         .child(
                             div()
                                 .flex_1()
-                                .text_color(hud_theme::secondary_text())
+                                .text_color(theme_muted)
                                 .child("正在准备录制…"),
                         ),
                 );
@@ -1152,12 +1115,11 @@ impl Render for RecordCapsuleView {
                             .w_full()
                             .gap_1p5()
                             .items_center()
-                            .child(drag_grip)
                             .child(
                                 div()
                                     .flex_1()
                                     .text_size(px(11.0))
-                                    .text_color(hud_theme::danger())
+                                    .text_color(theme_danger)
                                     .child("丢弃本次录制并重录？"),
                             )
                             .child(
@@ -1168,7 +1130,7 @@ impl Render for RecordCapsuleView {
                                     .h(btn_sz)
                                     .p_0()
                                     .rounded(btn_r)
-                                    .custom(btn_danger)
+                                    .danger()
                                     .icon(Icon::new(icon(ActionIcon::Check)).size(icon_sz))
                                     .on_hover(bind_hint("确认丢弃当前录制并重录", cx))
                                     .on_click(cx.listener(|v, _, _, cx| v.restart_recording(cx))),
@@ -1181,7 +1143,7 @@ impl Render for RecordCapsuleView {
                                     .h(btn_sz)
                                     .p_0()
                                     .rounded(btn_r)
-                                    .custom(btn_ghost)
+                                    .ghost()
                                     .icon(Icon::new(icon(ActionIcon::Close)).size(icon_sz))
                                     .on_hover(bind_hint("取消重录 (Esc)", cx))
                                     .on_click(cx.listener(|v, _, _, cx| {
@@ -1190,7 +1152,7 @@ impl Render for RecordCapsuleView {
                                     })),
                             ),
                     );
-                    return hud_theme::tool_window(panel_bg.into(), container);
+                    return hud_theme::tool_window(panel_bg, container);
                 }
                 let pulse = if paused {
                     1.
@@ -1207,7 +1169,6 @@ impl Render for RecordCapsuleView {
                         v.hovered = *on;
                         cx.notify();
                     }))
-                    .child(drag_grip)
                     .child(div().size(px(7.)).rounded_full().bg(tint).opacity(pulse))
                     .child(
                         div()
@@ -1215,9 +1176,9 @@ impl Render for RecordCapsuleView {
                             .text_size(px(14.))
                             .font_semibold()
                             .text_color(if paused {
-                                hud_theme::warning()
+                                theme_warning
                             } else {
-                                hud_theme::text()
+                                theme_fg
                             })
                             .child(Self::format_elapsed(*active_elapsed)),
                     );
@@ -1250,7 +1211,7 @@ impl Render for RecordCapsuleView {
                                 .h(btn_sz)
                                 .p_0()
                                 .rounded(btn_r)
-                                .custom(if on { btn_active } else { btn_ghost })
+                                .map(|b| if on { b.primary() } else { b.ghost() })
                                 .icon(Icon::new(icon(ic)).size(icon_sz))
                                 .on_hover(bind_hint(
                                     if mic {
@@ -1281,12 +1242,12 @@ impl Render for RecordCapsuleView {
                                 .flex_col()
                                 .justify_end()
                                 .rounded_full()
-                                .bg(hud_theme::border())
+                                .bg(theme_border)
                                 .child(
                                     div()
                                         .w_full()
                                         .rounded_full()
-                                        .bg(hud_theme::success())
+                                        .bg(theme_green)
                                         .h(px(peak * 14.)),
                                 ),
                         );
@@ -1301,7 +1262,7 @@ impl Render for RecordCapsuleView {
                             .h(btn_sz)
                             .p_0()
                             .rounded(btn_r)
-                            .custom(if paused { btn_active } else { btn_ghost })
+                            .map(|b| if paused { b.primary() } else { b.ghost() })
                             .icon(
                                 Icon::new(icon(if paused {
                                     ActionIcon::Resume
@@ -1328,7 +1289,7 @@ impl Render for RecordCapsuleView {
                             .h(btn_sz)
                             .p_0()
                             .rounded(btn_r)
-                            .custom(btn_danger)
+                            .danger()
                             .icon(Icon::new(icon(ActionIcon::Stop)).size(icon_sz))
                             .on_hover(bind_hint("停止并保存 (Enter)", cx))
                             .on_click(cx.listener(|v, _, w, cx| v.stop_and_save(w, cx))),
@@ -1341,7 +1302,7 @@ impl Render for RecordCapsuleView {
                             .h(btn_sz)
                             .p_0()
                             .rounded(btn_r)
-                            .custom(btn_ghost)
+                            .ghost()
                             .icon(Icon::new(icon(ActionIcon::Retry)).size(icon_sz))
                             .on_hover(bind_hint("放弃当前录制并重录", cx))
                             .on_click(cx.listener(|v, _, _, cx| {
@@ -1357,12 +1318,11 @@ impl Render for RecordCapsuleView {
                         .w_full()
                         .gap_2()
                         .items_center()
-                        .child(drag_grip)
-                        .child(Spinner::new().xsmall().color(hud_theme::text()))
+                        .child(Spinner::new().xsmall().color(theme_fg))
                         .child(
                             div()
                                 .flex_1()
-                                .text_color(hud_theme::secondary_text())
+                                .text_color(theme_muted)
                                 .child("正在完成录制，请稍候…"),
                         ),
                 );
@@ -1374,9 +1334,9 @@ impl Render for RecordCapsuleView {
                 ..
             } => {
                 let status_color = if *is_error {
-                    hud_theme::danger()
+                    theme_danger
                 } else {
-                    hud_theme::success()
+                    theme_green
                 };
                 let summary_text = summary.clone();
                 let saved_open = saved_path.clone();
@@ -1387,7 +1347,6 @@ impl Render for RecordCapsuleView {
                     .w_full()
                     .gap_1()
                     .items_center()
-                    .child(drag_grip)
                     .child(
                         div()
                             .flex_1()
@@ -1407,8 +1366,7 @@ impl Render for RecordCapsuleView {
                             .h(btn_sz)
                             .p_0()
                             .rounded(btn_r)
-                            .selected(true)
-                            .custom(btn_active)
+                            .primary()
                             .icon(Icon::new(icon(ActionIcon::Retry)).size(icon_sz))
                             .on_hover(bind_hint("返回准备态重试录制", cx))
                             .on_click(cx.listener(|this, _, _, cx| this.retry_arm(cx))),
@@ -1426,7 +1384,7 @@ impl Render for RecordCapsuleView {
                                     .h(btn_sz)
                                     .p_0()
                                     .rounded(btn_r)
-                                    .custom(btn_active)
+                                    .primary()
                                     .icon(Icon::new(icon(ActionIcon::Resume)).size(icon_sz))
                                     .on_hover(bind_hint("用默认播放器打开视频", cx))
                                     .on_click(move |_, _, cx| cx.open_with_system(&play)),
@@ -1439,7 +1397,7 @@ impl Render for RecordCapsuleView {
                                     .h(btn_sz)
                                     .p_0()
                                     .rounded(btn_r)
-                                    .custom(btn_ghost)
+                                    .ghost()
                                     .icon(Icon::new(icon(ActionIcon::Copy)).size(icon_sz))
                                     .on_hover(bind_hint("复制视频文件到剪贴板", cx))
                                     .on_click(cx.listener(move |v, _, _, cx| {
@@ -1464,7 +1422,7 @@ impl Render for RecordCapsuleView {
                                     .h(btn_sz)
                                     .p_0()
                                     .rounded(btn_r)
-                                    .custom(btn_ghost)
+                                    .ghost()
                                     .icon(Icon::new(icon(ActionIcon::FolderOpen)).size(icon_sz))
                                     .on_hover(bind_hint(
                                         "在资源管理器中定位并选中该视频文件",
@@ -1483,7 +1441,7 @@ impl Render for RecordCapsuleView {
                             .h(btn_sz)
                             .p_0()
                             .rounded(btn_r)
-                            .custom(btn_ghost)
+                            .ghost()
                             .icon(Icon::new(icon(ActionIcon::Retry)).size(icon_sz))
                             .on_hover(bind_hint("返回准备态重新录制", cx))
                             .on_click(cx.listener(|this, _, _, cx| this.retry_arm(cx))),
@@ -1498,7 +1456,7 @@ impl Render for RecordCapsuleView {
                         .h(btn_sz)
                         .p_0()
                         .rounded(btn_r)
-                        .custom(btn_ghost)
+                        .ghost()
                         .icon(Icon::new(icon(ActionIcon::Close)).size(icon_sz))
                         .on_hover(bind_hint("关闭胶囊 (Esc)", cx))
                         .on_click(|_, window, _| window.remove_window()),
@@ -1507,7 +1465,7 @@ impl Render for RecordCapsuleView {
             }
         }
 
-        hud_theme::tool_window(panel_bg.into(), container)
+        hud_theme::tool_window(panel_bg, container)
     }
 }
 

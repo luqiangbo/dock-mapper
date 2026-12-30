@@ -22,7 +22,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement, Render,
-    SharedString, Styled, Window, div, prelude::FluentBuilder as _,
+    SharedString, Styled, Window, div, prelude::FluentBuilder as _, px,
 };
 use platform_win32::input::key_types::{KeyCode, KeyMapping, supported_keys};
 use platform_win32::input::scancode_mapper;
@@ -593,16 +593,22 @@ impl Render for KeyMapperPage {
             .gap_2()
             .flex_wrap()
             .items_center()
-            .child(crate::components::page_header::more_action(
-                "sc-more", "重新读取注册表状态", self.elevated_busy || self.saving,
-                cx.listener(|this, _, window, cx| this.refresh_scancode_status(window, cx)),
-            ))
+            .child(
+                Button::new("sc-refresh").cursor_pointer()
+                    .tooltip("重新读取系统注册表中的 Scancode Map 状态")
+                    .disabled(self.elevated_busy || self.saving)
+                    .with_size(control_size)
+                    .label("刷新状态")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.refresh_scancode_status(window, cx);
+                    })),
+            )
             .child(
                 Button::new("sc-apply").cursor_pointer()
                     .loading(self.elevated_busy)
                     .tooltip("请求管理员授权并写入 Windows Scancode Map 注册表（重启电脑生效）")
                     .disabled(self.elevated_busy || self.saving)
-                    .with_size(Size::Small)
+                    .with_size(control_size)
                     .primary()
                     .label("写入系统注册表")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -614,7 +620,7 @@ impl Render for KeyMapperPage {
                     .loading(self.elevated_busy)
                     .tooltip("请求管理员授权并还原系统默认键位")
                     .disabled(self.elevated_busy || self.saving)
-                    .with_size(Size::Small)
+                    .with_size(control_size)
                     .danger()
                     .label("还原系统默认")
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -632,7 +638,7 @@ impl Render for KeyMapperPage {
             cx,
         );
 
-        let editor_bar = GroupBox::new()
+        let editor_bar = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("km-editor_bar")
             .fill()
             .min_w_0()
@@ -718,7 +724,7 @@ impl Render for KeyMapperPage {
                     ),
             );
 
-        let rules_table = GroupBox::new()
+        let rules_table = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("km-rules_table")
             .fill()
             .min_w_0()
@@ -896,7 +902,7 @@ impl Render for KeyMapperPage {
             list.into_any_element()
         };
 
-        let scancode_card = GroupBox::new()
+        let scancode_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("km-scancode_card")
             .fill()
             .min_w_0()
@@ -936,8 +942,9 @@ impl Render for KeyMapperPage {
             .min_h_0()
             .min_w_0()
             .overflow_y_scrollbar()
-            .p_5()
-            .gap_4()
+            .px(px(crate::themes::tokens::page_px(cx)))
+            .py(px(crate::themes::tokens::page_py(cx)))
+            .gap(px(crate::themes::tokens::section_gap(cx)))
             .child(editor_bar)
             .child(rules_table)
             .child(scancode_card);

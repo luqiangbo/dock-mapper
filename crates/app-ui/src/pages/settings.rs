@@ -842,7 +842,7 @@ impl SettingsAndLogsPage {
                 ),
             );
 
-        let behavior_card = GroupBox::new()
+        let behavior_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("settings-behavior-group")
             .fill()
             .min_w_0()
@@ -934,7 +934,7 @@ impl SettingsAndLogsPage {
                     }))
             }),
         );
-        let appearance_card = GroupBox::new()
+        let appearance_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("settings-appearance")
             .fill()
             .min_w_0()
@@ -1002,8 +1002,8 @@ impl SettingsAndLogsPage {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .px_6()
-                    .py_4()
+                    .px(px(crate::themes::tokens::page_px(cx)))
+                    .py(px(crate::themes::tokens::page_py(cx)))
                     .child(grid_body),
             )
     }
@@ -1258,15 +1258,15 @@ impl Render for SettingsAndLogsPage {
                 }
                 cx.notify();
             }));
+        let control_size = form_size(cx);
         let header_actions = (self.active_tab == SettingsTab::General).then(|| {
             h_flex()
                 .gap_2()
                 .flex_wrap()
                 .items_center()
-                .child(Separator::vertical().h(px(18.0)))
                 .child(
                     Button::new("set-reset-all").cursor_pointer()
-                        .with_size(Size::Small)
+                        .with_size(control_size)
                         .danger()
                         .label("一键重置")
                         .tooltip("确认后将全应用各模块设置恢复默认值（保留历史数据）")

@@ -566,16 +566,23 @@ impl Render for ImagePreviewModal {
             format!("{}%", (zoom * 100.0).round() as u32).into()
         };
 
-        // Antd Image Preview 标志性深色半透明蒙层 + 悬浮磨砂暗色胶囊
+        // Antd Image Preview 背景蒙层 + 跟随当前应用主题的悬浮控制胶囊
         let overlay_bg = match self.backdrop {
             PreviewBackdrop::Dark => rgba(0x0000_00CC),
-            PreviewBackdrop::Checkerboard => rgba(0x1417_1EE6),
+            PreviewBackdrop::Checkerboard => cx.theme().background.opacity(0.92).into(),
             PreviewBackdrop::Light => rgba(0xF3F4_F6EE),
         };
         let is_checker = self.backdrop == PreviewBackdrop::Checkerboard;
-        let pill_bg = rgba(0x1618_1EDB);
-        let pill_border = rgba(0xFFFF_FF24);
-        let ghost = crate::hud_theme::ghost_button_variant(cx);
+        let (pill_bg, pill_border, pill_fg, pill_muted, is_dark_theme) = {
+            let t = cx.theme();
+            (
+                t.popover.opacity(0.95),
+                t.border,
+                t.foreground,
+                t.muted_foreground,
+                t.mode.is_dark(),
+            )
+        };
 
         let pan_x = self.pan[0];
         let pan_y = self.pan[1];
@@ -619,7 +626,7 @@ impl Render for ImagePreviewModal {
                 .rounded(cx.theme().radius)
                 .bg(pill_bg)
                 .text_sm()
-                .text_color(rgba(0xFFFF_FFCC))
+                .text_color(pill_fg)
                 .child("图片文件不可用")
                 .into_any_element()
         };
@@ -654,7 +661,7 @@ impl Render for ImagePreviewModal {
                     .border_color(pill_border)
                     .font_family(mono_font.clone())
                     .text_xs()
-                    .text_color(rgba(0xFFFF_FFD9))
+                    .text_color(pill_fg)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(info_parts.join("  ·  ")),
             )
@@ -669,7 +676,7 @@ impl Render for ImagePreviewModal {
                         .border_color(pill_border)
                         .font_family(mono_font.clone())
                         .text_xs()
-                        .text_color(rgba(0xFFFF_FFEE))
+                        .text_color(pill_fg)
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .child(format!("{} / {}", self.current_idx + 1, total)),
                 )
@@ -688,7 +695,7 @@ impl Render for ImagePreviewModal {
                             .border_1()
                             .border_color(pill_border)
                             .shadow_md()
-                            .custom(ghost)
+                            .ghost()
                             .icon(icon(ActionIcon::Close))
                             .tooltip("关闭 (Esc)")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -726,7 +733,7 @@ impl Render for ImagePreviewModal {
                             .h(px(28.0))
                             .p_0()
                             .rounded_full()
-                            .custom(ghost)
+                            .ghost()
                             .icon(icon(ActionIcon::FlipH))
                             .tooltip("水平翻转 (H)")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -741,7 +748,7 @@ impl Render for ImagePreviewModal {
                             .h(px(28.0))
                             .p_0()
                             .rounded_full()
-                            .custom(ghost)
+                            .ghost()
                             .icon(icon(ActionIcon::FlipV))
                             .tooltip("垂直翻转 (V)")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -756,7 +763,7 @@ impl Render for ImagePreviewModal {
                             .h(px(28.0))
                             .p_0()
                             .rounded_full()
-                            .custom(ghost)
+                            .ghost()
                             .icon(icon(ActionIcon::RotateCcw))
                             .tooltip("逆时针旋转 90°")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -771,7 +778,7 @@ impl Render for ImagePreviewModal {
                             .h(px(28.0))
                             .p_0()
                             .rounded_full()
-                            .custom(ghost)
+                            .ghost()
                             .icon(icon(ActionIcon::RotateCw))
                             .tooltip("顺时针旋转 90° (R)")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -786,7 +793,7 @@ impl Render for ImagePreviewModal {
                             .h(px(28.0))
                             .p_0()
                             .rounded_full()
-                            .custom(ghost)
+                            .ghost()
                             .icon(icon(ActionIcon::ZoomOut))
                             .tooltip("缩小 (-)")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -800,7 +807,7 @@ impl Render for ImagePreviewModal {
                             .h(px(28.0))
                             .px_2()
                             .rounded_full()
-                            .custom(ghost)
+                            .ghost()
                             .label(zoom_label)
                             .tooltip("切换 适配 / 100%（按 0 重置）")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -815,7 +822,7 @@ impl Render for ImagePreviewModal {
                             .h(px(28.0))
                             .p_0()
                             .rounded_full()
-                            .custom(ghost)
+                            .ghost()
                             .icon(icon(ActionIcon::ZoomIn))
                             .tooltip("放大 (+)")
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -830,7 +837,7 @@ impl Render for ImagePreviewModal {
                             .h(px(28.0))
                             .p_0()
                             .rounded_full()
-                            .custom(ghost)
+                            .ghost()
                             .icon(icon(ActionIcon::Backdrop))
                             .tooltip(format!("切换背景（当前：{}）", self.backdrop.label()))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -865,7 +872,7 @@ impl Render for ImagePreviewModal {
                                 .h(px(28.0))
                                 .p_0()
                                 .rounded_full()
-                                .custom(ghost)
+                                .ghost()
                                 .icon(icon(ActionIcon::Save))
                                 .tooltip("另存图片")
                                 .on_click(move |_, window, cx| cb(&id, window, cx)),
@@ -881,7 +888,7 @@ impl Render for ImagePreviewModal {
                                 .h(px(28.0))
                                 .p_0()
                                 .rounded_full()
-                                .custom(ghost)
+                                .ghost()
                                 .icon(icon(ActionIcon::Pin))
                                 .tooltip("置顶贴图")
                                 .on_click(move |_, window, cx| cb(&id, window, cx)),
@@ -898,7 +905,7 @@ impl Render for ImagePreviewModal {
                                 .h(px(28.0))
                                 .p_0()
                                 .rounded_full()
-                                .custom(ghost)
+                                .ghost()
                                 .icon(icon(ActionIcon::Ocr))
                                 .disabled(busy)
                                 .tooltip(if busy { "OCR 识别中…" } else { "文字识别 (OCR)" })
@@ -915,7 +922,7 @@ impl Render for ImagePreviewModal {
                                 .h(px(28.0))
                                 .p_0()
                                 .rounded_full()
-                                .custom(ghost)
+                                .ghost()
                                 .icon(icon(ActionIcon::Qr))
                                 .tooltip("识别二维码")
                                 .on_click(move |_, window, cx| cb(&id, window, cx)),
@@ -931,7 +938,7 @@ impl Render for ImagePreviewModal {
                                 .h(px(28.0))
                                 .p_0()
                                 .rounded_full()
-                                .custom(ghost)
+                                .ghost()
                                 .icon(icon(ActionIcon::Studio))
                                 .tooltip("在画板中编辑")
                                 .on_click(move |_, window, cx| cb(&id, window, cx)),
@@ -947,7 +954,7 @@ impl Render for ImagePreviewModal {
                                 .h(px(28.0))
                                 .p_0()
                                 .rounded_full()
-                                .custom(ghost)
+                                .ghost()
                                 .icon(icon(if fav {
                                     ActionIcon::StarFill
                                 } else {
@@ -967,7 +974,7 @@ impl Render for ImagePreviewModal {
                                 .p_0()
                                 .rounded_full()
                                 .when(self.show_drawer, |b| b.primary())
-                                .when(!self.show_drawer, |b| b.custom(ghost))
+                                .when(!self.show_drawer, |b| b.ghost())
                                 .icon(icon(ActionIcon::Info))
                                 .tooltip("图片信息与识别结果 (I)")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -980,7 +987,6 @@ impl Render for ImagePreviewModal {
                         let id = item_id.clone();
                         bar.child(
                             InlinePopconfirm::new("uimg-act-del", self.confirming_delete)
-                                .dark_hud()
                                 .prompt("确认删除？")
                                 .trigger_tooltip("删除")
                                 .on_request(cx.listener(|this, _, _, cx| {
@@ -1014,7 +1020,7 @@ impl Render for ImagePreviewModal {
                 .shadow_2xl()
                 .p_3()
                 .gap_2p5()
-                .text_color(rgba(0xFFFF_FFEA))
+                .text_color(pill_fg)
                 .overflow_y_scrollbar()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(
@@ -1022,7 +1028,7 @@ impl Render for ImagePreviewModal {
                         .w_full()
                         .items_center()
                         .justify_between()
-                        .child(div().text_xs().text_color(rgba(0xFFFF_FFAA)).child("图片详情"))
+                        .child(div().text_xs().text_color(pill_muted).child("图片详情"))
                         .child(
                             Button::new("uimg-drawer-close").cursor_pointer()
                                 .with_size(Size::XSmall)
@@ -1031,7 +1037,7 @@ impl Render for ImagePreviewModal {
                                 .h(px(22.0))
                                 .p_0()
                                 .rounded_full()
-                                .custom(ghost)
+                                .ghost()
                                 .icon(icon(ActionIcon::Close))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.show_drawer = false;
@@ -1040,7 +1046,7 @@ impl Render for ImagePreviewModal {
                         ),
                 )
                 .when(!item.metadata.is_empty(), |el| {
-                    el.child(Descriptions::new().dark_hud().items(item.metadata.clone()))
+                    el.child(Descriptions::new().items(item.metadata.clone()))
                 })
                 .when_some(ocr_text, |el, text| {
                     let copy_text = text.clone();
@@ -1050,7 +1056,7 @@ impl Render for ImagePreviewModal {
                                 .w_full()
                                 .items_center()
                                 .justify_between()
-                                .child(div().text_xs().text_color(rgba(0xFFFF_FFAA)).child("OCR 文本"))
+                                .child(div().text_xs().text_color(pill_muted).child("OCR 文本"))
                                 .child(
                                     Clipboard::new("uimg-ocr-clip")
                                         .with_size(Size::XSmall)
@@ -1061,7 +1067,7 @@ impl Render for ImagePreviewModal {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgba(0xFFFF_FFE0))
+                                .text_color(pill_fg)
                                 .max_h(px(180.0))
                                 .overflow_y_scrollbar()
                                 .child(text),
@@ -1069,7 +1075,7 @@ impl Render for ImagePreviewModal {
                 })
                 .when(!item.qr_results.is_empty(), |el| {
                     el.child(Separator::horizontal())
-                        .child(div().text_xs().text_color(rgba(0xFFFF_FFAA)).child("二维码结果"))
+                        .child(div().text_xs().text_color(pill_muted).child("二维码结果"))
                         .child(v_flex().gap_1p5().children(item.qr_results.iter().enumerate().map(
                             |(i, qr)| {
                                 h_flex()
@@ -1081,7 +1087,7 @@ impl Render for ImagePreviewModal {
                                             .flex_1()
                                             .min_w_0()
                                             .text_xs()
-                                            .text_color(rgba(0xFFFF_FFE0))
+                                            .text_color(pill_fg)
                                             .truncate()
                                             .child(qr.clone()),
                                     )
@@ -1161,7 +1167,7 @@ impl Render for ImagePreviewModal {
                 el.child(
                     canvas(
                         |_, _, _| {},
-                        |bounds, _, window, _| {
+                        move |bounds, _, window, _| {
                             let cell = 24.0_f32;
                             let ox = f32::from(bounds.origin.x);
                             let oy = f32::from(bounds.origin.y);
@@ -1169,8 +1175,11 @@ impl Render for ImagePreviewModal {
                             let bh = f32::from(bounds.size.height);
                             let cols = (bw / cell).ceil() as usize;
                             let rows = (bh / cell).ceil() as usize;
-                            let c1 = rgb(0x282C_34);
-                            let c2 = rgb(0x1E22_2A);
+                            let (c1, c2) = if is_dark_theme {
+                                (rgb(0x282C_34), rgb(0x1E22_2A))
+                            } else {
+                                (rgb(0xE5E7_EB), rgb(0xF3F4_F6))
+                            };
                             if bw > 0.0 && bh > 0.0 {
                                 window.paint_quad(fill(
                                     Bounds::new(point(px(ox), px(oy)), size(px(bw), px(bh))),
@@ -1246,7 +1255,7 @@ impl Render for ImagePreviewModal {
                                 .border_1()
                                 .border_color(pill_border)
                                 .shadow_lg()
-                                .custom(ghost)
+                                .ghost()
                                 .tooltip("上一张 (←)")
                                 .icon(icon(ActionIcon::Back))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1275,7 +1284,7 @@ impl Render for ImagePreviewModal {
                                 .border_1()
                                 .border_color(pill_border)
                                 .shadow_lg()
-                                .custom(ghost)
+                                .ghost()
                                 .tooltip("下一张 (→)")
                                 .icon(icon(ActionIcon::ArrowRight))
                                 .on_click(cx.listener(|this, _, window, cx| {

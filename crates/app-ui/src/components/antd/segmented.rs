@@ -105,7 +105,11 @@ impl RenderOnce for Segmented {
         };
         let radius = cx.theme().radius;
         let inner_radius = px((f32::from(radius) - if self.hud { 2.5 } else { 3.0 }).max(0.));
-        let small = self.small || crate::themes::tokens::form_size(cx) == Size::Small;
+        let small = self.small
+            || matches!(
+                crate::themes::tokens::form_size(cx),
+                Size::XSmall | Size::Small
+            );
         let hud = self.hud;
         let selected = self.selected.min(self.options.len().saturating_sub(1));
         let on_change = self.on_change;

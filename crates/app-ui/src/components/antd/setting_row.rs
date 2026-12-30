@@ -50,8 +50,8 @@ impl RenderOnce for SettingSection {
 
         v_flex()
             .w_full()
-            .gap_2p5()
-            .px_3()
+            .gap(px(crate::themes::tokens::row_padding(cx) + 2.0))
+            .px(px(crate::themes::tokens::card_px(cx)))
             .py(px(crate::themes::tokens::row_padding(cx)))
             .rounded(radius)
             .border_1()
@@ -133,7 +133,7 @@ impl RenderOnce for SettingRow {
 pub struct SettingPairCard {
     title: Option<SharedString>,
     items: Vec<(SharedString, AnyElement)>,
-    gap: f32,
+    gap: Option<f32>,
 }
 
 impl SettingPairCard {
@@ -141,7 +141,7 @@ impl SettingPairCard {
         Self {
             title: None,
             items: Vec::new(),
-            gap: 16.0,
+            gap: None,
         }
     }
 
@@ -155,7 +155,7 @@ impl SettingPairCard {
     }
 
     pub fn gap_px(mut self, gap: f32) -> Self {
-        self.gap = gap;
+        self.gap = Some(gap);
         self
     }
 
@@ -181,8 +181,8 @@ impl RenderOnce for SettingPairCard {
         v_flex()
             .w_full()
             .min_w_0()
-            .gap_2()
-            .px_3()
+            .gap(px(crate::themes::tokens::row_padding(cx)))
+            .px(px(crate::themes::tokens::card_px(cx)))
             .py(px(crate::themes::tokens::row_padding(cx)))
             .rounded(radius)
             .border_1()
@@ -195,7 +195,7 @@ impl RenderOnce for SettingPairCard {
                 Flex::row()
                     .wrap()
                     .align_center()
-                    .gap_px(self.gap)
+                    .gap_px(self.gap.unwrap_or_else(|| crate::themes::tokens::item_gap(cx)))
                     .children(self.items.into_iter().map(move |(label, control)| {
                         h_flex()
                             .min_w_0()
@@ -214,19 +214,19 @@ impl RenderOnce for SettingPairCard {
 #[derive(IntoElement)]
 pub struct SettingFlexCard {
     children: Vec<AnyElement>,
-    gap: f32,
+    gap: Option<f32>,
 }
 
 impl SettingFlexCard {
     pub fn new() -> Self {
         Self {
             children: Vec::new(),
-            gap: 16.0,
+            gap: None,
         }
     }
 
     pub fn gap_px(mut self, gap: f32) -> Self {
-        self.gap = gap;
+        self.gap = Some(gap);
         self
     }
 
@@ -257,7 +257,7 @@ impl RenderOnce for SettingFlexCard {
         div()
             .w_full()
             .min_w_0()
-            .px_3()
+            .px(px(crate::themes::tokens::card_px(cx)))
             .py(px(crate::themes::tokens::row_padding(cx)))
             .rounded(radius)
             .border_1()
@@ -267,7 +267,7 @@ impl RenderOnce for SettingFlexCard {
                 Flex::row()
                     .wrap()
                     .align_center()
-                    .gap_px(self.gap)
+                    .gap_px(self.gap.unwrap_or_else(|| crate::themes::tokens::item_gap(cx)))
                     .children(self.children),
             )
     }

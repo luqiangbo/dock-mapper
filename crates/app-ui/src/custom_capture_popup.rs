@@ -1,6 +1,5 @@
 //! 自定义截图与延时截图浮窗（`Alt+1`，Class ③ 轻量工具浮窗）及倒计时 HUD（S12）。
 
-use crate::hud_theme;
 use crate::icons::{ActionIcon, icon};
 use crate::services::AppServices;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -15,7 +14,7 @@ use gpui_kit::component::{
 use gpui_kit::gpui::{
     AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement, Render, Styled, Subscription, Window, div,
-    prelude::FluentBuilder as _, px, rgb,
+    prelude::FluentBuilder as _, px,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -838,6 +837,7 @@ impl Render for CountdownHudPopup {
         };
         let cancel = self.cancelled.clone();
 
+        let theme = cx.theme();
         h_flex()
             .id("countdown-hud-root")
             .size_full()
@@ -845,11 +845,12 @@ impl Render for CountdownHudPopup {
             .gap_3()
             .items_center()
             .justify_between()
-            .rounded(cx.theme().radius_lg)
-            .bg(hud_theme::surface())
+            .rounded(theme.radius_lg)
+            .bg(theme.popover)
             .border_1()
-            .border_color(hud_theme::border())
-            .text_color(rgb(0xF8FAFC))
+            .border_color(theme.border)
+            .shadow_md()
+            .text_color(theme.foreground)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, _| {
                 if ev.keystroke.key == "escape" {
@@ -865,7 +866,7 @@ impl Render for CountdownHudPopup {
                         gpui_kit::component::progress::ProgressCircle::new("capture-countdown")
                             .with_size(Size::Large)
                             .value(self.remaining_ms as f32 / self.total_ms as f32 * 100.)
-                            .color(hud_theme::accent())
+                            .color(theme.primary)
                             .accessibility_label(format!("距离截图 {display}")),
                     )
                     .child(div().font_family("Consolas").text_sm().font_bold().child(display))
@@ -875,7 +876,7 @@ impl Render for CountdownHudPopup {
                 Button::new("countdown-cancel").cursor_pointer()
                     .with_size(Size::XSmall)
                     .compact()
-                    .custom(hud_theme::ghost_button_variant(cx))
+                    .ghost()
                     .label("取消")
                     .on_click(move |_, window, _| {
                         cancel.store(true, Ordering::Release);

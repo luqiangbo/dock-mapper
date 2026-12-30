@@ -440,8 +440,7 @@ impl CaptureShell {
                     }
                 }
             };
-            let hud_ghost = hud_theme::ghost_button_variant(cx);
-            let hud_active = hud_theme::active_button_variant(cx);
+            let theme = cx.theme();
             let mut bar = h_flex()
                 .occlude()
                 .absolute()
@@ -453,12 +452,13 @@ impl CaptureShell {
                 .py_1()
                 .gap_1()
                 .items_center()
-                .rounded(gpui_kit::component::theme::Theme::global(cx).radius_lg)
-                .bg(hud_theme::surface())
+                .rounded(theme.radius_lg)
+                .bg(theme.popover)
                 .border_1()
-                .border_color(hud_theme::border())
+                .border_color(theme.border)
+                .shadow_md()
                 .text_xs()
-                .text_color(hud_theme::text());
+                .text_color(theme.foreground);
             for (index, (target, label)) in [
                 (TranslationLangKind::Zh, "中"),
                 (TranslationLangKind::En, "英"),
@@ -478,8 +478,7 @@ impl CaptureShell {
                         .h(px(24.0))
                         .p_0()
                         .rounded(crate::themes::tokens::small_radius(cx))
-                        .custom(if active { hud_active } else { hud_ghost })
-                        .selected(active)
+                        .map(|b| if active { b.primary() } else { b.ghost() })
                         .disabled(self.ocr_busy || self.translate_requested)
                         .tooltip(format!("临时翻译为{}，不修改默认设置", target.label()))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -501,7 +500,7 @@ impl CaptureShell {
                     Separator::vertical()
                         .h(px(16.0))
                         .mx(px(2.0))
-                        .color(hud_theme::separator()),
+                        .color(cx.theme().border),
                 )
                 .child(
                     Button::new("cap-copy-translation").cursor_pointer()
@@ -510,7 +509,7 @@ impl CaptureShell {
                         .compact()
                         .h(px(24.0))
                         .rounded(crate::themes::tokens::small_radius(cx))
-                        .custom(hud_ghost)
+                        .ghost()
                         .disabled(
                             self.ocr_busy
                                 || !self.translation_overlay.visible
@@ -525,6 +524,7 @@ impl CaptureShell {
             root = root.child(bar);
         }
         if self.ocr_panel_open && self.crop_confirmed {
+            let theme = cx.theme();
             let mut panel = v_flex()
                 .occlude()
                 .absolute()
@@ -534,11 +534,12 @@ impl CaptureShell {
                 .max_h(px((win_h * 0.58).min(460.0)))
                 .p_3()
                 .gap_2()
-                .rounded(gpui_kit::component::theme::Theme::global(cx).radius_lg)
-                .bg(hud_theme::surface())
+                .rounded(theme.radius_lg)
+                .bg(theme.popover)
                 .border_1()
-                .border_color(hud_theme::border())
-                .text_color(hud_theme::text());
+                .border_color(theme.border)
+                .shadow_lg()
+                .text_color(theme.foreground);
             panel = panel.child(
                 h_flex()
                     .justify_between()
@@ -565,7 +566,7 @@ impl CaptureShell {
             } else if let Some(error) = &self.ocr_error {
                 panel = panel.child(
                     div()
-                        .text_color(hud_theme::danger())
+                        .text_color(cx.theme().danger)
                         .child(format!("识别失败：{error}")),
                 );
             } else if self.ocr_text.trim().is_empty() {
@@ -717,6 +718,7 @@ impl CaptureShell {
             }
         }
 
+        let theme = cx.theme();
         root = root.child(
             v_flex()
                 .absolute()
@@ -728,23 +730,23 @@ impl CaptureShell {
                 .px_3()
                 .py_2()
                 .gap_1()
-                .rounded(gpui_kit::component::theme::Theme::global(cx).radius_lg)
-                .bg(hud_theme::surface())
+                .rounded(theme.radius_lg)
+                .bg(theme.popover)
                 .border_1()
-                .border_color(hud_theme::border())
+                .border_color(theme.border)
                 .shadow_lg()
                 .child(
                     div()
                         .text_size(px(11.0))
                         .font_semibold()
-                        .text_color(hud_theme::secondary_text())
+                        .text_color(theme.muted_foreground)
                         .child(badge_label),
                 )
                 .child(
                     div()
                         .text_size(px(12.5))
                         .line_height(px(18.0))
-                        .text_color(hud_theme::text())
+                        .text_color(theme.foreground)
                         .child(compare_text.to_string()),
                 ),
         );

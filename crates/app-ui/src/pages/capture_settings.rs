@@ -708,7 +708,7 @@ impl Render for CaptureSettingsPage {
             cx,
         );
 
-        let hotkeys = GroupBox::new()
+        let hotkeys = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("cap-settings-hotkeys")
             .fill()
             .min_w_0()
@@ -753,7 +753,7 @@ impl Render for CaptureSettingsPage {
                 self.switch_group_hotkey.clone(),
             ));
 
-        let storage = GroupBox::new()
+        let storage = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("cap-settings-storage")
             .fill()
             .min_w_0()
@@ -844,7 +844,7 @@ impl Render for CaptureSettingsPage {
                 ),
             };
 
-        let recorder = GroupBox::new()
+        let recorder = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("cap-settings-recorder")
             .fill()
             .min_w_0()
@@ -1017,7 +1017,7 @@ impl Render for CaptureSettingsPage {
             )
         });
 
-        let color_card = GroupBox::new()
+        let color_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("cap-settings-color")
             .fill()
             .min_w_0()
@@ -1136,7 +1136,7 @@ impl Render for CaptureSettingsPage {
             );
         }
 
-        let watermark_card = GroupBox::new()
+        let watermark_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("cap-settings-wm")
             .fill()
             .min_w_0()
@@ -1212,7 +1212,7 @@ impl Render for CaptureSettingsPage {
             .child(wm_params_card);
 
         let behavior = &self.draft.capture_behavior;
-        let behavior_box = GroupBox::new()
+        let behavior_box = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("cap-settings-behavior")
             .fill()
             .min_w_0()
@@ -1357,7 +1357,7 @@ impl Render for CaptureSettingsPage {
             );
 
         let pin_prefs = &self.draft.pin_prefs;
-        let pin_prefs_box = GroupBox::new()
+        let pin_prefs_box = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("cap-settings-pin-prefs")
             .fill()
             .min_w_0()
@@ -1474,7 +1474,7 @@ impl Render for CaptureSettingsPage {
             );
 
         let lc = self.draft.capture_behavior.long_capture;
-        let long_capture_box = GroupBox::new()
+        let long_capture_box = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("cap-settings-long-capture")
             .fill()
             .min_w_0()
@@ -1495,7 +1495,7 @@ impl Render for CaptureSettingsPage {
             );
 
         let bf = &self.draft.capture_beautify;
-        let beautify_box = GroupBox::new()
+        let beautify_box = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("cap-settings-beautify")
             .fill()
             .min_w_0()
@@ -1561,7 +1561,7 @@ impl Render for CaptureSettingsPage {
             );
 
         let ann = &self.draft.capture_behavior.annotation_defaults;
-        let annotation_box = GroupBox::new()
+        let annotation_box = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("cap-settings-annotation")
             .fill()
             .min_w_0()
@@ -1708,7 +1708,7 @@ impl Render for CaptureSettingsPage {
             );
 
         let vis = self.draft.capture_behavior.toolbar_visibility;
-        let toolbar_vis_box = GroupBox::new()
+        let toolbar_vis_box = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("cap-settings-toolbar-vis")
             .fill()
             .min_w_0()
@@ -1836,8 +1836,8 @@ impl Render for CaptureSettingsPage {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scrollbar()
-                    .px_6()
-                    .py_3()
+                    .px(px(crate::themes::tokens::page_px(cx)))
+                    .py(px(crate::themes::tokens::page_py(cx)))
                     .child(grid),
             )
     }

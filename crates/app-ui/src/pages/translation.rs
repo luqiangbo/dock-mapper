@@ -2100,7 +2100,7 @@ impl Render for TranslationSettingsPage {
                 )
         };
 
-        let config_card = GroupBox::new()
+        let config_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("tr-config_card")
             .fill()
             .min_w_0()
@@ -2135,7 +2135,7 @@ impl Render for TranslationSettingsPage {
 
         let src_chars = self.test_source_input.read(cx).value().chars().count();
         let result_entity = self.test_result_output.clone();
-        let test_card = GroupBox::new()
+        let test_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("tr-test-card")
             .fill()
             .min_w_0()
@@ -2384,7 +2384,7 @@ impl Render for TranslationSettingsPage {
                 .into_any_element()
         };
 
-        let glossary_card = GroupBox::new()
+        let glossary_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("tr-glossary_card")
             .fill()
             .min_w_0()
@@ -2473,8 +2473,8 @@ impl Render for TranslationSettingsPage {
                     .min_h_0()
                     .w_full()
                     .overflow_y_scrollbar()
-                    .px_6()
-                    .py_4()
+                    .px(px(crate::themes::tokens::page_px(cx)))
+                    .py(px(crate::themes::tokens::page_py(cx)))
                     .child(
                         v_flex()
                             .w_full()

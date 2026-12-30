@@ -76,8 +76,8 @@ impl Col {
 
 #[derive(IntoElement)]
 pub struct Row {
-    gutter_x: f32,
-    gutter_y: f32,
+    gutter_x: Option<f32>,
+    gutter_y: Option<f32>,
     align: RowAlign,
     cols: Vec<Col>,
 }
@@ -85,8 +85,8 @@ pub struct Row {
 impl Row {
     pub fn new() -> Self {
         Self {
-            gutter_x: 16.0,
-            gutter_y: 16.0,
+            gutter_x: None,
+            gutter_y: None,
             align: RowAlign::Top,
             cols: Vec::new(),
         }
@@ -94,15 +94,15 @@ impl Row {
 
     /// 等距行列间距（如 `16.0` 表示横向纵向均 16px）。
     pub fn gutter(mut self, gap: f32) -> Self {
-        self.gutter_x = gap;
-        self.gutter_y = gap;
+        self.gutter_x = Some(gap);
+        self.gutter_y = Some(gap);
         self
     }
 
     /// 分别设置横向与纵向间距。
     pub fn gutter_xy(mut self, horizontal: f32, vertical: f32) -> Self {
-        self.gutter_x = horizontal;
-        self.gutter_y = vertical;
+        self.gutter_x = Some(horizontal);
+        self.gutter_y = Some(vertical);
         self
     }
 
@@ -144,15 +144,16 @@ impl Default for Row {
 }
 
 impl RenderOnce for Row {
-    fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let bp = Breakpoint::from_window(window);
+        let default_gap = crate::themes::tokens::section_gap(cx);
         let base = div()
             .w_full()
             .min_w_0()
             .grid()
             .grid_cols(GRID_COLUMNS as u16)
-            .gap_x(px(self.gutter_x))
-            .gap_y(px(self.gutter_y));
+            .gap_x(px(self.gutter_x.unwrap_or(default_gap)))
+            .gap_y(px(self.gutter_y.unwrap_or(default_gap)));
 
         let base = match self.align {
             RowAlign::Top => base.items_start(),

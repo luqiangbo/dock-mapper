@@ -5,13 +5,12 @@
 //! - 鼠标未悬停时 2.4s 保持不透明，随后 0.6s 平滑淡出并在第 3.0s 自动关闭；
 //! - 鼠标悬停时暂停倒计时并恢复完全不透明，支持一键点击「打开位置」精准高亮文件。
 
-use crate::hud_theme;
 use crate::icons::{ActionIcon, icon};
 use gpui_kit::component::button::Button;
-use gpui_kit::component::{Icon, Sizable as _, Size, h_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, Size, h_flex};
 use gpui_kit::gpui::{
     Context, InteractiveElement as _, IntoElement, ParentElement, Render,
-    StatefulInteractiveElement as _, Styled, Task, Window, div, px, rgb,
+    StatefulInteractiveElement as _, Styled, Task, Window, div, px,
 };
 use std::path::PathBuf;
 use std::time::Duration;
@@ -106,6 +105,7 @@ impl Render for SaveToastView {
             .unwrap_or("已保存文件")
             .to_string();
 
+        let theme = cx.theme();
         h_flex()
             .id("save-toast-root")
             .size_full()
@@ -113,14 +113,14 @@ impl Render for SaveToastView {
             .gap_2()
             .items_center()
             .justify_between()
-            .rounded(gpui_kit::component::theme::Theme::global(cx).radius_lg)
-            .bg(hud_theme::surface())
+            .rounded(theme.radius_lg)
+            .bg(theme.popover)
             .border_1()
-            .border_color(hud_theme::border())
+            .border_color(theme.border)
             .shadow_lg()
             .opacity(opacity)
             .text_xs()
-            .text_color(hud_theme::text())
+            .text_color(theme.foreground)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 this.hovered = *hovered;
                 if *hovered {
@@ -137,7 +137,7 @@ impl Render for SaveToastView {
                     .child(
                         Icon::new(icon(ActionIcon::Check))
                             .size(px(14.0))
-                            .text_color(rgb(0x4ADE80)),
+                            .text_color(theme.green),
                     )
                     .child(
                         div()

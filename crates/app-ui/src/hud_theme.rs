@@ -12,16 +12,17 @@ pub fn tool_window(bg: Hsla, inner: impl gpui_kit::gpui::IntoElement) -> gpui_ki
     div().size_full().bg(bg).child(inner)
 }
 
-/// 录屏和长截图共享轻量深色面板，状态色仅用于当前操作。
+/// 录屏和长截图共享主题化面板容器，跟随当前应用主题（浅色/深色与圆角）。
 pub fn tool_panel(cx: &App) -> gpui_kit::gpui::Div {
     use gpui_kit::gpui::{Styled, px};
+    let theme = gpui_kit::component::theme::Theme::global(cx);
     gpui_kit::component::v_flex()
         .size_full()
-        .rounded(gpui_kit::component::theme::Theme::global(cx).radius)
+        .rounded(theme.radius)
         .border_1()
-        .border_color(rgb(0x465162))
-        .bg(rgb(0x161B24))
-        .text_color(text())
+        .border_color(theme.border)
+        .bg(theme.popover)
+        .text_color(theme.foreground)
         .text_size(px(11.0))
 }
 

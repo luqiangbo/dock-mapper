@@ -435,7 +435,7 @@ impl ClipboardPage {
     }
 
     fn render_settings_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hotkey_card = GroupBox::new()
+        let hotkey_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("clip-settings-hotkey")
             .fill()
             .min_w_0()
@@ -456,7 +456,7 @@ impl ClipboardPage {
                 ),
             );
 
-        let monitor_card = GroupBox::new()
+        let monitor_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("clip-settings-monitor")
             .fill()
             .min_w_0()
@@ -499,8 +499,8 @@ impl ClipboardPage {
             .min_h_0()
             .w_full()
             .overflow_y_scrollbar()
-            .px_6()
-            .py_4()
+            .px(px(crate::themes::tokens::page_px(cx)))
+            .py(px(crate::themes::tokens::page_py(cx)))
             .child(grid)
     }
 
@@ -1212,6 +1212,7 @@ impl Render for ClipboardPage {
                 cx.notify();
             }));
 
+        let control_size = crate::themes::tokens::form_size(cx);
         let header_actions = (self.active_tab != ClipboardTab::Settings).then(|| {
             h_flex()
                 .gap_2()
@@ -1219,7 +1220,7 @@ impl Render for ClipboardPage {
                 .items_center()
                 .child(
                     Button::new("clip-quick-paste").cursor_pointer()
-                        .with_size(Size::Small)
+                        .with_size(control_size)
                         .primary()
                         .label("快捷粘贴")
                         .tooltip("打开快捷粘贴浮窗")
@@ -1227,10 +1228,16 @@ impl Render for ClipboardPage {
                             this.services.router.trigger_quick_paste();
                         })),
                 )
-                .child(crate::components::page_header::more_action(
-                    "clip-more", "清空未收藏…", false,
-                    cx.listener(|this, _, window, cx| this.confirm_clear_unfavorited(window, cx)),
-                ))
+                .child(
+                    Button::new("clip-clear-unfavorited").cursor_pointer()
+                        .with_size(control_size)
+                        .danger()
+                        .label("清空未收藏")
+                        .tooltip("删除所有未收藏的剪贴板历史")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm_clear_unfavorited(window, cx)
+                        })),
+                )
                 .into_any_element()
         });
 
@@ -1386,7 +1393,8 @@ impl Render for ClipboardPage {
                 .min_w_0()
                 .h_full()
                 .overflow_y_scrollbar()
-                .p_4()
+                .px(px(crate::themes::tokens::page_px(cx)))
+                .py(px(crate::themes::tokens::page_py(cx)))
                 .child(
                     h_flex()
                         .w_full()

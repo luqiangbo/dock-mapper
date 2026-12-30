@@ -993,7 +993,8 @@ impl HistoryPage {
             .min_w_0()
             .h_full()
             .overflow_y_scrollbar()
-            .p_4()
+            .px(px(crate::themes::tokens::page_px(cx)))
+            .py(px(crate::themes::tokens::page_py(cx)))
             .child(
                 h_flex()
                     .w_full()
@@ -1259,14 +1260,21 @@ impl Render for HistoryPage {
             })
             .into_any_element();
 
+        let control_size = crate::themes::tokens::form_size(cx);
         let header_actions = h_flex()
             .gap_2()
             .flex_wrap()
             .items_center()
-            .child(crate::components::page_header::more_action(
-                "hist-more", "清空未收藏…", false,
-                cx.listener(|this, _, window, cx| this.confirm_clear_unfavorited(window, cx)),
-            ))
+            .child(
+                Button::new("hist-clear-unfavorited").cursor_pointer()
+                    .with_size(control_size)
+                    .danger()
+                    .label("清空未收藏")
+                    .tooltip("删除所有未收藏的截图历史")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.confirm_clear_unfavorited(window, cx)
+                    })),
+            )
             .into_any_element();
 
         let header = page_header(

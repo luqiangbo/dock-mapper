@@ -196,8 +196,9 @@ impl DashboardPage {
             .min_h_0()
             .min_w_0()
             .overflow_y_scrollbar()
-            .p_5()
-            .gap_4();
+            .px(px(crate::themes::tokens::page_px(cx)))
+            .py(px(crate::themes::tokens::page_py(cx)))
+            .gap(px(crate::themes::tokens::section_gap(cx)));
 
         if self.history.loading_days {
             return container
@@ -212,7 +213,7 @@ impl DashboardPage {
         if self.history.days.is_empty() {
             return container
                 .child(
-                    GroupBox::new().fill().child(
+                    crate::themes::tokens::dense_group_box(GroupBox::new(), cx).fill().child(
                         EmptyState::new(ActionIcon::Dashboard, "暂无历史监控记录").description(
                             format!(
                                 "系统每分钟自动保存一次快照（当前保留最近 {} 天），稍后即可查看。",
@@ -246,7 +247,7 @@ impl DashboardPage {
                     }))
             }));
 
-        let nav_card = GroupBox::new()
+        let nav_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("dash-hist-nav")
             .fill()
             .child(
@@ -361,7 +362,7 @@ impl DashboardPage {
                 }))
                 .child(div().text_xs().text_color(muted).child(unit))
         };
-        let cpu_mem_chart = GroupBox::new()
+        let cpu_mem_chart = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .fill()
             .title(legend("%", [("CPU", cpu), ("内存", memory)]))
             .child(if self.history.loading_samples {
@@ -387,7 +388,7 @@ impl DashboardPage {
                     .into_any_element()
             });
 
-        let net_chart = GroupBox::new()
+        let net_chart = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .fill()
             .title(legend("KB/s", [("下载", rx), ("上传", tx)]))
             .child(if self.history.loading_samples {
@@ -413,7 +414,7 @@ impl DashboardPage {
                     .into_any_element()
             });
 
-        let gpu_chart = GroupBox::new()
+        let gpu_chart = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .fill()
             .title(legend("%", [("GPU", gpu), ("显存", tx)]))
             .child(if self.history.loading_samples {
@@ -439,7 +440,7 @@ impl DashboardPage {
                     .into_any_element()
             });
 
-        let disk_chart = GroupBox::new()
+        let disk_chart = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .fill()
             .title(legend("KB/s", [("磁盘读取", memory), ("磁盘写入", cpu)]))
             .child(if self.history.loading_samples {
@@ -477,7 +478,7 @@ impl DashboardPage {
             .child(disk_chart);
 
         // 4. 全部历史日期明细列表（点击任意行切换曲线）
-        let daily_list = GroupBox::new().fill().title("每日汇总（点击查看当日曲线）").child(
+        let daily_list = crate::themes::tokens::dense_group_box(GroupBox::new(), cx).fill().title("每日汇总（点击查看当日曲线）").child(
             v_flex().w_full().gap_1().children(self.history.days.iter().enumerate().map(|(i, row)| {
                 let active = i == cur_idx;
                 let active_bg = cx.theme().tokens.sidebar_accent;

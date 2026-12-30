@@ -114,9 +114,16 @@ impl RenderOnce for NumberStepper {
         let on_inc = self.on_change.clone();
         let on_wheel = self.on_change;
 
+        let ctrl_size = crate::themes::tokens::form_size(cx);
+        let btn_size = match ctrl_size {
+            Size::XSmall => Size::XSmall,
+            _ => Size::Small,
+        };
+
         h_flex()
             .id(self.id)
-            .map(|row| match crate::themes::tokens::form_size(cx) {
+            .map(|row| match ctrl_size {
+                Size::XSmall => row.h(px(22.0)),
                 Size::Small => row.h_6(),
                 _ => row.h_8(),
             })
@@ -156,7 +163,7 @@ impl RenderOnce for NumberStepper {
             .child(
                 Button::new(dec_id)
                     .ghost()
-                    .with_size(Size::Small)
+                    .with_size(btn_size)
                     .disabled(!can_dec)
                     .accessibility_label("减小")
                     .w(px(26.0))
@@ -206,7 +213,7 @@ impl RenderOnce for NumberStepper {
             .child(
                 Button::new(inc_id)
                     .ghost()
-                    .with_size(Size::Small)
+                    .with_size(btn_size)
                     .disabled(!can_inc)
                     .accessibility_label("增大")
                     .w(px(26.0))

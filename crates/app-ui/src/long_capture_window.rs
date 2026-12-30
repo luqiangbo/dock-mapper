@@ -5,7 +5,7 @@
 //! - 后台线程以局部 DXGI 显存裁剪持续喂入 `IncrementalStitcher`，零阻塞 GPUI 主线程；
 //! - 实时展示带绿框/橙框当前视口指示的侧边总图缩略图（严格 `cx.drop_image` 释放旧纹理）；
 //! - 支持手动滚动、纵向/横向切换、`WDA_EXCLUDEFROMCAPTURE` 实时开关、
-//!   `L` 清空重截，以及常规后置操作（`E` 编辑 / `Shift+C` OCR / `Ctrl+T` 自适应贴图 / `Ctrl+C` 复制 / `Ctrl+S` 保存）
+//!   `L` 清空重截，以及常规后置操作（`E` 编辑 / `Ctrl+T` 自适应贴图 / `Ctrl+C` 复制 / `Ctrl+S` 保存）
 //!   与 >29,000px 超长流式分块保存（PNG / JPG）。
 
 use crate::hud_theme;
@@ -15,11 +15,13 @@ use crate::services::{
 };
 use canvas_bridge::pixel::bgra_to_render_image;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _, Size, StyledExt as _, h_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, Size, StyledExt as _, h_flex,
+};
 use gpui_kit::gpui::{
     Bounds, Context, Corners, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement, Render, RenderImage, Styled, Task, Window, WindowControlArea, canvas, div, px,
-    rgb, rgba, size,
+    ParentElement, Render, RenderImage, Styled, Task, Window, WindowControlArea, canvas, div, prelude::FluentBuilder as _, px,
+    size,
 };
 use platform_win32::capture::long_stitch::{
     IncrementalStitcher, LocalCropSampler, LongCropRect, LongPreviewSnapshot, MatchStatus,
@@ -39,12 +41,18 @@ pub const LONG_CAPTURE_PANEL_HEIGHT: f32 = 352.0;
 
 static LONG_PIN_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Copy)]
+enum LongCaptureOutput {
+    Copy,
+    Pin,
+    Edit,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LongCaptureKeyAction {
     None,
     Reset,
     EditInStudio,
-    OcrCopy,
     PinResult,
     CopyResult,
     SavePng,
@@ -52,7 +60,7 @@ pub(crate) enum LongCaptureKeyAction {
     Cancel,
 }
 
-/// 长截图窗口按键路由（超长模式 >29,000px 自动拦截编辑/OCR/贴图/复制，引导使用流式保存，L04）。
+/// 长截图窗口按键路由（超长模式 >29,000px 自动拦截编辑/贴图/复制，引导使用流式保存，L04）。
 pub(crate) fn decide_long_capture_key_action(
     key: &str,
     ctrl: bool,
@@ -72,10 +80,7 @@ pub(crate) fn decide_long_capture_key_action(
         };
     }
     if shift {
-        return match key {
-            "c" | "C" if !is_super_long => LongCaptureKeyAction::OcrCopy,
-            _ => LongCaptureKeyAction::None,
-        };
+        return LongCaptureKeyAction::None;
     }
     match key {
         "l" | "L" => LongCaptureKeyAction::Reset,
@@ -452,18 +457,16 @@ impl LongCaptureView {
         .detach();
     }
 
-    fn finish_normal_action(&mut self, action: u8, window: &mut Window, cx: &mut Context<Self>) {
-        // action: 0=Copy, 1=Pin(auto-fit), 2=EditInStudio, 3=OCR
+    fn finish_normal_action(&mut self, action: LongCaptureOutput, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.is_super_long() {
             return;
         }
         self.busy = true;
         self.status_is_error = false;
         self.status_text = match action {
-            0 => "正在复制到剪贴板…".into(),
-            1 => "正在创建自适应长贴图…".into(),
-            2 => "正在转入 Studio 编辑…".into(),
-            _ => "正在运行本地 PP-OCRv6 识别…".into(),
+            LongCaptureOutput::Copy => "正在复制到剪贴板…".into(),
+            LongCaptureOutput::Pin => "正在创建自适应长贴图…".into(),
+            LongCaptureOutput::Edit => "正在转入 Studio 编辑…".into(),
         };
         cx.notify();
 
@@ -487,7 +490,7 @@ impl LongCaptureView {
                         .map_err(|_| "获取长截图图像失败".to_string())??;
                     let (w, h) = img.dimensions();
                     match action {
-                        0 => {
+                        LongCaptureOutput::Copy => {
                             platform_win32::capture::clipboard::write_rgba(
                                 w,
                                 h,
@@ -495,7 +498,7 @@ impl LongCaptureView {
                             )?;
                             Ok::<String, String>(format!("已复制长截图到剪贴板（{w}×{h}）"))
                         }
-                        1 => {
+                        LongCaptureOutput::Pin => {
                             let mut png = std::io::Cursor::new(Vec::new());
                             img.write_to(&mut png, image::ImageFormat::Png)
                                 .map_err(|e| format!("编码长贴图 PNG 失败：{e}"))?;
@@ -528,7 +531,7 @@ impl LongCaptureView {
                             )?;
                             Ok(format!("已贴出长截图（原尺寸 {w}×{h}，已自动适配 {pw}×{ph}）"))
                         }
-                        2 => {
+                        LongCaptureOutput::Edit => {
                             let save_dir = services.current_save_dir();
                             let pattern = services.current_file_naming_pattern();
                             let path = storage::config::ensure_unique_output_path(
@@ -544,17 +547,6 @@ impl LongCaptureView {
                                 .router
                                 .open_image_in_studio(format!("长截图 {w}×{h}"), path);
                             Ok(format!("已转入 Studio 编辑（{w}×{h}）"))
-                        }
-                        _ => {
-                            let out = services.ocr.recognize_rgba(img)?;
-                            if out.text.trim().is_empty() {
-                                return Err("长截图中未识别到文字".into());
-                            }
-                            platform_win32::capture::clipboard::write_text(out.text)?;
-                            Ok(format!(
-                                "已识别长截图文字（{} 块）并复制到剪贴板",
-                                out.blocks.len()
-                            ))
                         }
                     }
                 })
@@ -604,19 +596,15 @@ impl LongCaptureView {
             }
             LongCaptureKeyAction::EditInStudio => {
                 cx.stop_propagation();
-                self.finish_normal_action(2, window, cx);
-            }
-            LongCaptureKeyAction::OcrCopy => {
-                cx.stop_propagation();
-                self.finish_normal_action(3, window, cx);
+                self.finish_normal_action(LongCaptureOutput::Edit, window, cx);
             }
             LongCaptureKeyAction::PinResult => {
                 cx.stop_propagation();
-                self.finish_normal_action(1, window, cx);
+                self.finish_normal_action(LongCaptureOutput::Pin, window, cx);
             }
             LongCaptureKeyAction::CopyResult => {
                 cx.stop_propagation();
-                self.finish_normal_action(0, window, cx);
+                self.finish_normal_action(LongCaptureOutput::Copy, window, cx);
             }
             LongCaptureKeyAction::SavePng | LongCaptureKeyAction::QuickSavePng => {
                 cx.stop_propagation();
@@ -780,10 +768,10 @@ fn run_stitch_worker(
 
 impl Render for LongCaptureView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let hud_border = hud_theme::subtle_border();
-        let hud_muted = hud_theme::muted_text();
-        let hud_ghost = hud_theme::ghost_button_variant(cx);
-        let hud_primary = hud_theme::tool_action(cx);
+        let theme = cx.theme();
+        let panel_bg = theme.popover;
+        let hud_border = theme.border;
+        let hud_muted = theme.muted_foreground;
 
         let super_long = self.is_super_long();
         let (total_w, total_h, frame_count, mismatch) = self
@@ -847,11 +835,6 @@ impl Render for LongCaptureView {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                Icon::new(icon(ActionIcon::DragHandle))
-                                    .size(px(12.0))
-                                    .text_color(hud_muted),
-                            )
-                            .child(
                                 div()
                                     .text_size(px(11.0))
                                     .font_semibold()
@@ -865,21 +848,49 @@ impl Render for LongCaptureView {
                             .items_center()
                             .gap(px(3.0))
                             .child(
-                                crate::components::antd::segmented::Segmented::new("stitch-axis")
-                                    .hud()
-                                    .small()
-                                    .options(["纵向", "横向"])
-                                    .selected(if is_vertical { 0 } else { 1 })
-                                    .on_change(cx.listener(|this, index: &usize, _, cx| {
-                                        let next = if *index == 0 {
-                                            StitchDirection::Vertical
-                                        } else {
-                                            StitchDirection::Horizontal
-                                        };
-                                        if this.direction != next {
-                                            this.request_restart(next, cx);
-                                        }
-                                    })),
+                                h_flex()
+                                    .flex_shrink_0()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .p(px(1.5))
+                                    .rounded(crate::themes::tokens::small_radius(cx))
+                                    .bg(theme.secondary)
+                                    .border_1()
+                                    .border_color(hud_border)
+                                    .child(
+                                        Button::new("stitch-axis-v").cursor_pointer()
+                                            .with_size(Size::XSmall)
+                                            .compact()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .p_0()
+                                            .rounded(theme.radius * 0.5)
+                                            .map(|b| if is_vertical { b.primary() } else { b.ghost() })
+                                            .icon(Icon::new(icon(ActionIcon::TextAutoHeight)).size(px(12.0)))
+                                            .tooltip("纵向拼接（上下滚动）")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.direction != StitchDirection::Vertical {
+                                                    this.request_restart(StitchDirection::Vertical, cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("stitch-axis-h").cursor_pointer()
+                                            .with_size(Size::XSmall)
+                                            .compact()
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .p_0()
+                                            .rounded(theme.radius * 0.5)
+                                            .map(|b| if !is_vertical { b.primary() } else { b.ghost() })
+                                            .icon(Icon::new(icon(ActionIcon::TextAutoWidth)).size(px(12.0)))
+                                            .tooltip("横向拼接（左右滚动）")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.direction != StitchDirection::Horizontal {
+                                                    this.request_restart(StitchDirection::Horizontal, cx);
+                                                }
+                                            })),
+                                    ),
                             )
                             .child(
                                 Button::new("long-reset").cursor_pointer()
@@ -889,7 +900,7 @@ impl Render for LongCaptureView {
                                     .h(px(22.0))
                                     .p_0()
                                     .rounded(crate::themes::tokens::small_radius(cx))
-                                    .custom(hud_ghost)
+                                    .ghost()
                                     .icon(Icon::new(icon(ActionIcon::Retry)).size(px(12.0)))
                                     .disabled(unavailable)
                                     .tooltip("清空并重新拼接 (L)")
@@ -906,7 +917,7 @@ impl Render for LongCaptureView {
                                     .h(px(22.0))
                                     .p_0()
                                     .rounded(crate::themes::tokens::small_radius(cx))
-                                    .custom(hud_ghost)
+                                    .ghost()
                                     .icon(Icon::new(icon(ActionIcon::Close)).size(px(12.0)))
                                     .tooltip("取消长截图 (Esc)")
                                     .on_click(cx.listener(|this, _, window, _| {
@@ -924,22 +935,20 @@ impl Render for LongCaptureView {
                     .px(px(6.0))
                     .py(px(2.0))
                     .rounded(crate::themes::tokens::small_radius(cx))
-                    .bg(hud_theme::elevated())
+                    .bg(theme.secondary)
                     .text_size(px(10.5))
                     .child(
                         div()
                             .font_family("Consolas")
-                            .text_color(hud_theme::secondary_text())
+                            .text_color(theme.muted_foreground)
                             .child(format!("{total_w}×{total_h} · {frame_count} 帧")),
                     )
                     .child(
                         div()
-                            .text_color(if super_long {
-                                rgb(0xF59E0B)
-                            } else if mismatch {
-                                rgb(0xFB923C)
+                            .text_color(if super_long || mismatch {
+                                theme.warning
                             } else {
-                                rgb(0x4ADE80)
+                                theme.green
                             })
                             .child(if super_long {
                                 "超长"
@@ -960,10 +969,10 @@ impl Render for LongCaptureView {
                     .w_full()
                     .p_0p5()
                     .rounded(crate::themes::tokens::small_radius(cx))
-                    .bg(rgba(0x0C1017FF))
+                    .bg(theme.secondary)
                     .border_1()
                     .border_color(if mismatch {
-                        hud_theme::warning()
+                        theme.warning
                     } else {
                         hud_border
                     })
@@ -973,7 +982,7 @@ impl Render for LongCaptureView {
         let btn_sz = px(hud_theme::HUD_BTN_SIZE);
         let icon_sz = px(hud_theme::HUD_ICON_SIZE);
         let btn_r = crate::themes::tokens::small_radius(cx);
-        let actions = h_flex().gap(px(4.0)).flex_shrink_0().items_center();
+        let actions = h_flex().gap(px(6.0)).flex_shrink_0().items_center().justify_center();
         let actions = if let Some(next) = self.pending_restart {
             let prompt = if next == self.direction {
                 "清空重截？"
@@ -982,7 +991,6 @@ impl Render for LongCaptureView {
             };
             actions.justify_center().child(
                 crate::components::antd::popconfirm::InlinePopconfirm::new("stitch-confirm", true)
-                    .dark_hud()
                     .prompt(prompt)
                     .on_confirm(cx.listener(|this, _, _, cx| {
                         if let Some(next) = this.pending_restart.take() {
@@ -1004,13 +1012,13 @@ impl Render for LongCaptureView {
                     Button::new("long-stream-png").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
+                        .w(btn_sz)
                         .h(btn_sz)
-                        .flex_1()
+                        .p_0()
                         .rounded(btn_r)
-                        .custom(hud_primary)
+                        .primary()
                         .disabled(unavailable)
                         .icon(Icon::new(icon(ActionIcon::Save)).size(icon_sz))
-                        .child(hud_theme::hud_label("PNG"))
                         .tooltip("流式保存 PNG (Ctrl+S)")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.finish_streaming_save(false, window, cx)
@@ -1020,13 +1028,13 @@ impl Render for LongCaptureView {
                     Button::new("long-stream-jpg").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
+                        .w(btn_sz)
                         .h(btn_sz)
-                        .flex_1()
+                        .p_0()
                         .rounded(btn_r)
-                        .custom(hud_ghost)
+                        .ghost()
                         .disabled(unavailable)
-                        .icon(Icon::new(icon(ActionIcon::Save)).size(icon_sz))
-                        .child(hud_theme::hud_label("JPG"))
+                        .icon(Icon::new(icon(ActionIcon::FileImage)).size(icon_sz))
                         .tooltip("流式保存 JPG")
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.finish_streaming_save(true, window, cx)
@@ -1042,12 +1050,12 @@ impl Render for LongCaptureView {
                         .h(btn_sz)
                         .p_0()
                         .rounded(btn_r)
-                        .custom(hud_ghost)
+                        .ghost()
                         .icon(Icon::new(icon(ActionIcon::Studio)).size(icon_sz))
                         .disabled(unavailable)
                         .tooltip("转入画板 (E)")
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.finish_normal_action(2, window, cx)
+                            this.finish_normal_action(LongCaptureOutput::Edit, window, cx)
                         })),
                 )
                 .child(
@@ -1058,40 +1066,24 @@ impl Render for LongCaptureView {
                         .h(btn_sz)
                         .p_0()
                         .rounded(btn_r)
-                        .custom(hud_ghost)
+                        .ghost()
                         .icon(Icon::new(icon(ActionIcon::Pin)).size(icon_sz))
                         .disabled(unavailable)
                         .tooltip("贴图 (Ctrl+T)")
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.finish_normal_action(1, window, cx)
-                        })),
-                )
-                .child(
-                    Button::new("long-ocr").cursor_pointer()
-                        .with_size(Size::XSmall)
-                        .compact()
-                        .w(btn_sz)
-                        .h(btn_sz)
-                        .p_0()
-                        .rounded(btn_r)
-                        .custom(hud_ghost)
-                        .icon(Icon::new(icon(ActionIcon::Ocr)).size(icon_sz))
-                        .disabled(unavailable)
-                        .tooltip("识别文字 (Shift+C)")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.finish_normal_action(3, window, cx)
+                            this.finish_normal_action(LongCaptureOutput::Pin, window, cx)
                         })),
                 )
                 .child(
                     Button::new("long-save").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
+                        .w(btn_sz)
                         .h(btn_sz)
-                        .flex_1()
+                        .p_0()
                         .rounded(btn_r)
-                        .custom(hud_ghost)
+                        .ghost()
                         .icon(Icon::new(icon(ActionIcon::Save)).size(icon_sz))
-                        .child(hud_theme::hud_label("保存"))
                         .disabled(unavailable)
                         .tooltip("保存 PNG (Ctrl+S)")
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -1102,16 +1094,16 @@ impl Render for LongCaptureView {
                     Button::new("long-copy").cursor_pointer()
                         .with_size(Size::XSmall)
                         .compact()
+                        .w(btn_sz)
                         .h(btn_sz)
-                        .flex_1()
+                        .p_0()
                         .rounded(btn_r)
-                        .custom(hud_primary)
+                        .primary()
                         .icon(Icon::new(icon(ActionIcon::Copy)).size(icon_sz))
-                        .child(hud_theme::hud_label("复制"))
                         .disabled(unavailable)
                         .tooltip("复制长截图 (Ctrl+C)")
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.finish_normal_action(0, window, cx)
+                            this.finish_normal_action(LongCaptureOutput::Copy, window, cx)
                         })),
                 )
         };
@@ -1127,9 +1119,9 @@ impl Render for LongCaptureView {
                     .line_height(px(14.0))
                     .truncate()
                     .text_color(if self.status_is_error {
-                        hud_theme::danger()
+                        theme.danger
                     } else if mismatch {
-                        rgb(0xFB923C).into()
+                        theme.warning
                     } else {
                         hud_muted
                     })
@@ -1141,7 +1133,7 @@ impl Render for LongCaptureView {
             )
             .child(actions);
 
-        hud_theme::tool_window(rgb(0x161B24).into(), root)
+        hud_theme::tool_window(panel_bg, root)
     }
 }
 
@@ -1167,7 +1159,7 @@ mod tests {
         );
         assert_eq!(
             decide_long_capture_key_action("c", false, true, false),
-            LongCaptureKeyAction::OcrCopy
+            LongCaptureKeyAction::None
         );
         assert_eq!(
             decide_long_capture_key_action("t", true, false, false),
@@ -1181,7 +1173,7 @@ mod tests {
             decide_long_capture_key_action("s", true, false, false),
             LongCaptureKeyAction::SavePng
         );
-        // 超长模式（>29,000px）禁用编辑/OCR/贴图/复制，保留保存
+        // 超长模式（>29,000px）禁用编辑/贴图/复制，保留保存
         assert_eq!(
             decide_long_capture_key_action("e", false, false, true),
             LongCaptureKeyAction::None

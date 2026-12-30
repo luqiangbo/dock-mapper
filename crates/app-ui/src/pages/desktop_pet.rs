@@ -5,7 +5,7 @@ use crate::{
             badge::{BadgeStatus, StatusBadge},
             number_stepper::NumberStepper,
             segmented::Segmented,
-            setting_row::{SettingFlexCard, SettingPairCard, SettingSection},
+            setting_row::{SettingFlexCard, SettingPairCard},
         },
         page_header::page_header,
     },
@@ -15,6 +15,7 @@ use gpui_kit::{
     component::{
         ActiveTheme as _, Sizable as _, Size, WindowExt as _,
         button::{Button, ButtonVariants as _},
+        group_box::{GroupBox, GroupBoxVariants as _},
         h_flex,
         notification::Notification,
         scroll::ScrollableElement as _,
@@ -277,7 +278,7 @@ impl Render for DesktopPetPage {
         };
         let header = page_header(
             "桌面宠物",
-            Some("3D 拟真小狐狸桌面陪伴".into()),
+            None,
             Some(StatusBadge::new(badge, label).into_any_element()),
             None,
             None,
@@ -528,13 +529,17 @@ impl Render for DesktopPetPage {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scrollbar()
-                .p_4()
-                .gap_4()
+                .px(px(crate::themes::tokens::page_px(cx)))
+                .py(px(crate::themes::tokens::page_py(cx)))
+                .gap(px(crate::themes::tokens::section_gap(cx)))
                 .when_some(error, |d, e| {
                     d.child(div().text_color(cx.theme().danger).child(e))
                 })
                 .child(
-                    SettingSection::new()
+                    crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
+                        .id("companion-settings")
+                        .fill()
+                        .min_w_0()
                         .title("桌面陪伴")
                         .child(
                             SettingFlexCard::new()
@@ -649,7 +654,10 @@ impl Render for DesktopPetPage {
                         ),
                 )
                 .child(
-                    SettingSection::new()
+                    crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
+                        .id("companion-preview-card")
+                        .fill()
+                        .min_w_0()
                         .title("互动预览")
                         .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!("当前动作：{current_action_label}")))
                         .child(controls)

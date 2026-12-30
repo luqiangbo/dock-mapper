@@ -410,7 +410,7 @@ impl Render for TaskbarWidgetPage {
 
         let header = page_header(
             "任务栏挂件",
-            Some("拖拽自由组合 1~2 项单/双行分组，支持固定宽度与自适应宽度预设。".into()),
+            None,
             None,
             None,
             Some(
@@ -561,7 +561,7 @@ impl Render for TaskbarWidgetPage {
             }
         }
 
-        let preview_card = GroupBox::new().outline().title("实时效果预览").child(
+        let preview_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx).fill().title("实时效果预览").child(
             v_flex()
                 .gap_3()
                 .child(
@@ -914,7 +914,7 @@ impl Render for TaskbarWidgetPage {
             }
         }
 
-        let groups_card = GroupBox::new().outline().title("自由分组编排").child(
+        let groups_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx).fill().title("自由分组编排").child(
             v_flex()
                 .gap_3()
                 .child(
@@ -965,7 +965,7 @@ impl Render for TaskbarWidgetPage {
         // ====================================================================
         // 卡片 3：排版与间距
         // ====================================================================
-        let layout_card = GroupBox::new().outline().title("排版与间距").child(
+        let layout_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx).fill().title("排版与间距").child(
             SettingPairCard::new()
                 .item(
                     "字体粗细",
@@ -1034,7 +1034,7 @@ impl Render for TaskbarWidgetPage {
         // ====================================================================
         // 卡片 4：指标与进度条
         // ====================================================================
-        let metrics_card = GroupBox::new().outline().title("指标与进度条").child(
+        let metrics_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx).fill().title("指标与进度条").child(
             v_flex()
                 .gap_2p5()
                 .child(
@@ -1107,9 +1107,9 @@ impl Render for TaskbarWidgetPage {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .px_6()
-                    .py_4()
-                    .gap_4()
+                    .px(px(crate::themes::tokens::page_px(cx)))
+                    .py(px(crate::themes::tokens::page_py(cx)))
+                    .gap(px(crate::themes::tokens::section_gap(cx)))
                     .child(preview_card)
                     .child(groups_card)
                     .child(params_section),

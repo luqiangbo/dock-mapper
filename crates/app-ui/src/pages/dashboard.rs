@@ -2,7 +2,7 @@ mod monitor_history;
 
 use crate::components::antd::badge::{BadgeStatus, StatusBadge};
 use crate::components::page_header::page_header;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::button::Button;
 use crate::icons::{ActionIcon, icon};
 use crate::layout::Breakpoint;
 use crate::services::{AppServices, TelemetryEntry, format_rate};
@@ -197,7 +197,7 @@ impl DashboardPage {
         let mono = cx.theme().mono_font_family.clone();
         let semantic_color = percent.map_or(accent, |p| Self::threshold_color(p, accent, cx));
 
-        let mut card = GroupBox::new()
+        let mut card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id(title)
             .fill()
             .h_full()
@@ -482,7 +482,7 @@ impl Render for DashboardPage {
             };
 
         // 1. CPU 与内存实时趋势图 + 底部内存占用细分条
-        let cpu_mem_card = GroupBox::new()
+        let cpu_mem_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("dash-cpu-mem-card")
             .fill()
             .h_full()
@@ -565,7 +565,7 @@ impl Render for DashboardPage {
             );
 
         // 2. 网络上传与下载双轨吞吐图
-        let net_card = GroupBox::new()
+        let net_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("dash-net-card")
             .fill()
             .h_full()
@@ -643,7 +643,7 @@ impl Render for DashboardPage {
             );
 
         // 3. GPU 核心与显存（VRAM）趋势图
-        let gpu_vram_card = GroupBox::new()
+        let gpu_vram_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("dash-gpu-vram-card")
             .fill()
             .h_full()
@@ -751,7 +751,7 @@ impl Render for DashboardPage {
             );
 
         // 4. 磁盘实时读写速率趋势图
-        let disk_card = GroupBox::new()
+        let disk_card = crate::themes::tokens::dense_group_box(GroupBox::new(), cx)
             .id("dash-disk-card")
             .fill()
             .h_full()
@@ -832,8 +832,9 @@ impl Render for DashboardPage {
             .min_h_0()
             .min_w_0()
             .overflow_y_scrollbar()
-            .p_5()
-            .gap_4()
+            .px(px(crate::themes::tokens::page_px(cx)))
+            .py(px(crate::themes::tokens::page_py(cx)))
+            .gap(px(crate::themes::tokens::section_gap(cx)))
             .child(kpi_row)
             .child(
                 div()
@@ -882,18 +883,6 @@ impl Render for DashboardPage {
                         }
                     })),
             )
-            .when(self.mode == DashboardViewMode::History, |el| {
-                el.child(
-                    Button::new("dashboard-history-refresh").cursor_pointer()
-                        .with_size(Size::Small)
-                        .ghost()
-                        .icon(icon(ActionIcon::Refresh))
-                        .tooltip("刷新历史记录")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.load_history_days(window, cx);
-                        })),
-                )
-            })
             .into_any_element();
 
         let content_body = match self.mode {
@@ -907,11 +896,7 @@ impl Render for DashboardPage {
             .overflow_hidden()
             .child(page_header(
                 "系统监控",
-                Some(if self.mode == DashboardViewMode::Live {
-                    "CPU、内存、GPU / VRAM、网络与磁盘实时监控".into()
-                } else {
-                    "按本地日期切换查看每分钟采集的历史趋势与每日汇总".into()
-                }),
+                None,
                 None,
                 None,
                 Some(header_actions),

@@ -44,15 +44,17 @@ pub fn density(cx: &App) -> UiDensity {
 
 pub fn form_size(cx: &App) -> Size {
     match density(cx) {
-        UiDensity::Compact => Size::Small,
+        UiDensity::Compact => Size::XSmall,
+        UiDensity::Standard => Size::Small,
         // Kit Large buttons stay at h_8 while Large inputs grow to h_11.
-        UiDensity::Standard | UiDensity::Spacious => Size::Medium,
+        UiDensity::Spacious => Size::Medium,
     }
 }
 
 /// Kit 1.2 uses size_5 for a Small swatch but h_6 for a Small form field.
 pub fn swatch_size(size: Size) -> Size {
     match size {
+        Size::XSmall => Size::Size(px(20.)),
         Size::Small => Size::Size(px(24.)),
         other => other,
     }
@@ -60,10 +62,111 @@ pub fn swatch_size(size: Size) -> Size {
 
 pub fn row_padding(cx: &App) -> f32 {
     match density(cx) {
-        UiDensity::Compact => 6.,
+        UiDensity::Compact => 4.,
+        UiDensity::Standard => 6.,
+        UiDensity::Spacious => 10.,
+    }
+}
+
+pub fn page_px(cx: &App) -> f32 {
+    match density(cx) {
+        UiDensity::Compact => 12.,
+        UiDensity::Standard => 16.,
+        UiDensity::Spacious => 20.,
+    }
+}
+
+pub fn page_py(cx: &App) -> f32 {
+    match density(cx) {
+        UiDensity::Compact => 8.,
+        UiDensity::Standard => 12.,
+        UiDensity::Spacious => 16.,
+    }
+}
+
+pub fn section_gap(cx: &App) -> f32 {
+    match density(cx) {
+        UiDensity::Compact => 8.,
+        UiDensity::Standard => 12.,
+        UiDensity::Spacious => 16.,
+    }
+}
+
+pub fn card_px(cx: &App) -> f32 {
+    match density(cx) {
+        UiDensity::Compact => 8.,
+        UiDensity::Standard | UiDensity::Spacious => 12.,
+    }
+}
+
+pub fn item_gap(cx: &App) -> f32 {
+    match density(cx) {
+        UiDensity::Compact => 10.,
+        UiDensity::Standard => 14.,
+        UiDensity::Spacious => 16.,
+    }
+}
+
+pub fn header_px(cx: &App) -> f32 {
+    match density(cx) {
+        UiDensity::Compact => 12.,
+        UiDensity::Standard => 16.,
+        UiDensity::Spacious => 20.,
+    }
+}
+
+pub fn header_py(cx: &App) -> f32 {
+    match density(cx) {
+        UiDensity::Compact => 4.,
+        UiDensity::Standard => 8.,
+        UiDensity::Spacious => 12.,
+    }
+}
+
+pub fn group_box_title_gap(cx: &App) -> f32 {
+    match density(cx) {
+        UiDensity::Compact => 4.,
+        UiDensity::Standard => 6.,
+        UiDensity::Spacious => 10.,
+    }
+}
+
+pub fn group_box_padding(cx: &App) -> f32 {
+    match density(cx) {
+        UiDensity::Compact => 8.,
         UiDensity::Standard => 10.,
         UiDensity::Spacious => 14.,
     }
+}
+
+pub fn group_box_inner_gap(cx: &App) -> f32 {
+    match density(cx) {
+        UiDensity::Compact => 6.,
+        UiDensity::Standard => 8.,
+        UiDensity::Spacious => 12.,
+    }
+}
+
+/// 为 `GroupBox` 注入随界面密度联动的紧凑内边距与间距，避免上游默认 `p_4()` + `gap_4()` 过松。
+pub fn dense_group_box(
+    gb: gpui_kit::component::group_box::GroupBox,
+    cx: &App,
+) -> gpui_kit::component::group_box::GroupBox {
+    use gpui_kit::gpui::{StyleRefinement, Styled as _};
+    let pad = px(group_box_padding(cx));
+    let inner_gap = px(group_box_inner_gap(cx));
+    let mut content = StyleRefinement::default();
+    content.padding = gpui_kit::gpui::EdgesRefinement {
+        top: Some(pad.into()),
+        right: Some(pad.into()),
+        bottom: Some(pad.into()),
+        left: Some(pad.into()),
+    };
+    content.gap = gpui_kit::gpui::SizeRefinement {
+        width: Some(inner_gap.into()),
+        height: Some(inner_gap.into()),
+    };
+    gb.gap(px(group_box_title_gap(cx))).content_style(content)
 }
 
 fn luminance(color: Hsla) -> f32 {
