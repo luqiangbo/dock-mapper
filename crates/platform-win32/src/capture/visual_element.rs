@@ -7,7 +7,8 @@
 const MIN_BOX_DIM: i32 = 12;
 const MAX_ROI_HALF_W: i32 = 420;
 const MAX_ROI_HALF_H: i32 = 320;
-const EDGE_DIFF_THRESH: i32 = 24;
+// 三通道差值合计，浅色输入框常只有每通道 6 级的边界反差。
+const EDGE_DIFF_THRESH: i32 = 18;
 const FLAT_TOLERANCE: i32 = 18;
 
 #[inline]
@@ -258,14 +259,20 @@ fn detect_edge_frame_box(
             let cand_l = tl.min(bl_x);
             let cand_r = tr.max(br_x);
             let (xl, xr) = if aligned_lr && cand_r - cand_l >= MIN_BOX_DIM && px > cand_l && px < cand_r {
-                (cand_l, cand_r)
+                // 圆角的上下直边会比实际宽度短，从端点向外找两侧直边。
+                let left = scan_vertical_edge(
+                    bgra, stride_px, cand_l, yt, yb, (cand_l - 12).max(roi_l), -1,
+                );
+                let right = scan_vertical_edge(
+                    bgra, stride_px, cand_r, yt, yb, (cand_r + 12).min(roi_r), 1,
+                );
+                (left.unwrap_or(cand_l), right.unwrap_or(cand_r))
             } else {
-                let mid_y = (yt + yb) / 2;
-                let Some(vl) = scan_vertical_edge(bgra, stride_px, px, mid_y, yt, yb, roi_l, -1)
+                let Some(vl) = scan_vertical_edge(bgra, stride_px, px - 4, yt, yb, roi_l, -1)
                 else {
                     continue;
                 };
-                let Some(vr) = scan_vertical_edge(bgra, stride_px, px, mid_y, yt, yb, roi_r, 1)
+                let Some(vr) = scan_vertical_edge(bgra, stride_px, px + 4, yt, yb, roi_r, 1)
                 else {
                     continue;
                 };
@@ -274,7 +281,22 @@ fn detect_edge_frame_box(
             if xr - xl < MIN_BOX_DIM || px <= xl || px >= xr {
                 continue;
             }
-            let rect = (xl, yt, xr + 1, yb + 1);
+            // 细描边有内外两条梯度，保留外沿。
+            let outer_edge = |y: i32, step: i32| {
+                if y + step <= bt || y + step >= bb - 1 {
+                    return y;
+                }
+                let outer = y + step;
+                if color_diff(
+                    pixel_bgr(bgra, stride_px, px, outer),
+                    pixel_bgr(bgra, stride_px, px, outer + step),
+                ) >= EDGE_DIFF_THRESH {
+                    outer
+                } else {
+                    y
+                }
+            };
+            let rect = (xl, outer_edge(yt, -1), xr + 1, outer_edge(yb, 1) + 1);
             if let Some((avg, min_side)) = perimeter_edge_scores(bgra, stride_px, rect, bounds) {
                 if min_side >= 0.72 && avg >= 0.78 {
                     let tier = if min_side >= 0.88 && avg >= 0.92 { 0 } else { 1 };
@@ -349,12 +371,10 @@ fn horizontal_edge_span(
 }
 
 /// 在 `[yt, yb]` 纵向范围内向左或向右扫描满足高边缘覆盖率的垂直边。
-#[allow(clippy::too_many_arguments)]
 fn scan_vertical_edge(
     bgra: &[u8],
     stride_px: usize,
     px: i32,
-    _mid_y: i32,
     yt: i32,
     yb: i32,
     limit_x: i32,
@@ -362,27 +382,33 @@ fn scan_vertical_edge(
 ) -> Option<i32> {
     let h = (yb - yt).max(1);
     let sample_step = (h / 24).max(1);
-    let mut x = px + step * 4;
+    let mut x = px;
     while (step < 0 && x >= limit_x) || (step > 0 && x <= limit_x) {
         let mut hits = 0;
         let mut total = 0;
         let mut y = yt + 2;
         while y <= yb - 2 {
             total += 1;
-            let d1 = color_diff(
-                pixel_bgr(bgra, stride_px, x - 1, y),
+            let contrast = color_diff(
                 pixel_bgr(bgra, stride_px, x, y),
+                pixel_bgr(bgra, stride_px, x + step, y),
             );
-            let d2 = color_diff(
-                pixel_bgr(bgra, stride_px, x, y),
-                pixel_bgr(bgra, stride_px, x + 1, y),
-            );
-            if d1.max(d2) >= EDGE_DIFF_THRESH {
+            if contrast >= EDGE_DIFF_THRESH {
                 hits += 1;
             }
             y += sample_step;
         }
         if total > 0 && (hits as f32 / total as f32) >= 0.55 {
+            let outer = x + step;
+            let mid = (yt + yb) / 2;
+            if x != limit_x
+                && color_diff(
+                    pixel_bgr(bgra, stride_px, outer, mid),
+                    pixel_bgr(bgra, stride_px, outer + step, mid),
+                ) >= EDGE_DIFF_THRESH
+            {
+                return Some(outer);
+            }
             return Some(x);
         }
         x += step;
@@ -404,7 +430,7 @@ fn verify_perimeter_edges(
 }
 
 /// 计算矩形四条边的梯度覆盖率，返回 `(四边均值, 最弱边覆盖率)`。
-fn perimeter_edge_scores(
+pub(super) fn perimeter_edge_scores(
     bgra: &[u8],
     stride_px: usize,
     rect: (i32, i32, i32, i32),
@@ -458,8 +484,9 @@ fn perimeter_edge_scores(
         }
         let mut hits = 0;
         let mut total = 0;
-        let mut y = t + 2;
-        while y <= b_in - 2 {
+        let inset = (h / 5).clamp(2, 12);
+        let mut y = t + inset;
+        while y <= b_in - inset {
             total += 1;
             let d1 = color_diff(
                 pixel_bgr(bgra, stride_px, x - 1, y),
@@ -545,6 +572,32 @@ mod tests {
         assert!((found.1 - 60).abs() <= 2, "top={}", found.1);
         assert!((found.2 - 320).abs() <= 2, "right={}", found.2);
         assert!((found.3 - 220).abs() <= 2, "bottom={}", found.3);
+    }
+
+    #[test]
+    fn finds_rounded_button_over_label_inside_large_panel() {
+        let mut bgra = make_bgra(400, 300, (255, 255, 255));
+        fill_rect(&mut bgra, 400, (40, 40, 360, 260), (200, 200, 200));
+        for y in 100..140 {
+            let dy = (119.5 - y as f32).abs() - 10.;
+            let inset = (10. - (100. - dy.max(0.).powi(2)).sqrt()).round() as u32;
+            fill_rect(&mut bgra, 400, (120 + inset, y, 280 - inset, y + 1), (30, 90, 160));
+        }
+        // 光标落在文字笔画上，不能依赖纯色扩张。
+        fill_rect(&mut bgra, 400, (200, 114, 201, 126), (255, 255, 255));
+        let found = detect_visual_box_bgra(&bgra, 400, 300, 200, 120, (0, 0, 400, 300));
+        assert_eq!(found, Some((120, 100, 280, 140)));
+    }
+
+    #[test]
+    fn detects_subtle_input_border_without_selecting_the_whole_panel() {
+        let mut bgra = make_bgra(400, 300, (250, 250, 250));
+        fill_rect(&mut bgra, 400, (60, 80, 340, 124), (244, 244, 244));
+        fill_rect(&mut bgra, 400, (61, 81, 339, 123), (250, 250, 250));
+        assert_eq!(
+            detect_visual_box_bgra(&bgra, 400, 300, 190, 100, (0, 0, 400, 300)),
+            Some((60, 80, 340, 124))
+        );
     }
 
     #[test]

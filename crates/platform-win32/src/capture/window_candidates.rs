@@ -15,6 +15,9 @@ use windows::{
 #[serde(rename_all = "camelCase")]
 pub struct WindowCandidate {
     pub id: String,
+    /// UIA 命中分数，仅用于判断视觉子框是否应优先于控件。
+    #[serde(skip)]
+    pub(crate) hit_score: i32,
     #[serde(skip)]
     pub native_handle: usize,
     pub x: f64,
@@ -83,6 +86,7 @@ fn candidate_from_rect(
     let scale = scale.max(1.0);
     Some(WindowCandidate {
         id,
+        hit_score: 0,
         native_handle: 0,
         x: (left - origin_x) as f64 / scale,
         y: (top - origin_y) as f64 / scale,

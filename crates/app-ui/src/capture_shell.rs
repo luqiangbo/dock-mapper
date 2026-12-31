@@ -44,7 +44,7 @@ use platform_win32::capture::cursor_capture::CursorCapture;
 use platform_win32::capture::dxgi_capture::shared_capture_manager;
 use platform_win32::capture::element_detection::{
     ElementDetectMeta, clear_element_cache, query_elements_meta_blocking,
-    refine_candidates_with_visual, try_query_cached_elements,
+    preview_elements, refine_candidates_with_visual,
 };
 use platform_win32::capture::window_candidates;
 use platform_win32::clipboard::quick_paste::QuickPaste;
@@ -398,6 +398,7 @@ enum ToolbarPlacement {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CropDragKind {
+    PendingElement,
     Create,
     Move,
     ResizeNW,
@@ -415,6 +416,29 @@ struct CropInteraction {
     kind: CropDragKind,
     start_screen: [f32; 2],
     initial_crop: RectF,
+}
+
+impl CropInteraction {
+    fn press(start_screen: [f32; 2], initial_crop: RectF) -> Self {
+        Self {
+            kind: CropDragKind::PendingElement,
+            start_screen,
+            initial_crop,
+        }
+    }
+
+    // Move 和 Up 都检查逻辑像素位移。越过阈值后本次手势只能框选。
+    fn pending_element(&mut self, pos: [f32; 2]) -> Option<RectF> {
+        if self.kind != CropDragKind::PendingElement {
+            return None;
+        }
+        let [x, y] = self.start_screen;
+        if (pos[0] - x).hypot(pos[1] - y) <= 5.0 {
+            return Some(self.initial_crop);
+        }
+        self.kind = CropDragKind::Create;
+        None
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -741,11 +765,8 @@ fn save_copied_capture(services: &AppServices, image: image::RgbaImage) -> Resul
     Ok(())
 }
 
-// 按下鼠标时选区遮罩会清空悬停框。单击应使用按下时选中的元素层级。
-fn clicked_candidate(chain: &[RectF], index: usize, down: [f32; 2], up: [f32; 2]) -> Option<RectF> {
-    chain.get(index).copied().filter(|r| {
-        point_in_rect(down, *r) && (down[0] - up[0]).hypot(down[1] - up[1]) < 8.0
-    })
+fn candidate_at(chain: &[RectF], index: usize, down: [f32; 2]) -> Option<RectF> {
+    chain.get(index).copied().filter(|r| point_in_rect(down, *r))
 }
 
 #[cfg(test)]
@@ -778,6 +799,7 @@ fn apply_crop_interaction_ex(
     let init = inter.initial_crop;
 
     match inter.kind {
+        CropDragKind::PendingElement => init,
         CropDragKind::Create => {
             let x0 = inter.start_screen[0].clamp(0.0, vw);
             let y0 = inter.start_screen[1].clamp(0.0, vh);
@@ -3324,8 +3346,8 @@ impl CaptureShell {
                     return;
                 }
             } else if self.behavior.double_click_action != CaptureMouseAction::None
-                && let Some(detected) = clicked_candidate(
-                    &self.detected_chain, self.detected_chain_idx, *screen_pos, *screen_pos,
+                && let Some(detected) = candidate_at(
+                    &self.detected_chain, self.detected_chain_idx, *screen_pos,
                 )
             {
                 self.crop_rect = Some(detected);
@@ -3420,6 +3442,13 @@ impl CaptureShell {
                 }
                 self.invalidate_results();
                 self.crop_confirmed = false;
+                if let Some(rect) =
+                    candidate_at(&self.detected_chain, self.detected_chain_idx, screen_pos)
+                {
+                    // 保留当前高亮，直到确认或真正开始框选。
+                    self.crop_interaction = Some(CropInteraction::press(screen_pos, rect));
+                    return;
+                }
                 let init = RectF {
                     x: screen_pos[0],
                     y: screen_pos[1],
@@ -3435,7 +3464,8 @@ impl CaptureShell {
                 self.sync_crop_overlay(cx);
             }
             CanvasPointerEvent::Down { button: 1, .. } => {
-                if self.crop_confirmed || self.crop_rect.is_some() {
+                if self.crop_confirmed || self.crop_rect.is_some() || self.crop_interaction.is_some()
+                {
                     self.invalidate_results();
                     self.crop_rect = None;
                     self.crop_confirmed = false;
@@ -3444,6 +3474,7 @@ impl CaptureShell {
                     self.ocr_enabled = false;
                     self.ocr_blocks.clear();
                     self.sync_crop_overlay(cx);
+                    self.reprobe_cursor(cx);
                 } else {
                     window.remove_window();
                 }
@@ -3470,7 +3501,11 @@ impl CaptureShell {
                     }
                     return;
                 }
-                if let Some(inter) = self.crop_interaction {
+                if let Some(inter) = self.crop_interaction.as_mut() {
+                    if inter.pending_element(screen_pos).is_some() {
+                        return;
+                    }
+                    let inter = *inter;
                     let aspect = if self.crop_aspect_locked && inter.kind != CropDragKind::Create {
                         Some(inter.initial_crop.w / inter.initial_crop.h.max(1.0))
                     } else {
@@ -3524,53 +3559,59 @@ impl CaptureShell {
                     }
                     return;
                 }
-                let Some(inter) = self.crop_interaction.take() else {
-                    return;
-                };
-                let aspect = if self.crop_aspect_locked && inter.kind != CropDragKind::Create {
-                    Some(inter.initial_crop.w / inter.initial_crop.h.max(1.0))
-                } else {
-                    None
-                };
-                let next = apply_crop_interaction_ex(
-                    inter,
-                    screen_pos,
-                    vw,
-                    vh,
-                    shift,
-                    alt,
-                    aspect,
-                );
-                if inter.kind == CropDragKind::Create && self.crop_confirmed {
-                    if !valid_new_crop(next) {
-                        return;
-                    }
-                    self.invalidate_results();
-                }
-                if inter.kind != CropDragKind::Create {
-                    self.crop_rect = Some(next);
-                    self.crop_confirmed = true;
-                    self.sync_crop_overlay(cx);
-                    self.schedule_auto_ocr(cx);
-                    return;
-                }
-                if valid_new_crop(next) {
-                    self.crop_rect = Some(next);
-                    self.confirm_crop(window, cx);
-                } else if let Some(detected) = clicked_candidate(
-                    &self.detected_chain,
-                    self.detected_chain_idx,
-                    inter.start_screen,
-                    screen_pos,
-                ) {
-                    self.crop_rect = Some(detected);
-                    self.confirm_crop(window, cx);
-                } else {
-                    self.crop_rect = None;
-                    self.sync_crop_overlay(cx);
-                }
+                self.finish_crop_interaction(screen_pos, shift, alt, window, cx);
             }
             _ => {}
+        }
+    }
+
+    // 画布与 HUD 都可能先收到松键，只有先取到手势的一方提交。
+    fn finish_crop_interaction(
+        &mut self,
+        screen_pos: [f32; 2],
+        shift: bool,
+        alt: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(mut inter) = self.crop_interaction.take() else {
+            return;
+        };
+        if let Some(rect) = inter.pending_element(screen_pos) {
+            self.crop_rect = Some(rect);
+            self.confirm_crop(window, cx);
+            return;
+        }
+        let vp = window.viewport_size();
+        let vw = f32::from(vp.width).max(320.0);
+        let vh = f32::from(vp.height).max(240.0);
+        let aspect = if self.crop_aspect_locked && inter.kind != CropDragKind::Create {
+            Some(inter.initial_crop.w / inter.initial_crop.h.max(1.0))
+        } else {
+            None
+        };
+        let next = apply_crop_interaction_ex(inter, screen_pos, vw, vh, shift, alt, aspect);
+        if inter.kind == CropDragKind::Create && self.crop_confirmed {
+            if !valid_new_crop(next) {
+                return;
+            }
+            self.invalidate_results();
+        }
+        if inter.kind != CropDragKind::Create {
+            self.crop_rect = Some(next);
+            self.crop_confirmed = true;
+            self.sync_crop_overlay(cx);
+            self.schedule_auto_ocr(cx);
+            return;
+        }
+        if valid_new_crop(next) {
+            self.crop_rect = Some(next);
+            self.confirm_crop(window, cx);
+        } else {
+            self.crop_rect = None;
+            self.sync_crop_overlay(cx);
+            self.cursor_screen = Some(screen_pos);
+            self.reprobe_cursor(cx);
         }
     }
 
@@ -3601,86 +3642,52 @@ impl CaptureShell {
         }
     }
 
-    fn probe_element_under_cursor(&mut self, x: f64, y: f64, cx: &mut Context<Self>) {
-        self.cancel_uia_probe();
-        if self.ui_detect_mode == UiDetectMode::Disabled {
-            self.detected_chain.clear();
-            self.detected_chain_idx = 0;
-            let _ = self.session.update_overlay(|o| o.detected_window_rect = None);
-            return;
-        }
+    fn show_detected_elements(
+        &mut self,
+        items: Vec<window_candidates::WindowCandidate>,
+        cx: &mut Context<Self>,
+    ) {
         let vw = (self.screen.physical_width as f32 / self.scale_factor).max(320.0);
         let vh = (self.screen.physical_height as f32 / self.scale_factor).max(240.0);
-        let margin_logical = self.behavior.element_detect_margin as f32 / self.scale_factor;
-        let window_rect = self.detect_meta.hit_window_candidate(x, y).map(|candidate| {
+        let margin = self.behavior.element_detect_margin as f32 / self.scale_factor;
+        self.detected_chain.clear();
+        self.detected_chain.extend(items.into_iter().map(|item| {
             apply_element_margin(
                 RectF {
-                    x: candidate.x as f32,
-                    y: candidate.y as f32,
-                    w: candidate.width as f32,
-                    h: candidate.height as f32,
+                    x: item.x as f32,
+                    y: item.y as f32,
+                    w: item.width as f32,
+                    h: item.height as f32,
                 },
-                margin_logical,
+                margin,
                 vw,
                 vh,
             )
-        });
-
-        // L2 + L3 零延迟热路径：当前窗口的 UIA 矩形表已缓存时，纯内存查表 + 视觉边缘补全（< 1.5ms，直接 120Hz 跟手）
-        if window_rect.is_some()
-            && self.ui_detect_mode == UiDetectMode::Element
-            && let Some(cached) = try_query_cached_elements(&self.detect_meta, x, y)
-        {
-            let refined = if let Some(img) = self.canvas.read(cx).capture_image()
-                && let Some(bgra) = img.as_bytes(0)
-            {
-                refine_candidates_with_visual(&self.detect_meta, cached, bgra, x, y)
-            } else {
-                cached
-            };
-            let mut chain: Vec<RectF> = refined
-                .into_iter()
-                .map(|item| {
-                    apply_element_margin(
-                        RectF {
-                            x: item.x as f32,
-                            y: item.y as f32,
-                            w: item.width as f32,
-                            h: item.height as f32,
-                        },
-                        margin_logical,
-                        vw,
-                        vh,
-                    )
-                })
-                .collect();
-            if let Some(win_r) = window_rect {
-                if chain
-                    .last()
-                    .is_none_or(|last| (last.w - win_r.w).abs() > 2.0 || (last.h - win_r.h).abs() > 2.0)
-                {
-                    chain.push(win_r);
-                }
-            }
-            if let Some(&first) = chain.first() {
-                self.detected_chain = chain;
-                self.detected_chain_idx = 0;
-                if let Err(err) = self.session.update_overlay(|o| o.detected_window_rect = Some(first)) {
-                    tracing::warn!("更新元素吸附框失败：{err}");
-                }
-                self.canvas.update(cx, |_, cx| cx.notify());
-                return;
-            }
-        }
-
-        self.detected_chain.clear();
-        self.detected_chain.extend(window_rect);
+        }));
         self.detected_chain_idx = 0;
-        if let Err(err) = self.session.update_overlay(|o| o.detected_window_rect = window_rect) {
-            tracing::warn!("更新窗口吸附框失败：{err}");
+        let first = self.detected_chain.first().copied();
+        if let Err(err) = self.session.update_overlay(|o| o.detected_window_rect = first) {
+            tracing::warn!("更新定位框失败：{err}");
         }
         self.canvas.update(cx, |_, cx| cx.notify());
-        if window_rect.is_none() || self.ui_detect_mode == UiDetectMode::WindowOnly {
+    }
+
+    fn probe_element_under_cursor(&mut self, x: f64, y: f64, cx: &mut Context<Self>) {
+        self.cancel_uia_probe();
+        let (items, needs_query) = match self.ui_detect_mode {
+            UiDetectMode::Disabled => (Vec::new(), false),
+            UiDetectMode::WindowOnly => {
+                let window = self.detect_meta.hit_window_candidate(x, y);
+                (window.cloned().into_iter().collect(), false)
+            }
+            UiDetectMode::Element => {
+                let image = self.canvas.read(cx).capture_image();
+                let bgra = image.as_ref().and_then(|img| img.as_bytes(0));
+                preview_elements(&self.detect_meta, bgra, x, y)
+            }
+        };
+        self.show_detected_elements(items, cx);
+        if !needs_query {
             return;
         }
 
@@ -3695,10 +3702,7 @@ impl CaptureShell {
                     .timer(std::time::Duration::from_millis(16))
                     .await;
                 let next = this.update(cx, |view, cx| {
-                    if view.crop_confirmed
-                        || view.crop_interaction.is_some()
-                        || view.ui_detect_mode != UiDetectMode::Element
-                    {
+                    if !view.can_query_elements() {
                         view.uia_pending = None;
                     }
                     view.uia_pending.take().map(|(x, y)| {
@@ -3721,6 +3725,10 @@ impl CaptureShell {
                     .background_executor()
                     .spawn(async move {
                         let items = query_elements_meta_blocking(&meta, x, y)?;
+                        // 仅返回整窗时沿用首次视觉检测，避免重复扫描或覆盖局部高亮。
+                        if items.len() == 1 && items[0].native_handle != 0 {
+                            return Ok(Vec::new());
+                        }
                         if let Some(img) = base_img
                             && let Some(bgra) = img.as_bytes(0)
                         {
@@ -3732,69 +3740,15 @@ impl CaptureShell {
                     .await;
                 if this
                     .update(cx, |view, cx| {
-                        if seq != view.uia_probe_seq
-                            || view.crop_confirmed
-                            || view.crop_interaction.is_some()
-                            || view.ui_detect_mode != UiDetectMode::Element
-                        {
+                        if seq != view.uia_probe_seq || !view.can_query_elements() {
                             return;
                         }
                         match found {
-                            Ok(items) => {
-                                let vw = (view.screen.physical_width as f32 / view.scale_factor)
-                                    .max(320.0);
-                                let vh = (view.screen.physical_height as f32 / view.scale_factor)
-                                    .max(240.0);
-                                let margin_l =
-                                    view.behavior.element_detect_margin as f32 / view.scale_factor;
-                                let mut chain: Vec<RectF> = items
-                                    .into_iter()
-                                    .map(|item| {
-                                        apply_element_margin(
-                                            RectF {
-                                                x: item.x as f32,
-                                                y: item.y as f32,
-                                                w: item.width as f32,
-                                                h: item.height as f32,
-                                            },
-                                            margin_l,
-                                            vw,
-                                            vh,
-                                        )
-                                    })
-                                    .collect();
-                                if let Some(cand) = view.detect_meta.hit_window_candidate(x, y) {
-                                    let win_r = apply_element_margin(
-                                        RectF {
-                                            x: cand.x as f32,
-                                            y: cand.y as f32,
-                                            w: cand.width as f32,
-                                            h: cand.height as f32,
-                                        },
-                                        margin_l,
-                                        vw,
-                                        vh,
-                                    );
-                                    if chain.last().is_none_or(|last| {
-                                        (last.w - win_r.w).abs() > 2.0
-                                            || (last.h - win_r.h).abs() > 2.0
-                                    }) {
-                                        chain.push(win_r);
-                                    }
-                                }
-                                if let Some(&rect) = chain.first() {
-                                    view.detected_chain = chain;
-                                    view.detected_chain_idx = 0;
-                                    if let Err(err) = view
-                                        .session
-                                        .update_overlay(|o| o.detected_window_rect = Some(rect))
-                                    {
-                                        tracing::warn!("更新 UIA 探测框失败：{err}");
-                                    }
-                                    view.canvas.update(cx, |_, cx| cx.notify());
-                                }
+                            Ok(items) if !items.is_empty() && view.detected_chain_idx == 0 => {
+                                view.show_detected_elements(items, cx);
                             }
-                            Err(err) => tracing::debug!("UIA 探测失败，保留窗口候选框：{err}"),
+                            Ok(_) => {}
+                            Err(err) => tracing::debug!("UIA 探测失败，保留当前高亮框：{err}"),
                         }
                     })
                     .is_err()
@@ -3804,6 +3758,11 @@ impl CaptureShell {
             }
         })
         .detach();
+    }
+
+    fn can_query_elements(&self) -> bool {
+        self.ui_detect_mode == UiDetectMode::Element
+            && should_probe_uia(self.active_tool, self.crop_confirmed, self.crop_interaction.is_some())
     }
 
     fn invalidate_results(&mut self) {
@@ -5671,6 +5630,9 @@ impl CaptureShell {
             }
             CaptureKeyAction::ToggleUiDetectMode => {
                 cx.stop_propagation();
+                if self.crop_interaction.is_some() {
+                    return;
+                }
                 self.ui_detect_mode = match self.ui_detect_mode {
                     UiDetectMode::Element => UiDetectMode::WindowOnly,
                     UiDetectMode::WindowOnly => UiDetectMode::Disabled,
@@ -6633,6 +6595,24 @@ impl Render for CaptureShell {
                 self.cancel_uia_probe();
                 self.detected_chain.clear();
                 self.detected_chain_idx = 0;
+                if let Some(inter) = &mut self.crop_interaction {
+                    for coord in &mut inter.start_screen {
+                        *coord *= ratio;
+                    }
+                    inter.initial_crop.x *= ratio;
+                    inter.initial_crop.y *= ratio;
+                    inter.initial_crop.w *= ratio;
+                    inter.initial_crop.h *= ratio;
+                    if inter.kind == CropDragKind::PendingElement {
+                        let rect = inter.initial_crop;
+                        if let Err(err) = self
+                            .session
+                            .update_overlay(|o| o.detected_window_rect = Some(rect))
+                        {
+                            tracing::warn!("同步元素高亮框 DPI 失败：{err}");
+                        }
+                    }
+                }
                 if let Some(crop) = &mut self.crop_rect {
                     crop.x *= ratio;
                     crop.y *= ratio;
@@ -6802,32 +6782,14 @@ impl Render for CaptureShell {
                         let wx = vp.origin_world[0] + sx / vp.zoom;
                         let wy = vp.origin_world[1] + sy / vp.zoom;
                         this.commit_active_annotation_drag([wx, wy], ev.modifiers.shift, cx);
-                    } else if let Some(inter) = this.crop_interaction.take() {
-                        let vp_sz = window.viewport_size();
-                        let aspect =
-                            if this.crop_aspect_locked && inter.kind != CropDragKind::Create {
-                                Some(inter.initial_crop.w / inter.initial_crop.h.max(1.0))
-                            } else {
-                                None
-                            };
-                        let next = apply_crop_interaction_ex(
-                            inter,
+                    } else {
+                        this.finish_crop_interaction(
                             [sx, sy],
-                            f32::from(vp_sz.width).max(320.0),
-                            f32::from(vp_sz.height).max(240.0),
                             ev.modifiers.shift,
                             ev.modifiers.alt,
-                            aspect,
+                            window,
+                            cx,
                         );
-                        if valid_new_crop(next) {
-                            if inter.kind == CropDragKind::Create && this.crop_confirmed {
-                                this.invalidate_results();
-                            }
-                            this.crop_rect = Some(next);
-                            this.crop_confirmed = true;
-                            this.sync_crop_overlay(cx);
-                            this.schedule_auto_ocr(cx);
-                        }
                     }
                 }),
             )
@@ -6836,7 +6798,8 @@ impl Render for CaptureShell {
         root = self.render_capture_text(root, window, cx);
 
         // 截图预选阶段或选区确认后按住 Alt 时显示取色镜。
-        if (!self.crop_confirmed && self.crop_interaction.is_none()) || self.loupe_alt_held {
+        let previewing = self.crop_interaction.is_none_or(|i| i.kind == CropDragKind::PendingElement);
+        if (!self.crop_confirmed && previewing) || self.loupe_alt_held {
             if let (Some(cur), Some((rgb_px, phys_x, phys_y))) =
                 (self.cursor_screen, self.current_loupe_pixel())
             {
@@ -8528,17 +8491,37 @@ mod tests {
     use core_session::capture_doc::DEFAULT_ANNOTATION_COLOR;
 
     #[test]
-    fn click_uses_selected_element_and_rejects_stale_or_dragged_hits() {
+    fn press_freezes_selected_element_through_five_logical_pixels() {
         let chain = [
             RectF { x: 44., y: 32., w: 80., h: 30. },
             RectF { x: 0., y: 0., w: 1920., h: 1080. },
         ];
         let down = [50., 40.];
-        assert_eq!(clicked_candidate(&chain, 0, down, down).unwrap().w, 80.);
-        assert_eq!(clicked_candidate(&chain, 1, down, down).unwrap().w, 1920.);
-        assert!(clicked_candidate(&chain, 0, [2000., 40.], [2000., 40.]).is_none());
-        assert!(clicked_candidate(&chain, 0, down, [500., 40.]).is_none());
-        assert!(clicked_candidate(&[], 0, down, down).is_none());
+        assert_eq!(candidate_at(&chain, 0, down).unwrap().w, 80.);
+        assert!(candidate_at(&chain, 0, [2000., 40.]).is_none());
+        assert!(candidate_at(&[], 0, down).is_none());
+        let mut press = CropInteraction::press(down, candidate_at(&chain, 1, down).unwrap());
+        assert_eq!(press.pending_element(down).unwrap().w, 1920.);
+        assert_eq!(press.pending_element([53., 44.]).unwrap().w, 1920.);
+    }
+
+    #[test]
+    fn uia_cannot_replace_a_pressed_or_confirmed_element() {
+        assert!(should_probe_uia(CaptureTool::Crop, false, false));
+        assert!(!should_probe_uia(CaptureTool::Crop, false, true));
+        assert!(!should_probe_uia(CaptureTool::Crop, true, false));
+    }
+
+    #[test]
+    fn drag_cannot_reselect_element_after_returning_to_origin() {
+        let down = [50., 40.];
+        let rect = RectF { x: 44., y: 32., w: 80., h: 30. };
+        let mut press = CropInteraction::press(down, rect);
+        assert!(press.pending_element([55.1, 40.]).is_none());
+        assert_eq!(press.kind, CropDragKind::Create);
+        assert!(press.pending_element(down).is_none());
+        let drag = apply_crop_interaction(press, [70., 60.], 640., 480.);
+        assert_eq!((drag.x, drag.y, drag.w, drag.h), (50., 40., 20., 20.));
     }
 
     #[test]
